@@ -1,0 +1,202 @@
+"""
+End-to-end test of the optimal transport target assignment (PointFrustums._assign_target_index_to_features): the
+pre-mapping by receptive fields, the cost matrix, the unbalanced Sinkhorn solver and the decoding, applied to the
+predictions of a poorly and of a well-trained model in a synthetic scene.
+"""
+
+from functools import partial
+from math import pi
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
+from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, TargetAssignment
+from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
+from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
+from point_frustums.geometry.utils import get_corners_3d, get_featuremap_projection_boundaries, iou_vol_3d
+from point_frustums.models.point_frustums import PointFrustums
+from point_frustums.models.training.target_assignment import match_target_projection_to_receptive_field
+
+# pylint: disable=protected-access
+
+DEVICES = (
+    ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []) + (["cuda"] if torch.cuda.is_available() else [])
+)
+N_CLASSES = 3
+# The target assignment of configs/models/point_frustums.yaml
+ASSIGNMENT = TargetAssignment(
+    alpha=1.5,
+    beta=1.0,
+    gamma=1.2,
+    kappa=4.0,
+    min_k=5,
+    max_k=30,
+    epsilon=0.1,
+    threshold=1e-3,
+    max_iter=1000,
+    upper_bound_multiplier=2.0,
+    lower_bound_multiplier=0.8,
+)
+
+
+def module(device: torch.device) -> Mock:
+    """
+    A PointFrustums mock with the featuremaps of 3 layers on 16 x 128 input frustums (polar 80-120°, azimuthal
+    360°): l0 with the stride 1, l1 with the stride 2 and l2 with the stride 4.
+    """
+    m = Mock()
+    m.fpn_layers = {
+        "l0": ConfigFPNLayer(n_blocks=1, n_channels=1, downsampling_horizontal=False, downsampling_vertical=False),
+        "l1": ConfigFPNLayer(n_blocks=1, n_channels=1, downsampling_horizontal=True, downsampling_vertical=True),
+        "l2": ConfigFPNLayer(n_blocks=1, n_channels=1, downsampling_horizontal=True, downsampling_vertical=True),
+    }
+    m.fpn_extra_layers = {}
+    m.model.head.n_convolutions_classification = 2
+    m.model.head.n_convolutions_regression = 2
+    m.discretization = ConfigDiscretize(
+        n_splits_pol=16, n_splits_azi=128, fov_azi_deg=(-180, 180), fov_pol_deg=(80, 120)
+    )
+    m.strides = {"l0": (1, 1), "l1": (2, 2), "l2": (4, 4)}
+    m._evaluate_receptive_fields = partial(PointFrustums._evaluate_receptive_fields, self=m)
+    m.register_buffer = partial(setattr, m)
+    m.featuremap_parametrization = PointFrustums._register_featuremap_parametrization(m)
+    m.receptive_fields_centers = m.feat_rfs_centers.to(device)
+    m.receptive_fields_sizes = m.feat_rfs_sizes.to(device)
+    m.device = device
+    m.annotations.n_classes = N_CLASSES
+    m.target_assignment = ASSIGNMENT
+    m.trainer.training = False
+    m.logging.render_target_assignment = False
+    return m
+
+
+def yaw_matrix(angle: torch.Tensor) -> torch.Tensor:
+    axis = torch.tensor([[0.0, 0.0, 1.0]]).expand(angle.numel(), 3)
+    return rotation_matrix_from_axis_angle(axis=axis, angle=angle.reshape(-1))
+
+
+def scene(m: Mock, state: str, seed: int = 0) -> tuple[dict, ...]:
+    """
+    4 cars 8-25 m around the sensor and one prediction per feature vector.
+    - poorly_trained: every feature vector predicts a random box somewhere along its ray, with uncertain class scores
+      (as early in training); boxes overlap the targets at most by chance.
+    - well_trained: confident background everywhere, except the feature vectors that observe a target: they predict
+      that target, accurately at its center and increasingly poorly (position, confidence) towards its outline.
+    """
+    g = torch.Generator().manual_seed(seed)
+    radius = torch.tensor([8.0, 12.0, 18.0, 25.0])
+    azimuth = torch.tensor([0.3, 2.0, -1.2, -2.6])
+    heading = torch.tensor([0.5, -1.0, 2.2, 0.0])
+    centers = torch.stack([radius * torch.cos(azimuth), radius * torch.sin(azimuth), torch.full((4,), -1.0)], dim=-1)
+    wlh = torch.tensor([[1.9, 4.6, 1.6]]).repeat(4, 1)
+    targets = {"center": centers, "wlh": wlh, "orientation": yaw_matrix(heading), "class": torch.tensor([0, 1, 2, 0])}
+
+    pol_azi = m.feat_center_pol_azi
+    n = pol_azi.shape[0]
+    ray = sph_to_cart_torch(torch.stack([torch.ones(n), pol_azi[:, 0], pol_azi[:, 1]], dim=-1))
+    p_centers = ray * (torch.rand(n, generator=g) * 30 + 3)[:, None]
+    p_wlh = torch.rand(n, 3, generator=g) * 2 + 0.5
+    p_yaw = torch.rand(n, generator=g) * 2 * pi
+    p_logits = torch.randn(n, N_CLASSES, generator=g) * 0.3 - 2.0
+    if state == "well_trained":
+        p_logits = torch.randn(n, N_CLASSES, generator=g) * 0.3 - 5.0
+        # Angular distance of each feature vector to each target center, relative to the angular radius of the target
+        target_sph = cart_to_sph_torch(centers)
+        d_pol = pol_azi[:, None, 0] - target_sph[None, :, 1]
+        d_azi = torch.remainder(pol_azi[:, None, 1] - target_sph[None, :, 2] + pi, 2 * pi) - pi
+        relative = torch.sqrt(d_pol**2 + d_azi**2) / (wlh.norm(dim=-1) / 2 / radius)[None, :]
+        relative, nearest = relative.min(dim=1)
+        observes = relative < 1.0
+        rel, t = relative[observes], nearest[observes]
+        n_obs = int(observes.sum())
+        noise = torch.randn(n_obs, 3, generator=g) * (0.1 + 1.5 * rel[:, None]) * torch.tensor([1.0, 1.0, 0.3])
+        p_centers[observes] = centers[t] + noise
+        p_wlh[observes] = wlh[t] * (1 + 0.05 * torch.randn(n_obs, 3, generator=g))
+        p_yaw[observes] = heading[t] + 0.05 * torch.randn(n_obs, generator=g)
+        p_logits[observes] = -5.0
+        p_logits[observes, targets["class"][t]] = 3.0 - 4.0 * rel
+    predictions = {
+        "labels": p_logits,
+        "centers": p_centers,
+        "corners": get_corners_3d(p_centers, p_wlh, yaw_matrix(p_yaw)),
+    }
+    return targets, predictions
+
+
+def assign(m: Mock, targets: dict, predictions: dict, device: torch.device) -> torch.Tensor:
+    targets = {k: v.to(device) for k, v in targets.items()}
+    return PointFrustums._assign_target_index_to_features(
+        m,
+        targets=targets,
+        target_labels=torch.nn.functional.one_hot(targets["class"], N_CLASSES).float(),
+        target_corners=get_corners_3d(targets["center"], targets["wlh"], targets["orientation"]),
+        feat_labels=predictions["labels"].to(device),
+        feat_centers=predictions["centers"].to(device),
+        feat_corners=predictions["corners"].to(device),
+    ).cpu()
+
+
+def pre_mapping(m: Mock, targets: dict) -> torch.Tensor:
+    """The feature vectors whose receptive field matches the projection of the target [N, T]"""
+    d = m.discretization
+    projection = get_featuremap_projection_boundaries(
+        centers=targets["center"],
+        wlh=targets["wlh"],
+        orientation=targets["orientation"],
+        fov_pol=d.fov_pol,
+        fov_azi=d.fov_azi,
+        delta_pol=d.delta_pol,
+        delta_azi=d.delta_azi,
+    )
+    return match_target_projection_to_receptive_field(
+        targets_projections=projection,
+        rf_centers=m.feat_rfs_centers,
+        rf_sizes=m.feat_rfs_sizes,
+        layer_sizes_flat=m.featuremap_parametrization.layer_sizes_flat,
+        base_featuremap_width=d.n_splits_azi,
+        upper_bound_multiplier=ASSIGNMENT.upper_bound_multiplier,
+        lower_bound_multiplier=ASSIGNMENT.lower_bound_multiplier,
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("state", ["poorly_trained", "well_trained"])
+def test_assignment_of_poorly_and_well_trained_predictions(state: str, device: str):
+    device = torch.device(device)
+    m = module(device)
+    targets, predictions = scene(m, state)
+    index = assign(m, targets, predictions, device)
+    n_targets = targets["class"].numel()
+
+    iou = iou_vol_3d(
+        predictions["corners"][:, None],
+        get_corners_3d(targets["center"], targets["wlh"], targets["orientation"])[None],
+    )[0]
+    candidates = pre_mapping(m, targets)
+    positive = index >= 0
+    per_target = torch.bincount(index[positive], minlength=n_targets)
+    iou_positives = iou[positive.nonzero()[:, 0], index[positive]]
+
+    # Every target is assigned several predictions, all of them among its candidates (the receptive field prior)
+    assert (per_target >= 2).all(), per_target
+    assert candidates[positive.nonzero()[:, 0], index[positive]].all()
+
+    if state == "poorly_trained":
+        # Even though no prediction overlaps its target well
+        assert iou_positives.mean() < 0.1
+    else:
+        assert iou_positives.mean() > 0.35
+        for t in range(n_targets):
+            own = index == t
+            # The assigned predictions are the best candidates of the target: no unassigned candidate overlaps the
+            # target better than the worst one assigned, and every good candidate (IoU > 0.5) is assigned
+            unassigned = candidates[:, t] & ~own
+            if unassigned.any():
+                assert iou[unassigned, t].max() <= iou[own, t].min(), t
+            assert own[candidates[:, t] & (iou[:, t] > 0.5)].all(), t
+
+    if device.type != "cpu":
+        # The GPU kernels (IoU, Sinkhorn) yield the same assignment as the CPU implementation
+        assert torch.equal(index, assign(module(torch.device("cpu")), targets, predictions, torch.device("cpu")))
