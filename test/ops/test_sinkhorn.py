@@ -7,6 +7,9 @@ from ot.unbalanced import sinkhorn_unbalanced, sinkhorn_unbalanced_translation_i
 from point_frustums.ops.sinkhorn import _sinkhorn_torch, sinkhorn_unbalanced_ti, sinkhorn_unbalanced_ti_batch
 
 mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is not available")
+DEVICES = (
+    ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []) + (["cuda"] if torch.cuda.is_available() else [])
+)
 
 
 def assignment_problem(n: int, m: int, seed: int, device: str = "cpu") -> tuple[torch.Tensor, ...]:
@@ -149,3 +152,17 @@ def test_single_problem_api_on_cpu():
     a, b, M = assignment_problem(200, 4, seed=5)
     plan = sinkhorn_unbalanced_ti(a, b, M, reg=0.1, reg_m=(1.0, 1.0), stop_thr=1e-3, max_iter=1000)
     assert_plans_close(plan, pot(a, b, M)[0])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("reg_m", [(1.0, 1.0), (10.0, 10.0), (1.0, 3.0)])
+@pytest.mark.parametrize("n, m", [(500, 7), (3000, 40), (300, 255)])
+def test_matches_pure_torch_reference(device: str, reg_m, n: int, m: int):
+    """The solver on each device (the Metal kernels on MPS, the PyTorch implementation on the CPU and CUDA) against the
+    pure PyTorch implementation in float64 on the CPU, both run to convergence."""
+    a, b, M = assignment_problem(n, m, seed=n + m)
+    reference, _ = _sinkhorn_torch(a.double(), b.double(), M.double(), 0.1, reg_m, 1e-10, 20000)
+    plans, _ = sinkhorn_unbalanced_ti_batch([(a.to(device), b.to(device), M.to(device))], 0.1, reg_m, 1e-7, 20000)
+    assert plans[0].device.type == device
+    assert_plans_close(plans[0], reference.float())
+    assert torch.equal(assign(plans[0].cpu()), assign(reference))
