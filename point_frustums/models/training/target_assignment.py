@@ -125,25 +125,34 @@ def dynamic_k(
     min_k: int = 5,
     max_k: int = 30,
     quality_mass: float = 3.0,
+    probability: torch.Tensor | None = None,
+    quality_exponents: tuple[float, float] = (0.5, 0.5),
 ) -> torch.Tensor:
     """
-    The dynamic k (supply) of each target in the optimal transport assignment, from the IoUs of its predictions.
+    The dynamic k (supply) of each target in the optimal transport assignment, from the quality of its predictions.
     :param iou: The IoUs between the predictions and the targets, zero outside the pre-mapping [N, M]
     :param n_candidates: The number of predictions pre-mapped to each target [M]
     :param strategy:
         `iou_sum`:      the sum of the max_k largest IoUs, at least min_k (OTA/SimOTA)
-        `quality_mass`: the number of the largest IoUs (in descending order) that accumulate to quality_mass; max_k if
-                        they never do, but at most the number of candidates; at least min_k.
+        `quality_mass`: the number of the largest qualities (in descending order) that accumulate to quality_mass;
+                        max_k if they never do, but at most the number of candidates; at least min_k.
     :param min_k: The lower bound of k
     :param max_k: The number of predictions considered per target, the upper bound of k
-    :param quality_mass: The IoU mass that the predictions assigned to a target should accumulate (quality_mass only)
+    :param quality_mass: The quality mass that the predictions assigned to a target should accumulate
+    :param probability: The predicted probability of the target class [N, M] (quality_mass only); without, the quality
+        is the IoU
+    :param quality_exponents: The exponents (a, b) of the quality p^a * IoU^b (quality_mass only)
     :return: The dynamic k of each target [M]
     """
-    top = torch.topk(iou, dim=0, k=min(max_k, iou.shape[0])).values
     if strategy == "iou_sum":
+        top = torch.topk(iou, dim=0, k=min(max_k, iou.shape[0])).values
         return torch.clamp(top.sum(dim=0), min=min_k)
     if strategy != "quality_mass":
         raise ValueError(f"Unknown dynamic k strategy {strategy}.")
+    quality = iou
+    if probability is not None:
+        quality = probability ** quality_exponents[0] * iou.clamp(min=0) ** quality_exponents[1]
+    top = torch.topk(quality, dim=0, k=min(max_k, quality.shape[0])).values
     # The number of predictions required to reach the quality mass: those whose preceding partial sum is below it
     partial_sum = torch.cumsum(top, dim=0) - top
     k = (partial_sum < quality_mass).sum(dim=0)

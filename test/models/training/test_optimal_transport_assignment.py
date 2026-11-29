@@ -42,7 +42,8 @@ ASSIGNMENT = TargetAssignment(
 )
 
 
-# The dynamic k from the IoU mass instead of the IoU sum, at most ceil(k) positives per target
+# The dynamic k from the quality mass (class probability and IoU) instead of the IoU sum, at most ceil(k) positives
+# per target
 QUALITY_MASS = dataclasses.replace(ASSIGNMENT, dynamic_k="quality_mass", quality_mass=3.0, limit_positives_to_k=True)
 ASSIGNMENTS = {"iou_sum": ASSIGNMENT, "quality_mass": QUALITY_MASS}
 
@@ -188,6 +189,8 @@ def evaluate(state: str, device: torch.device, assignment: TargetAssignment) -> 
             assignment.min_k,
             assignment.max_k,
             assignment.quality_mass,
+            predictions["labels"].sigmoid()[:, targets["class"]],
+            assignment.quality_exponents,
         ),
         "targets": targets,
         "predictions": predictions,
