@@ -34,6 +34,17 @@ def test_quality_mass():
     torch.testing.assert_close(k, torch.tensor([20.0, 5.0, 5.0, 5.0]))
 
 
+def test_quality_mass_of_class_probability_and_iou():
+    iou, n_candidates = ious()
+    probability = torch.full_like(iou, 0.25)
+    # The quality sqrt(0.25 * 0.9) = 0.47: 7 needed; sqrt(0.25 * 0.1) = 0.16: 19
+    k = dynamic_k(iou, n_candidates, "quality_mass", min_k=2, max_k=20, quality_mass=3.0, probability=probability)
+    torch.testing.assert_close(k[:2], torch.tensor([19.0, 7.0]))
+    # The exponents (0, 1) ignore the probability
+    k = dynamic_k(iou, n_candidates, "quality_mass", 2, 20, 3.0, probability=probability, quality_exponents=(0.0, 1.0))
+    torch.testing.assert_close(k, torch.tensor([20.0, 4.0, 5.0, 3.0]))
+
+
 def test_unknown_strategy():
     with pytest.raises(ValueError):
         dynamic_k(*ious(), "unknown")

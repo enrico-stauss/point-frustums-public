@@ -572,6 +572,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             min_k=self.target_assignment.min_k,
             max_k=self.target_assignment.max_k,
             quality_mass=self.target_assignment.quality_mass,
+            # The predicted probability of the class of each target
+            probability=feat_labels.detach().sigmoid()[:, targets["class"]],
+            quality_exponents=tuple(self.target_assignment.quality_exponents),
         )
         k = supply
         # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor)
