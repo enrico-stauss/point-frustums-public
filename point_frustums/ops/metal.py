@@ -64,26 +64,32 @@ kernel void nms_box_meta_kernel(
   ComputeBoxMeta(boxes + 24 * n, meta + kBoxMetaSize * n);
 }
 
-// One thread per (lower score, higher score) pair, equivalent to the CPU/CUDA implementation: box i is marked as
-// duplicate if a box j of the same class with a higher score is close enough and the IoU reaches the threshold.
+// 2D grid over (offset k, position p), equivalent to the CPU/CUDA implementation: box i = order[p] is marked as
+// duplicate if the box j = order[p + 1 + k] (same label, higher score) is close enough and the IoU reaches the
+// threshold. Consecutive threads share the box i, threads beyond the label segment return immediately.
 kernel void nms_duplicates_kernel(
-    device const float* boxes [[buffer(0)]],      // (N, 8, 3)
-    device const float* meta [[buffer(1)]],       // (N, kBoxMetaSize)
-    device const int* labels [[buffer(2)]],       // (N,)
-    device const long* sort_idx [[buffer(3)]],    // (N,) ascending score
-    device bool* is_duplicate [[buffer(4)]],      // (N,)
+    device const float* boxes [[buffer(0)]],        // (N, 8, 3)
+    device const float* meta [[buffer(1)]],         // (N, kBoxMetaSize)
+    device const long* order [[buffer(2)]],         // (N,) by label, then ascending score
+    device const long* segment_end [[buffer(3)]],   // (N,) end of the label segment
+    device bool* is_duplicate [[buffer(4)]],        // (N,)
     constant long& N [[buffer(5)]],
-    constant float& iou_threshold [[buffer(6)]],
-    constant float& distance_threshold [[buffer(7)]],
+    constant long& max_offset [[buffer(6)]],
+    constant float& iou_threshold [[buffer(7)]],
+    constant float& distance_threshold [[buffer(8)]],
     uint2 idx [[thread_position_in_grid]]) {
-  const long tid_i = idx.x;
-  const long tid_j = idx.y;
-  if (tid_i >= N || tid_j >= N || tid_i >= tid_j) {
+  const long k = idx.x;
+  const long p = idx.y;
+  if (p >= N || k >= max_offset) {
     return;
   }
-  const long i = sort_idx[tid_i];
-  const long j = sort_idx[tid_j];
-  if (labels[i] != labels[j] || is_duplicate[i]) {
+  const long q = p + 1 + k;
+  if (q >= segment_end[p]) {
+    return;
+  }
+  const long i = order[p];
+  const long j = order[q];
+  if (is_duplicate[i]) {
     return;
   }
   if (ExceedsDistance(meta + kBoxMetaSize * i, meta + kBoxMetaSize * j, distance_threshold)) {
@@ -144,6 +150,21 @@ def iou_box3d_pairwise(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torc
     return vols, ious
 
 
+def _class_segments(labels: torch.Tensor, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    The order of the boxes for the NMS, as ClassSegments in csrc/nms/nms_segments.h: grouped by label and within each
+    label by ascending score, the end of the label segment of each position and the length of the longest segment.
+    """
+    by_score = scores.argsort(stable=True)
+    order = by_score[labels[by_score].argsort(stable=True)]
+    sorted_labels = labels[order]
+    # searchsorted instead of unique_consecutive and repeat_interleave: no synchronization with the host except for the
+    # length of the longest segment (the segment end minus the position is largest at the start of each segment)
+    segment_end = torch.searchsorted(sorted_labels, sorted_labels, right=True)
+    max_segment = int((segment_end - torch.arange(len(segment_end), device=segment_end.device)).max())
+    return order.to(torch.int64).contiguous(), segment_end.to(torch.int64).contiguous(), max_segment
+
+
 def nms(
     labels: torch.Tensor,
     scores: torch.Tensor,
@@ -160,14 +181,24 @@ def nms(
         return torch.empty((0,), dtype=torch.bool, device=boxes.device)
     boxes = boxes.contiguous()
     labels = labels.to(torch.int32).contiguous()
-    sort_idx = scores.argsort().to(torch.int64).contiguous()
+    order, segment_end, max_segment = _class_segments(labels, scores)
 
     lib = _library()
     meta = torch.empty((n, 4), dtype=torch.float32, device=boxes.device)
     lib.nms_box_meta_kernel(boxes, meta, n, threads=n)
     is_duplicate = torch.zeros((n,), dtype=torch.bool, device=boxes.device)
+    max_offset = max(max_segment - 1, 1)
     lib.nms_duplicates_kernel(
-        boxes, meta, labels, sort_idx, is_duplicate, n, float(iou_threshold), float(distance_threshold), threads=(n, n)
+        boxes,
+        meta,
+        order,
+        segment_end,
+        is_duplicate,
+        n,
+        max_offset,
+        float(iou_threshold),
+        float(distance_threshold),
+        threads=(max_offset, n),
     )
     return is_duplicate.logical_not()
 
