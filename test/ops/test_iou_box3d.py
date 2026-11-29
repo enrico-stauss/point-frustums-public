@@ -188,3 +188,19 @@ def test_nms_pre_check_is_exact_for_small_and_large_boxes(device: str):
     assert torch.equal(default, exhaustive)
     # Every pair loses one box, the small ones included
     assert (~exhaustive.view(2, n)).any(dim=0).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_compares_only_boxes_of_the_same_label(device: str):
+    """Identical boxes are only removed within a label: with one label per box all are kept, with a single label all
+    but the best scoring one are removed."""
+    box = get_corners_3d(torch.zeros(1, 3), torch.tensor([[1.9, 4.6, 1.6]]), torch.eye(3)[None]).float()
+    boxes_ = box.repeat(6, 1, 1)
+    scores = torch.tensor([0.1, 0.6, 0.3, 0.9, 0.5, 0.2])
+    keep = nms_3d(torch.arange(6).int().to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert keep.all()
+    keep = nms_3d(torch.zeros(6).int().to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert torch.equal(keep, scores == scores.max())
+    labels = torch.tensor([2, 0, 2, 0, 1, 2]).int()
+    keep = nms_3d(labels.to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert torch.equal(keep, torch.tensor([False, False, True, True, True, False]))

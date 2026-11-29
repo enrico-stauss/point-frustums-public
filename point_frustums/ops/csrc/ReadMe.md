@@ -18,7 +18,9 @@ keep = nms_3d(labels, scores, boxes, iou_threshold=0.4)  # (N,) bool
 
 ## Algorithm
 
-For every box `i`, the kernel checks whether there is a box `j` that
+The boxes are ordered by class and within each class by score, so every box is only compared with the
+higher-scoring boxes of its own class (a contiguous segment of the order). For every box `i`, the kernel checks
+whether there is a box `j` that
 
 1. has a **higher score**,
 2. has the **same class label**,
