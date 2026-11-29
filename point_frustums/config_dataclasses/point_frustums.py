@@ -71,6 +71,17 @@ class TargetAssignment:
     min_k: int = 2
     # Limit the supply (maximum number of predictions assigned to each target)
     max_k: int = 20
+    # The dynamic k (supply) of each target, from the IoUs of its max_k best predictions (sorted in descending order):
+    #   iou_sum: the sum of the IoUs (OTA/SimOTA); grows from min_k as the predictions improve
+    #   quality_mass: the number of predictions whose IoUs accumulate to quality_mass; many while the predictions are
+    #       poor (max_k if they never reach it, but at most the number of candidates of the target), approaches
+    #       quality_mass as they approach an IoU of 1
+    dynamic_k: Literal["iou_sum", "quality_mass"] = "iou_sum"
+    quality_mass: float = 3.0
+    # Decode at most ceil(k) predictions per target (those with the largest share of the transport plan), the others
+    #   are assigned to the background. Without the limit, the mass k of a target spreads over all candidates that are
+    #   comparably good and the argmax decoding can assign many more predictions than k.
+    limit_positives_to_k: bool = False
 
     # Stopping criterion for the Sinkhorn iteration
     threshold: float = 1e-5
