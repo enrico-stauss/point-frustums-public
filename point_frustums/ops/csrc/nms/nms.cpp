@@ -31,7 +31,7 @@ at::Tensor NMSCpu(const at::Tensor &labels_t, const at::Tensor &scores, const at
     ComputeBoxMeta(boxes_data + 24 * i, meta.data() + kBoxMetaSize * i);
   }
 
-  const auto [order_t, segment_end_t, max_segment] = ClassSegments(labels_t, scores);
+  const auto [order_t, segment_end_t] = ClassSegments(labels_t, scores);
   const int64_t *order = order_t.data_ptr<int64_t>();
   const int64_t *segment_end = segment_end_t.data_ptr<int64_t>();
 
