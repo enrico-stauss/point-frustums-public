@@ -9,7 +9,7 @@ import point_frustums  # registers torch.ops.point_frustums
 from point_frustums.ops.nms import nms_3d
 
 # labels: (N,) int, scores: (N,) float, boxes: (N, 8, 3) float corners
-keep = nms_3d(labels, scores, boxes, iou_threshold=0.4, distance_threshold=0.1)  # (N,) bool
+keep = nms_3d(labels, scores, boxes, iou_threshold=0.4)  # (N,) bool
 ```
 
 `nms_3d` dispatches on the device of the inputs: CPU and CUDA tensors go to the compiled extension
@@ -22,8 +22,9 @@ For every box `i`, the kernel checks whether there is a box `j` that
 
 1. has a **higher score**,
 2. has the **same class label**,
-3. is **close enough**: the center distance scaled by the volume of box `i` is below `distance_threshold`. This cheap
-   pre-check skips the expensive IoU for most pairs, and
+3. is **close enough**: the center distance is at most `distance_threshold` times the sum of the half diagonals of the
+   boxes. Boxes further apart cannot overlap, so with the default `distance_threshold=1` this cheap pre-check is exact.
+   It skips the expensive IoU for most pairs, and
 4. overlaps box `i` with a **3D IoU** of at least `iou_threshold`.
 
 If such a box exists, box `i` is a duplicate and is removed.

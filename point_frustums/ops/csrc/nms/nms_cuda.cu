@@ -77,7 +77,7 @@ at::Tensor NMSCuda(const at::Tensor &labels, const at::Tensor &scores, const at:
   const auto sort_idx = scores.argsort().to(at::kLong).contiguous();
   const auto labels_int = labels.to(at::kInt).contiguous();
 
-  // 1. Evaluate the center and volume of all boxes
+  // 1. Evaluate the center and half diagonal of all boxes
   auto meta = at::empty({N, kBoxMetaSize}, boxes.options().dtype(at::kFloat));
   const int64_t threads_meta = 256;
   BoxesMetaKernel<<<(N + threads_meta - 1) / threads_meta, threads_meta, 0, stream>>>(boxes.data_ptr<float>(), N,
