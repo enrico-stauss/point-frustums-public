@@ -51,7 +51,7 @@ from .base_runtime import Detection3DRuntime
 from .heads import PointFrustumsHead
 from .necks import PointFrustumsNeck
 from .training.losses import vfl
-from .training.target_assignment import match_target_projection_to_receptive_field
+from .training.target_assignment import dynamic_k, limit_positives_to_k, match_target_projection_to_receptive_field
 
 
 class PointFrustumsModel(Detection3DModel):
@@ -101,6 +101,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self.featuremap_assignment_count = FeaturemapLevelAssignments(num_levels=len(self.model.neck.fpn.strides))
         self.preassignment_outflows = PreassignmentOutflows()
         self.missed_targets = MissedTargets()
+        # The dynamic k of each target, the number of positives and their IoUs of the current training step
+        self._assignment_stats: dict[str, list[torch.Tensor]] = {"k": [], "positives": [], "iou": []}
         self._register_featuremap_arange()
         self._register_featuremap_bounds()
 
@@ -563,8 +565,15 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         # Set the demand to ones as each prediction requires to be assigned to exactly one class (object or background)
         demand = torch.ones((self.featuremap_parametrization.total_size,), device=self.device).float()
         # Based on the IoU, evaluate how many predictions each of the targets can supply, constrain by min_k and top_k
-        supply = torch.topk(iou, dim=0, k=self.target_assignment.max_k).values.sum(dim=0)
-        supply = torch.clamp(supply, min=self.target_assignment.min_k)
+        supply = dynamic_k(
+            iou=iou,
+            n_candidates=binary_pre_mapping.sum(dim=0),
+            strategy=self.target_assignment.dynamic_k,
+            min_k=self.target_assignment.min_k,
+            max_k=self.target_assignment.max_k,
+            quality_mass=self.target_assignment.quality_mass,
+        )
+        k = supply
         # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor)
         unassigned_supply = self.featuremap_parametrization.total_size - supply.sum()
         supply = torch.cat((supply, unassigned_supply[None]))
@@ -590,8 +599,12 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         # Assign entries that matched the last/background row to the background i.e. -1
         foreground_index = match_index != binary_pre_mapping.shape[1]
         match_index[~foreground_index] = -1
+        if self.target_assignment.limit_positives_to_k:
+            match_index = limit_positives_to_k(match_index, pi[:, :-1], k)
+            foreground_index = match_index >= 0
 
         if self.trainer.training:
+            self._assignment_stats["k"].append(k.detach())
             self.preassignment_outflows((~binary_pre_mapping[foreground_index, match_index[foreground_index]]).sum())
             self.missed_targets(binary_pre_mapping.shape[1] - (match_index.unique().numel() - 1))
 
@@ -789,6 +802,13 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         outflows = self.preassignment_outflows.compute()
         self.log("TargetAssignments/Missed Targets", missed_targets, reduce_fx="sum")
         self.log("TargetAssignments/Number of Outflows", outflows, reduce_fx="sum")
+        # Per step: the mean dynamic k, the mean number of positives per target and the mean IoU of the positives
+        stats = {key: torch.cat(values) for key, values in self._assignment_stats.items() if values}
+        names = {"k": "Dynamic k", "positives": "Positives per Target", "iou": "IoU of Positives"}
+        for key, values in stats.items():
+            if values.numel() > 0:
+                self.log(f"TargetAssignments/{names[key]}", values.float().mean(), on_step=True, on_epoch=True)
+        self._assignment_stats = {key: [] for key in self._assignment_stats}
 
     @staticmethod
     def _flatten_output_channels_last(output: dict[str, dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
@@ -863,6 +883,11 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             targets_attribute.append(self._one_hot(targets[i]["attribute"], self.annotations.n_attributes, index))
             iou = torch.zeros_like(index, dtype=torch.float)
             iou[fg] = iou_vol_3d(feat_corners[i, fg, ...], target_corners[target_indices, ...])[0]
+            if self.trainer.training:
+                self._assignment_stats["positives"].append(
+                    torch.bincount(target_indices, minlength=targets[i]["class"].shape[0])
+                )
+                self._assignment_stats["iou"].append(iou[fg].detach())
             # Take the one-hot encoded and broadcasted target labels from this sample and scale with the IoU
             targets_iou.append(targets_label[-1] * iou[:, None])
 
