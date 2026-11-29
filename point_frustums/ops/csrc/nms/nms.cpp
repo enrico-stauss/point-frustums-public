@@ -8,10 +8,10 @@
 
 // Strategy:
 // 1. Get the index that sorts the scores in ascending order
-// 2. Precalculate the center and volume of each box
+// 2. Precalculate the center and half diagonal of each box
 // 3. For each box i (parallelized): iterate over all boxes j with a higher score
 //  - Skip if the label differs
-//  - Skip if the center distance scaled by the volume of box i exceeds the distance threshold
+//  - Skip if the center distance exceeds the threshold times the sum of the half diagonals (no overlap possible)
 //  - Evaluate the IoU; if it reaches the threshold, box i is removed (a better scoring duplicate exists)
 at::Tensor NMSCpu(const at::Tensor &labels_t, const at::Tensor &scores, const at::Tensor &boxes,
                   const double iou_threshold, const double distance_threshold) {
