@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
 
-// The CUDA implementation evaluates the IoU for all pairs of boxes (i, j) where box j has the same class (the same
-// segment of the class-sorted order), a higher score and is close enough. If the IoU reaches the threshold, box i is marked as duplicate (it has a better scoring
+constexpr int kWarpSize = 32;
+
+// The CUDA implementation evaluates, one warp per box i, the IoU with the boxes j of the same class (the same segment
+// of the class-sorted order) with a higher score that are close enough, until the first one reaches the threshold. If the IoU reaches the threshold, box i is marked as duplicate (it has a better scoring
 // alternative) and is removed. This is equivalent to the CPU implementation.
 
 __global__ void BoxesMetaKernel(const float *__restrict__ boxes, // (N, 8, 3)
@@ -23,38 +25,38 @@ __global__ void BoxesMetaKernel(const float *__restrict__ boxes, // (N, 8, 3)
   ComputeBoxMeta(boxes + 24 * tid, meta + kBoxMetaSize * tid);
 }
 
+// One warp per box i = order[p] (threadIdx.x is the lane, threadIdx.y the box within the block): the lanes evaluate the
+// higher-scoring boxes of the same label (order[p + 1], ..., order[segment_end[p] - 1]) in chunks of 32 and stop as
+// soon as any lane finds a duplicate (close enough and IoU >= iou_threshold).
 __global__ void NMSDuplicateKernel(const float *__restrict__ boxes,         // (N, 8, 3)
                                    const float *__restrict__ meta,          // (N, kBoxMetaSize)
                                    const int64_t *__restrict__ order,       // (N,) by label, then ascending score
                                    const int64_t *__restrict__ segment_end, // (N,) end of the label segment
-                                   const int64_t N, const int64_t max_offset, const double iou_threshold,
-                                   const double distance_threshold, bool *__restrict__ is_duplicate) { // (N,)
-  // 2D grid over (offset k, position p): compare box order[p] with order[p + 1 + k], a box of the same label with a
-  // higher score. Consecutive threads share the box i, threads beyond the label segment return immediately.
-  const int64_t k = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-  const int64_t p = blockIdx.y * static_cast<int64_t>(blockDim.y) + threadIdx.y;
-  if (p >= N || k >= max_offset) {
-    return;
+                                   const int64_t N, const double iou_threshold, const double distance_threshold,
+                                   bool *__restrict__ is_duplicate) { // (N,)
+  const int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.y) + threadIdx.y;
+  if (p >= N) {
+    return; // uniform within the warp, all lanes share p
   }
-  const int64_t q = p + 1 + k;
-  if (q >= segment_end[p]) {
-    return;
-  }
-
   const int64_t i = order[p];
-  const int64_t j = order[q];
-  if (is_duplicate[i]) {
-    return;
-  }
-  if (ExceedsDistance(meta + kBoxMetaSize * i, meta + kBoxMetaSize * j, distance_threshold)) {
-    return;
-  }
-
-  float vol, iou;
-  iou_box3d::BoxOverlap(boxes + 24 * i, boxes + 24 * j, vol, iou);
-  if (iou >= iou_threshold) {
-    // Several threads may write here concurrently, but all of them write the same value.
-    is_duplicate[i] = true;
+  const int64_t end = segment_end[p];
+  for (int64_t base = p + 1; base < end; base += kWarpSize) {
+    const int64_t q = base + threadIdx.x;
+    bool found = false;
+    if (q < end) {
+      const int64_t j = order[q];
+      if (!ExceedsDistance(meta + kBoxMetaSize * i, meta + kBoxMetaSize * j, distance_threshold)) {
+        float vol, iou;
+        iou_box3d::BoxOverlap(boxes + 24 * i, boxes + 24 * j, vol, iou);
+        found = iou >= iou_threshold;
+      }
+    }
+    if (__any_sync(0xffffffff, found)) {
+      if (threadIdx.x == 0) {
+        is_duplicate[i] = true;
+      }
+      return;
+    }
   }
 }
 
@@ -80,7 +82,7 @@ at::Tensor NMSCuda(const at::Tensor &labels, const at::Tensor &scores, const at:
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   // 0. Order by label and within each label by ascending score
-  const auto [order, segment_end, max_segment] = ClassSegments(labels, scores);
+  const auto [order, segment_end] = ClassSegments(labels, scores);
 
   // 1. Evaluate the center and half diagonal of all boxes
   auto meta = at::empty({N, kBoxMetaSize}, boxes.options().dtype(at::kFloat));
@@ -91,15 +93,12 @@ at::Tensor NMSCuda(const at::Tensor &labels, const at::Tensor &scores, const at:
 
   // 2. Mark every box that has a better scoring duplicate of its label
   auto is_duplicate = at::zeros({N}, boxes.options().dtype(at::kBool));
-  const int64_t max_offset = std::max<int64_t>(max_segment - 1, 1);
-  const dim3 threads(32, 8);
-  const int64_t blocks_y = (N + threads.y - 1) / threads.y;
-  TORCH_CHECK(blocks_y <= 65535, "NMSCuda supports at most ", 65535 * threads.y, " boxes");
-  const dim3 blocks((max_offset + threads.x - 1) / threads.x, blocks_y);
+  const dim3 threads(kWarpSize, 8); // 8 warps per block, one box per warp
+  const int64_t blocks = (N + threads.y - 1) / threads.y;
+  TORCH_CHECK(blocks <= 2147483647, "NMSCuda supports at most ", 2147483647LL * threads.y, " boxes");
   NMSDuplicateKernel<<<blocks, threads, 0, stream>>>(boxes.data_ptr<float>(), meta.data_ptr<float>(),
                                                      order.data_ptr<int64_t>(), segment_end.data_ptr<int64_t>(), N,
-                                                     max_offset, iou_threshold, distance_threshold,
-                                                     is_duplicate.data_ptr<bool>());
+                                                     iou_threshold, distance_threshold, is_duplicate.data_ptr<bool>());
   AT_CUDA_CHECK(cudaGetLastError());
 
   // 3. Keep all boxes that are no duplicate
