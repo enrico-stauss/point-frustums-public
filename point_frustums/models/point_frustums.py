@@ -103,6 +103,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self.missed_targets = MissedTargets()
         # The dynamic k of each target, the number of positives and their IoUs of the current training step
         self._assignment_stats: dict[str, list[torch.Tensor]] = {"k": [], "positives": [], "iou": []}
+        # The train losses of the steps since the last write of the loggers (their mean is logged)
+        self._train_losses: dict[str, list[torch.Tensor]] = {}
         self._register_featuremap_arange()
         self._register_featuremap_bounds()
 
@@ -799,6 +801,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lower, upper = self.get_buffer("_fm_idx_bounds_lower"), self.get_buffer("_fm_idx_bounds_upper")
         assignments = (indices[:, None] >= lower) * (indices[:, None] < upper)
         self.featuremap_assignment_count(assignments.sum(dim=0))
+        # The counters are cumulative; the per-step statistics are averaged over all steps since the last write
+        if not self._writes_logs():
+            return
         counts = self.featuremap_assignment_count.compute()
         self.log_dict({f"TargetAssignments/Level {k}": v for k, v in enumerate(counts)}, reduce_fx="sum")
         missed_targets = self.missed_targets.compute()
@@ -810,7 +815,13 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         names = {"k": "Dynamic k", "positives": "Positives per Target", "iou": "IoU of Positives"}
         for key, values in stats.items():
             if values.numel() > 0:
-                self.log(f"TargetAssignments/{names[key]}", values.float().mean(), on_step=True, on_epoch=True)
+                self.log(
+                    f"TargetAssignments/{names[key]}",
+                    values.float().mean(),
+                    on_step=True,
+                    on_epoch=True,
+                    batch_size=values.numel(),
+                )
         self._assignment_stats = {key: [] for key in self._assignment_stats}
 
     @staticmethod
@@ -1054,9 +1065,24 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
         return batch_detections  # NOQA: Cannot infer return type Tensor in the above lines
 
+    def _writes_logs(self) -> bool:
+        """Whether the loggers write the values logged in this training step (every `log_every_n_steps`-th step)"""
+        return self.trainer._logger_connector.should_update_logs  # pylint: disable=protected-access
+
     def _post_loss(self, step_output, batch, mode: Literal["train", "val"]):
+        if mode != "train":
+            for key, value in step_output["losses"].items():
+                self.log(f"Loss/{key}/{mode}", value, batch_size=len(batch["metadata"]))
+            return
+        # Lightning writes only every log_every_n_steps-th step: log the mean over the steps since the last write
         for key, value in step_output["losses"].items():
-            self.log(f"Loss/{key}/{mode}", value, batch_size=len(batch["metadata"]))
+            self._train_losses.setdefault(key, []).append(value.detach())
+        if not self._writes_logs():
+            return
+        n_steps = len(next(iter(self._train_losses.values())))
+        for key, values in self._train_losses.items():
+            self.log(f"Loss/{key}/train", torch.stack(values).mean(), batch_size=n_steps * len(batch["metadata"]))
+        self._train_losses = {}
 
     def _post_pointcloud(self, batch, detections, logging_frequency: int = 1, prefix: str | None = None):
         if logging_frequency is None:
@@ -1111,16 +1137,19 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_train_batch_end(self, outputs: TRAIN_STEP_OUTPUT, batch: Any, batch_idx: int):
         self._post_loss(step_output=outputs, batch=batch, mode="train")
-        if (batch_idx % self.trainer.log_every_n_steps) == 0:
-            ego_velocities = [sample["velocity"] for sample in batch["metadata"]]
-            # Extract the detections from the network output and decode
-            detections = self.get_detections(output=outputs["network_output"], ego_velocities=ego_velocities)
-            nds = self.nds_train(detections, batch["targets"])
-            self.log_dict(self.nds_train.log_dict(nds, mode="train"))
+        ego_velocities = [sample["velocity"] for sample in batch["metadata"]]
+        # Extract the detections from the network output and decode; the train metrics are evaluated over all steps
+        #   since the last write of the loggers
+        detections = self.get_detections(output=outputs["network_output"], ego_velocities=ego_velocities)
+        self.nds_train.update(detections, batch["targets"])
+        if self._writes_logs():
+            nds = self.nds_train.compute()
+            self.log_dict(self.nds_train.log_dict(nds, mode="train"), batch_size=len(batch["metadata"]))
             del nds
             self.nds_train.reset()
-            modified_frequency = self.logging.frequency_log_train_sample / self.trainer.log_every_n_steps
-            self._post_pointcloud(batch, detections, logging_frequency=modified_frequency, prefix="Train")
+        self._post_pointcloud(
+            batch, detections, logging_frequency=self.logging.frequency_log_train_sample, prefix="Train"
+        )
         # Release the MPS cache last (see BaseRuntime), after the detections of this batch were evaluated
         super().on_train_batch_end(outputs, batch, batch_idx)
 
