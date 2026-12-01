@@ -40,9 +40,12 @@ def symmetrize_max(  # pylint: disable=too-many-arguments
     n_points, n_channels = pc.shape
     # Prepare the output tensor and the index tensor for the scatter op
     i_frustum = i_frustum[:, None].expand(n_points, n_channels)
-    # Initialize the output tensor with zeros and fill by the maximum value per frustum
+    # The maximum over the points of each frustum only (include_self=False): the zeros of the output tensor would
+    # otherwise enter the maximum and clip all negative maxima to zero. Empty frustums receive no point and keep zero.
     frustum_max = pc.new_zeros((n_frustums, n_channels))
-    frustum_max = torch.scatter_reduce(input=frustum_max, dim=0, index=i_frustum, reduce="amax", src=pc)
+    frustum_max = torch.scatter_reduce(
+        input=frustum_max, dim=0, index=i_frustum, reduce="amax", src=pc, include_self=False
+    )
     return frustum_max, context
 
 

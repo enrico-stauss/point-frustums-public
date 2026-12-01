@@ -1,6 +1,6 @@
 import torch
 
-from point_frustums.models.backbones.frustum_encoder import symmetrize_mean, symmetrize_std
+from point_frustums.models.backbones.frustum_encoder import symmetrize_max, symmetrize_mean, symmetrize_std
 
 
 def _layout(n_points: int = 50, n_frustums: int = 12):
@@ -43,3 +43,15 @@ def test_std_gradient_is_finite_for_identical_points():
     std.sum().backward()
     assert torch.equal(std, torch.zeros_like(std))
     assert torch.isfinite(pc.grad).all()
+
+
+def test_max_per_frustum_keeps_negative_maxima():
+    i_frustum, i_unique, i_inv, counts_padded = _layout()
+    n_frustums = counts_padded.shape[0]
+    # All values negative: the maximum must not be clipped by the zeros of the output tensor
+    pc = -torch.rand(i_frustum.shape[0], 4, dtype=torch.float64) - 0.1
+    frustum_max, _ = symmetrize_max(pc, n_frustums, i_frustum, i_unique, i_inv, counts_padded, {})
+    for frustum in range(n_frustums):
+        points = pc[i_frustum == frustum]
+        expected = points.max(0).values if len(points) else torch.zeros(4, dtype=pc.dtype)
+        torch.testing.assert_close(frustum_max[frustum], expected)
