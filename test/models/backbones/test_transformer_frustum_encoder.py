@@ -182,3 +182,49 @@ def test_qk_norm_makes_the_attention_invariant_to_the_query_and_key_scale(qk_nor
     block_scaled, out_scaled = outputs()
     assert torch.allclose(block, block_scaled, atol=1e-4) == qk_norm
     assert torch.allclose(out, out_scaled, atol=1e-4) == qk_norm
+
+
+@pytest.mark.parametrize("pooling", [["max"], ["mean", "std"], ["mean", "std", "skew"]])
+def test_symmetric_pooling_replaces_the_cross_attention(pooling):
+    torch.manual_seed(0)
+    tfe = TransformerFrustumEncoder(
+        n_splits_azi=N_AZI,
+        n_splits_pol=N_POL,
+        n_channels_in=6,
+        n_channels_embedding=8,
+        n_channels_projection=12,
+        n_heads=2,
+        n_encoders=2,
+        dropout=0.0,
+        pooling=pooling,
+    ).eval()
+    assert not hasattr(tfe, "decoder")
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    pc = torch.randn(int(counts.sum()), 6, requires_grad=True)
+    out = tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)
+    assert out.shape == (N_AZI * N_POL, 12 * len(pooling))
+    empty = torch.ones(N_AZI * N_POL, dtype=torch.bool)
+    empty[i_unique] = False
+    assert (out[empty] == 0).all()
+
+    # The pooled features are the reductions of the projected points of each frustum
+    x = tfe.fc_pre(pc)
+    for i in range(tfe.n_encoders):
+        x = tfe._encoder_block(x, torch.nn.functional.pad(counts.cumsum(0), (1, 0)), i_inv, i, 0.0)  # pylint: disable=protected-access
+    x = tfe.projection_pooling(tfe.norm_pooling(x))
+    reference = {
+        "max": lambda p: p.max(0).values,
+        "mean": lambda p: p.mean(0),
+        "std": lambda p: p.std(0, unbiased=False),
+    }
+    for i_frustum, frustum in enumerate(i_unique.tolist()):
+        points = x[i_inv == i_frustum]
+        for j, function in enumerate(pooling):
+            if function in reference:
+                torch.testing.assert_close(out[frustum, 12 * j : 12 * (j + 1)], reference[function](points))
+
+    # Invariant to the point order within the frustums
+    permutation = torch.sort(i_inv.float() + torch.rand(len(i_inv))).indices
+    torch.testing.assert_close(out, tfe(pc[permutation], i_unique=i_unique, i_inv=i_inv, counts=counts))
+    out.sum().backward()
+    assert torch.isfinite(pc.grad).all() and pc.grad.abs().sum() > 0

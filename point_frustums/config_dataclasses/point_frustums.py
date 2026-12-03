@@ -206,3 +206,5 @@ class ConfigTransformerFrustumEncoder:
     zero_init_residual: bool = True
     # Normalize the queries and keys before the dot product, bounds the attention logits
     qk_norm: bool = True
+    # Reduce the enriched points by these symmetric functions (max, mean, std, skew) instead of the cross attention
+    pooling: list[Literal["max", "mean", "std", "skew"]] | None = None
