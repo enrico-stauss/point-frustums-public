@@ -133,6 +133,51 @@ def symmetrize_std(  # pylint: disable=too-many-arguments
     return std, context
 
 
+@torch.jit.script
+def symmetrize_skew(  # pylint: disable=too-many-arguments
+    pc: torch.Tensor,
+    n_frustums: int,
+    i_frustum: torch.Tensor,
+    i_unique: torch.Tensor,
+    i_inv: torch.Tensor,
+    counts_padded: torch.Tensor,
+    context: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """
+    The skewness (standardized third central moment) per frustum and channel: m3 / (var + eps)^1.5. The eps keeps it
+    bounded for (nearly) constant channels, where it tends to zero; frustums with one or two points have zero skewness.
+    :return:
+    """
+    if "skew" in context:
+        return context["skew"], context
+    if "std" not in context:
+        _, context = symmetrize_std(
+            pc=pc,
+            n_frustums=n_frustums,
+            i_frustum=i_frustum,
+            i_unique=i_unique,
+            i_inv=i_inv,
+            counts_padded=counts_padded,
+            context=context,
+        )
+    mean, std = context["mean"], context["std"]
+    n_channels = pc.shape[1]
+    centered = pc.sub(mean[i_frustum, :])
+    m3 = pc.new_zeros((n_frustums, n_channels)).index_add(0, i_frustum, centered * centered * centered)
+    m3 = m3.div(counts_padded.clamp(min=1)[:, None])
+    skew = m3 / (std.square() + 1e-3).pow(1.5)
+    context["skew"] = skew
+    return skew, context
+
+
+SYMMETRIC_FUNCTIONS = {
+    "max": symmetrize_max,
+    "mean": symmetrize_mean,
+    "std": symmetrize_std,
+    "skew": symmetrize_skew,
+}
+
+
 class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
     class FeedForward(nn.Module):
         def __init__(self, n_channels, expansion_factor: int = 4, dropout: float = 0.1):
@@ -164,6 +209,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         checkpointing: bool = False,
         zero_init_residual: bool = True,
         qk_norm: bool = True,
+        pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
@@ -196,6 +242,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param qk_norm: Apply a LayerNorm to the queries and keys (per head) before the dot product, in the self and in
             the cross attention. This bounds the attention logits, which otherwise can grow with the weights and
             saturate the softmax, especially at high learning rates.
+        :param pooling: Reduce the enriched points of each frustum by these symmetric functions (scatter reductions over
+            the packed points, after a projection to n_channels_projection) instead of the cross attention of the row
+            queries; the output then has n_channels_projection channels per function.
         """
         super().__init__()
 
@@ -238,26 +287,69 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             self.q_norm_self_attention.append(nn.LayerNorm(self.n_channels_per_head) if qk_norm else nn.Identity())
             self.k_norm_self_attention.append(nn.LayerNorm(self.n_channels_per_head) if qk_norm else nn.Identity())
 
-        self.norm_cross_attention = nn.LayerNorm(self.n_channels_embedding)
-        self.kv_cross_attention = nn.Linear(self.n_channels_embedding, 2 * self.n_channels_projection)
-        self.q_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
-        self.k_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
-        # One learnable query per row of the featuremap (the encoding is azimuth invariant)
-        self.decoder = nn.Parameter(torch.empty(self.n_splits_pol, self.n_channels_projection))
-        nn.init.normal_(self.decoder, std=0.02)
-        self.ffn_cross_attention = self.FeedForward(
-            self.n_channels_projection, expansion_factor=forward_expansion, dropout=dropout
-        )
+        self.pooling = list(pooling) if pooling else None
+        if self.pooling is not None:
+            for function in self.pooling:
+                assert function in SYMMETRIC_FUNCTIONS, (
+                    f"Invalid pooling {function}, choose from {[*SYMMETRIC_FUNCTIONS]}."
+                )
+            self.norm_pooling = nn.LayerNorm(self.n_channels_embedding)
+            self.projection_pooling = nn.Linear(self.n_channels_embedding, self.n_channels_projection)
+        else:
+            self.norm_cross_attention = nn.LayerNorm(self.n_channels_embedding)
+            self.kv_cross_attention = nn.Linear(self.n_channels_embedding, 2 * self.n_channels_projection)
+            self.q_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
+            self.k_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
+            # One learnable query per row of the featuremap (the encoding is azimuth invariant)
+            self.decoder = nn.Parameter(torch.empty(self.n_splits_pol, self.n_channels_projection))
+            nn.init.normal_(self.decoder, std=0.02)
+            self.ffn_cross_attention = self.FeedForward(
+                self.n_channels_projection, expansion_factor=forward_expansion, dropout=dropout
+            )
 
         if zero_init_residual:
             residual_outputs = [
                 *self.out_self_attention,
                 *(ffn.network[-1] for ffn in self.ffn_self_attention),
-                self.ffn_cross_attention.network[-1],
+                *([self.ffn_cross_attention.network[-1]] if self.pooling is None else []),
             ]
             for layer in residual_outputs:
                 nn.init.zeros_(layer.weight)
                 nn.init.zeros_(layer.bias)
+
+    def _pool(
+        self,
+        x: torch.Tensor,
+        segment_ids: torch.Tensor,
+        i_unique: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Reduce the enriched points of each nonempty frustum by the configured symmetric functions.
+        :param x: The enriched points, sorted by frustum [N, E]
+        :param segment_ids: The index of the nonempty frustum of each point [N]
+        :param i_unique: The indices of the nonempty frustums [I]
+        :param counts: The number of points per nonempty frustum [I]
+        :return: The featuremap [M, L * n_functions]
+        """
+        x = self.projection_pooling(self.norm_pooling(x))
+        n_frustums = counts.shape[0]
+        pooled, context = [], {}
+        for function in self.pooling:
+            # The reductions run over the nonempty frustums only (the counts are those of the nonempty frustums)
+            result, context = SYMMETRIC_FUNCTIONS[function](
+                pc=x,
+                n_frustums=n_frustums,
+                i_frustum=segment_ids,
+                i_unique=i_unique,
+                i_inv=segment_ids,
+                counts_padded=counts,
+                context=context,
+            )
+            pooled.append(result)
+        feats = x.new_zeros((self.n_splits, self.n_channels_projection * len(self.pooling)))
+        feats[i_unique, :] = torch.cat(pooled, dim=1)
+        return feats
 
     def _select_points(self, i_inv: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         """
@@ -340,6 +432,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 )
             else:
                 x = self._encoder_block(x, cu_seqlens, segment_ids, i_encoder, dropout_p)
+
+        if self.pooling is not None:
+            return self._pool(x, segment_ids=segment_ids, i_unique=i_unique, counts=counts)
 
         # CROSS ATTENTION (THE ROW QUERY ATTENDS TO THE ENRICHED POINTS OF EACH FRUSTUM)
         # [N, 2L] -> 2 x [N, 1, L]
@@ -474,11 +569,7 @@ def decorator_distance_to_min(pc_channel: torch.Tensor, n_frustums: int, i_frust
 
 
 class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
-    symmetric_functions = {
-        "max": symmetrize_max,
-        "mean": symmetrize_mean,
-        "std": symmetrize_std,
-    }
+    symmetric_functions = SYMMETRIC_FUNCTIONS
 
     def __init__(  # pylint: disable=too-many-arguments
         self,
@@ -486,7 +577,7 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         discretize: ConfigDiscretize,
         decorate: ConfigDecorate,
         vectorize: ConfigVectorize,
-        symmetrize: Sequence[Literal["max", "mean", "std"]],
+        symmetrize: Sequence[Literal["max", "mean", "std", "skew"]],
         reduce: ConfigReduce,
         transformer_frustum_encoder: ConfigTransformerFrustumEncoder | None = None,
         dropout: float = 0.1,
@@ -542,7 +633,8 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         # Determine how many symmetric functions are applied to the vectorized pointcloud
         n_symmetric_functions = len(self.symmetrize)
         if self.tfe is not None:
-            n_symmetric_functions += 1
+            # The cross attention gives one reduction, the pooling one per symmetric function
+            n_symmetric_functions += len(self.tfe.pooling) if self.tfe.pooling else 1
         stages["squashed"] *= n_symmetric_functions
 
         # Determine the output dimensionality of the dimension reduction
