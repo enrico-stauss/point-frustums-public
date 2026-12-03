@@ -152,9 +152,24 @@ class ConfigDiscretize:
 
 @dataclass(slots=True, kw_only=True)
 class DecoratorFunction:
-    id: Literal["relative_angle", "distance_to_mean", "distance_to_mean_local", "distance_to_min"]
+    id: Literal[
+        "relative_angle",
+        "distance_to_mean",
+        "distance_to_mean_local",
+        "fourier_distance_to_mean_local",
+        "distance_to_min",
+    ]
     channel: Literal["x", "y", "z", "radial", "azimuthal", "polar", "intensity", "timestamp"]
-    std: float
+    std: float = 1.0
+    # fourier_distance_to_mean_local: the wavelengths [m] of the sine and cosine features (2 channels per wavelength)
+    wavelengths: Sequence[float] | None = None
+
+    @property
+    def n_channels_out(self) -> int:
+        if self.id == "fourier_distance_to_mean_local":
+            assert self.wavelengths, "fourier_distance_to_mean_local requires wavelengths"
+            return 2 * len(self.wavelengths)
+        return 1
 
 
 @dataclass(slots=True, kw_only=True)

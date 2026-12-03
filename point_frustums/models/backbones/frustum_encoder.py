@@ -552,6 +552,44 @@ def decorator_distance_to_mean_local(  # pylint: disable=too-many-arguments
     return (distance / std)[:, None]
 
 
+def decorator_fourier_distance_to_mean_local(  # pylint: disable=too-many-arguments
+    pc_x: torch.Tensor,
+    pc_y: torch.Tensor,
+    azimuth_frustum: torch.Tensor,
+    n_frustums: int,
+    counts_padded: torch.Tensor,
+    i_frustum: torch.Tensor,
+    component: str,
+    wavelengths: Sequence[float],
+):
+    """
+    Fourier features of the (unnormalized, metric) distance to the frustum mean in the frame of the frustum (see
+    decorator_distance_to_mean_local): sin(2 pi d / wavelength) for all wavelengths, then the cosines.
+    :param pc_x: The x coordinates of the points [N]
+    :param pc_y: The y coordinates of the points [N]
+    :param azimuth_frustum: The azimuth of the center of the frustum of each point [N]
+    :param n_frustums:
+    :param counts_padded:
+    :param i_frustum:
+    :param component: "longitudinal" or "lateral"
+    :param wavelengths: The wavelengths [m]
+    :return: [N, 2 * len(wavelengths)]
+    """
+    distance = decorator_distance_to_mean_local(
+        pc_x=pc_x,
+        pc_y=pc_y,
+        azimuth_frustum=azimuth_frustum,
+        n_frustums=n_frustums,
+        counts_padded=counts_padded,
+        i_frustum=i_frustum,
+        component=component,
+        std=1.0,
+    )
+    frequencies = 2 * torch.pi / torch.tensor(wavelengths, dtype=distance.dtype, device=distance.device)
+    phase = distance * frequencies[None, :]
+    return torch.cat((torch.sin(phase), torch.cos(phase)), dim=1)
+
+
 def decorator_distance_to_min(pc_channel: torch.Tensor, n_frustums: int, i_frustum: torch.Tensor, std: float = 1.0):
     """
     The distance of the point to the minimum of its frustum, e.g. for the radial channel, how far the point lies behind
@@ -601,6 +639,10 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
 
         self.decorator_keep_channels = self.get_decorator_keep_channels()
+        n_decorated = len(self.decorator_keep_channels) + sum(fn.n_channels_out for fn in self.decorate.functions)
+        assert n_decorated == self.n_channels["decorated"], (
+            f"The decorators produce {n_decorated} channels, but decorate.channels_out lists {self.n_channels['decorated']}"
+        )
 
         self.ffn_vectorize = _create_ffn(self.n_channels["decorated"], self.vectorize.layers, dropout=dropout)
         self.ffn_reduce = _create_ffn(self.n_channels["squashed"], self.reduce.layers, dropout=dropout)
@@ -731,24 +773,27 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
                             std=fn.std,
                         )
                     )
-                case "distance_to_mean_local":
+                case "distance_to_mean_local" | "fourier_distance_to_mean_local":
                     # The channel selects the component: x -> longitudinal, y -> lateral (w.r.t. the frustum center)
                     i_azi = torch.remainder(i_frustum, self.discretize.n_splits_azi)
                     azimuth_frustum = (
                         self.discretize.fov_azi[0] + (i_azi.to(pc.dtype) + 0.5) * self.discretize.delta_azi
                     )
-                    decorated_channels.append(
-                        decorator_distance_to_mean_local(
-                            pc_x=pc[:, self.channels_in.index("x")],
-                            pc_y=pc[:, self.channels_in.index("y")],
-                            azimuth_frustum=azimuth_frustum,
-                            n_frustums=self.discretize.n_splits,
-                            counts_padded=counts_padded,
-                            i_frustum=i_frustum,
-                            component={"x": "longitudinal", "y": "lateral"}[fn.channel],
-                            std=fn.std,
+                    kwargs = {
+                        "pc_x": pc[:, self.channels_in.index("x")],
+                        "pc_y": pc[:, self.channels_in.index("y")],
+                        "azimuth_frustum": azimuth_frustum,
+                        "n_frustums": self.discretize.n_splits,
+                        "counts_padded": counts_padded,
+                        "i_frustum": i_frustum,
+                        "component": {"x": "longitudinal", "y": "lateral"}[fn.channel],
+                    }
+                    if fn.id == "distance_to_mean_local":
+                        decorated_channels.append(decorator_distance_to_mean_local(**kwargs, std=fn.std))
+                    else:
+                        decorated_channels.append(
+                            decorator_fourier_distance_to_mean_local(**kwargs, wavelengths=fn.wavelengths)
                         )
-                    )
                 case "distance_to_min":
                     decorated_channels.append(
                         decorator_distance_to_min(

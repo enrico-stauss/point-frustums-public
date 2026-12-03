@@ -1,3 +1,6 @@
+import math
+
+import pytest
 import torch
 
 from point_frustums.config_dataclasses.point_frustums import (
@@ -9,7 +12,12 @@ from point_frustums.config_dataclasses.point_frustums import (
 )
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.models.backbones import FrustumEncoder
-from point_frustums.models.backbones.frustum_encoder import decorator_relative_angle, decorator_distance_to_mean
+from point_frustums.models.backbones.frustum_encoder import (
+    decorator_distance_to_mean,
+    decorator_distance_to_mean_local,
+    decorator_fourier_distance_to_mean_local,
+    decorator_relative_angle,
+)
 
 
 def test_decorator_relative_angle():
@@ -119,3 +127,60 @@ class TestFrustumEncoder:
         # Assure that NaNs were propagated to the expected featuremap region but nowhere else
         assert torch.isnan(featuremap[0, :, nan_mask]).all()
         assert ~torch.isnan(featuremap[0, :, ~nan_mask]).any()
+
+
+def _fourier_layout(n_points: int = 200, n_azi: int = 8, shift: int = 0):
+    """Points in 3 azimuthal frustums (of n_azi over 360 deg), optionally rotated by `shift` whole frustums"""
+    torch.manual_seed(0)
+    delta = 2 * math.pi / n_azi
+    i_azi = torch.randint(0, 3, (n_points,)) + shift
+    # float64: with the shortest wavelength (2 cm), offsets of meters give phases of ~1e3 rad
+    azimuth = -math.pi + (i_azi + torch.rand(n_points, dtype=torch.float64)) * delta
+    radial = 5 + 20 * torch.rand(n_points, dtype=torch.float64)
+    i_frustum = torch.sort(i_azi).values
+    order = torch.argsort(i_azi, stable=True)
+    pc_x, pc_y = (radial * torch.cos(azimuth))[order], (radial * torch.sin(azimuth))[order]
+    azimuth_frustum = -math.pi + (i_frustum.double() + 0.5) * delta
+    counts_padded = torch.bincount(i_frustum, minlength=n_azi)
+    return pc_x, pc_y, azimuth_frustum, n_azi, counts_padded, i_frustum
+
+
+@pytest.mark.parametrize("component", ["longitudinal", "lateral"])
+def test_decorator_fourier_distance_to_mean_local(component: str):
+    wavelengths = [0.02, 0.1, 1.0]
+    args = _fourier_layout()
+    features = decorator_fourier_distance_to_mean_local(*args, component=component, wavelengths=wavelengths)
+    distance = decorator_distance_to_mean_local(*args, component=component, std=1.0)
+    assert features.shape == (len(distance), 2 * len(wavelengths))
+    for i, wavelength in enumerate(wavelengths):
+        torch.testing.assert_close(features[:, i], torch.sin(2 * math.pi * distance[:, 0] / wavelength))
+        torch.testing.assert_close(
+            features[:, len(wavelengths) + i], torch.cos(2 * math.pi * distance[:, 0] / wavelength)
+        )
+    # Invariant to a rotation of the scene by whole frustums (the frame of each frustum rotates along)
+    rotated = decorator_fourier_distance_to_mean_local(
+        *_fourier_layout(shift=2), component=component, wavelengths=wavelengths
+    )
+    torch.testing.assert_close(rotated, features)
+
+
+def test_frustum_encoder_checks_the_number_of_decorated_channels():
+    def make(channels_out):
+        return FrustumEncoder(
+            channels_in=["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"],
+            discretize=ConfigDiscretize(n_splits_azi=8, n_splits_pol=4, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100)),
+            decorate=ConfigDecorate(
+                functions=[
+                    DecoratorFunction(id="fourier_distance_to_mean_local", channel="x", wavelengths=[0.02, 0.1, 1.0])
+                ],
+                channels_out=channels_out,
+            ),
+            vectorize=ConfigVectorize(layers=[16]),
+            symmetrize=["max"],
+            reduce=ConfigReduce(layers=[16]),
+        )
+
+    encoder = make(["z", "radial", *[f"f{i}" for i in range(6)]])
+    assert encoder.n_channels["decorated"] == 8
+    with pytest.raises(AssertionError):
+        make(["z", "radial", "f0"])
