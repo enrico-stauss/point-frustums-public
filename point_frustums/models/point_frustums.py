@@ -51,6 +51,7 @@ from .base_runtime import Detection3DRuntime
 from .heads import PointFrustumsHead
 from .necks import PointFrustumsNeck
 from .training.losses import vfl
+from .training.optimizers import MuonAdamW
 from .training.target_assignment import dynamic_k, limit_positives_to_k, match_target_projection_to_receptive_field
 
 
@@ -71,6 +72,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr: float = 5e-3,
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
+        optimizer: Literal["adamw", "muon"] = "adamw",
         **kwargs,
     ):
         """
@@ -79,11 +81,15 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             "constant" ramps up linearly over warmup_steps and keeps the learning rate constant after that, a run can be
             resumed with more epochs and a different lr
         :param warmup_steps: The number of steps of the linear warmup of the constant schedule
+        :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (linear and
+            convolution weights except the input layer of the frustum encoder and the output layers of the heads) and
+            AdamW for the rest, with the same learning rate, weight decay and schedule (see MuonAdamW)
         """
         super().__init__(*args, model=model, **kwargs)
         self.lr = lr
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps
+        self.optimizer_name = optimizer
         self.discretization = deepcopy(self.model.backbone.lidar.discretize)
         self.strides = deepcopy(self.model.neck.fpn.strides)
         self.fpn_layers = deepcopy(self.model.neck.fpn.layers)
@@ -1192,8 +1198,28 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
     def _warmup_factor(self, step: int) -> float:
         return min(1.0, (step + 1) / self.warmup_steps) if self.warmup_steps > 0 else 1.0
 
+    def muon_parameters(self) -> list[nn.Parameter]:
+        """The hidden weight matrices updated by Muon: all linear and convolution weights except those of the input
+        layer (the first linear layer of the lidar backbone) and of the output layers of the heads (the last module of
+        each head), which stay with AdamW as in the reference implementation."""
+        excluded = set()
+        first = next(m for m in self.model.backbone.modules() if isinstance(m, (nn.Linear, nn.Conv2d)))
+        excluded.update(id(p) for p in first.parameters())
+        for head in (*self.model.head.head_classification, *self.model.head.head_regression):
+            excluded.update(id(p) for p in head[-1].parameters())
+        return [p for p in self.parameters() if p.ndim >= 2 and id(p) not in excluded]
+
     def configure_optimizers(self, *args, **kwargs):
-        optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=0.01, amsgrad=False)
+        if self.optimizer_name == "muon":
+            muon = self.muon_parameters()
+            muon_ids = {id(p) for p in muon}
+            groups = [
+                {"params": muon, "use_muon": True},
+                {"params": [p for p in self.parameters() if id(p) not in muon_ids], "use_muon": False},
+            ]
+            optimizer = MuonAdamW(groups, lr=self.lr, weight_decay=0.01)
+        else:
+            optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=0.01, amsgrad=False)
         if self.lr_schedule == "one_cycle":
             steps_per_epoch = ceil(len(self.trainer.train_dataloader) / self.trainer.accumulate_grad_batches)
             lr_scheduler = optim.lr_scheduler.OneCycleLR(
