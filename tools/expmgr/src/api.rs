@@ -75,24 +75,25 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/compare", get(compare))
         .layer(middleware::from_fn_with_state(app.clone(), auth));
     Router::new()
-        .route("/", get(|| async { html(INDEX) }))
+        .route("/", get(|| async { asset("index.html", INDEX, "text/html; charset=utf-8") }))
         .route("/login", get(login_page).post(login_form))
         .route("/logout", get(logout))
-        .route("/app.js", get(|| async { asset(APP_JS, "text/javascript") }))
-        .route("/charts.js", get(|| async { asset(CHARTS_JS, "text/javascript") }))
-        .route("/viewer.js", get(|| async { asset(VIEWER_JS, "text/javascript") }))
-        .route("/style.css", get(|| async { asset(STYLE, "text/css") }))
-        .route("/icon.svg", get(|| async { asset(ICON, "image/svg+xml") }))
+        .route("/app.js", get(|| async { asset("app.js", APP_JS, "text/javascript") }))
+        .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
+        .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
+        .route("/style.css", get(|| async { asset("style.css", STYLE, "text/css") }))
+        .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(app)
 }
 
-fn html(body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], body).into_response()
-}
-
-fn asset(body: &'static str, mime: &'static str) -> Response {
+/// The embedded web assets; with EXPMGR_WEB_DIR set they are read from that directory instead (UI development)
+fn asset(file: &str, embedded: &'static str, mime: &'static str) -> Response {
+    let body = std::env::var("EXPMGR_WEB_DIR")
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(Path::new(&dir).join(file)).ok())
+        .unwrap_or_else(|| embedded.to_string());
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
@@ -141,24 +142,46 @@ fn is_https(headers: &HeaderMap) -> bool {
 #[derive(Deserialize)]
 struct LoginQuery {
     token: Option<String>,
+    /// Where to go after logging in: a local path (with an optional #fragment), e.g. /#/exp/x/metrics
+    next: Option<String>,
+}
+
+fn local_target(next: Option<&str>) -> String {
+    match next {
+        Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && !n.contains("://") => n.to_string(),
+        _ => "/".into(),
+    }
 }
 
 /// /login?token=... logs in directly (a link for the phone), /login shows the form
 async fn login_page(State(app): S, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     match q.token {
         Some(t) if constant_time_eq(&t, &app.token) => {
-            let mut r = Redirect::to("/").into_response();
+            let mut r = Redirect::to(&local_target(q.next.as_deref())).into_response();
             r.headers_mut().insert(header::SET_COOKIE, session_cookie(&t, is_https(&headers)));
             r
         }
-        Some(_) => (StatusCode::UNAUTHORIZED, html(LOGIN)).into_response(),
-        None => html(LOGIN),
+        Some(_) => (StatusCode::UNAUTHORIZED, asset("login.html", LOGIN, "text/html; charset=utf-8")).into_response(),
+        None => asset("login.html", LOGIN, "text/html; charset=utf-8"),
     }
 }
 
 #[derive(Deserialize)]
 struct LoginForm {
     token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn login_redirects_only_locally() {
+        use super::local_target;
+        assert_eq!(local_target(Some("/#/exp/a/metrics")), "/#/exp/a/metrics");
+        for bad in ["//evil.com", "https://evil.com", "evil", "/\\evil.com", "/x://y"] {
+            assert_eq!(local_target(Some(bad)), "/", "{bad}");
+        }
+        assert_eq!(local_target(None), "/");
+    }
 }
 
 async fn login_form(State(app): S, headers: HeaderMap, axum::Form(form): axum::Form<LoginForm>) -> Response {

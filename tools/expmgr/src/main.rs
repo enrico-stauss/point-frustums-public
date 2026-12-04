@@ -41,6 +41,12 @@ enum Command {
         /// Skip the import of the legacy TensorBoard runs at startup
         #[arg(long)]
         no_import: bool,
+        /// expmgr's state directory (default: <repo>/training_logs/expmgr); a separate state makes a separate instance
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Where experiment worktrees and run directories are created (default: <repo>/training_logs/experiments)
+        #[arg(long)]
+        experiments: Option<PathBuf>,
     },
     /// Print the login URL (with the token) of the server
     Url,
@@ -58,7 +64,15 @@ async fn main() -> Result<()> {
     let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
     let mut settings = settings::Settings::new(&repo)?;
     match args.command {
-        Command::Serve { bind, no_block_on_external, pylib, python, no_import } => {
+        Command::Serve { bind, no_block_on_external, pylib, python, no_import, state, experiments } => {
+            if let Some(p) = state {
+                std::fs::create_dir_all(&p)?;
+                settings.state = p.canonicalize()?;
+            }
+            if let Some(p) = experiments {
+                std::fs::create_dir_all(&p)?;
+                settings.experiments = p.canonicalize()?;
+            }
             if no_block_on_external {
                 settings.block_on_external = false;
             }

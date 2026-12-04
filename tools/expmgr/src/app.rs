@@ -374,7 +374,7 @@ impl App {
             Status::Running | Status::Stopping => {
                 let pid = e.pid.context("no pid")?;
                 self.db().update(name, &[("stop_requested", 1.into()), ("status", s("stopping"))])?;
-                procs::signal_group(pid, libc::SIGINT);
+                procs::signal_tree(pid, libc::SIGINT);
                 let app = self.clone();
                 let name = name.to_string();
                 tokio::spawn(async move {
@@ -385,7 +385,7 @@ impl App {
                             break;
                         }
                         tracing::warn!("{name}: still running, sending signal {signal}");
-                        procs::signal_group(pid, signal);
+                        procs::signal_tree(pid, signal);
                     }
                     app.wake.notify_one();
                 });
@@ -501,6 +501,7 @@ impl App {
             .into_iter()
             .filter(|e| e.status.active())
             .filter_map(|e| e.pid)
+            .map(procs::pgid_of)
             .collect();
         procs::training_processes().into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
     }
@@ -589,8 +590,10 @@ impl App {
             return Ok(());
         }
 
-        // Spawn: own session/process group (stoppable as a group, survives a restart of the server)
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(run_dir.join("run.log"))?;
+        // Spawn detached: a shell in a new session starts the training in the background and exits, so the training
+        // is re-parented to launchd. It keeps the session's process group (signalled as a group by Stop) and is not
+        // a descendant of the server: it survives the server, however the server is stopped.
+        let log = run_dir.join("run.log");
         let python = self.settings.python.to_string_lossy().to_string();
         let config = worktree.join(CONFIG_FILE).display().to_string();
         let mut argv: Vec<String> = vec![];
@@ -598,9 +601,16 @@ impl App {
             argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
         }
         argv.extend([python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config]);
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]).current_dir(&worktree).stdin(std::process::Stdio::null());
-        cmd.stdout(log.try_clone()?).stderr(log);
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(r#""$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & echo $!"#)
+            .arg("sh")
+            .args(&argv)
+            .current_dir(&worktree)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env("EXPMGR_LOG", &log);
         for (k, v) in self.python_env(&worktree, Some(&run_dir)) {
             cmd.env(k, v);
         }
@@ -618,8 +628,11 @@ impl App {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().context("spawn the training process")?;
-        let pid = child.id().context("no pid")? as i64;
+        let out = cmd.output().await.context("spawn the training process")?;
+        let pid: i64 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .with_context(|| format!("no pid from the launcher shell: {}", String::from_utf8_lossy(&out.stderr)))?;
         self.db().update(
             name,
             &[
@@ -635,10 +648,12 @@ impl App {
         self.owned.lock().unwrap().insert(name.to_string());
         self.busy.lock().unwrap().remove(name);
         tracing::info!("started {name} (pid {pid}, commit {commit})");
-        let status = child.wait().await;
-        let code = status.ok().and_then(|s| s.code());
+        // Not our child (no wait status): poll; the exit code is recorded by the launcher itself
+        while procs::alive(pid) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         self.owned.lock().unwrap().remove(name);
-        self.finalize(name, code)?;
+        self.finalize(name, None)?;
         self.wake.notify_one();
         Ok(())
     }

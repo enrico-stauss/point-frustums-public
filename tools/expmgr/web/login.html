@@ -1,1 +1,24 @@
-
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>expmgr · login</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main style="max-width: 420px; padding-top: 12vh">
+  <div class="card" style="display:flex; flex-direction:column; gap:14px">
+    <div class="row"><img src="/icon.svg" width="26" height="26" alt=""><h1>expmgr</h1></div>
+    <p class="muted small" style="margin:0">Enter the access token. On the Mac, <code>expmgr url</code> prints a login link that contains it.</p>
+    <p class="msg err" id="failed" hidden>That token is not valid.</p>
+    <form method="post" action="/login" style="display:flex; flex-direction:column; gap:10px">
+      <input name="token" type="password" placeholder="token" autocomplete="current-password" autofocus required>
+      <button class="primary" type="submit">Log in</button>
+    </form>
+  </div>
+</main>
+<script>if (new URLSearchParams(location.search).has("failed")) document.getElementById("failed").hidden = false;</script>
+</body>
+</html>

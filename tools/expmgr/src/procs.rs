@@ -78,6 +78,25 @@ pub fn signal_group(pid: i64, signal: i32) -> bool {
     unsafe { libc::kill(-(pid as libc::pid_t), signal) == 0 }
 }
 
+/// The process group of a process (the pid itself if unknown)
+pub fn pgid_of(pid: i64) -> i64 {
+    // SAFETY: getpgid(2) on any pid
+    let g = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if g > 0 { g as i64 } else { pid }
+}
+
+/// Signal the process group of `pid` (training processes run in their own session, the group includes the DataLoader
+/// workers); falls back to the process itself
+pub fn signal_tree(pid: i64, signal: i32) -> bool {
+    let pgid = pgid_of(pid);
+    let own_group = pgid_of(std::process::id() as i64);
+    if pgid > 1 && pgid != own_group && signal_group(pgid, signal) {
+        return true;
+    }
+    // SAFETY: plain kill(2)
+    unsafe { libc::kill(pid as libc::pid_t, signal) == 0 }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TrainingProcess {
     pub pid: i64,

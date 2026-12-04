@@ -1,1 +1,276 @@
+/* Minimal canvas line charts: thin 2px lines, hairline grid, nice ticks, crosshair + tooltip on hover/touch,
+   legend for >= 2 series. Colors come from CSS variables (light/dark). */
+(function () {
+  "use strict";
 
+  function css(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function niceStep(span, count) {
+    const raw = span / Math.max(1, count);
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const norm = raw / mag;
+    return (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * mag;
+  }
+
+  function ticks(lo, hi, count) {
+    if (!(hi > lo)) return [lo];
+    const step = niceStep(hi - lo, count);
+    const out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+    return out;
+  }
+
+  function fmt(v) {
+    if (v === null || v === undefined || !isFinite(v)) return "–";
+    const a = Math.abs(v);
+    if (a !== 0 && (a < 1e-3 || a >= 1e5)) return v.toExponential(2);
+    if (a >= 100) return v.toFixed(1);
+    if (a >= 10) return v.toFixed(2);
+    return v.toPrecision(4).replace(/\.?0+$/, (m) => (m.includes(".") ? "" : m));
+  }
+
+  function fmtTick(v, step) {
+    if (Math.abs(v) >= 1e5 || (Math.abs(v) < 1e-3 && v !== 0)) return v.toExponential(1);
+    const d = Math.max(0, Math.min(6, -Math.floor(Math.log10(step || 1))));
+    return v.toFixed(d);
+  }
+
+  /* Binary search: index of the point with x closest to x0 (points sorted by x) */
+  function nearest(points, x0) {
+    let lo = 0, hi = points.length - 1;
+    if (hi < 0) return -1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid][0] < x0) lo = mid; else hi = mid;
+    }
+    return Math.abs(points[lo][0] - x0) <= Math.abs(points[hi][0] - x0) ? lo : hi;
+  }
+
+  class LineChart {
+    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY} */
+    constructor(el, opts) {
+      this.el = el;
+      el.classList.add("chart");
+      this.canvas = document.createElement("canvas");
+      this.tip = document.createElement("div");
+      this.tip.className = "tooltip";
+      this.tip.hidden = true;
+      el.append(this.canvas, this.tip);
+      this.legend = document.createElement("div");
+      this.legend.className = "legend";
+      el.after(this.legend);
+      this.hoverX = null;
+      this.set(opts);
+      this.ro = new ResizeObserver(() => this.draw());
+      this.ro.observe(el);
+      const move = (e) => {
+        const r = this.canvas.getBoundingClientRect();
+        this.hoverX = e.clientX - r.left;
+        this.draw();
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerdown", move);
+      el.addEventListener("pointerleave", () => { this.hoverX = null; this.draw(); });
+    }
+
+    set(opts) {
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, logY: false, robust: true }, opts);
+      this.renderLegend();
+      this.draw();
+    }
+
+    renderLegend() {
+      // One entry per label (series of the same experiment share a label and color)
+      const seen = new Set();
+      const ordered = [...this.opts.series].sort((a, b) => (a.dash ? 1 : 0) - (b.dash ? 1 : 0)); // solid swatches first
+      const s = ordered.filter((x) => !x.hideInLegend && !seen.has(x.label) && seen.add(x.label));
+      s.sort((a, b) => this.opts.series.indexOf(a) - this.opts.series.indexOf(b));
+      this.legend.innerHTML = "";
+      if (s.length < 2) return;
+      for (const x of s) {
+        const item = document.createElement("span");
+        const sw = document.createElement("span");
+        sw.className = "sw" + (x.dash ? " dash" : "");
+        sw.style.borderTopColor = x.color;
+        item.append(sw, document.createTextNode(x.label));
+        this.legend.append(item);
+      }
+    }
+
+    destroy() {
+      this.ro.disconnect();
+      this.legend.remove();
+      this.el.innerHTML = "";
+    }
+
+    domain() {
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      const ys = [];
+      for (const s of this.opts.series) {
+        for (const [x, y] of s.points) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y === null || !isFinite(y) || (this.opts.logY && y <= 0)) continue;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+          ys.push(y);
+        }
+      }
+      // Ignore outliers (like TensorBoard): scale to the 2-98 % quantiles with a margin, so that e.g. the initial
+      // spike of a loss does not flatten the rest of the curve (lines leaving the plot are clipped)
+      if (this.opts.robust && ys.length > 50) {
+        ys.sort((a, b) => a - b);
+        const q0 = ys[Math.floor(ys.length * 0.02)], q1 = ys[Math.ceil(ys.length * 0.98) - 1];
+        const span = q1 - q0;
+        if (span > 0) { y0 = Math.max(y0, q0 - span * 0.15); y1 = Math.min(y1, q1 + span * 0.15); }
+      }
+      if (!isFinite(x0)) return null;
+      if (x1 === x0) x1 = x0 + 1;
+      if (!isFinite(y0)) { y0 = 0; y1 = 1; }
+      if (this.opts.logY) { y0 = Math.log10(y0); y1 = Math.log10(y1); }
+      if (y1 === y0) { y0 -= Math.abs(y0) * 0.1 || 1; y1 += Math.abs(y1) * 0.1 || 1; }
+      const pad = (y1 - y0) * 0.06;
+      return { x0, x1, y0: y0 - pad, y1: y1 + pad };
+    }
+
+    draw() {
+      const W = this.el.clientWidth, H = this.el.clientHeight;
+      if (!W || !H) return;
+      const dpr = window.devicePixelRatio || 1;
+      if (this.canvas.width !== Math.round(W * dpr) || this.canvas.height !== Math.round(H * dpr)) {
+        this.canvas.width = Math.round(W * dpr);
+        this.canvas.height = Math.round(H * dpr);
+      }
+      const ctx = this.canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      const ink2 = css("--ink-2"), grid = css("--grid"), axis = css("--axis"), surface = css("--surface");
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      const d = this.domain();
+      if (!d) {
+        ctx.fillStyle = ink2;
+        ctx.fillText("no data", 10, 20);
+        this.tip.hidden = true;
+        return;
+      }
+      const yt = ticks(d.y0, d.y1, Math.max(3, Math.floor(H / 45)));
+      const ystep = yt.length > 1 ? yt[1] - yt[0] : 1;
+      const ylabels = yt.map((v) => (this.opts.logY ? fmt(Math.pow(10, v)) : fmtTick(v, ystep)));
+      const left = Math.ceil(Math.max(...ylabels.map((l) => ctx.measureText(l).width))) + 12;
+      const right = 10, top = 8, bottom = 22;
+      const pw = W - left - right, ph = H - top - bottom;
+      const X = (x) => left + ((x - d.x0) / (d.x1 - d.x0)) * pw;
+      const Y = (y) => top + (1 - ((this.opts.logY ? Math.log10(y) : y) - d.y0) / (d.y1 - d.y0)) * ph;
+      const Yt = (t) => top + (1 - (t - d.y0) / (d.y1 - d.y0)) * ph;
+
+      // grid and axes
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = grid;
+      ctx.fillStyle = ink2;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      yt.forEach((t, i) => {
+        const y = Math.round(Yt(t)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(W - right, y); ctx.stroke();
+        ctx.fillText(ylabels[i], left - 6, y);
+      });
+      const xt = ticks(d.x0, d.x1, Math.max(2, Math.floor(pw / 80)));
+      const xstep = xt.length > 1 ? xt[1] - xt[0] : 1;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      for (const t of xt) {
+        const x = X(t);
+        if (x < left - 1 || x > W - right + 1) continue;
+        ctx.fillText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep), x, top + ph + 6);
+      }
+      ctx.strokeStyle = axis;
+      ctx.beginPath(); ctx.moveTo(left, top + ph + 0.5); ctx.lineTo(W - right, top + ph + 0.5); ctx.stroke();
+      if (this.opts.xLabel) {
+        ctx.textAlign = "right";
+        ctx.fillStyle = css("--ink-3");
+        ctx.fillText(this.opts.xLabel, W - right, top + ph + 6 + 12 > H ? top + ph + 6 : top + ph + 6);
+      }
+
+      // series (clipped to the plot)
+      ctx.save();
+      ctx.beginPath(); ctx.rect(left, top, pw, ph); ctx.clip();
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      for (const s of this.opts.series) {
+        ctx.strokeStyle = s.color;
+        ctx.globalAlpha = s.alpha ?? 1;
+        ctx.lineWidth = s.width ?? 2;
+        ctx.setLineDash(s.dash ? [5, 4] : []);
+        ctx.beginPath();
+        let pen = false;
+        for (const [x, y] of s.points) {
+          if (y === null || !isFinite(y) || (this.opts.logY && y <= 0)) { pen = false; continue; }
+          const px = X(x), py = Y(y);
+          if (pen) ctx.lineTo(px, py); else { ctx.moveTo(px, py); pen = true; }
+        }
+        ctx.stroke();
+        // Few points (e.g. a validation every 2 epochs): mark them
+        const finite = s.points.filter((p) => p[1] !== null && isFinite(p[1]));
+        if (finite.length <= 40 && !s.noMarkers) {
+          ctx.setLineDash([]);
+          ctx.fillStyle = s.color;
+          for (const [x, y] of finite) {
+            ctx.beginPath(); ctx.arc(X(x), Y(y), 2.6, 0, 2 * Math.PI); ctx.fill();
+          }
+        }
+      }
+      ctx.restore();
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+
+      // crosshair + tooltip
+      if (this.hoverX === null || this.hoverX < left || this.hoverX > W - right) { this.tip.hidden = true; return; }
+      const x0 = d.x0 + ((this.hoverX - left) / pw) * (d.x1 - d.x0);
+      const rows = [];
+      let snapX = null;
+      for (const s of this.opts.series) {
+        const i = nearest(s.points, x0);
+        if (i < 0) continue;
+        const p = s.points[i];
+        if (snapX === null || Math.abs(p[0] - x0) < Math.abs(snapX - x0)) snapX = p[0];
+        rows.push({ s, p });
+      }
+      const cx = Math.round(X(snapX ?? x0)) + 0.5;
+      ctx.strokeStyle = axis;
+      ctx.beginPath(); ctx.moveTo(cx, top); ctx.lineTo(cx, top + ph); ctx.stroke();
+      for (const { s, p } of rows) {
+        if (p[1] === null || !isFinite(p[1])) continue;
+        ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 4, 0, 2 * Math.PI);
+        ctx.fillStyle = s.color; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
+      }
+      const xs = this.opts.xFormat ? this.opts.xFormat(snapX ?? x0) : fmt(snapX ?? x0);
+      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs}</div>` +
+        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}</span><b class="num">${fmt(p[1])}</b></div>`).join("");
+      this.tip.hidden = false;
+      const tw = this.tip.offsetWidth;
+      const tx = cx + 12 + tw > W ? cx - 12 - tw : cx + 12;
+      this.tip.style.left = Math.max(0, tx) + "px";
+      this.tip.style.top = top + 4 + "px";
+    }
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  }
+
+  /* Exponential moving average for noisy training curves (0 = off) */
+  function smooth(points, weight) {
+    if (!weight) return points;
+    let last = null;
+    return points.map(([x, y]) => {
+      if (y === null || !isFinite(y)) return [x, y];
+      last = last === null ? y : last * weight + (1 - weight) * y;
+      return [x, last];
+    });
+  }
+
+  window.Charts = { LineChart, smooth, fmt, ticks };
+})();

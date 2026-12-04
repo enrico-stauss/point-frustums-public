@@ -249,6 +249,8 @@ async fn experiment_lifecycle() {
     assert_eq!(c_now["progress"]["phase"], "training", "{c_now}");
     assert!(c_now["progress"]["eta"].is_number(), "{c_now}");
     let pid = c_now["pid"].as_i64().unwrap();
+    // Detached: not a descendant of the server (survives it, however it is stopped)
+    assert_eq!(sh(Path::new("/"), &["ps", "-o", "ppid=", "-p", &pid.to_string()]), "1");
     h.send(Method::POST, "/api/experiments/c/stop", json!({})).await;
     let c = h.wait_status("c", &["stopped", "failed", "finished"], 120).await;
     assert_eq!(c["status"], "stopped", "{c}");
