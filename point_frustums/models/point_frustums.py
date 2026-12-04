@@ -73,6 +73,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
         optimizer: Literal["adamw", "muon"] = "adamw",
+        final_div_factor: float = 1e4,
         **kwargs,
     ):
         """
@@ -84,12 +85,14 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (linear and
             convolution weights except the input layer of the frustum encoder and the output layers of the heads) and
             AdamW for the rest, with the same learning rate, weight decay and schedule (see MuonAdamW)
+        :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
         self.lr = lr
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps
         self.optimizer_name = optimizer
+        self.final_div_factor = final_div_factor
         self.discretization = deepcopy(self.model.backbone.lidar.discretize)
         self.strides = deepcopy(self.model.neck.fpn.strides)
         self.fpn_layers = deepcopy(self.model.neck.fpn.layers)
@@ -1228,7 +1231,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                 epochs=self.trainer.max_epochs,
                 steps_per_epoch=steps_per_epoch,
                 div_factor=50,
-                final_div_factor=1e4,
+                final_div_factor=self.final_div_factor,
             )
         elif self.lr_schedule == "constant":
             lr_scheduler = optim.lr_scheduler.LambdaLR(optimizer=optimizer, lr_lambda=self._warmup_factor)
