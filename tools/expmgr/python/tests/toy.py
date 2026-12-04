@@ -1,0 +1,76 @@
+"""A tiny Lightning model and datamodule (CPU, seconds) to test the launcher, logger and callback end to end, and to
+act as the training process in the Rust integration tests."""
+
+import os
+import time
+
+import torch
+from pytorch_lightning import LightningDataModule, LightningModule
+from torch.utils.data import DataLoader, TensorDataset
+
+
+class ToyModel(LightningModule):
+    def __init__(self, lr: float = 0.05, sleep: float = 0.0, fail_at_step: int = -1):
+        super().__init__()
+        self.save_hyperparameters()
+        self.layer = torch.nn.Linear(4, 1)
+
+    def training_step(self, batch, batch_idx):
+        if self.hparams.sleep:
+            time.sleep(self.hparams.sleep)
+        if self.global_step == self.hparams.fail_at_step:
+            raise RuntimeError("toy failure")
+        x, y = batch
+        loss = torch.nn.functional.mse_loss(self.layer(x), y)
+        self.log("Loss/sum/train", loss)
+        return loss
+
+    def validation_step(self, batch, batch_idx):
+        x, y = batch
+        loss = torch.nn.functional.mse_loss(self.layer(x), y)
+        self.log("Loss/sum/val", loss)
+        self.log("Metric/NDS/val", 1.0 / (1.0 + loss))
+
+    def configure_optimizers(self):
+        return torch.optim.SGD(self.parameters(), lr=self.hparams.lr)
+
+
+class ToyData(LightningDataModule):
+    def __init__(self, n: int = 64, batch_size: int = 8):
+        super().__init__()
+        generator = torch.Generator().manual_seed(0)
+        x = torch.randn(n, 4, generator=generator)
+        self.data = TensorDataset(x, x.sum(1, keepdim=True))
+        self.batch_size = batch_size
+
+    def train_dataloader(self):
+        return DataLoader(self.data, batch_size=self.batch_size)
+
+    def val_dataloader(self):
+        return DataLoader(self.data, batch_size=self.batch_size)
+
+
+def write_config(path: str, run_dir: str, max_epochs: int = 2, sleep: float = 0.0, fail_at_step: int = -1) -> str:
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write(f"""seed_everything: 0
+trainer:
+  accelerator: cpu
+  max_epochs: {max_epochs}
+  log_every_n_steps: 2
+  enable_progress_bar: false
+  enable_model_summary: false
+  default_root_dir: /nonexistent/should/be/redirected
+  logger:
+  - class_path: pytorch_lightning.loggers.TensorBoardLogger
+    init_args:
+      save_dir: /nonexistent/should/be/redirected
+model:
+  class_path: toy.ToyModel
+  init_args:
+    sleep: {sleep}
+    fail_at_step: {fail_at_step}
+data:
+  class_path: toy.ToyData
+""")
+    os.makedirs(run_dir, exist_ok=True)
+    return path

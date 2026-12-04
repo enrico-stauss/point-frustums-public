@@ -1,0 +1,599 @@
+//! The HTTP API (JSON, used by the web UI, the CLI and agents) and the embedded web UI.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::app::{App, CreateRequest};
+use crate::db::{Experiment, Status};
+use crate::{git, metrics, procs};
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        let msg = format!("{e:#}");
+        let code = if msg.starts_with("no experiment named") { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        ApiError(code, msg)
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+type S = State<Arc<App>>;
+
+const INDEX: &str = include_str!("../web/index.html");
+const APP_JS: &str = include_str!("../web/app.js");
+const CHARTS_JS: &str = include_str!("../web/charts.js");
+const VIEWER_JS: &str = include_str!("../web/viewer.js");
+const STYLE: &str = include_str!("../web/style.css");
+const LOGIN: &str = include_str!("../web/login.html");
+const ICON: &str = include_str!("../web/icon.svg");
+
+pub fn router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/experiments", get(list).post(create))
+        .route("/experiments/{name}", get(show).patch(patch).delete(delete))
+        .route("/experiments/{name}/config", get(get_config).put(put_config))
+        .route("/experiments/{name}/validate", post(validate))
+        .route("/experiments/{name}/start", post(start))
+        .route("/experiments/{name}/stop", post(stop))
+        .route("/experiments/{name}/diff", get(diff))
+        .route("/experiments/{name}/log", get(log))
+        .route("/experiments/{name}/tags", get(tags))
+        .route("/experiments/{name}/scalars", get(scalars))
+        .route("/experiments/{name}/events", get(events))
+        .route("/experiments/{name}/pointclouds", get(pointclouds))
+        .route("/experiments/{name}/pointclouds/{id}/points", get(pointcloud_points))
+        .route("/experiments/{name}/pointclouds/{id}/boxes", get(pointcloud_boxes))
+        .route("/experiments/{name}/images", get(images))
+        .route("/experiments/{name}/images/{id}", get(image))
+        .route("/experiments/{name}/checkpoints", get(checkpoints))
+        .route("/experiments/{name}/render", post(render))
+        .route("/queue", put(reorder))
+        .route("/jobs", get(jobs))
+        .route("/jobs/{id}", get(job))
+        .route("/import", post(import))
+        .route("/system", get(system))
+        .route("/refs", get(refs))
+        .route("/config-files", get(config_files))
+        .route("/compare", get(compare))
+        .layer(middleware::from_fn_with_state(app.clone(), auth));
+    Router::new()
+        .route("/", get(|| async { html(INDEX) }))
+        .route("/login", get(login_page).post(login_form))
+        .route("/logout", get(logout))
+        .route("/app.js", get(|| async { asset(APP_JS, "text/javascript") }))
+        .route("/charts.js", get(|| async { asset(CHARTS_JS, "text/javascript") }))
+        .route("/viewer.js", get(|| async { asset(VIEWER_JS, "text/javascript") }))
+        .route("/style.css", get(|| async { asset(STYLE, "text/css") }))
+        .route("/icon.svg", get(|| async { asset(ICON, "image/svg+xml") }))
+        .nest("/api", api)
+        .layer(tower_http::compression::CompressionLayer::new())
+        .with_state(app)
+}
+
+fn html(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn asset(body: &'static str, mime: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+// --- auth ----------------------------------------------------------------------------------------------------------------
+const COOKIE: &str = "expmgr_token";
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn presented_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(t) = v.strip_prefix("Bearer ") {
+            return Some(t.trim().to_string());
+        }
+    }
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().strip_prefix(&format!("{COOKIE}=")).map(str::to_string))
+        .next()
+}
+
+async fn auth(State(app): S, request: Request, next: Next) -> Response {
+    if !app.settings.auth {
+        return next.run(request).await;
+    }
+    match presented_token(request.headers()) {
+        Some(t) if constant_time_eq(&t, &app.token) => next.run(request).await,
+        _ => ApiError(StatusCode::UNAUTHORIZED, "unauthorized: log in at /login".into()).into_response(),
+    }
+}
+
+fn session_cookie(token: &str, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure}"))
+        .unwrap()
+}
+
+fn is_https(headers: &HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    token: Option<String>,
+}
+
+/// /login?token=... logs in directly (a link for the phone), /login shows the form
+async fn login_page(State(app): S, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
+    match q.token {
+        Some(t) if constant_time_eq(&t, &app.token) => {
+            let mut r = Redirect::to("/").into_response();
+            r.headers_mut().insert(header::SET_COOKIE, session_cookie(&t, is_https(&headers)));
+            r
+        }
+        Some(_) => (StatusCode::UNAUTHORIZED, html(LOGIN)).into_response(),
+        None => html(LOGIN),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    token: String,
+}
+
+async fn login_form(State(app): S, headers: HeaderMap, axum::Form(form): axum::Form<LoginForm>) -> Response {
+    let token = form.token.trim().to_string();
+    if constant_time_eq(&token, &app.token) {
+        let mut r = Redirect::to("/").into_response();
+        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, is_https(&headers)));
+        r
+    } else {
+        Redirect::to("/login?failed=1").into_response()
+    }
+}
+
+async fn logout() -> Response {
+    let mut r = Redirect::to("/login").into_response();
+    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("expmgr_token=; Path=/; Max-Age=0"));
+    r
+}
+
+// --- experiments ---------------------------------------------------------------------------------------------------------
+/// Key metrics of a run: last and best of the validation NDS/mAP and the last validation loss
+fn summary(e: &Experiment) -> Value {
+    let Some(path) = e.metrics_db.as_deref() else { return Value::Null };
+    let Ok(conn) = metrics::open(Path::new(path)) else { return Value::Null };
+    let mut out = serde_json::Map::new();
+    for (key, tag) in [("nds", "Metric/NDS/val"), ("map", "Metric/mAP/val"), ("val_loss", "Loss/sum/val")] {
+        if let Ok(series) = metrics::scalars(&conn, tag) {
+            let values: Vec<f64> = series.iter().filter_map(|p| p.2).collect();
+            if let Some(last) = values.last() {
+                let best = if key == "val_loss" {
+                    values.iter().cloned().fold(f64::INFINITY, f64::min)
+                } else {
+                    values.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                };
+                out.insert(key.into(), json!({"last": last, "best": best, "n": values.len()}));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, with_summary: bool) -> Value {
+    let alive = app.alive(e, legacy_running);
+    let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
+    v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
+    v["alive"] = json!(alive);
+    v["busy"] = json!(app.is_busy(&e.name));
+    if with_summary {
+        v["summary"] = summary(e);
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    archived: Option<u8>,
+}
+
+async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let app2 = app.clone();
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let experiments = app2.db().list(q.archived == Some(1))?;
+        let legacy = app2.running_legacy_runs();
+        Ok(Value::Array(experiments.iter().map(|e| experiment_json(&app2, e, &legacy, true)).collect()))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(out))
+}
+
+async fn create(State(app): S, Json(req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
+    let name = req.name.clone();
+    let job = app.create(req)?;
+    Ok(Json(json!({"name": name, "job": job})))
+}
+
+async fn show(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let e = app.get(&name)?;
+    let legacy = app.running_legacy_runs();
+    let mut v = experiment_json(&app, &e, &legacy, true);
+    v["jobs"] = serde_json::to_value(app.db().jobs(Some(&name), 10)?).unwrap();
+    if let Some(path) = e.metrics_db.as_deref().filter(|p| Path::new(p).exists()) {
+        if let Ok(conn) = metrics::open(Path::new(path)) {
+            let mut meta = metrics::meta(&conn).unwrap_or_default();
+            meta.remove("config");
+            meta.remove("hparams");
+            v["meta"] = serde_json::to_value(meta).unwrap();
+        }
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct PatchBody {
+    description: Option<String>,
+    archived: Option<bool>,
+    options: Option<Value>,
+}
+
+async fn patch(State(app): S, UrlPath(name): UrlPath<String>, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
+    let e = app.get(&name)?;
+    let mut set: Vec<(&str, rusqlite::types::Value)> = vec![];
+    if let Some(d) = body.description {
+        set.push(("description", d.into()));
+    }
+    if let Some(a) = body.archived {
+        set.push(("archived", (a as i64).into()));
+    }
+    if let Some(o) = body.options {
+        if !o.is_object() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "options must be an object".into()));
+        }
+        if e.status.active() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "options cannot change while running".into()));
+        }
+        set.push(("options", o.to_string().into()));
+    }
+    app.db().update(&name, &set)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    run: Option<u8>,
+}
+
+async fn delete(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+    app.delete(&name, q.run == Some(1)).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn get_config(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Response> {
+    let text = app.read_config(&name)?;
+    Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
+}
+
+async fn put_config(State(app): S, UrlPath(name): UrlPath<String>, body: String) -> ApiResult<Json<Value>> {
+    app.write_config(&name, &body)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn validate(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"job": app.validate_job(&name, false)?})))
+}
+
+#[derive(Deserialize)]
+struct StartQuery {
+    validate: Option<u8>,
+}
+
+/// Start = validate the config, then queue (`?validate=0` queues directly)
+async fn start(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
+    if q.validate == Some(0) {
+        app.enqueue_now(&name)?;
+        return Ok(Json(json!({"queued": true})));
+    }
+    Ok(Json(json!({"job": app.validate_job(&name, true)?})))
+}
+
+async fn stop(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"result": app.stop(&name)?})))
+}
+
+async fn diff(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let e = app.get(&name)?;
+    if e.kind != "managed" {
+        return Ok(Json(json!({"code": null, "config": null})));
+    }
+    let worktree = PathBuf::from(e.worktree.as_deref().unwrap_or_default());
+    let code = match &e.base_commit {
+        Some(base) if worktree.exists() => git::diff_against(&worktree, base).await.unwrap_or_else(|e| format!("{e:#}")),
+        _ => String::new(),
+    };
+    let config = app.read_config(&name).unwrap_or_default();
+    let parent_config = match &e.parent {
+        Some(p) => app.read_config(p).ok(),
+        None => None,
+    };
+    let config_diff = parent_config.map(|pc| {
+        similar::TextDiff::from_lines(&pc, &config)
+            .unified_diff()
+            .context_radius(3)
+            .header(&format!("{} (parent)", e.parent.as_deref().unwrap_or("")), &name)
+            .to_string()
+    });
+    Ok(Json(json!({"code": code, "config": config_diff, "base_commit": e.base_commit, "parent": e.parent})))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    bytes: Option<u64>,
+}
+
+/// The tail of the run's console log, with progress bar redraws (\r) collapsed to their last state
+async fn log(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let e = app.get(&name)?;
+    let path = PathBuf::from(e.run_dir.as_deref().unwrap_or_default()).join("run.log");
+    let want = q.bytes.unwrap_or(60_000).min(2_000_000);
+    let Ok(mut file) = std::fs::File::open(&path) else { return Ok(Json(json!({"text": "", "size": 0}))) };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    file.seek(SeekFrom::Start(size.saturating_sub(want))).map_err(anyhow::Error::from)?;
+    let mut buf = vec![];
+    file.read_to_end(&mut buf).map_err(anyhow::Error::from)?;
+    let text = String::from_utf8_lossy(&buf);
+    let text: Vec<&str> = text.split('\n').map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("")).collect();
+    Ok(Json(json!({"text": text.join("\n"), "size": size, "path": path})))
+}
+
+fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
+    let e = app.get(name)?;
+    let path = e.metrics_db.ok_or_else(|| anyhow::anyhow!("no metrics store"))?;
+    if !Path::new(&path).exists() {
+        anyhow::bail!("no metrics yet");
+    }
+    metrics::open(Path::new(&path))
+}
+
+async fn tags(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let conn = store(&app, &name)?;
+    Ok(Json(serde_json::to_value(metrics::tags(&conn)?).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct ScalarsQuery {
+    tags: String,
+    max_points: Option<usize>,
+}
+
+fn series_json(conn: &rusqlite::Connection, tags: &str, max_points: usize) -> anyhow::Result<Value> {
+    let mut out = serde_json::Map::new();
+    for tag in tags.split(',').filter(|t| !t.is_empty()).take(64) {
+        let s = metrics::downsample(&metrics::scalars(conn, tag)?, max_points);
+        out.insert(tag.to_string(), json!(s));
+    }
+    Ok(Value::Object(out))
+}
+
+async fn scalars(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<ScalarsQuery>) -> ApiResult<Json<Value>> {
+    let conn = store(&app, &name)?;
+    Ok(Json(series_json(&conn, &q.tags, q.max_points.unwrap_or(1500))?))
+}
+
+#[derive(Deserialize)]
+struct CompareQuery {
+    names: String,
+    tags: String,
+    max_points: Option<usize>,
+}
+
+async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> ApiResult<Json<Value>> {
+    let mut out = serde_json::Map::new();
+    for name in q.names.split(',').filter(|n| !n.is_empty()).take(16) {
+        let Ok(conn) = store(&app, name) else { continue };
+        let e = app.get(name)?;
+        let progress = app.progress(&e, None);
+        out.insert(
+            name.to_string(),
+            json!({
+                "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
+                "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800))?,
+            }),
+        );
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+async fn events(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let conn = store(&app, &name)?;
+    let events: Vec<Value> = metrics::events(&conn)?
+        .into_iter()
+        .map(|e| json!({"wall_time": e.wall_time, "kind": e.kind, "step": e.step, "data": e.data}))
+        .collect();
+    Ok(Json(Value::Array(events)))
+}
+
+async fn pointclouds(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
+    Ok(Json(serde_json::to_value(metrics::pointclouds(&conn)?).unwrap()))
+}
+
+/// The zlib compressed records, served as `Content-Encoding: deflate` (the browser inflates them natively)
+async fn pointcloud_points(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Response> {
+    let conn = store(&app, &name)?;
+    let data = metrics::pointcloud_points(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_ENCODING, "deflate"),
+            (header::CACHE_CONTROL, "private, max-age=86400, immutable"),
+        ],
+        Body::from(data),
+    )
+        .into_response())
+}
+
+async fn pointcloud_boxes(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Json<Value>> {
+    let conn = store(&app, &name)?;
+    Ok(Json(metrics::pointcloud_boxes(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?))
+}
+
+async fn images(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
+    Ok(Json(serde_json::to_value(metrics::images(&conn)?).unwrap()))
+}
+
+async fn image(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Response> {
+    let conn = store(&app, &name)?;
+    let (mime, data) = metrics::image(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such image".into()))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=86400".to_string())], data).into_response())
+}
+
+async fn checkpoints(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+    let e = app.get(&name)?;
+    let Some(run) = e.run_dir.as_deref() else { return Ok(Json(json!([]))) };
+    let mut out = vec![];
+    let mut stack = vec![PathBuf::from(run)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "ckpt") {
+                let meta = entry.metadata().ok();
+                out.push(json!({
+                    "path": path.strip_prefix(run).unwrap_or(&path),
+                    "bytes": meta.as_ref().map(|m| m.len()),
+                    "modified": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()),
+                }));
+            }
+        }
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+#[derive(Deserialize)]
+struct RenderBody {
+    ckpt: String,
+    indices: String,
+    split: Option<String>,
+}
+
+async fn render(State(app): S, UrlPath(name): UrlPath<String>, Json(b): Json<RenderBody>) -> ApiResult<Json<Value>> {
+    let job = app.render_job(&name, &b.ckpt, &b.indices, b.split.as_deref().unwrap_or("val"))?;
+    Ok(Json(json!({"job": job})))
+}
+
+#[derive(Deserialize)]
+struct ReorderBody {
+    order: Vec<String>,
+}
+
+async fn reorder(State(app): S, Json(b): Json<ReorderBody>) -> ApiResult<Json<Value>> {
+    app.db().reorder(&b.order)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    experiment: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn jobs(State(app): S, Query(q): Query<JobsQuery>) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(app.db().jobs(q.experiment.as_deref(), q.limit.unwrap_or(30).min(500))?).unwrap()))
+}
+
+async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
+    let jobs = app.db().jobs(None, 500)?;
+    let job = jobs.into_iter().find(|j| j.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
+    Ok(Json(serde_json::to_value(job).unwrap()))
+}
+
+#[derive(Deserialize, Default)]
+struct ImportBody {
+    runs: Option<Vec<String>>,
+    if_changed: Option<bool>,
+}
+
+async fn import(State(app): S, body: Option<Json<ImportBody>>) -> ApiResult<Json<Value>> {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = app2.import(body.runs, body.if_changed.unwrap_or(false)).await {
+            tracing::error!("import: {e:#}");
+        }
+    });
+    Ok(Json(json!({"started": true})))
+}
+
+async fn system(State(app): S) -> ApiResult<Json<Value>> {
+    let external = app.external_processes();
+    let queue: Vec<String> = app.db().with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
+    let active: Vec<String> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).map(|e| e.name).collect();
+    Ok(Json(json!({
+        "external_processes": external,
+        "legacy_running": app.running_legacy_runs(),
+        "blocked_by_external": app.settings.block_on_external && !external.is_empty() && active.is_empty(),
+        "block_on_external": app.settings.block_on_external,
+        "queue": queue,
+        "active": active,
+        "disk_free": procs::disk_free_bytes(&app.settings.experiments),
+        "repo": app.settings.repo,
+        "version": env!("CARGO_PKG_VERSION"),
+    })))
+}
+
+async fn refs(State(app): S) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(git::refs(&app.settings.repo, 200).await?).unwrap()))
+}
+
+/// YAML files that can serve as overlays for new experiments
+async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
+    let repo = &app.settings.repo;
+    let mut files = vec![];
+    let mut dirs: Vec<PathBuf> = vec![repo.join("configs")];
+    if let Ok(entries) = std::fs::read_dir(repo.join("training_logs")) {
+        dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+            p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("configs"))
+        }));
+    }
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "yaml" || x == "yml") {
+                if let Ok(rel) = p.strip_prefix(repo) {
+                    files.push(rel.display().to_string());
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(Json(json!(files)))
+}

@@ -1,0 +1,867 @@
+//! The experiment lifecycle: create (worktree, branch, config), validate, start (queue), the scheduler that launches
+//! the next queued experiment, monitoring, stopping, deleting; importing legacy runs; rendering point clouds.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::db::{Db, Experiment, Status, now, validate_name};
+use crate::procs::{self, Output};
+use crate::settings::Settings;
+use crate::{git, metrics};
+
+pub const CONFIG_FILE: &str = "experiment.yaml";
+pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
+
+pub struct App {
+    pub settings: Settings,
+    pub db: Mutex<Db>,
+    pub token: String,
+    /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
+    owned: Mutex<HashSet<String>>,
+    /// Experiments with a creation, validation or preparation in flight
+    busy: Mutex<HashSet<String>>,
+    wake: tokio::sync::Notify,
+    last_reimport: Mutex<f64>,
+    /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
+    progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub struct CreateRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Fork: base the branch on this experiment (its snapshot, or its branch and uncommitted changes) and copy its
+    /// config; for an imported run only the config is taken
+    pub parent: Option<String>,
+    /// The commit/branch to create the experiment branch from (default: the parent's, else main)
+    pub base_ref: Option<String>,
+    /// Resolve the config from the base config and these overlay files (paths relative to the repository)
+    #[serde(default)]
+    pub config_files: Vec<String>,
+    /// Use this complete config text
+    pub config_text: Option<String>,
+    /// Launcher environment overrides (EXPMGR_VAL_SAMPLES, EXPMGR_TRAIN_PC_EVERY, ...)
+    #[serde(default)]
+    pub options: Value,
+}
+
+fn s(v: impl Into<String>) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(v.into())
+}
+
+fn f(v: f64) -> rusqlite::types::Value {
+    rusqlite::types::Value::Real(v)
+}
+
+fn null() -> rusqlite::types::Value {
+    rusqlite::types::Value::Null
+}
+
+impl App {
+    pub fn new(settings: Settings) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&settings.state)?;
+        std::fs::create_dir_all(&settings.experiments)?;
+        let db = Db::open(&settings.db_path())?;
+        db.fail_orphaned_jobs()?;
+        // Creations/validations/preparations of a previous server process will not finish
+        for e in db.list(true)? {
+            match e.status {
+                Status::Creating => {
+                    db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
+                }
+                Status::Preparing if !e.pid.is_some_and(procs::alive) => db.set_status(&e.name, Status::Queued)?,
+                _ => {}
+            }
+        }
+        let token = settings.token()?;
+        Ok(Arc::new(Self {
+            settings,
+            db: Mutex::new(db),
+            token,
+            owned: Mutex::new(HashSet::new()),
+            busy: Mutex::new(HashSet::new()),
+            wake: tokio::sync::Notify::new(),
+            last_reimport: Mutex::new(0.0),
+            progress_cache: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn db(&self) -> std::sync::MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, name: &str) -> Result<Experiment> {
+        self.db().must_get(name)
+    }
+
+    fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
+        if !self.busy.lock().unwrap().insert(name.to_string()) {
+            bail!("{name} is busy (creation, validation or preparation in progress)");
+        }
+        Ok(BusyGuard { app: self, name: name.to_string() })
+    }
+
+    pub fn is_busy(&self, name: &str) -> bool {
+        self.busy.lock().unwrap().contains(name)
+    }
+
+    fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
+        let mut env = vec![
+            ("PYTHONPATH", format!("{}:{}", worktree.display(), self.settings.pylib.display())),
+            ("PYTHONUNBUFFERED", "1".to_string()),
+        ];
+        if let Some(run) = run_dir {
+            env.push(("EXPMGR_RUN_DIR", run.display().to_string()));
+        }
+        env
+    }
+
+    async fn python(&self, worktree: &Path, args: &[&str]) -> Result<Output> {
+        let env = self.python_env(worktree, None);
+        let python = self.settings.python.to_string_lossy().to_string();
+        let mut all = vec!["-P"];
+        all.extend_from_slice(args);
+        procs::run(&python, &all, worktree, &env).await
+    }
+
+    // --- create --------------------------------------------------------------------------------------------------------
+    /// Register the experiment and prepare it in the background; returns the job id
+    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
+        validate_name(&req.name)?;
+        let branch = format!("exp/{}", req.name);
+        let dir = self.settings.experiment_dir(&req.name);
+        let (worktree, run_dir) = (dir.join("code"), dir.join("run"));
+        {
+            let db = self.db();
+            if db.get(&req.name)?.is_some() {
+                bail!("an experiment named {} exists already", req.name);
+            }
+            if dir.exists() {
+                bail!("{dir:?} exists already");
+            }
+            if let Some(parent) = &req.parent {
+                db.must_get(parent)?;
+            }
+            let base = req.base_ref.clone().or_else(|| req.parent.clone()).unwrap_or_else(|| "main".into());
+            let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
+            db.insert_managed(
+                &req.name,
+                &req.description,
+                req.parent.as_deref(),
+                &base,
+                &branch,
+                &worktree.to_string_lossy(),
+                &run_dir.to_string_lossy(),
+                &options,
+            )?;
+        }
+        let job = self.db().job_start(Some(&req.name), "create")?;
+        let guard_name = req.name.clone();
+        self.busy.lock().unwrap().insert(guard_name.clone());
+        let app = self.clone();
+        tokio::spawn(async move {
+            let result = app.create_inner(&req, &worktree, &run_dir).await;
+            let db = app.db();
+            match result {
+                Ok(log) => {
+                    let _ = db.update(&req.name, &[("status", s("draft")), ("error", null())]);
+                    let _ = db.job_end(job, true, &log, None);
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let _ = db.update(&req.name, &[("status", s("error")), ("error", s(msg.clone()))]);
+                    let _ = db.job_end(job, false, &msg, None);
+                }
+            }
+            app.busy.lock().unwrap().remove(&guard_name);
+        });
+        Ok(job)
+    }
+
+    async fn create_inner(&self, req: &CreateRequest, worktree: &Path, run_dir: &Path) -> Result<String> {
+        let repo = &self.settings.repo;
+        let mut log = String::new();
+        let parent = match &req.parent {
+            Some(p) => Some(self.get(p)?),
+            None => None,
+        };
+        // The commit to branch from: an explicit ref, else the managed parent's snapshot or branch, else main
+        let base_ref = match (&req.base_ref, &parent) {
+            (Some(r), _) if !r.is_empty() => r.clone(),
+            (_, Some(p)) if p.kind == "managed" => {
+                p.snapshot_commit.clone().or_else(|| p.branch.clone()).context("parent has no branch")?
+            }
+            _ => "main".into(),
+        };
+        let base_commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
+        self.db().update(&req.name, &[("base_commit", s(base_commit.clone()))])?;
+        std::fs::create_dir_all(run_dir)?;
+        git::add_worktree(repo, worktree, &format!("exp/{}", req.name), &base_commit).await?;
+        log += &format!("worktree {} on exp/{} at {base_ref} ({base_commit})\n", worktree.display(), req.name);
+
+        // Uncommitted code changes of a parent that has not run yet are carried over
+        if let Some(p) = parent.as_ref().filter(|p| p.kind == "managed" && p.snapshot_commit.is_none()) {
+            if req.base_ref.as_deref().is_none_or(str::is_empty) {
+                if let Some(pw) = &p.worktree {
+                    let patch = git::uncommitted_patch(Path::new(pw)).await?;
+                    if !patch.trim().is_empty() {
+                        git::apply_patch(worktree, &patch).await?;
+                        log += "applied the uncommitted changes of the parent\n";
+                    }
+                }
+            }
+        }
+
+        // The data root link (machine specific, ignored by git)
+        let data_root = repo.join(".data-root.yaml");
+        if data_root.exists() {
+            let target = worktree.join(".data-root.yaml");
+            let _ = std::fs::remove_file(&target);
+            std::os::unix::fs::symlink(&data_root, &target)?;
+        }
+        // The compiled extension, if cached for this version of the sources
+        match self.ext_from_cache(worktree, &base_commit).await? {
+            Some(file) => log += &format!("extension {file} from the cache\n"),
+            None => log += "extension: not cached for these sources, it is built at start\n",
+        }
+
+        // The config
+        let config = if let Some(text) = &req.config_text {
+            text.clone()
+        } else if let Some(p) = &parent {
+            if p.kind == "managed" {
+                let path = Path::new(p.worktree.as_deref().context("parent has no worktree")?).join(CONFIG_FILE);
+                std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?
+            } else {
+                let conn = metrics::open(Path::new(p.metrics_db.as_deref().context("parent has no metrics")?))?;
+                metrics::meta(&conn)?
+                    .get("config")
+                    .and_then(Value::as_str)
+                    .context("the imported run has no saved config")?
+                    .to_string()
+            }
+        } else {
+            let mut args = vec!["-m", "point_frustums", "fit", "--config", self.settings.base_config.as_str()];
+            let files: Vec<String> = req
+                .config_files
+                .iter()
+                .map(|f| if Path::new(f).is_absolute() { f.clone() } else { repo.join(f).display().to_string() })
+                .collect();
+            for file in &files {
+                args.extend(["--config", file.as_str()]);
+            }
+            args.push("--print_config");
+            let out = self.python(worktree, &args).await?.check("resolving the config (print_config)")?;
+            out.stdout
+        };
+        let config = rewrite_output_paths(&config, run_dir);
+        std::fs::write(worktree.join(CONFIG_FILE), config)?;
+        log += &format!("config written to {}\n", worktree.join(CONFIG_FILE).display());
+        Ok(log)
+    }
+
+    // --- config ---------------------------------------------------------------------------------------------------------
+    pub fn config_path(&self, e: &Experiment) -> Result<PathBuf> {
+        Ok(Path::new(e.worktree.as_deref().context("no worktree (imported run)")?).join(CONFIG_FILE))
+    }
+
+    pub fn read_config(&self, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        if e.kind == "imported" {
+            let conn = metrics::open(Path::new(e.metrics_db.as_deref().context("no metrics")?))?;
+            return Ok(metrics::meta(&conn)?.get("config").and_then(Value::as_str).unwrap_or("").to_string());
+        }
+        Ok(std::fs::read_to_string(self.config_path(&e)?)?)
+    }
+
+    pub fn write_config(&self, name: &str, text: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !e.status.editable() {
+            bail!("the config of {name} cannot be edited in status {}", e.status.as_str());
+        }
+        let path = self.config_path(&e)?;
+        let tmp = path.with_extension("yaml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Validate the config with LightningCLI (--print_config parses and type-checks all of it)
+    pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
+        let e = self.get(name)?;
+        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let config = worktree.join(CONFIG_FILE).display().to_string();
+        let out =
+            self.python(&worktree, &["-m", "point_frustums", "fit", "--config", &config, "--print_config"]).await?;
+        Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
+    }
+
+    pub fn validate_job(self: &Arc<Self>, name: &str, then_enqueue: bool) -> Result<i64> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !e.status.editable() {
+            bail!("{name} cannot be validated/started in status {}", e.status.as_str());
+        }
+        if then_enqueue && e.status == Status::Queued {
+            bail!("{name} is queued already");
+        }
+        let guard = self.mark_busy(name)?;
+        std::mem::forget(guard); // released by the task
+        let job = self.db().job_start(Some(name), if then_enqueue { "start" } else { "validate" })?;
+        let app = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let result = app.validate(&name).await;
+            {
+                let db = app.db();
+                match result {
+                    Ok((true, log)) => {
+                        let _ = db.job_end(job, true, &log, Some(&json!({"valid": true})));
+                        if then_enqueue {
+                            if let Ok(e) = db.must_get(&name) {
+                                if e.status.editable() && e.status != Status::Queued {
+                                    let _ = db.enqueue(&name);
+                                }
+                            }
+                        }
+                    }
+                    Ok((false, log)) => {
+                        let _ = db.job_end(job, false, &log, Some(&json!({"valid": false})));
+                    }
+                    Err(e) => {
+                        let _ = db.job_end(job, false, &format!("{e:#}"), None);
+                    }
+                }
+            }
+            app.busy.lock().unwrap().remove(&name);
+            app.wake.notify_one();
+        });
+        Ok(job)
+    }
+
+    /// Queue without validation (API option; the validation costs ~15 s)
+    pub fn enqueue_now(&self, name: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !matches!(e.status, Status::Draft | Status::Error) {
+            bail!("{name} cannot be started in status {}", e.status.as_str());
+        }
+        if e.status == Status::Error && !Path::new(e.worktree.as_deref().unwrap_or("")).join(CONFIG_FILE).exists() {
+            bail!("{name} failed during creation; delete and recreate it");
+        }
+        self.db().enqueue(name)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    // --- stop / unqueue / delete ------------------------------------------------------------------------------------------
+    pub fn stop(self: &Arc<Self>, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        match e.status {
+            Status::Queued => {
+                self.db().update(name, &[("status", s("draft")), ("queue_pos", null())])?;
+                Ok("unqueued".into())
+            }
+            Status::Preparing => {
+                self.db().update(name, &[("stop_requested", 1.into())])?;
+                Ok("stop requested (preparing)".into())
+            }
+            Status::Running | Status::Stopping => {
+                let pid = e.pid.context("no pid")?;
+                self.db().update(name, &[("stop_requested", 1.into()), ("status", s("stopping"))])?;
+                procs::signal_group(pid, libc::SIGINT);
+                let app = self.clone();
+                let name = name.to_string();
+                tokio::spawn(async move {
+                    // Lightning shuts down gracefully on SIGINT; escalate if it does not exit
+                    for (wait, signal) in [(120, libc::SIGTERM), (30, libc::SIGKILL)] {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        if !procs::alive(pid) {
+                            break;
+                        }
+                        tracing::warn!("{name}: still running, sending signal {signal}");
+                        procs::signal_group(pid, signal);
+                    }
+                    app.wake.notify_one();
+                });
+                Ok("stopping (SIGINT)".into())
+            }
+            other => bail!("{name} is not queued or running ({})", other.as_str()),
+        }
+    }
+
+    pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
+        let e = self.get(name)?;
+        if e.status.active() || e.status == Status::Creating || self.is_busy(name) {
+            bail!("{name} is {}; stop it first", e.status.as_str());
+        }
+        if e.kind == "managed" {
+            if let Some(wt) = &e.worktree {
+                git::remove_worktree(&self.settings.repo, Path::new(wt)).await?;
+            }
+            if delete_run {
+                let dir = self.settings.experiment_dir(name);
+                if dir.starts_with(&self.settings.experiments) && dir.exists() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
+        self.db().delete(name)?;
+        Ok(())
+    }
+
+    // --- extension cache -------------------------------------------------------------------------------------------------
+    async fn ext_key(&self, cwd: &Path, commit: &str) -> String {
+        let csrc = git::tree_hash(cwd, commit, "point_frustums/ops/csrc").await;
+        let setup = git::tree_hash(cwd, commit, "setup.py").await;
+        if csrc.is_empty() { String::new() } else { format!("{}-{}", &csrc[..12.min(csrc.len())], &setup[..12.min(setup.len())]) }
+    }
+
+    async fn ext_from_cache(&self, worktree: &Path, commit: &str) -> Result<Option<String>> {
+        let key = self.ext_key(worktree, commit).await;
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let dir = self.settings.ext_cache().join(&key);
+        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(None) };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".so") {
+                std::fs::copy(entry.path(), worktree.join("point_frustums").join(&name))?;
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
+    fn ext_to_cache(&self, worktree: &Path, key: &str) -> Result<()> {
+        let dir = self.settings.ext_cache().join(key);
+        for entry in std::fs::read_dir(worktree.join("point_frustums"))?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("_C") && name.ends_with(".so") {
+                std::fs::create_dir_all(&dir)?;
+                let tmp = dir.join(format!("{name}.tmp"));
+                std::fs::copy(entry.path(), &tmp)?;
+                std::fs::rename(&tmp, dir.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill the cache from the existing worktrees whose extension sources are unmodified
+    pub async fn seed_ext_cache(&self) -> Result<usize> {
+        let mut added = 0;
+        for (path, head) in git::worktrees(&self.settings.repo).await? {
+            let wt = PathBuf::from(&path);
+            let has_so = std::fs::read_dir(wt.join("point_frustums"))
+                .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("_C")))
+                .unwrap_or(false);
+            if !has_so {
+                continue;
+            }
+            let dirty = git::git(&wt, &["status", "--porcelain", "--", "point_frustums/ops/csrc", "setup.py"]).await;
+            if !dirty.map(|o| o.ok && o.stdout.trim().is_empty()).unwrap_or(false) {
+                continue;
+            }
+            let key = self.ext_key(&wt, &head).await;
+            if key.is_empty() || self.settings.ext_cache().join(&key).exists() {
+                continue;
+            }
+            if self.ext_to_cache(&wt, &key).is_ok() {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    // --- scheduler -----------------------------------------------------------------------------------------------------
+    pub async fn scheduler(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.tick().await {
+                tracing::error!("scheduler: {e:#}");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.settings.tick) => {}
+                _ = self.wake.notified() => {}
+            }
+        }
+    }
+
+    /// Training processes that this server did not start
+    pub fn external_processes(&self) -> Vec<procs::TrainingProcess> {
+        let ours: HashSet<i64> = self
+            .db()
+            .list(true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.status.active())
+            .filter_map(|e| e.pid)
+            .collect();
+        procs::training_processes().into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
+    }
+
+    pub async fn tick(self: &Arc<Self>) -> Result<()> {
+        // Adopted processes (started by a previous server process): finalize when gone
+        let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+        for e in &active {
+            let owned = self.owned.lock().unwrap().contains(&e.name);
+            if !owned && e.status != Status::Preparing && !e.pid.is_some_and(procs::alive) {
+                self.finalize(&e.name, None)?;
+            }
+        }
+        let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
+        if !active {
+            let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
+            if !blocked {
+                let next = self.db().with_status(Status::Queued)?.into_iter().next();
+                if let Some(next) = next {
+                    if !self.is_busy(&next.name) {
+                        self.db().update(&next.name, &[("status", s("preparing")), ("error", null())])?;
+                        let app = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = app.clone().launch(&next.name).await {
+                                tracing::error!("launch {}: {e:#}", next.name);
+                                let _ = app.db().update(
+                                    &next.name,
+                                    &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))],
+                                );
+                            }
+                            app.busy.lock().unwrap().remove(&next.name);
+                        });
+                    }
+                }
+            }
+        }
+        // Keep the imports of running legacy runs fresh
+        let due = now() - *self.last_reimport.lock().unwrap() >= self.settings.reimport_every.as_secs_f64();
+        if due {
+            *self.last_reimport.lock().unwrap() = now();
+            let running = self.running_legacy_runs();
+            if !running.is_empty() {
+                let app = self.clone();
+                tokio::spawn(async move {
+                    let _ = app.import(Some(running.into_iter().collect()), false).await;
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Imported runs with a live training process
+    pub fn running_legacy_runs(&self) -> HashSet<String> {
+        let names = procs::legacy_run_names(&procs::training_processes());
+        self.db()
+            .list(true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.kind == "imported" && names.contains(&e.name))
+            .map(|e| e.name)
+            .collect()
+    }
+
+    /// Snapshot, extension, spawn, monitor
+    async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
+        self.busy.lock().unwrap().insert(name.to_string());
+        let e = self.get(name)?;
+        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        std::fs::create_dir_all(&run_dir)?;
+        let commit = git::snapshot(&worktree, &format!("{SNAPSHOT_MESSAGE} {name}")).await?;
+        self.db().update(name, &[("snapshot_commit", s(commit.clone()))])?;
+
+        // The extension: from the cache, else built in the worktree (and cached)
+        let key = self.ext_key(&worktree, &commit).await;
+        if !key.is_empty() && self.ext_from_cache(&worktree, &commit).await?.is_none() {
+            let python = self.settings.python.to_string_lossy().to_string();
+            let env = self.python_env(&worktree, None);
+            let out = procs::run(&python, &["setup.py", "build_ext", "--inplace"], &worktree, &env).await?;
+            std::fs::write(run_dir.join("build.log"), out.log())?;
+            out.check("building the extension (see run/build.log)")?;
+            self.ext_to_cache(&worktree, &key)?;
+        }
+        if self.get(name)?.stop_requested {
+            self.db().update(name, &[("status", s("stopped")), ("ended", f(now())), ("stop_requested", 0.into())])?;
+            return Ok(());
+        }
+
+        // Spawn: own session/process group (stoppable as a group, survives a restart of the server)
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(run_dir.join("run.log"))?;
+        let python = self.settings.python.to_string_lossy().to_string();
+        let config = worktree.join(CONFIG_FILE).display().to_string();
+        let mut argv: Vec<String> = vec![];
+        if self.settings.caffeinate {
+            argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
+        }
+        argv.extend([python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config]);
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(&worktree).stdin(std::process::Stdio::null());
+        cmd.stdout(log.try_clone()?).stderr(log);
+        for (k, v) in self.python_env(&worktree, Some(&run_dir)) {
+            cmd.env(k, v);
+        }
+        if let Some(options) = e.options.as_object() {
+            for (k, v) in options {
+                if k.starts_with("EXPMGR_") {
+                    cmd.env(k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                }
+            }
+        }
+        // SAFETY: setsid in the child before exec
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().context("spawn the training process")?;
+        let pid = child.id().context("no pid")? as i64;
+        self.db().update(
+            name,
+            &[
+                ("status", s("running")),
+                ("pid", pid.into()),
+                ("started", f(now())),
+                ("ended", null()),
+                ("exit_code", null()),
+                ("error", null()),
+                ("stop_requested", 0.into()),
+            ],
+        )?;
+        self.owned.lock().unwrap().insert(name.to_string());
+        self.busy.lock().unwrap().remove(name);
+        tracing::info!("started {name} (pid {pid}, commit {commit})");
+        let status = child.wait().await;
+        let code = status.ok().and_then(|s| s.code());
+        self.owned.lock().unwrap().remove(name);
+        self.finalize(name, code)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The process is gone: derive the final status from the stop request and the run's own record
+    fn finalize(&self, name: &str, code: Option<i32>) -> Result<()> {
+        let e = self.get(name)?;
+        let recorded = e
+            .metrics_db
+            .as_deref()
+            .and_then(|p| metrics::open(Path::new(p)).ok())
+            .and_then(|c| metrics::meta(&c).ok())
+            .unwrap_or_default();
+        let run_status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
+        let code = code.map(i64::from).or_else(|| recorded.get("exit_code").and_then(Value::as_i64));
+        let status = if e.stop_requested {
+            Status::Stopped
+        } else if run_status == "finished" && code.unwrap_or(0) == 0 {
+            Status::Finished
+        } else {
+            Status::Failed
+        };
+        let error = (status == Status::Failed).then(|| {
+            e.metrics_db
+                .as_deref()
+                .and_then(|p| metrics::open(Path::new(p)).ok())
+                .and_then(|c| metrics::events(&c).ok())
+                .and_then(|ev| ev.into_iter().rev().find(|x| x.kind == "exception"))
+                .and_then(|x| x.data.and_then(|d| d.get("message").and_then(Value::as_str).map(String::from)))
+                .unwrap_or_else(|| {
+                    // No exception recorded (e.g. the config was rejected before training): the end of the log
+                    let log = e.run_dir.as_deref().and_then(|d| std::fs::read_to_string(Path::new(d).join("run.log")).ok());
+                    let last: Vec<&str> = log.as_deref().unwrap_or("").lines().filter(|l| !l.trim().is_empty()).collect();
+                    let last = last[last.len().saturating_sub(3)..].join("\n");
+                    format!("exit code {code:?}: {}", procs::tail(&last, 600))
+                })
+        });
+        self.db().update(
+            name,
+            &[
+                ("status", s(status.as_str())),
+                ("ended", f(now())),
+                ("exit_code", code.map_or(null(), |c| c.into())),
+                ("error", error.map_or(null(), s)),
+                ("stop_requested", 0.into()),
+            ],
+        )?;
+        tracing::info!("{name} ended: {} ({code:?})", status.as_str());
+        Ok(())
+    }
+
+    // --- progress ------------------------------------------------------------------------------------------------------
+    /// Whether the experiment's process is alive (None: unknown, decided by the heartbeat age)
+    pub fn alive(&self, e: &Experiment, legacy_running: &HashSet<String>) -> Option<bool> {
+        match e.kind.as_str() {
+            "imported" => legacy_running.contains(&e.name).then_some(true),
+            _ => Some(e.status.active() && e.pid.is_some_and(procs::alive)),
+        }
+    }
+
+    pub fn progress(&self, e: &Experiment, alive: Option<bool>) -> Option<metrics::Progress> {
+        let path = e.metrics_db.as_deref()?;
+        let mtime = |p: &str| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
+        let stamp = mtime(path) ^ mtime(&format!("{path}-wal")).rotate_left(1);
+        if stamp == 0 {
+            return None;
+        }
+        // Cached until the store changes; a running ETA is recomputed at most every 10 s anyway
+        {
+            let cache = self.progress_cache.lock().unwrap();
+            if let Some(((st, al), p)) = cache.get(path) {
+                if *st == stamp && *al == alive {
+                    return Some(p.clone());
+                }
+            }
+        }
+        let conn = metrics::open(Path::new(path)).ok()?;
+        let p = metrics::progress(&conn, alive, now()).ok()?;
+        self.progress_cache.lock().unwrap().insert(path.to_string(), ((stamp, alive), p.clone()));
+        Some(p)
+    }
+
+    // --- import --------------------------------------------------------------------------------------------------------
+    /// Import legacy TensorBoard runs (all, or the given ones) and register them
+    pub async fn import(&self, runs: Option<Vec<String>>, if_changed: bool) -> Result<Value> {
+        let job = self.db().job_start(None, "import")?;
+        let out_dir = self.settings.imported_dir();
+        let logs = self.settings.legacy_logs.display().to_string();
+        let out = out_dir.display().to_string();
+        let mut args = vec!["-m", "expmgr.importer", "--logs", logs.as_str(), "--out", out.as_str()];
+        if if_changed {
+            args.push("--if-changed");
+        }
+        let runs = runs.unwrap_or_default();
+        for r in &runs {
+            args.extend(["--run", r.as_str()]);
+        }
+        let repo = self.settings.repo.clone();
+        let result = self.python(&repo, &args).await;
+        let (ok, log, value) = match result {
+            Ok(o) if o.ok => {
+                let value: Value = serde_json::from_str(o.stdout.lines().last().unwrap_or("[]")).unwrap_or(json!([]));
+                (true, o.log(), value)
+            }
+            Ok(o) => (false, o.log(), Value::Null),
+            Err(e) => (false, format!("{e:#}"), Value::Null),
+        };
+        if let Some(items) = value.as_array() {
+            let db = self.db();
+            for item in items {
+                if item.get("error").is_some() {
+                    continue;
+                }
+                if let Some(run) = item.get("run").and_then(Value::as_str) {
+                    let db_path = out_dir.join(run).join("metrics.db");
+                    if db_path.exists() {
+                        let source = self.settings.legacy_logs.join(run);
+                        db.upsert_imported(run, &source.to_string_lossy(), &db_path.to_string_lossy())?;
+                    }
+                }
+            }
+        }
+        self.db().job_end(job, ok, &procs::tail(&log, 4000), Some(&value))?;
+        if !ok {
+            bail!("import failed: {}", procs::tail(&log, 2000));
+        }
+        Ok(value)
+    }
+
+    // --- render --------------------------------------------------------------------------------------------------------
+    pub fn render_job(self: &Arc<Self>, name: &str, ckpt: &str, indices: &str, split: &str) -> Result<i64> {
+        let e = self.get(name)?;
+        if e.kind != "managed" {
+            bail!("rendering needs the experiment's code (managed experiments only)");
+        }
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let ckpt_path = run_dir.join(ckpt);
+        let ckpt_path = ckpt_path.canonicalize().with_context(|| format!("checkpoint {ckpt}"))?;
+        if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
+            bail!("the checkpoint must be a .ckpt file inside the run directory");
+        }
+        if !indices.split(',').all(|i| i.trim().parse::<u32>().is_ok()) {
+            bail!("indices must be comma separated integers");
+        }
+        if !matches!(split, "val" | "train") {
+            bail!("split must be val or train");
+        }
+        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let config = worktree.join(CONFIG_FILE).display().to_string();
+        let db_path = e.metrics_db.clone().context("no metrics store")?;
+        let job = self.db().job_start(Some(name), "render")?;
+        let app = self.clone();
+        let (ckpt, indices, split) = (ckpt_path.display().to_string(), indices.to_string(), split.to_string());
+        tokio::spawn(async move {
+            let args = [
+                "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &indices,
+                "--split", &split,
+            ];
+            let out = app.python(&worktree, &args).await;
+            let (ok, log) = match out {
+                Ok(o) => (o.ok, o.log()),
+                Err(e) => (false, format!("{e:#}")),
+            };
+            let _ = app.db().job_end(job, ok, &procs::tail(&log, 6000), None);
+        });
+        Ok(job)
+    }
+}
+
+struct BusyGuard<'a> {
+    app: &'a App,
+    name: String,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.app.busy.lock().unwrap().remove(&self.name);
+    }
+}
+
+/// Point `default_root_dir` and every `save_dir` of the config at the run directory (the launcher enforces this as
+/// well; rewriting keeps the stored config truthful)
+pub fn rewrite_output_paths(config: &str, run_dir: &Path) -> String {
+    let run = run_dir.display().to_string();
+    let mut out: Vec<String> = config
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            for key in ["default_root_dir:", "save_dir:"] {
+                if let Some(rest) = trimmed.strip_prefix(key) {
+                    let value = rest.trim();
+                    if !value.is_empty() && value != "null" {
+                        let indent = &line[..line.len() - trimmed.len()];
+                        return format!("{indent}{key} {run}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    if config.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_paths_are_rewritten() {
+        let config = "trainer:\n  default_root_dir: /old\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /old/x\n      sub_dir: null\n  other: null\n";
+        let out = rewrite_output_paths(config, Path::new("/new/run"));
+        assert_eq!(
+            out,
+            "trainer:\n  default_root_dir: /new/run\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /new/run\n      sub_dir: null\n  other: null\n"
+        );
+    }
+}
