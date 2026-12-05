@@ -49,7 +49,10 @@
   }
 
   class LineChart {
-    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY} */
+    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY,
+              yRange: [lo, hi] (fixed), yFormat: (v) => text,
+              stacked: true (the series are stacked as areas, a band per x interval; all series share the same x values;
+                       a series may list `members` [{label, points}] that the tooltip itemizes)} */
     constructor(el, opts) {
       this.el = el;
       el.classList.add("chart");
@@ -76,7 +79,7 @@
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, logY: false, robust: true }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true }, opts);
       this.renderLegend();
       this.draw();
     }
@@ -127,7 +130,13 @@
         if (span > 0) { y0 = Math.max(y0, q0 - span * 0.15); y1 = Math.min(y1, q1 + span * 0.15); }
       }
       if (!isFinite(x0)) return null;
+      if (this.opts.stacked) {
+        // The first band starts one interval before the first x
+        const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
+        if (xs.length) x0 = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
+      }
       if (x1 === x0) x1 = x0 + 1;
+      if (this.opts.yRange) return { x0, x1, y0: this.opts.yRange[0], y1: this.opts.yRange[1] };
       if (!isFinite(y0)) { y0 = 0; y1 = 1; }
       if (this.opts.logY) { y0 = Math.log10(y0); y1 = Math.log10(y1); }
       if (y1 === y0) { y0 -= Math.abs(y0) * 0.1 || 1; y1 += Math.abs(y1) * 0.1 || 1; }
@@ -157,7 +166,7 @@
       }
       const yt = ticks(d.y0, d.y1, Math.max(3, Math.floor(H / 45)));
       const ystep = yt.length > 1 ? yt[1] - yt[0] : 1;
-      const ylabels = yt.map((v) => (this.opts.logY ? fmt(Math.pow(10, v)) : fmtTick(v, ystep)));
+      const ylabels = yt.map((v) => (this.opts.logY ? fmt(Math.pow(10, v)) : this.opts.yFormat ? this.opts.yFormat(v) : fmtTick(v, ystep)));
       const left = Math.ceil(Math.max(...ylabels.map((l) => ctx.measureText(l).width))) + 12;
       const right = 10, top = 8, bottom = 22;
       const pw = W - left - right, ph = H - top - bottom;
@@ -198,6 +207,11 @@
       ctx.beginPath(); ctx.rect(left, top, pw, ph); ctx.clip();
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
+      if (this.opts.stacked) {
+        this.drawStacked(ctx, X, Yt, surface);
+        ctx.restore();
+        return this.stackedTip(ctx, d, X, left, top, pw, ph, W, right, axis);
+      }
       for (const s of this.opts.series) {
         ctx.strokeStyle = s.color;
         ctx.globalAlpha = s.alpha ?? 1;
@@ -246,12 +260,70 @@
         ctx.fillStyle = s.color; ctx.fill();
         ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
       }
+      const yf = (v) => (this.opts.yFormat ? this.opts.yFormat(v) : fmt(v));
       const xs = this.opts.xFormat ? this.opts.xFormat(snapX ?? x0) : fmt(snapX ?? x0);
       this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs}</div>` +
-        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}</span><b class="num">${fmt(p[1])}</b></div>`).join("");
+        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}</span><b class="num">${yf(p[1])}</b></div>`).join("");
       this.tip.hidden = false;
       const tw = this.tip.offsetWidth;
       const tx = cx + 12 + tw > W ? cx - 12 - tw : cx + 12;
+      this.tip.style.left = Math.max(0, tx) + "px";
+      this.tip.style.top = top + 4 + "px";
+    }
+
+    /* Stacked bands: interval (x[i-1], x[i]] of every series on top of the previous ones, separated by a surface gap */
+    drawStacked(ctx, X, Y, surface) {
+      const series = this.opts.series;
+      const xs = series[0]?.points.map((p) => p[0]) || [];
+      const lo = new Array(xs.length).fill(0);
+      for (const s of series) {
+        ctx.fillStyle = s.color;
+        xs.forEach((x, i) => {
+          const v = s.points[i]?.[1];
+          if (v === null || v === undefined || !isFinite(v) || v <= 0) return;
+          const xl = i ? xs[i - 1] : x - (xs.length > 1 ? xs[1] - xs[0] : 1);
+          const a = X(xl), b = X(x), top = Y(lo[i] + v), bottom = Y(lo[i]);
+          ctx.fillRect(a, top, Math.max(0, b - a), Math.max(0, bottom - top));
+          lo[i] += v;
+        });
+      }
+      // gaps between the bands and the intervals
+      ctx.strokeStyle = surface;
+      ctx.lineWidth = 1;
+      xs.forEach((x, i) => {
+        if (!i) return;
+        const a = Math.round(X(xs[i - 1])) + 0.5;
+        ctx.beginPath(); ctx.moveTo(a, Y(1)); ctx.lineTo(a, Y(0)); ctx.stroke();
+      });
+    }
+
+    stackedTip(ctx, d, X, left, top, pw, ph, W, right, axis) {
+      if (this.hoverX === null || this.hoverX < left || this.hoverX > W - right) { this.tip.hidden = true; return; }
+      const series = this.opts.series;
+      const xs = series[0]?.points.map((p) => p[0]) || [];
+      const x0 = d.x0 + ((this.hoverX - left) / pw) * (d.x1 - d.x0);
+      let i = xs.findIndex((x) => x >= x0);
+      if (i < 0) { this.tip.hidden = true; return; }
+      const xl = i ? xs[i - 1] : d.x0;
+      ctx.fillStyle = axis;
+      ctx.globalAlpha = 0.12;
+      ctx.fillRect(X(xl), top, X(xs[i]) - X(xl), ph);
+      ctx.globalAlpha = 1;
+      const yf = (v) => (this.opts.yFormat ? this.opts.yFormat(v) : fmt(v));
+      const rows = [];
+      for (const s of series) {
+        if (s.members) {
+          for (const m of s.members) rows.push({ color: s.color, label: m.label, v: m.points[i]?.[1] });
+        } else rows.push({ color: s.color, label: s.label, v: s.points[i]?.[1] });
+      }
+      rows.sort((a, b) => (b.v ?? -1) - (a.v ?? -1));
+      const xs_ = this.opts.xFormat ? this.opts.xFormat(xs[i]) : fmt(xs[i]);
+      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs_}</div>` +
+        rows.map((r) => `<div class="r"><span><span class="sw" style="background:${r.color}"></span>${esc(r.label)}</span><b class="num">${yf(r.v)}</b></div>`).join("");
+      this.tip.hidden = false;
+      const cx = X(xs[i]);
+      const tw = this.tip.offsetWidth;
+      const tx = cx + 12 + tw > W ? X(xl) - 12 - tw : cx + 12;
       this.tip.style.left = Math.max(0, tx) + "px";
       this.tip.style.top = top + 4 + "px";
     }

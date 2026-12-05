@@ -162,3 +162,19 @@ def test_configdocs_reads_docstrings_and_field_comments():
     assert "model.init_args.undocumented" not in d
     assert "epoch" in d["trainer.max_epochs"].lower()
     assert d["seed_everything"].startswith("Set to an int")
+
+
+def test_render_resolves_sample_tokens():
+    from types import SimpleNamespace
+
+    from expmgr.render import resolve_samples
+
+    tokens = [f"{i:032x}" for i in range(5)]
+    dataset = SimpleNamespace(dataset=SimpleNamespace(sample_tokens=tokens))  # wrapped like a Subset
+    dm = SimpleNamespace(streaming_data_root=None)
+    out = resolve_samples(["3", tokens[1]], dm, dataset, "val")
+    assert list(out) == [3, 1] and out.tokens == {1: tokens[1]}
+    with pytest.raises(RuntimeError, match="not in the val split"):
+        resolve_samples(["f" * 32], dm, dataset, "val")
+    with pytest.raises(RuntimeError, match="no sample token list"):
+        resolve_samples([tokens[0]], dm, SimpleNamespace(), "val")

@@ -29,6 +29,8 @@ pub struct App {
     last_reimport: Mutex<f64>,
     /// Legacy runs that were training at the last re-import (imported once more when they end)
     last_running: Mutex<HashSet<String>>,
+    /// One import at a time (overlapping imports of the same run would write the same files)
+    import_lock: tokio::sync::Mutex<()>,
     /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
 }
@@ -94,6 +96,7 @@ impl App {
             wake: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
             last_running: Mutex::new(HashSet::new()),
+            import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
         }))
     }
@@ -837,6 +840,7 @@ impl App {
     // --- import --------------------------------------------------------------------------------------------------------
     /// Import legacy TensorBoard runs (all, or the given ones) and register them
     pub async fn import(&self, runs: Option<Vec<String>>, if_changed: bool) -> Result<Value> {
+        let _guard = self.import_lock.lock().await;
         let job = self.db().job_start(None, "import")?;
         let out_dir = self.settings.imported_dir();
         let logs = self.settings.legacy_logs.display().to_string();
@@ -893,8 +897,10 @@ impl App {
         if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
             bail!("the checkpoint must be a .ckpt file inside the run directory");
         }
-        if !indices.split(',').all(|i| i.trim().parse::<u32>().is_ok()) {
-            bail!("indices must be comma separated integers");
+        // Dataset indices or nuScenes sample tokens (32 hex digits)
+        let valid = |i: &str| i.parse::<u32>().is_ok() || (i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit()));
+        if !indices.split(',').map(str::trim).filter(|i| !i.is_empty()).all(valid) {
+            bail!("samples must be comma separated dataset indices or sample tokens");
         }
         if !matches!(split, "val" | "train") {
             bail!("split must be val or train");

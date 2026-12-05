@@ -88,7 +88,7 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         ckpt: String,
-        /// Comma separated sample indices
+        /// Comma separated dataset indices or nuScenes sample tokens
         #[arg(long, default_value = "0")]
         indices: String,
         #[arg(long, default_value = "val")]

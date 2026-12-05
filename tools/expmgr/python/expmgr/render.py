@@ -4,6 +4,9 @@ the GPU): load the experiment's config and checkpoint, run the model on the give
 frames (points, targets, detections) into a metrics store.
 
     python -m expmgr.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000 [--split val]
+
+`--indices` takes dataset indices or nuScenes sample tokens. A token is looked up in the token list of the optimized
+dataset (stored with its target counts, in index order) or of the nuScenes dataset; no sample is read for the lookup.
 """
 
 import argparse
@@ -21,6 +24,56 @@ from .lightning import frame_from_batch
 from .store import MetricsStore
 
 
+class Indices(list):
+    """Dataset indices; `tokens` maps the indices that were given as sample tokens to their token"""
+
+    tokens: dict[int, str]
+
+
+def split_tokens(dm, dataset, split: str) -> list[str] | None:
+    """The sample tokens of a split in the order of the dataset indices, or None if unknown"""
+    root = getattr(dm, "streaming_data_root", None)
+    if root is not None:
+        from point_frustums.dataloaders.sampling import read_target_counts  # pylint: disable=import-outside-toplevel
+        from point_frustums.utils import storage  # pylint: disable=import-outside-toplevel
+
+        stored = read_target_counts(storage.join(root, split))
+        return list(stored["sample_tokens"]) if stored and stored.get("sample_tokens") else None
+    while dataset is not None:  # unwrap e.g. Subset / IndexedStreamingDataset
+        tokens = getattr(dataset, "sample_tokens", None)
+        if tokens is not None:
+            return list(tokens)
+        dataset = getattr(dataset, "dataset", None)
+    return None
+
+
+def resolve_samples(samples: list[str], dm, dataset, split: str) -> Indices:
+    out = Indices()
+    out.tokens = {}
+    tokens = None
+    for sample in samples:
+        if sample.isdigit() and len(sample) != 32:  # a token is 32 hex digits
+            out.append(int(sample))
+            continue
+        if tokens is None:
+            tokens = split_tokens(dm, dataset, split)
+            if tokens is None:
+                raise RuntimeError(f"the {split} split has no sample token list: use dataset indices")
+            lookup = {t: i for i, t in enumerate(tokens)}
+        if sample not in lookup:
+            other = "train" if split == "val" else "val"
+            hint = ""
+            try:
+                if sample in (split_tokens(dm, None, other) or []):
+                    hint = f" (it is in the {other} split)"
+            except Exception:  # pylint: disable=broad-except
+                pass
+            raise RuntimeError(f"sample token {sample} is not in the {split} split{hint}")
+        out.append(lookup[sample])
+        out.tokens[lookup[sample]] = sample
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -31,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--max-points", type=int, default=60000)
     args = parser.parse_args(argv)
-    indices = [int(i) for i in args.indices.split(",") if i.strip()]
+    samples = [i.strip() for i in args.indices.split(",") if i.strip()]
 
     # The experiment's config is a `fit` config: without a subcommand, the subcommand's own keys (ckpt_path,
     # weights_only, ...) are rejected; keep the sections of the LightningCLI itself
@@ -73,10 +126,14 @@ def main(argv: list[str] | None = None) -> int:
     store = MetricsStore(args.db)
     step, epoch = int(checkpoint.get("global_step", 0)), checkpoint.get("epoch")
     source = f"checkpoint:{os.path.basename(args.ckpt)}"
+    indices = resolve_samples(samples, dm, dataset, args.split)
     done = []
     with torch.no_grad():
         for index in indices:
             batch = loader.collate_fn([dataset[index]])
+            token = batch["metadata"][0].get("sample_token")
+            if index in indices.tokens and token is not None and token != indices.tokens[index]:
+                raise RuntimeError(f"sample {index} of the {args.split} split is {token}, not {indices.tokens[index]}")
             batch = model.transfer_batch_to_device(batch, torch.device(args.device), 0)
             output = model.model(lidar=batch.get("lidar"), camera=batch.get("camera"), radar=batch.get("radar"))
             ego = [sample["velocity"] for sample in batch["metadata"]]

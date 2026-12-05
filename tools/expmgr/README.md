@@ -76,7 +76,7 @@ expmgr stop NAME                            # running: SIGINT; queued: back to d
 expmgr queue [NAME ...]                     # show / set the order
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
-expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt --indices 0,1000
+expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt --indices 0,1000,fd84203967684...   # indices or sample tokens
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system
 ```
 
@@ -115,7 +115,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
 | GET | `/experiments/{group}/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
 | GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
-| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices, split?}` → `{job}` |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices (dataset indices or sample tokens, comma separated), split?}` → `{job}` |
 | PUT | `/queue` | `{order: [all queued names]}` |
 | GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
 | POST | `/import` | `{runs?, if_changed?}` |

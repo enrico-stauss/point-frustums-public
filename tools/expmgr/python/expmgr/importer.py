@@ -83,7 +83,7 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str) -> dict:
 
     os.makedirs(os.path.join(out_dir, name), exist_ok=True)
     final = os.path.join(out_dir, name, "metrics.db")
-    tmp = final + ".tmp"
+    tmp = f"{final}.{os.getpid()}.tmp"  # per process: a concurrent import of the same run must not share it
     for path in (tmp, tmp + "-wal", tmp + "-shm"):
         if os.path.exists(path):
             os.remove(path)
@@ -138,9 +138,13 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str) -> dict:
         },
     )
     store.set_meta("status", "imported")
+    store.flush()
+    # A self-contained file (rollback journal, no -wal): readers of the replaced file may leave a -wal/-shm next to
+    # it, which SQLite ignores for a database in rollback mode
+    store._db.execute("PRAGMA journal_mode=DELETE")  # pylint: disable=protected-access
     store.close()
     os.replace(tmp, final)
-    for path in (tmp + "-wal", tmp + "-shm", final + "-wal", final + "-shm"):
+    for path in (tmp + "-wal", tmp + "-shm"):
         if os.path.exists(path):
             os.remove(path)
     return {"run": name, "scalars": n_scalars, "tags": len(tags), "versions": len(versions)}
