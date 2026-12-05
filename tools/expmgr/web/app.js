@@ -977,7 +977,7 @@
             <dt>Repository</dt><dd class="mono small">${esc(s.repo)}</dd>
             <dt>Version</dt><dd>${esc(s.version)}</dd></dl></div>
           <div class="card"><h3>Trainings and queue scripts outside of expmgr</h3>
-            ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
+            ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
             <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
             ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${enc(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>

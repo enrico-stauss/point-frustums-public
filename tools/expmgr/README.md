@@ -1,0 +1,123 @@
+# expmgr — experiment manager
+
+A small server (Rust) with a web UI, an HTTP API and a CLI to create, schedule, run, monitor and compare training
+experiments of this repository, plus a Python side that logs into SQLite.
+
+- **Experiments are worktrees.** Each experiment gets a fresh git worktree and branch `exp/<name>`
+  (`training_logs/experiments/<name>/code`) and one complete config file (`experiment.yaml` in the worktree). Code and
+  config can be changed until the experiment is started; at start, everything in the worktree (tracked changes and new
+  files that git does not ignore) is committed onto its branch, so the branch records exactly what ran.
+- **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
+  to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
+- **Trainings outside of expmgr block the queue** (any `point_frustums fit` process and queue scripts
+  `training_logs/configs-*/run_*.sh`), so that two trainings never share the GPU by accident. An experiment can be
+  marked to ignore them (Overview → Options), e.g. a small CPU debug run.
+- **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
+  server re-adopts it by pid at the next start.
+- **Metrics in SQLite.** The launcher adds a logger and a callback to the configured ones (TensorBoard keeps working):
+  scalars, progress heartbeats (for an exact ETA), events, and point cloud frames go into `run/metrics.db`. Runs logged
+  to TensorBoard before expmgr are imported read-only (and re-imported every 5 min while their training runs).
+- **Point clouds** are logged compactly (≤ 60k points, int16 cm + intensity, ~220 kB per frame compressed) and rendered
+  with WebGL; the browser inflates and uploads them to the GPU without per-point JavaScript.
+
+## Running it
+
+```sh
+cd tools/expmgr && cargo build --release
+./target/release/expmgr serve                      # http://127.0.0.1:8770, run from anywhere inside the repository
+./target/release/expmgr url                        # prints the login link (with the access token)
+```
+
+The token is created on first start in `training_logs/expmgr/token` (mode 600). Every request needs it (cookie after
+logging in, or `Authorization: Bearer <token>`). `serve --bind 0.0.0.0:8770` listens on all interfaces; for access
+from the phone prefer a tunnel such as `tailscale serve` (HTTPS; the session cookie is marked `Secure` when the proxy
+sets `X-Forwarded-Proto: https`).
+
+Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
+
+## Workflow
+
+1. **New experiment** (UI button, `expmgr new`, or `POST /api/experiments`): fork an experiment (its code — the commit
+   it ran, or its branch with uncommitted changes — and its config), or resolve overlay config files onto
+   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
+2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
+   the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
+3. **Start** (validates, then queues). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
+   and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
+4. A failed/finished experiment is read-only: **Fork** it to change and run it again.
+
+## CLI (JSON output; for scripts and agents)
+
+```sh
+expmgr ls                                   # table; --json for everything
+expmgr show NAME
+expmgr new NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
+expmgr start NAME [--no-validate] [--ignore-external] [--wait]
+expmgr stop NAME                            # running: SIGINT; queued: back to draft
+expmgr queue [NAME ...]                     # show / set the order
+expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
+expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
+expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt --indices 0,1000
+expmgr import [RUN ...] ; expmgr jobs ; expmgr system
+```
+
+Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES` (validation sample indices logged as point clouds at
+every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training frame every n steps, default 2000, 0 = off),
+`EXPMGR_MAX_POINTS` (default 60000).
+
+`EXPMGR_URL` / `EXPMGR_TOKEN` point the CLI at another instance.
+
+## For agents
+
+Use the CLI (or the HTTP API it wraps) rather than editing files of other experiments:
+
+- Create with `expmgr new NAME --from PARENT --wait`; change code only inside that experiment's worktree
+  (`expmgr show NAME` → `worktree`) and the config through `set-config`; `expmgr validate NAME` before `start`.
+- Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
+  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
+- Do not stop or reorder experiments you did not start unless asked.
+
+## HTTP API
+
+All under `/api`, JSON unless noted:
+
+| Method | Path | |
+|---|---|---|
+| GET | `/experiments[?archived=1]` | list with progress and key metrics |
+| POST | `/experiments` | create: `{name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET/PATCH/DELETE | `/experiments/{name}` | details (+ jobs, meta) / `{description?, archived?, options?}` / delete (`?run=1` with the run dir) |
+| GET/PUT | `/experiments/{name}/config` | the complete YAML (text) |
+| POST | `/experiments/{name}/validate`, `/start[?validate=0][&ignore_external=1]`, `/stop` | |
+| GET | `/experiments/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
+| GET | `/experiments/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
+| GET | `/experiments/{name}/images`, `/images/{id}` | imported TensorBoard images |
+| POST | `/experiments/{name}/render` | `{ckpt, indices, split?}` → `{job}` |
+| PUT | `/queue` | `{order: [all queued names]}` |
+| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
+| POST | `/import` | `{runs?, if_changed?}` |
+| GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
+
+## Layout
+
+```
+tools/expmgr/
+  src/        server: api.rs (HTTP), app.rs (lifecycle, scheduler), db.rs (central DB), metrics.rs (run stores,
+              progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
+  web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py
+  dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
+training_logs/expmgr/        expmgr.db, token, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/experiments/<name>/{code,run}
+```
+
+The compiled extension (`point_frustums/_C*.so`) of a new worktree comes from a cache keyed by the git hashes of
+`point_frustums/ops/csrc` and `setup.py`; if the sources changed it is built at start (`run/build.log`).
+
+## Tests
+
+```sh
+cargo test                                               # unit tests + end-to-end lifecycle with a toy model
+../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
+python dev/ui_check.py http://127.0.0.1:8770 TOKEN /tmp/shots   # every page, phone + desktop, fails on JS errors
+```
