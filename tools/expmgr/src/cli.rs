@@ -53,6 +53,9 @@ pub enum ClientCommand {
         /// Wait for the validation
         #[arg(long)]
         wait: bool,
+        /// Start even while a training outside of expmgr is running (e.g. a small CPU debug run)
+        #[arg(long)]
+        ignore_external: bool,
     },
     /// Stop a running experiment (SIGINT), or take a queued one back to draft
     Stop { name: String },
@@ -282,8 +285,15 @@ impl ClientCommand {
                     bail!("invalid config");
                 }
             }
-            ClientCommand::Start { name, no_validate, wait } => {
-                let q = if no_validate { "?validate=0" } else { "" };
+            ClientCommand::Start { name, no_validate, wait, ignore_external } => {
+                let mut q: Vec<&str> = vec![];
+                if no_validate {
+                    q.push("validate=0");
+                }
+                if ignore_external {
+                    q.push("ignore_external=1");
+                }
+                let q = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
                 let r = c.send("POST", &format!("/api/experiments/{}/start{q}", enc(&name)), None)?;
                 if let (true, Some(id)) = (wait, r["job"].as_i64()) {
                     let job = c.wait_job(id)?;

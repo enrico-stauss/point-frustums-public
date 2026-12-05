@@ -330,10 +330,18 @@ async fn validate(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Js
 #[derive(Deserialize)]
 struct StartQuery {
     validate: Option<u8>,
+    /// Start even while a training outside of expmgr runs (sets the experiment's `ignore_external` option)
+    ignore_external: Option<u8>,
 }
 
 /// Start = validate the config, then queue (`?validate=0` queues directly)
 async fn start(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
+    if let Some(flag) = q.ignore_external {
+        let e = app.get(&name)?;
+        let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        options["ignore_external"] = json!(flag == 1);
+        app.db().update(&name, &[("options", options.to_string().into())])?;
+    }
     if q.validate == Some(0) {
         app.enqueue_now(&name)?;
         return Ok(Json(json!({"queued": true})));

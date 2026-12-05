@@ -165,7 +165,7 @@
   function queueHint(sys, queue) {
     if (!queue.length) return "";
     if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
-    if (sys.blocked_by_external) return `Waiting for an external training process to finish (pid ${sys.external_processes.map((p) => p.pid).join(", ")}). Drag to reorder.`;
+    if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
     return "Starting… Drag to reorder.";
   }
 
@@ -272,9 +272,9 @@
         await api(`/experiments/${enc(name)}/stop`, { method: "POST" });
         toast(`${name} is a draft again`);
       } else if (act === "delete") {
-        const withRun = confirm(`Delete ${name}?\n\nThis removes its worktree, including uncommitted code changes. The branch is kept.\n\nOK = also delete its run directory (logs, checkpoints, metrics)\nCancel = choose next`);
-        if (!withRun && !confirm(`Delete ${name} but keep its run directory?`)) return;
-        await api(`/experiments/${enc(name)}${withRun ? "?run=1" : ""}`, { method: "DELETE" });
+        const choice = await deleteDialog(name);
+        if (!choice) return;
+        await api(`/experiments/${enc(name)}${choice.withRun ? "?run=1" : ""}`, { method: "DELETE" });
         toast(`${name} deleted`);
         if (location.hash.startsWith("#/exp/")) location.hash = "#/";
       } else if (act === "up" || act === "down") {
@@ -289,6 +289,22 @@
     } catch (e) {
       showError(e.message);
     }
+  }
+
+  function deleteDialog(name) {
+    return new Promise((resolve) => {
+      const d = document.createElement("dialog");
+      d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
+        <div class="dlg-body"><p style="margin:0">This removes its worktree, <b>including uncommitted code changes</b>. The branch <code>exp/${esc(name)}</code> is kept.</p>
+          <label class="check"><input type="checkbox" id="del-run"> Also delete the run directory (logs, checkpoints, metrics)</label></div>
+        <div class="dlg-foot"><button id="del-no">Cancel</button><button class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+      document.body.append(d);
+      let result = null;
+      d.querySelector("#del-no").onclick = () => d.close();
+      d.querySelector("#del-yes").onclick = () => { result = { withRun: d.querySelector("#del-run").checked }; d.close(); };
+      d.addEventListener("close", () => { d.remove(); resolve(result); });
+      d.showModal();
+    });
   }
 
   function showError(title, detail) {
@@ -483,12 +499,13 @@
           <div class="card"><h3>Notes</h3>
             <textarea id="desc" rows="4" style="width:100%" placeholder="Hypothesis, changes, results…">${esc(e.description)}</textarea>
             <div class="row" style="margin-top:6px"><button id="save-desc">Save notes</button></div>
-            ${e.kind === "managed" ? `<h3 style="margin-top:14px">Point cloud logging</h3>
+            ${e.kind === "managed" ? `<h3 style="margin-top:14px">Options</h3>
             <div class="row">
               <label class="field">Val samples <input id="o-val" value="${esc(opts.EXPMGR_VAL_SAMPLES ?? "")}" placeholder="0,1000,2000" ${editable ? "" : "disabled"}></label>
               <label class="field">Train every n steps <input id="o-train" value="${esc(opts.EXPMGR_TRAIN_PC_EVERY ?? "")}" placeholder="2000" ${editable ? "" : "disabled"}></label>
               <label class="field">Max points <input id="o-max" value="${esc(opts.EXPMGR_MAX_POINTS ?? "")}" placeholder="60000" ${editable ? "" : "disabled"}></label></div>
-            ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save logging options</button></div>` : ""}` : ""}
+            <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
+            ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
         ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`;
       $("#save-desc").onclick = async () => {
@@ -499,6 +516,7 @@
       if (so) so.onclick = async () => {
         const o = {};
         for (const [id, k] of [["o-val", "EXPMGR_VAL_SAMPLES"], ["o-train", "EXPMGR_TRAIN_PC_EVERY"], ["o-max", "EXPMGR_MAX_POINTS"]]) if ($("#" + id).value.trim()) o[k] = $("#" + id).value.trim();
+        if ($("#o-ignore").checked) o.ignore_external = true;
         try { await api(`/experiments/${enc(e.name)}`, { method: "PATCH", json: { options: o } }); toast("Saved"); } catch (err) { showError(err.message); }
       };
     };
@@ -958,8 +976,9 @@
             <dt>Disk free</dt><dd>${s.disk_free ? (s.disk_free / 1e9).toFixed(1) + " GB" : "–"}</dd>
             <dt>Repository</dt><dd class="mono small">${esc(s.repo)}</dd>
             <dt>Version</dt><dd>${esc(s.version)}</dd></dl></div>
-          <div class="card"><h3>Training processes not started by expmgr</h3>
-            ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small"><b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
+          <div class="card"><h3>Trainings and queue scripts outside of expmgr</h3>
+            ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
+            <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
             ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${enc(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
           ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${enc(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>

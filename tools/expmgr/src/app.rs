@@ -517,9 +517,12 @@ impl App {
         }
         let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
         if !active {
+            // Trainings (or queue scripts) outside of expmgr block the queue, except for experiments marked to ignore
+            // them (e.g. a small CPU debug run next to a GPU training)
             let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
-            if !blocked {
-                let next = self.db().with_status(Status::Queued)?.into_iter().next();
+            let ignores = |e: &Experiment| e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
+            let next = self.db().with_status(Status::Queued)?.into_iter().find(|e| !blocked || ignores(e));
+            {
                 if let Some(next) = next {
                     if !self.is_busy(&next.name) {
                         self.db().update(&next.name, &[("status", s("preparing")), ("error", null())])?;
@@ -555,7 +558,8 @@ impl App {
 
     /// Imported runs with a live training process
     pub fn running_legacy_runs(&self) -> HashSet<String> {
-        let names = procs::legacy_run_names(&procs::training_processes());
+        let trainings: Vec<_> = procs::training_processes().into_iter().filter(|p| p.kind == "training").collect();
+        let names = procs::legacy_run_names(&trainings);
         self.db()
             .list(true)
             .unwrap_or_default()

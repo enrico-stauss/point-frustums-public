@@ -89,7 +89,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Client(command) => {
-            let client = cli::Client::new(&args.url, &settings.token()?);
+            // The token of this repository's server, unless given (e.g. for a server with another --state)
+            let token = match std::env::var("EXPMGR_TOKEN") {
+                Ok(t) if !t.is_empty() => t,
+                _ => settings.token()?,
+            };
+            let client = cli::Client::new(&args.url, &token);
             command.run(&client)
         }
     }

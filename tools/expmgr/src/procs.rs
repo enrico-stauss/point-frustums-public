@@ -102,24 +102,41 @@ pub struct TrainingProcess {
     pub pid: i64,
     pub pgid: i64,
     pub command: String,
+    /// training | queue script
+    pub kind: String,
 }
 
-/// All training processes on the machine: `point_frustums fit`, or the expmgr launcher
+/// All training processes on the machine (`point_frustums fit`, or the expmgr launcher) and the shell scripts that queue
+/// trainings outside of expmgr (`training_logs/configs-*/run_*.sh`): a waiting script starts its next training when
+/// the current one ends, at the same moment expmgr would start the head of its queue
 pub fn training_processes() -> Vec<TrainingProcess> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,command="]).output() else {
         return vec![];
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
+    parse_processes(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_processes(ps: &str) -> Vec<TrainingProcess> {
+    let mut scripts = std::collections::BTreeSet::new();
+    ps.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let pid = parts.next()?.parse().ok()?;
             let pgid = parts.next()?.parse().ok()?;
             let command: String = parts.collect::<Vec<_>>().join(" ");
             let python = command.contains("python") || command.contains("Python");
-            let training = (command.contains("point_frustums") && command.contains(" fit"))
-                || command.contains("expmgr.launch");
-            (python && training && !command.contains("--print_config")).then_some(TrainingProcess { pid, pgid, command })
+            let training = python
+                && ((command.contains("point_frustums") && command.contains(" fit")) || command.contains("expmgr.launch"))
+                && !command.contains("--print_config");
+            if training {
+                return Some(TrainingProcess { pid, pgid, command, kind: "training".into() });
+            }
+            // A queue script (once, not also its caffeinate wrapper)
+            let script = command
+                .split_whitespace()
+                .find(|t| t.contains("training_logs/configs-") && t.contains("/run_") && t.ends_with(".sh"))?
+                .to_string();
+            scripts.insert(script).then_some(TrainingProcess { pid, pgid, command, kind: "queue script".into() })
         })
         .collect()
 }
@@ -153,8 +170,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trainings_and_queue_scripts() {
+        let ps = "  717 57893 /opt/homebrew/Python.app/Contents/MacOS/Python -P -m point_frustums fit --config configs/point_frustums.yaml --config training_logs/configs-comparison/cmp-max-muon.yaml
+ 31504 31501 zsh training_logs/configs-comparison/run_next.sh
+ 31506 31504 caffeinate -i -s zsh training_logs/configs-comparison/run_next.sh
+ 4242 4242 /x/python -P -m point_frustums fit --config a.yaml --print_config
+ 5000 5000 /x/python -m expmgr.launch fit --config /e/experiment.yaml
+ 6000 6000 vim training_logs/configs-comparison/cmp-max.yaml";
+        let p = parse_processes(ps);
+        let kinds: Vec<(i64, &str)> = p.iter().map(|x| (x.pid, x.kind.as_str())).collect();
+        assert_eq!(kinds, [(717, "training"), (31504, "queue script"), (5000, "training")]);
+    }
+
+    #[test]
     fn legacy_names_from_command_lines() {
-        let p = |c: &str| TrainingProcess { pid: 1, pgid: 1, command: c.into() };
+        let p = |c: &str| TrainingProcess { pid: 1, pgid: 1, command: c.into(), kind: "training".into() };
         let names = legacy_run_names(&[p(
             "Python -P -m point_frustums fit --config configs/point_frustums.yaml --config training_logs/configs-comparison/cmp-max-muon.yaml",
         )]);
