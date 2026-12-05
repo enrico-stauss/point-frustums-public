@@ -216,8 +216,8 @@
     return `<li data-name="${esc(e.name)}">
       <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
       <span class="pos">${i + 1}</span>
-      <a class="name grow" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
-      <span class="faint small hide-phone">${esc(e.description || "")}</span>
+      <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
+      <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
       <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
       <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
       <button class="icon" data-act="unqueue" data-name="${esc(e.name)}" title="Back to drafts">Unqueue</button></li>`;
