@@ -73,13 +73,61 @@
         this.hoverX = e.clientX - r.left;
         this.draw();
       };
-      el.addEventListener("pointermove", move);
-      el.addEventListener("pointerdown", move);
-      el.addEventListener("pointerleave", () => { this.hoverX = null; this.draw(); });
+      el.addEventListener("pointermove", (e) => {
+        move(e);
+        if (this.drag) { this.drag.x1 = this.hoverX; }
+      });
+      el.addEventListener("pointerdown", (e) => {
+        move(e);
+        // Mouse: drag to zoom into an x range (touch keeps dragging for the tooltip)
+        if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
+          this.drag = { x0: this.hoverX, x1: this.hoverX };
+          el.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        }
+      });
+      el.addEventListener("pointerup", () => {
+        const d = this.drag;
+        this.drag = null;
+        if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
+          const { left, pw, dom } = this.plot;
+          const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
+          this.state.view = [toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))];
+          this.syncTools();
+        }
+        this.draw();
+      });
+      el.addEventListener("dblclick", () => this.reset());
+      el.addEventListener("pointerleave", () => { if (!this.drag) { this.hoverX = null; this.draw(); } });
+    }
+
+    /* Zoom and log scale survive re-creating the chart (periodic refresh) through opts.stateKey */
+    get state() {
+      const key = this.opts.stateKey;
+      if (!key) return (this._state ||= {});
+      if (!CHART_STATE.has(key)) CHART_STATE.set(key, {});
+      return CHART_STATE.get(key);
+    }
+
+    reset() {
+      this.state.view = null;
+      this.syncTools();
+      this.draw();
+    }
+
+    syncTools() {
+      if (!this.tools) return;
+      this.tools.querySelector("[data-a=log]")?.classList.toggle("on", !!this.state.logY);
+      const r = this.tools.querySelector("[data-a=reset]");
+      if (r) r.hidden = !this.state.view;
+    }
+
+    get logY() {
+      return this.state.logY ?? this.opts.logY;
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null }, opts);
       this.renderLegend();
       this.draw();
     }
@@ -91,7 +139,18 @@
       const s = ordered.filter((x) => !x.hideInLegend && !seen.has(x.label) && seen.add(x.label));
       s.sort((a, b) => this.opts.series.indexOf(a) - this.opts.series.indexOf(b));
       this.legend.innerHTML = "";
-      if (s.length < 2) return;
+      // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart to zoom, double-click resets)
+      this.tools = document.createElement("span");
+      this.tools.className = "chart-tools";
+      this.tools.innerHTML = (this.opts.yRange ? "" : `<button type="button" data-a="log" title="Logarithmic y axis">log</button>`) +
+        `<button type="button" data-a="reset" title="Reset the zoom (or double-click the chart)" hidden>reset zoom</button>`;
+      this.tools.onclick = (e) => {
+        const a = e.target.closest("button")?.dataset.a;
+        if (a === "log") { this.state.logY = !this.logY; this.syncTools(); this.draw(); }
+        if (a === "reset") this.reset();
+      };
+      this.syncTools();
+      if (s.length < 2) { this.legend.append(this.tools); return; }
       for (const x of s) {
         const item = document.createElement("span");
         const sw = document.createElement("span");
@@ -100,6 +159,7 @@
         item.append(sw, document.createTextNode(x.label));
         this.legend.append(item);
       }
+      this.legend.append(this.tools);
     }
 
     destroy() {
@@ -111,11 +171,15 @@
     domain() {
       let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
       const ys = [];
+      const view = this.state.view;
+      const logY = this.logY;
       for (const s of this.opts.series) {
         for (const [x, y] of s.points) {
           if (x < x0) x0 = x;
           if (x > x1) x1 = x;
-          if (y === null || !isFinite(y) || (this.opts.logY && y <= 0)) continue;
+          // Zoomed: the y range follows the visible points
+          if (view && (x < view[0] || x > view[1])) continue;
+          if (y === null || !isFinite(y) || (logY && y <= 0)) continue;
           if (y < y0) y0 = y;
           if (y > y1) y1 = y;
           ys.push(y);
@@ -135,10 +199,11 @@
         const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
         if (xs.length) x0 = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
       }
+      if (view) { x0 = view[0]; x1 = view[1]; }
       if (x1 === x0) x1 = x0 + 1;
       if (this.opts.yRange) return { x0, x1, y0: this.opts.yRange[0], y1: this.opts.yRange[1] };
       if (!isFinite(y0)) { y0 = 0; y1 = 1; }
-      if (this.opts.logY) { y0 = Math.log10(y0); y1 = Math.log10(y1); }
+      if (logY) { y0 = Math.log10(y0); y1 = Math.log10(y1); }
       if (y1 === y0) { y0 -= Math.abs(y0) * 0.1 || 1; y1 += Math.abs(y1) * 0.1 || 1; }
       const pad = (y1 - y0) * 0.06;
       return { x0, x1, y0: y0 - pad, y1: y1 + pad };
@@ -158,20 +223,35 @@
       const ink2 = css("--ink-2"), grid = css("--grid"), axis = css("--axis"), surface = css("--surface");
       ctx.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
       const d = this.domain();
+      const logY = this.logY;
       if (!d) {
         ctx.fillStyle = ink2;
         ctx.fillText("no data", 10, 20);
         this.tip.hidden = true;
         return;
       }
-      const yt = ticks(d.y0, d.y1, Math.max(3, Math.floor(H / 45)));
-      const ystep = yt.length > 1 ? yt[1] - yt[0] : 1;
-      const ylabels = yt.map((v) => (this.opts.logY ? fmt(Math.pow(10, v)) : this.opts.yFormat ? this.opts.yFormat(v) : fmtTick(v, ystep)));
+      // Log scale: over more than a decade ticks at the powers of ten, else nice linear values (placed on the log axis)
+      const nY = Math.max(3, Math.floor(H / 45));
+      let yt, ylabels;
+      if (logY && d.y1 - d.y0 >= 1) {
+        yt = ticks(d.y0, d.y1, nY).filter((t) => Number.isInteger(Math.round(t * 1e9) / 1e9));
+        ylabels = yt.map((t) => fmt(Math.pow(10, t)));
+      } else if (logY) {
+        const lin = ticks(Math.pow(10, d.y0), Math.pow(10, d.y1), nY).filter((v) => v > 0);
+        const step = lin.length > 1 ? lin[1] - lin[0] : 1;
+        yt = lin.map((v) => Math.log10(v));
+        ylabels = lin.map((v) => fmtTick(v, step));
+      } else {
+        yt = ticks(d.y0, d.y1, nY);
+        const ystep = yt.length > 1 ? yt[1] - yt[0] : 1;
+        ylabels = yt.map((v) => (this.opts.yFormat ? this.opts.yFormat(v) : fmtTick(v, ystep)));
+      }
       const left = Math.ceil(Math.max(...ylabels.map((l) => ctx.measureText(l).width))) + 12;
       const right = 10, top = 8, bottom = 22;
       const pw = W - left - right, ph = H - top - bottom;
+      this.plot = { left, pw, dom: d };
       const X = (x) => left + ((x - d.x0) / (d.x1 - d.x0)) * pw;
-      const Y = (y) => top + (1 - ((this.opts.logY ? Math.log10(y) : y) - d.y0) / (d.y1 - d.y0)) * ph;
+      const Y = (y) => top + (1 - ((logY ? Math.log10(y) : y) - d.y0) / (d.y1 - d.y0)) * ph;
       const Yt = (t) => top + (1 - (t - d.y0) / (d.y1 - d.y0)) * ph;
 
       // grid and axes
@@ -189,9 +269,12 @@
       const xstep = xt.length > 1 ? xt[1] - xt[0] : 1;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
+      const xLabelW = this.opts.xLabel ? ctx.measureText(this.opts.xLabel).width : 0;
       for (const t of xt) {
         const x = X(t);
         if (x < left - 1 || x > W - right + 1) continue;
+        const lw = ctx.measureText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep)).width;
+        if (xLabelW && x + lw / 2 > W - right - xLabelW - 6) continue; // would collide with the axis label
         ctx.fillText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep), x, top + ph + 6);
       }
       ctx.strokeStyle = axis;
@@ -220,7 +303,7 @@
         ctx.beginPath();
         let pen = false;
         for (const [x, y] of s.points) {
-          if (y === null || !isFinite(y) || (this.opts.logY && y <= 0)) { pen = false; continue; }
+          if (y === null || !isFinite(y) || (logY && y <= 0)) { pen = false; continue; }
           const px = X(x), py = Y(y);
           if (pen) ctx.lineTo(px, py); else { ctx.moveTo(px, py); pen = true; }
         }
@@ -238,6 +321,14 @@
       ctx.restore();
       ctx.globalAlpha = 1;
       ctx.setLineDash([]);
+
+      if (this.drag && Math.abs(this.drag.x1 - this.drag.x0) > 2) {
+        ctx.fillStyle = axis;
+        ctx.globalAlpha = 0.15;
+        const a = Math.max(left, Math.min(this.drag.x0, this.drag.x1)), b = Math.min(left + pw, Math.max(this.drag.x0, this.drag.x1));
+        ctx.fillRect(a, top, b - a, ph);
+        ctx.globalAlpha = 1;
+      }
 
       // crosshair + tooltip
       if (this.hoverX === null || this.hoverX < left || this.hoverX > W - right) { this.tip.hidden = true; return; }
@@ -328,6 +419,8 @@
       this.tip.style.top = top + 4 + "px";
     }
   }
+
+  const CHART_STATE = new Map();
 
   function esc(s) {
     return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);

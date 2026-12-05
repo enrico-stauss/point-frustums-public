@@ -810,7 +810,10 @@
     for (const n of names) {
       if (n === "epoch") continue;
       let m;
-      if ((m = n.match(/^TargetAssignments\/Level (\d+)$/))) {
+      if (n.startsWith("lr-")) {
+        // LearningRateMonitor: lr-<optimizer>[/pg<i>] (the optimizers differ between runs)
+        add("lr", "Learning rate", "line", n, n.slice(3));
+      } else if ((m = n.match(/^TargetAssignments\/Level (\d+)$/))) {
         // Cumulative positives per featuremap level: their share, all levels in one chart
         add("TargetAssignments/Level", "TargetAssignments/Positives per level (share)", "levels", n, `level ${m[1]}`);
       } else if ((m = n.match(/^(.*)\/class_share\/([^/]+)$/))) {
@@ -828,8 +831,7 @@
     for (const c of charts.values()) if (c.kind === "levels") c.tags.sort((a, b) => parseInt(a.split.slice(6)) - parseInt(b.split.slice(6)));
     const key = [];
     for (const k of ["Metric/NDS", "Metric/mAP", "Loss/sum"]) if (charts.has(k)) key.push(charts.get(k));
-    const lr = [...charts.keys()].find((k) => k.startsWith("lr-"));
-    if (lr) key.push(charts.get(lr));
+    if (charts.has("lr")) key.push(charts.get("lr"));
     const used = new Set(key.map((c) => c.key));
     const groups = new Map();
     const perClass = /^Metric\/(AP|ATE|ASE|AOE|AVE|AAE)\/[^/]+$/;
@@ -889,6 +891,104 @@
     return series;
   }
 
+  const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
+
+  /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
+     added to `instances` (destroyed by the caller). st: {x: epoch|step, smooth, robust} */
+  async function fillCharts(container, charts, names, st, instances) {
+    const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
+    const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
+    container.querySelectorAll(".chart-card").forEach((n) => n.remove());
+    const made = [];
+    // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
+    const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
+    const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
+    const newCard = (title) => {
+      const card = document.createElement("div");
+      card.className = "card chart-card";
+      card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
+      container.append(card);
+      return card;
+    };
+    const pct = (v) => (v === null || v === undefined || !isFinite(v) ? "–" : `${+(100 * v).toFixed(1)} %`);
+    for (const c of charts) {
+      if (c.kind === "stack") {
+        // One stacked chart per run (stacks of several runs cannot overlay)
+        names.forEach((n) => {
+          const d = data[n];
+          if (!d) return;
+          const series = stackSeries(c, d, xOf(d));
+          if (!series.length) return;
+          const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
+          const chart = new Charts.LineChart(card.lastElementChild, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`) });
+          made.push(chart);
+          instances.push(chart);
+        });
+        continue;
+      }
+      if (c.kind === "levels") {
+        const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
+        const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
+        const show = (card, series) => {
+          const chart = new Charts.LineChart(card.lastElementChild, { ...opts, series });
+          made.push(chart);
+          instances.push(chart);
+        };
+        if (names.length === 1) {
+          // All levels of this run in one chart
+          show(newCard(c.title), shares[0].map(({ split, points }, k) => ({
+            label: split, color: color(k), points: Charts.smooth(points, st.smooth), noMarkers: true,
+          })));
+        } else {
+          // Compared runs: a chart per level, the runs in their colors as in the other charts
+          c.tags.forEach(({ split }, k) => {
+            const series = [];
+            names.forEach((n, ni) => {
+              const level = shares[ni].find((l) => l.split === split);
+              if (level) series.push({ label: n, tip: `${n} · ${split}`, color: color(ni), points: Charts.smooth(level.points, st.smooth), noMarkers: true });
+            });
+            if (series.length) show(newCard(`${c.title.replace(" (share)", "")}: ${split} (share)`), series);
+          });
+        }
+        continue;
+      }
+      const card = newCard(c.title);
+      const series = [];
+      names.forEach((n, ni) => {
+        const d = data[n];
+        if (!d) return;
+        const spe = d.steps_per_epoch;
+        for (const { tag, split } of c.tags) {
+          const raw = d.series[tag];
+          if (!raw || !raw.length) continue;
+          let pts = raw.map(([s, , v]) => [st.x === "epoch" && spe ? s / spe : s, v]);
+          // train / step: the noisy per-step curve; val / epoch: the evaluation or epoch aggregate
+          const thin = split === "train" || split === "step";
+          if (thin) pts = Charts.smooth(pts, st.smooth);
+          const single = names.length === 1;
+          series.push({
+            label: single ? (split || tag) : n,
+            tip: single ? (split || tag) : `${n}${split ? " · " + split : ""}`,
+            color: single ? color(PAIR_SPLITS.includes(split) ? (thin ? 1 : 0) : c.tags.findIndex((t) => t.tag === tag)) : color(ni),
+            dash: !single && thin,
+            width: thin ? 1.5 : 2,
+            alpha: thin && !single ? 0.75 : 1,
+            noMarkers: thin,
+            points: pts,
+          });
+        }
+      });
+      if (names.length > 1) {
+        const pair = c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
+        if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
+      }
+      const chart = new Charts.LineChart(card.lastElementChild, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key) });
+      made.push(chart);
+      instances.push(chart);
+    }
+    return made;
+  }
+
   async function metricsTab(el, e) {
     let tags;
     try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
@@ -919,95 +1019,7 @@
     const loaded = new Map(); // container -> charts
 
     async function fill(container, charts) {
-      const names = [e.name, ...st.compare];
-      const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
-      const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
-      container.querySelectorAll(".chart-card").forEach((n) => n.remove());
-      const made = [];
-      const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
-      const newCard = (title) => {
-        const card = document.createElement("div");
-        card.className = "card chart-card";
-        card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
-        container.append(card);
-        return card;
-      };
-      const pct = (v) => (v === null || v === undefined || !isFinite(v) ? "–" : `${+(100 * v).toFixed(1)} %`);
-      for (const c of charts) {
-        if (c.kind === "stack") {
-          // One stacked chart per run (stacks of several runs cannot overlay)
-          names.forEach((n) => {
-            const d = data[n];
-            if (!d) return;
-            const series = stackSeries(c, d, xOf(d));
-            if (!series.length) return;
-            const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
-            const chart = new Charts.LineChart(card.lastElementChild, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step" });
-            made.push(chart);
-            instances.push(chart);
-          });
-          continue;
-        }
-        if (c.kind === "levels") {
-          const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
-          const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
-          const show = (card, series) => {
-            const chart = new Charts.LineChart(card.lastElementChild, { ...opts, series });
-            made.push(chart);
-            instances.push(chart);
-          };
-          if (names.length === 1) {
-            // All levels of this run in one chart
-            show(newCard(c.title), shares[0].map(({ split, points }, k) => ({
-              label: split, color: color(k), points: Charts.smooth(points, st.smooth), noMarkers: true,
-            })));
-          } else {
-            // Compared runs: a chart per level, the runs in their colors as in the other charts
-            c.tags.forEach(({ split }, k) => {
-              const series = [];
-              names.forEach((n, ni) => {
-                const level = shares[ni].find((l) => l.split === split);
-                if (level) series.push({ label: n, tip: `${n} · ${split}`, color: color(ni), points: Charts.smooth(level.points, st.smooth), noMarkers: true });
-              });
-              if (series.length) show(newCard(`${c.title.replace(" (share)", "")}: ${split} (share)`), series);
-            });
-          }
-          continue;
-        }
-        const card = newCard(c.title);
-        const series = [];
-        names.forEach((n, ni) => {
-          const d = data[n];
-          if (!d) return;
-          const spe = d.steps_per_epoch;
-          for (const { tag, split } of c.tags) {
-            const raw = d.series[tag];
-            if (!raw || !raw.length) continue;
-            let pts = raw.map(([s, , v]) => [st.x === "epoch" && spe ? s / spe : s, v]);
-            // train / step: the noisy per-step curve; val / epoch: the evaluation or epoch aggregate
-            const thin = split === "train" || split === "step";
-            if (thin) pts = Charts.smooth(pts, st.smooth);
-            const single = names.length === 1;
-            series.push({
-              label: single ? (split || tag) : n,
-              tip: single ? (split || tag) : `${n}${split ? " · " + split : ""}`,
-              color: single ? color(thin ? 1 : 0) : color(ni),
-              dash: !single && thin,
-              width: thin ? 1.5 : 2,
-              alpha: thin && !single ? 0.75 : 1,
-              noMarkers: thin,
-              points: pts,
-            });
-          }
-        });
-        if (names.length > 1) {
-          const pair = c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
-          if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-        }
-        const chart = new Charts.LineChart(card.lastElementChild, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust });
-        made.push(chart);
-        instances.push(chart);
-      }
+      const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances);
       loaded.set(container, { charts, made });
     }
 
@@ -1211,67 +1223,71 @@
   async function comparePage(main, query) {
     const all = (await api("/experiments")).filter((x) => x.metrics_db);
     let names = (query.get("names") || "").split(",").filter(Boolean);
+    const st = { x: "epoch", smooth: 0.6, robust: true };
     main.innerHTML = `
       <div class="row section"><h1 class="grow">Compare</h1></div>
       <div class="grid2 section" style="grid-template-columns: minmax(260px, 340px) 1fr">
         <div class="card"><h3>Experiments</h3><input id="c-filter" placeholder="Filter…" style="width:100%;margin-bottom:6px">
-          <div class="multi" id="c-list" style="max-height:340px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${names.includes(x.name) ? "checked" : ""}>${esc(x.name)}</label>`).join("")}</div>
-          <label class="field" style="margin-top:10px">Metric <select id="c-tag"></select></label></div>
+          <div class="multi" id="c-list" style="max-height:340px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${names.includes(x.name) ? "checked" : ""}>${esc(x.name)}</label>`).join("")}</div></div>
         <div class="card" style="padding:0" id="c-table"></div></div>
-      <div class="charts" id="c-charts"></div>`;
-    const charts = [];
-    onCleanup(() => charts.forEach((c) => c.destroy()));
+      <div class="row section">
+        <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
+        <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
+        <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
+        <span class="grow"></span><span class="small faint">Drag over a chart to zoom, double-click to reset</span>
+      </div>
+      <div id="c-charts"></div>`;
+    const instances = [];
+    onCleanup(() => instances.forEach((c) => c.destroy()));
+    let loaded = new Map(); // container -> charts
+    let token = 0;
     const draw = async () => {
-      charts.splice(0).forEach((c) => c.destroy());
-      $("#c-charts").innerHTML = "";
-      const sel = all.filter((x) => names.includes(x.name));
+      const my = ++token;
+      instances.splice(0).forEach((c) => c.destroy());
+      loaded = new Map();
+      const box = $("#c-charts");
+      box.innerHTML = "";
+      const sel = names.map((n) => all.find((x) => x.name === n)).filter(Boolean);
       $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th><th class="n">NDS</th><th class="n">best</th><th class="n">mAP</th><th class="n">Val loss</th></tr></thead><tbody>
         ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
           <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
           <td class="n">${num(x.summary?.nds?.last)}</td><td class="n muted">${num(x.summary?.nds?.best)}</td><td class="n">${num(x.summary?.map?.last)}</td><td class="n">${num(x.summary?.val_loss?.last, 3)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
       if (!sel.length) return;
-      const tags = await api(`/experiments/${ep(sel[0].name)}/tags`).catch(() => []);
-      const g = groupTags(tags);
-      const tagSel = $("#c-tag");
-      const current = tagSel.value;
-      // Line charts only (the per-run share charts live in the experiment's Metrics tab)
-      const options = [...g.key, ...[...g.groups.values()].flat()].filter((c) => c.kind === "line");
-      tagSel.innerHTML = options.map((c) => `<option value="${esc(c.key)}">${esc(c.title)}</option>`).join("");
-      if (current && options.some((c) => c.key === current)) tagSel.value = current;
-      const chosen = [...g.key];
-      const extra = options.find((c) => c.key === tagSel.value);
-      if (extra && !chosen.includes(extra)) chosen.unshift(extra);
-      const tagList = [...new Set(chosen.flatMap((c) => c.tags.map((t) => t.tag)))];
-      const data = await api(`/compare?names=${sel.map((x) => ep(x.name)).join(",")}&tags=${tagList.map(enc).join(",")}`);
-      for (const c of chosen) {
-        const card = document.createElement("div");
-        card.className = "card chart-card";
-        const pair = c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
-        card.innerHTML = `<div class="chart-title">${esc(c.title)}${pair ? `<span class="sub">${pair}</span>` : ""}</div><div></div>`;
-        $("#c-charts").append(card);
-        const series = [];
-        sel.forEach((x, i) => {
-          const d = data[x.name];
-          if (!d) return;
-          for (const { tag, split } of c.tags) {
-            const raw = d.series[tag];
-            if (!raw || !raw.length) continue;
-            let pts = raw.map(([s, , v]) => [d.steps_per_epoch ? s / d.steps_per_epoch : s, v]);
-            const thin = split === "train" || split === "step";
-            if (thin) pts = Charts.smooth(pts, 0.6);
-            series.push({ label: x.name, tip: `${x.name}${split ? " · " + split : ""}`, color: color(i), dash: thin, width: thin ? 1.5 : 2, noMarkers: thin, points: pts });
-          }
-        });
-        charts.push(new Charts.LineChart(card.lastElementChild, { series, xLabel: "epoch" }));
-      }
+      // Every chart of any of the runs (the tags differ, e.g. the learning rate of other optimizers)
+      const tagLists = await Promise.all(sel.map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
+      if (my !== token) return;
+      const byName = new Map(tagLists.flat().map((t) => [t.name, t]));
+      const g = groupTags([...byName.values()]);
+      const ids = sel.map((x) => x.name);
+      box.innerHTML = `<div class="charts" id="c-key"></div>
+        ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
+      const fill = async (container, charts) => {
+        loaded.set(container, charts);
+        await fillCharts(container, charts, ids, st, instances);
+      };
+      box.querySelectorAll("details[data-group]").forEach((det) => det.addEventListener("toggle", () => {
+        if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
+      }));
+      await fill($("#c-key"), g.key);
+    };
+    const refill = async () => {
+      instances.splice(0).forEach((c) => c.destroy());
+      for (const [container, charts] of loaded) await fillCharts(container, charts, names.filter((n) => all.some((x) => x.name === n)), st, instances);
     };
     const sync = () => { history.replaceState(null, "", "#/compare?names=" + names.map(enc).join(",")); lastHash = location.hash; };
     $("#c-filter").oninput = (ev) => main.querySelectorAll("#c-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
     main.querySelectorAll("#c-list input").forEach((cb) => (cb.onchange = () => {
-      names = [...main.querySelectorAll("#c-list input:checked")].map((x) => x.value).slice(0, 8);
+      // In the order of selection (the first one is the primary run: its colors come first)
+      if (cb.checked) names = [...names.filter((n) => n !== cb.value), cb.value].slice(0, 8);
+      else names = names.filter((n) => n !== cb.value);
       sync(); draw();
     }));
-    $("#c-tag").onchange = draw;
+    main.querySelectorAll("#xaxis button").forEach((b) => (b.onclick = () => {
+      st.x = b.dataset.x; main.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b)); refill();
+    }));
+    let t = null;
+    $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
+    $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
     await draw();
   }
 
