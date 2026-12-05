@@ -275,3 +275,6 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
   .ctree .ci { opacity: 0; }
   .ctree .leaf:hover .ci, .ctree summary:hover .ci, .ctree .ci:focus-visible { opacity: 1; }
 }
+
+.pairing { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin: 8px 0 12px; }
+.pairing .qr svg { width: 200px; height: 200px; background: #fff; border-radius: 6px; display: block; }

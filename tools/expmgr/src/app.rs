@@ -20,7 +20,7 @@ pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
 pub struct App {
     pub settings: Settings,
     pub db: Mutex<Db>,
-    pub token: String,
+    pub auth: crate::auth::Auth,
     /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
     owned: Mutex<HashSet<String>>,
     /// Experiments with a creation, validation or preparation in flight
@@ -86,11 +86,14 @@ impl App {
                 _ => {}
             }
         }
-        let token = settings.token()?;
+        let auth = crate::auth::Auth::open(&settings.db_path())?;
+        auth.ensure_cli_key(&settings.cli_key_path())?;
+        // The shared token of earlier versions is no longer accepted
+        let _ = std::fs::remove_file(settings.legacy_token_path());
         Ok(Arc::new(Self {
             settings,
             db: Mutex::new(db),
-            token,
+            auth,
             owned: Mutex::new(HashSet::new()),
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),

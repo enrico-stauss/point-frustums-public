@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 
 #[derive(Subcommand)]
 pub enum ClientCommand {
+    /// Paired devices and the CLI key (id, label, last use)
+    Devices,
+    /// End the session of a paired device
+    Revoke { id: String },
     /// List experiments (name, status, progress, key metrics)
     Ls {
         /// Include archived experiments
@@ -245,6 +249,16 @@ fn fmt_eta(eta: Option<f64>) -> String {
 impl ClientCommand {
     pub fn run(self, c: &Client) -> Result<()> {
         match self {
+            ClientCommand::Devices => {
+                let v = c.get("/api/sessions")?;
+                println!("{:<14} {:<34} {:<17} {}", "ID", "DEVICE", "LAST USED", "FROM");
+                for d in v["sessions"].as_array().into_iter().flatten() {
+                    let ago = crate::db::now() - d["last_seen"].as_f64().unwrap_or(0.0);
+                    let ago = if ago < 3600.0 { format!("{:.0} min ago", ago / 60.0) } else if ago < 86400.0 { format!("{:.0} h ago", ago / 3600.0) } else { format!("{:.0} d ago", ago / 86400.0) };
+                    println!("{:<14} {:<34} {:<17} {}", d["id"].as_str().unwrap_or(""), d["label"].as_str().unwrap_or(""), ago, d["last_ip"].as_str().unwrap_or("this machine"));
+                }
+            }
+            ClientCommand::Revoke { id } => print(&c.send("DELETE", &format!("/api/sessions/{}", enc(&id)), None)?),
             ClientCommand::Ls { all, json } => {
                 let list = c.get(&format!("/api/experiments{}", if all { "?archived=1" } else { "" }))?;
                 if json {

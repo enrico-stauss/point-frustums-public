@@ -130,7 +130,7 @@ async fn harness(repo: &Path) -> Harness {
     s.reimport_every = Duration::from_secs(3600);
     let app = App::new(s).unwrap();
     tokio::spawn(app.clone().scheduler());
-    let token = app.token.clone();
+    let token = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
     Harness { router: api::router(app.clone()), app, token }
 }
 
@@ -305,4 +305,51 @@ async fn failed_run_is_reported() {
     // A failed experiment can be edited? No: it ran; fork it instead
     let (status, _) = h.call(Method::POST, "/api/experiments/g/f/start", Some(json!({})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Other machines: only from allowed networks, only with a paired session (never with the CLI key); pairing only
+/// on this machine
+#[tokio::test]
+async fn devices_pair_and_networks_are_enforced() {
+    use axum::extract::ConnectInfo;
+    let repo = project();
+    let mut s = settings::Settings::new(repo.path()).unwrap();
+    s.allow = vec!["192.168.178.0/24".parse().unwrap()];
+    let app = App::new(s).unwrap();
+    let key = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
+    let router = api::router(app.clone());
+    let call = |method: Method, path: &str, from: &str, auth: Option<String>| {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(a) = auth {
+            req = req.header("Authorization", format!("Bearer {a}"));
+        }
+        let mut req = req.header("User-Agent", "Mozilla/5.0 (iPhone) Safari/604.1").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo::<std::net::SocketAddr>(from.parse().unwrap()));
+        let r = router.clone();
+        async move { r.oneshot(req).await.unwrap() }
+    };
+    let (mac, phone, stranger) = ("127.0.0.1:50000", "192.168.178.201:50000", "10.1.2.3:50000");
+    assert_eq!(call(Method::GET, "/login", stranger, None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(call(Method::GET, "/api/groups", phone, Some(key.clone())).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(call(Method::GET, "/api/groups", mac, Some(key.clone())).await.status(), StatusCode::OK);
+    assert_eq!(call(Method::POST, "/api/pair", phone, Some(key.clone())).await.status(), StatusCode::UNAUTHORIZED);
+    // Pair the phone: the code from the Mac, redeemed by the phone's browser
+    let r = call(Method::POST, "/api/pair", mac, Some(key.clone())).await;
+    let p: Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let code = p["code"].as_str().unwrap();
+    assert!(p["qr_svg"].as_str().unwrap().starts_with("<?xml"));
+    let r = call(Method::GET, &format!("/login?code={code}"), phone, None).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let secret = cookie.split(';').next().unwrap().strip_prefix("expmgr_session=").unwrap().to_string();
+    assert_eq!(call(Method::GET, "/api/groups", phone, Some(secret.clone())).await.status(), StatusCode::OK);
+    // A paired phone cannot pair further devices; the code worked once
+    assert_eq!(call(Method::POST, "/api/pair", phone, Some(secret.clone())).await.status(), StatusCode::FORBIDDEN);
+    let again = call(Method::GET, &format!("/login?code={code}"), phone, None).await;
+    assert_eq!(again.headers()["location"], "/login?failed=invalid");
+    let list = app.auth.list();
+    let device = list.iter().find(|s| s.kind == "device").unwrap();
+    assert_eq!(device.label, "iPhone · Safari");
+    app.auth.revoke(&device.id).unwrap();
+    assert_eq!(call(Method::GET, "/api/groups", phone, Some(secret)).await.status(), StatusCode::UNAUTHORIZED);
 }

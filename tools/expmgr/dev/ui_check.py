@@ -2,7 +2,10 @@
 Visit every page of a running expmgr instance on a phone and a desktop viewport, save screenshots and fail on
 JavaScript errors (uses browser.py, i.e. headless Chrome).
 
-    python tools/expmgr/dev/ui_check.py http://127.0.0.1:8770 TOKEN OUTDIR [EXPERIMENT_WITH_POINTCLOUDS]
+    python tools/expmgr/dev/ui_check.py http://127.0.0.1:8770 CLI_KEY OUTDIR [EXPERIMENT_WITH_POINTCLOUDS]
+
+CLI_KEY: the content of training_logs/expmgr/cli-key. The browser is paired per viewport (sessions labelled
+"ui_check", revoked at the end).
 """
 
 import json
@@ -17,8 +20,15 @@ import urllib.request
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
-    req = urllib.request.Request(f"{base}/api/experiments", headers={"Authorization": f"Bearer {token}"})
-    experiments = json.load(urllib.request.urlopen(req))
+
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        return json.load(
+            urllib.request.urlopen(urllib.request.Request(f"{base}/api{path}", data, headers, method=method))
+        )
+
+    experiments = call("/experiments")
     names = [e["name"] for e in experiments]
     with_metrics = [e["name"] for e in experiments if (e.get("summary") or {}).get("nds")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
@@ -31,7 +41,8 @@ def main() -> int:
     steps = []
     for device in ("phone", "desktop"):
         steps.append({"device": device})
-        steps.append({"goto": f"{base}/login?token={token}&next=" + urllib.parse.quote("/#/", safe=""), "settle": 2.5})
+        code = call("/pair", "POST", {"label": "ui_check"})["code"]
+        steps.append({"goto": f"{base}/login?code={code}&next=" + urllib.parse.quote("/#/", safe=""), "settle": 2.5})
         for label, route in pages:
             steps.append({"eval": f"location.hash = {json.dumps(route)}; 1", "settle": 3})
             steps.append(
@@ -45,6 +56,9 @@ def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     proc = subprocess.run([sys.executable, os.path.join(here, "browser.py"), fp.name], capture_output=True, text=True)
     print(proc.stdout)
+    for session in call("/sessions")["sessions"]:
+        if session["label"] == "ui_check":
+            call(f"/sessions/{session['id']}", "DELETE")
     overflow = [line for line in proc.stdout.splitlines() if "horizontal overflow" in line]
     for line in overflow:
         print("LAYOUT", line)

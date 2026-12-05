@@ -27,8 +27,15 @@ struct Args {
 enum Command {
     /// Run the server
     Serve {
+        /// The address to listen on; 0.0.0.0:8770 for other devices (then give --allow)
         #[arg(long, default_value = "127.0.0.1:8770")]
         bind: String,
+        /// Networks other devices may connect from, e.g. 192.168.178.0/24 (repeatable; this machine always may)
+        #[arg(long)]
+        allow: Vec<String>,
+        /// The URL other devices open, for the pairing links (default: this machine's address in its network)
+        #[arg(long)]
+        public_url: Option<String>,
         /// Start experiments even while a training process that expmgr did not start is running
         #[arg(long)]
         no_block_on_external: bool,
@@ -48,8 +55,13 @@ enum Command {
         #[arg(long)]
         experiments: Option<PathBuf>,
     },
-    /// Print the login URL (with the token) of the server
-    Url,
+    /// Pair a device (browser): a one-time code, valid for 10 minutes, with login links and a QR code
+    #[command(alias = "url")]
+    Pair {
+        /// A name for the device (default: from its browser, e.g. "iPhone · Safari")
+        #[arg(long, default_value = "")]
+        label: String,
+    },
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -64,7 +76,7 @@ async fn main() -> Result<()> {
     let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
     let mut settings = settings::Settings::new(&repo)?;
     match args.command {
-        Command::Serve { bind, no_block_on_external, pylib, python, no_import, state, experiments } => {
+        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, state, experiments } => {
             if let Some(p) = state {
                 std::fs::create_dir_all(&p)?;
                 settings.state = p.canonicalize()?;
@@ -72,6 +84,13 @@ async fn main() -> Result<()> {
             if let Some(p) = experiments {
                 std::fs::create_dir_all(&p)?;
                 settings.experiments = p.canonicalize()?;
+            }
+            settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
+            settings.public_url = public_url;
+            settings.bind = bind.clone();
+            let loopback = bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
+            if !loopback && settings.allow.is_empty() {
+                anyhow::bail!("--bind {bind} listens beyond this machine: give the networks devices connect from with --allow (e.g. --allow 192.168.178.0/24)");
             }
             if no_block_on_external {
                 settings.block_on_external = false;
@@ -84,19 +103,29 @@ async fn main() -> Result<()> {
             }
             serve(settings, &bind, !no_import).await
         }
-        Command::Url => {
-            println!("{}/login?token={}", args.url.trim_end_matches('/'), settings.token()?);
+        Command::Pair { label } => {
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
+            println!("Pairing code {}  (one device, valid for 10 minutes)\n", p["code"].as_str().unwrap_or(""));
+            for u in p["urls"].as_array().into_iter().flatten() {
+                println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
+            }
+            println!("\nScan with the phone (the first link), or open /login there and type the code:\n");
+            println!("{}", p["qr_text"].as_str().unwrap_or(""));
             Ok(())
         }
         Command::Client(command) => {
-            // The token of this repository's server, unless given (e.g. for a server with another --state)
-            let token = match std::env::var("EXPMGR_TOKEN") {
-                Ok(t) if !t.is_empty() => t,
-                _ => settings.token()?,
-            };
-            let client = cli::Client::new(&args.url, &token);
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
             command.run(&client)
         }
+    }
+}
+
+/// The CLI key of this repository's server, unless given (e.g. for a server with another --state)
+fn client_key(settings: &settings::Settings) -> Result<String> {
+    match std::env::var("EXPMGR_TOKEN") {
+        Ok(t) if !t.is_empty() => Ok(t),
+        _ => settings.cli_key(),
     }
 }
 
@@ -115,8 +144,11 @@ async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result
     }
     tokio::spawn(app.clone().scheduler());
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!("listening on http://{bind}  (login: expmgr url)");
-    axum::serve(listener, api::router(app)).with_graceful_shutdown(shutdown()).await?;
+    let allowed: Vec<String> = app.settings.allow.iter().map(|n| n.to_string()).collect();
+    tracing::info!("listening on http://{bind}  (other devices from: {})  pair a device: expmgr pair",
+        if allowed.is_empty() { "none".into() } else { allowed.join(", ") });
+    let service = api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, service).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ including phone emulation (headless windows cannot be narrower than 500 px) and 
 
 The script is a JSON list of steps:
     {"device": "phone" | "desktop"}
-    {"goto": "http://127.0.0.1:8770/login?token=...&next=/%23/"}
+    {"goto": "http://127.0.0.1:8770/login?code=...&next=/%23/"}  (code: expmgr pair)
     {"wait": 2.5}
     {"eval": "js expression"}                      -> prints the result
     {"shot": "/path/out.png"}                       -> full page (viewport) screenshot

@@ -11,14 +11,17 @@
 <main style="max-width: 420px; padding-top: 12vh">
   <div class="card" style="display:flex; flex-direction:column; gap:14px">
     <div class="row"><img src="/icon.svg" width="26" height="26" alt=""><h1>expmgr</h1></div>
-    <p class="muted small" style="margin:0">Enter the access token. On the Mac, <code>expmgr url</code> prints a login link that contains it.</p>
-    <p class="msg err" id="failed" hidden>That token is not valid.</p>
+    <p class="muted small" style="margin:0">Pair this device: on the Mac, run <code>expmgr pair</code> (or System → Pair a device) and scan the QR code, open the link, or enter the code here.</p>
+    <p class="msg err" id="failed" hidden></p>
     <form method="post" action="/login" style="display:flex; flex-direction:column; gap:10px">
-      <input name="token" type="password" placeholder="token" autocomplete="current-password" autofocus required>
-      <button class="primary" type="submit">Log in</button>
+      <input name="code" type="text" placeholder="XXXXX-XXXXX" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" autofocus required class="mono" style="letter-spacing:.08em">
+      <button class="primary" type="submit">Pair</button>
     </form>
   </div>
 </main>
-<script>if (new URLSearchParams(location.search).has("failed")) document.getElementById("failed").hidden = false;</script>
+<script>
+  const failed = new URLSearchParams(location.search).get("failed");
+  if (failed !== null) { const el = document.getElementById("failed"); el.textContent = failed === "limit" ? "Too many wrong codes: wait 10 minutes, then pair again." : "That code is not valid (mistyped, expired or already used)."; el.hidden = false; }
+</script>
 </body>
 </html>

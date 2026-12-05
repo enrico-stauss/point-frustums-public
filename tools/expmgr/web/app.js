@@ -1308,7 +1308,8 @@
   // --- system --------------------------------------------------------------------------------------------------------------
   async function systemPage(main) {
     const draw = async () => {
-      const [s, jobs] = await Promise.all([api("/system"), api("/jobs?limit=30")]);
+      const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
+      if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
       main.innerHTML = `
         <div class="row section"><h1 class="grow">System</h1><button id="import">Re-import TensorBoard runs</button></div>
         <div class="grid2 section">
@@ -1323,11 +1324,35 @@
             ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
             <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
             ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
+        <div class="card section"><div class="row"><h3 class="grow">Devices</h3>${sess.can_pair ? `<button id="pair">Pair a device</button>` : ""}</div>
+          <div id="pairing"></div>
+          <div class="table-wrap"><table><thead><tr><th>Device</th><th>Paired</th><th>Last used</th><th>From</th><th></th></tr></thead><tbody>
+          ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td><td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
+            <td class="small mono">${esc(d.last_ip || (d.kind === "cli" ? "this machine" : "–"))}</td><td>${d.kind === "device" ? `<button class="icon" data-revoke="${esc(d.id)}">${d.current ? "Log out" : "Revoke"}</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
+          <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
           ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
             <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
       $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
       main.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
+      main.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
+        const d = sess.sessions.find((x) => x.id === b.dataset.revoke);
+        if (d.current) { location.href = "/logout"; return; }
+        if (!confirm(`End the session of ${d.label}? It has to be paired again.`)) return;
+        await api(`/sessions/${encodeURIComponent(d.id)}`, { method: "DELETE" }); toast("Revoked"); draw();
+      }));
+      if ($("#pair")) $("#pair").onclick = async () => {
+        let p;
+        try { p = await api("/pair", { method: "POST", json: {} }); } catch (e) { toast(e.message || String(e)); return; }
+        const box = $("#pairing");
+        box.innerHTML = `<div class="pairing">
+          <div class="qr">${p.qr_svg.replace(/^<\?xml[^>]*>/, "")}</div>
+          <div><div class="small muted">Scan with the phone's camera, or open the link, or enter the code on its login page. One device, valid for 10 minutes.</div>
+            <div class="mono" style="font-size:22px; letter-spacing:.08em; margin:8px 0">${esc(p.code)}</div>
+            ${p.urls.map((u) => `<div class="small"><span class="faint">${esc(u.kind)}:</span> <span class="mono" style="overflow-wrap:anywhere">${esc(u.url)}</span></div>`).join("")}
+            <button id="pair-done" style="margin-top:8px">Done</button></div></div>`;
+        $("#pair-done").onclick = () => { box.innerHTML = ""; draw(); };
+      };
     };
     await draw();
     every(8000, draw);

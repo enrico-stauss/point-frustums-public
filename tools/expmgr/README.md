@@ -29,14 +29,30 @@ experiments of this repository, plus a Python side that logs into SQLite.
 
 ```sh
 cd tools/expmgr && cargo build --release
-./target/release/expmgr serve                      # http://127.0.0.1:8770, run from anywhere inside the repository
-./target/release/expmgr url                        # prints the login link (with the access token)
+./target/release/expmgr serve                      # http://127.0.0.1:8770 (this machine only), run from anywhere inside the repository
+./target/release/expmgr serve --bind 0.0.0.0:8770 --allow 192.168.178.0/24   # also for devices in the home network
+./target/release/expmgr pair                       # pair a browser: one-time code, links and a QR code
 ```
 
-The token is created on first start in `training_logs/expmgr/token` (mode 600). Every request needs it (cookie after
-logging in, or `Authorization: Bearer <token>`). `serve --bind 0.0.0.0:8770` listens on all interfaces; for access
-from the phone prefer a tunnel such as `tailscale serve` (HTTPS; the session cookie is marked `Secure` when the proxy
-sets `X-Forwarded-Proto: https`).
+### Access and devices
+
+- **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
+  creates a one-time code, valid for 10 minutes; the phone scans the QR code, opens the link or types the code on
+  the login page. Every paired device gets its own session (a cookie with a 256-bit random secret), listed with its
+  last use and address on the System page and in `expmgr devices`, and ended with Revoke / `expmgr revoke ID` /
+  logging out. A session ends 90 days after its last use. Devices can only be paired on this machine.
+- **No secrets on the server.** The central database stores SHA-256 hashes of the session secrets and of the CLI key;
+  pairing codes are hashed and kept in memory only. 20 wrong codes within 10 minutes discard all pending codes.
+- **The CLI key** (`training_logs/expmgr/cli-key`, mode 600, created by the server) is the CLI's credential. It is only
+  accepted from this machine (loopback, not through a proxy), so it is useless on the network; delete it and restart
+  the server to replace it.
+- **Networks.** With `--bind` beyond loopback, `--allow` is required: other machines are only answered from those
+  networks (403 otherwise), and still need a paired session. From outside the home, connect the phone to the home
+  network with the router's VPN (FRITZ!Box: WireGuard; its clients get addresses in the home network), nothing is
+  exposed to the internet. The traffic in the home network is plain HTTP (encrypted by Wi-Fi/VPN, not by expmgr).
+- `--public-url URL` sets the address the pairing links and QR code use (default: this machine's address in its
+  network, e.g. `http://192.168.178.40:8770`; give the Mac a fixed address in the router, or use its name). A
+  session belongs to the host name it was paired with: pair the phone with the address you will bookmark.
 
 Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
 
@@ -86,13 +102,14 @@ expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system
+expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 ```
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES` (validation sample indices logged as point clouds at
 every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training frame every n steps, default 2000, 0 = off),
 `EXPMGR_MAX_POINTS` (default 60000).
 
-`EXPMGR_URL` / `EXPMGR_TOKEN` point the CLI at another instance.
+`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine.
 
 ## For agents
 
@@ -125,6 +142,8 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
 | GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
+| POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
+| GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
 | PUT | `/queue` | `{order: [all queued names]}` |
 | GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
 | POST | `/import` | `{runs?, if_changed?}` |
@@ -134,13 +153,13 @@ All under `/api`, JSON unless noted:
 
 ```
 tools/expmgr/
-  src/        server: api.rs (HTTP), app.rs (lifecycle, scheduler), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
               configdocs.py (parameter descriptions)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
-training_logs/expmgr/        expmgr.db, token, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
 ```
 
@@ -152,5 +171,5 @@ The compiled extension (`point_frustums/_C*.so`) of a new worktree comes from a 
 ```sh
 cargo test                                               # unit tests + end-to-end lifecycle with a toy model
 ../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
-python dev/ui_check.py http://127.0.0.1:8770 TOKEN /tmp/shots   # every page, phone + desktop, fails on JS errors
+python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors
 ```

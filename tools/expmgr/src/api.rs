@@ -1,11 +1,13 @@
 //! The HTTP API (JSON, used by the web UI, the CLI and agents) and the embedded web UI.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
+use axum::Extension;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -79,6 +81,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/refs", get(refs))
         .route("/config-files", get(config_files))
         .route("/compare", get(compare))
+        .route("/pair", post(pair))
+        .route("/sessions", get(sessions))
+        .route("/sessions/{id}", axum::routing::delete(revoke))
         .layer(middleware::from_fn_with_state(app.clone(), auth));
     Router::new()
         .route("/", get(|| async { asset("index.html", INDEX, "text/html; charset=utf-8") }))
@@ -91,6 +96,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)
         .layer(tower_http::compression::CompressionLayer::new())
+        .layer(middleware::from_fn_with_state(app.clone(), network))
         .with_state(app)
 }
 
@@ -103,14 +109,43 @@ fn asset(file: &str, embedded: &'static str, mime: &'static str) -> Response {
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-// --- auth ----------------------------------------------------------------------------------------------------------------
-const COOKIE: &str = "expmgr_token";
+// --- auth (see auth.rs) --------------------------------------------------------------------------------------------------
+const COOKIE: &str = "expmgr_session";
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Where a request comes from: `local` = this machine, not through a proxy (requests without connection info, i.e.
+/// tests, count as local)
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub ip: Option<IpAddr>,
+    pub local: bool,
 }
 
-fn presented_token(headers: &HeaderMap) -> Option<String> {
+impl Peer {
+    fn of(request: &Request) -> Self {
+        let ip = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+        let proxied = request.headers().contains_key("x-forwarded-for") || request.headers().contains_key(header::FORWARDED);
+        Self { ip, local: !proxied && ip.is_none_or(|ip| ip.is_loopback()) }
+    }
+
+    fn ip_text(&self) -> Option<String> {
+        self.ip.map(|ip| ip.to_string())
+    }
+}
+
+/// Answer other machines only from the allowed networks (`serve --allow`)
+async fn network(State(app): S, mut request: Request, next: Next) -> Response {
+    let peer = Peer::of(&request);
+    if let Some(ip) = peer.ip {
+        if !ip.is_loopback() && !app.settings.allow.iter().any(|n| n.contains(ip)) {
+            tracing::warn!("refused a request from {ip} (not in an allowed network)");
+            return (StatusCode::FORBIDDEN, "not allowed from this network").into_response();
+        }
+    }
+    request.extensions_mut().insert(peer);
+    next.run(request).await
+}
+
+fn presented_secret(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(t) = v.strip_prefix("Bearer ") {
             return Some(t.trim().to_string());
@@ -125,20 +160,24 @@ fn presented_token(headers: &HeaderMap) -> Option<String> {
         .next()
 }
 
-async fn auth(State(app): S, request: Request, next: Next) -> Response {
+async fn auth(State(app): S, mut request: Request, next: Next) -> Response {
     if !app.settings.auth {
         return next.run(request).await;
     }
-    match presented_token(request.headers()) {
-        Some(t) if constant_time_eq(&t, &app.token) => next.run(request).await,
-        _ => ApiError(StatusCode::UNAUTHORIZED, "unauthorized: log in at /login".into()).into_response(),
+    let peer = Peer::of(&request);
+    match presented_secret(request.headers()).and_then(|t| app.auth.check(&t, peer.local, peer.ip_text().as_deref())) {
+        Some(session) => {
+            request.extensions_mut().insert(session);
+            next.run(request).await
+        }
+        None => ApiError(StatusCode::UNAUTHORIZED, "unauthorized: pair this device (expmgr pair on the Mac)".into()).into_response(),
     }
 }
 
-fn session_cookie(token: &str, secure: bool) -> HeaderValue {
+fn session_cookie(secret: &str, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure}"))
-        .unwrap()
+    let age = crate::auth::SESSION_SECS as u64;
+    HeaderValue::from_str(&format!("{COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")).unwrap()
 }
 
 fn is_https(headers: &HeaderMap) -> bool {
@@ -147,7 +186,7 @@ fn is_https(headers: &HeaderMap) -> bool {
 
 #[derive(Deserialize)]
 struct LoginQuery {
-    token: Option<String>,
+    code: Option<String>,
     /// Where to go after logging in: a local path (with an optional #fragment), e.g. /#/exp/x/metrics
     next: Option<String>,
 }
@@ -159,22 +198,113 @@ fn local_target(next: Option<&str>) -> String {
     }
 }
 
-/// /login?token=... logs in directly (a link for the phone), /login shows the form
-async fn login_page(State(app): S, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
-    match q.token {
-        Some(t) if constant_time_eq(&t, &app.token) => {
-            let mut r = Redirect::to(&local_target(q.next.as_deref())).into_response();
-            r.headers_mut().insert(header::SET_COOKIE, session_cookie(&t, is_https(&headers)));
+/// Redeem a pairing code: a new session cookie and a redirect, or back to the login page with the reason
+fn redeem(app: &App, code: &str, next: Option<&str>, headers: &HeaderMap, peer: &Peer) -> Response {
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match app.auth.redeem(code, ua, peer.ip_text().as_deref()) {
+        Ok(secret) => {
+            tracing::info!("paired a device ({}) from {:?}", crate::auth::device_label(ua), peer.ip);
+            let mut r = Redirect::to(&local_target(next)).into_response();
+            r.headers_mut().insert(header::SET_COOKIE, session_cookie(&secret, is_https(headers)));
             r
         }
-        Some(_) => (StatusCode::UNAUTHORIZED, asset("login.html", LOGIN, "text/html; charset=utf-8")).into_response(),
+        Err(e) => {
+            let reason = if format!("{e}").starts_with("too many") { "limit" } else { "invalid" };
+            Redirect::to(&format!("/login?failed={reason}")).into_response()
+        }
+    }
+}
+
+/// /login?code=... pairs directly (the link and QR code of `expmgr pair`), /login shows the form
+async fn login_page(State(app): S, Extension(peer): Extension<Peer>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
+    match q.code {
+        Some(code) => redeem(&app, &code, q.next.as_deref(), &headers, &peer),
         None => asset("login.html", LOGIN, "text/html; charset=utf-8"),
     }
 }
 
 #[derive(Deserialize)]
 struct LoginForm {
-    token: String,
+    code: String,
+}
+
+async fn login_form(State(app): S, Extension(peer): Extension<Peer>, headers: HeaderMap, axum::Form(form): axum::Form<LoginForm>) -> Response {
+    redeem(&app, &form.code, None, &headers, &peer)
+}
+
+async fn logout(State(app): S, headers: HeaderMap) -> Response {
+    if let Some(secret) = presented_secret(&headers) {
+        app.auth.end(&secret);
+    }
+    let mut r = Redirect::to("/login").into_response();
+    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("expmgr_session=; Path=/; Max-Age=0"));
+    r
+}
+
+#[derive(Deserialize, Default)]
+struct PairBody {
+    #[serde(default)]
+    label: String,
+}
+
+/// The base URLs devices can open: the configured public URL, else this machine's address in its network and its
+/// Bonjour name (when listening beyond loopback), and the loopback address
+fn base_urls(app: &App) -> Vec<(String, String)> {
+    let port = app.settings.bind.rsplit(':').next().unwrap_or("8770").to_string();
+    let host = app.settings.bind.rsplit_once(':').map_or("127.0.0.1", |(h, _)| h).trim_matches(['[', ']']);
+    let loopback_only = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) || host == "localhost";
+    let mut urls = vec![];
+    if let Some(u) = &app.settings.public_url {
+        urls.push(("devices".to_string(), u.trim_end_matches('/').to_string()));
+    } else if !loopback_only {
+        if let Some(ip) = crate::auth::primary_ip() {
+            urls.push(("devices".to_string(), format!("http://{ip}:{port}")));
+        }
+        if let Ok(o) = std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output() {
+            let name = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if o.status.success() && !name.is_empty() {
+                urls.push(("devices (same Wi-Fi, Bonjour)".to_string(), format!("http://{name}.local:{port}")));
+            }
+        }
+    }
+    urls.push(("this machine".to_string(), format!("http://127.0.0.1:{port}")));
+    urls
+}
+
+/// A pairing code for a new device (only on this machine: pairing needs physical access)
+async fn pair(State(app): S, Extension(peer): Extension<Peer>, body: Option<Json<PairBody>>) -> ApiResult<Json<Value>> {
+    if !peer.local {
+        return Err(ApiError(StatusCode::FORBIDDEN, "devices can only be paired on the machine expmgr runs on".into()));
+    }
+    let label = body.map(|b| b.0.label).unwrap_or_default();
+    let (code, expires) = app.auth.pair(&label);
+    let urls: Vec<Value> = base_urls(&app)
+        .into_iter()
+        .map(|(kind, base)| json!({"kind": kind, "url": format!("{base}/login?code={code}")}))
+        .collect();
+    let first = urls[0]["url"].as_str().unwrap_or_default().to_string();
+    let (svg, text) = crate::auth::qr(&first)?;
+    Ok(Json(json!({"code": code, "expires": expires, "urls": urls, "qr_svg": svg, "qr_text": text})))
+}
+
+async fn sessions(State(app): S, Extension(peer): Extension<Peer>, current: Option<Extension<crate::auth::Session>>) -> Json<Value> {
+    let current = current.map(|c| c.0.id);
+    let list: Vec<Value> = app
+        .auth
+        .list()
+        .into_iter()
+        .map(|s| {
+            let mut v = serde_json::to_value(&s).unwrap();
+            v["current"] = json!(current.as_deref() == Some(s.id.as_str()));
+            v
+        })
+        .collect();
+    Json(json!({"sessions": list, "allow": app.settings.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "bind": app.settings.bind, "can_pair": peer.local}))
+}
+
+async fn revoke(State(app): S, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {
+    app.auth.revoke(&id)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[cfg(test)]
@@ -188,23 +318,6 @@ mod tests {
         }
         assert_eq!(local_target(None), "/");
     }
-}
-
-async fn login_form(State(app): S, headers: HeaderMap, axum::Form(form): axum::Form<LoginForm>) -> Response {
-    let token = form.token.trim().to_string();
-    if constant_time_eq(&token, &app.token) {
-        let mut r = Redirect::to("/").into_response();
-        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, is_https(&headers)));
-        r
-    } else {
-        Redirect::to("/login?failed=1").into_response()
-    }
-}
-
-async fn logout() -> Response {
-    let mut r = Redirect::to("/login").into_response();
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("expmgr_token=; Path=/; Max-Age=0"));
-    r
 }
 
 // --- experiments ---------------------------------------------------------------------------------------------------------

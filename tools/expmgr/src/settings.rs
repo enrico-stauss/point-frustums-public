@@ -19,8 +19,14 @@ pub struct Settings {
     pub pylib: PathBuf,
     /// Do not start an experiment while a training process that expmgr did not start is running
     pub block_on_external: bool,
-    /// Require the token for every request (the default); only tests disable this
+    /// Require a session (paired device) or the CLI key for every API request (the default)
     pub auth: bool,
+    /// The address the server listens on (for the links `expmgr pair` prints)
+    pub bind: String,
+    /// Other machines may connect only from these networks (loopback always may)
+    pub allow: Vec<crate::auth::Net>,
+    /// The URL devices open (pairing links), e.g. http://mac.fritz.box:8770 (default: derived from `bind`)
+    pub public_url: Option<String>,
     /// The interval of the scheduler loop
     pub tick: std::time::Duration,
     /// Re-import running legacy (TensorBoard) runs at this interval
@@ -45,6 +51,9 @@ impl Settings {
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
+            bind: "127.0.0.1:8770".into(),
+            allow: vec![],
+            public_url: None,
             tick: std::time::Duration::from_secs(3),
             reimport_every: std::time::Duration::from_secs(300),
             launch_module: "expmgr.launch".into(),
@@ -58,7 +67,13 @@ impl Settings {
         self.state.join("expmgr.db")
     }
 
-    pub fn token_path(&self) -> PathBuf {
+    /// The CLI key (see auth.rs); the server creates it
+    pub fn cli_key_path(&self) -> PathBuf {
+        self.state.join("cli-key")
+    }
+
+    /// The obsolete shared token of earlier versions (removed at start)
+    pub fn legacy_token_path(&self) -> PathBuf {
         self.state.join("token")
     }
 
@@ -74,24 +89,12 @@ impl Settings {
         self.experiments.join(name)
     }
 
-    /// The auth token: created (random, 32 hex characters) on first use
-    pub fn token(&self) -> Result<String> {
-        let path = self.token_path();
-        if let Ok(token) = std::fs::read_to_string(&path) {
-            let token = token.trim().to_string();
-            if !token.is_empty() {
-                return Ok(token);
-            }
-        }
-        std::fs::create_dir_all(&self.state)?;
-        let token: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
-        std::fs::write(&path, &token)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(token)
+    /// The CLI key, for client commands
+    pub fn cli_key(&self) -> Result<String> {
+        let path = self.cli_key_path();
+        let key = std::fs::read_to_string(&path)
+            .with_context(|| format!("no CLI key at {path:?}: the server creates it at start (expmgr serve)"))?;
+        Ok(key.trim().to_string())
     }
 }
 
