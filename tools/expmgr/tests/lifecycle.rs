@@ -319,11 +319,19 @@ async fn devices_pair_and_networks_are_enforced() {
     let key = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
     let router = api::router(app.clone());
     let call = |method: Method, path: &str, from: &str, auth: Option<String>| {
-        let mut req = Request::builder().method(method).uri(path);
+        // POST /login?code=X stands for the form the login page submits
+        let (path, form) = match path.split_once("?code=") {
+            Some((p, code)) if method == Method::POST => (p.to_string(), Some(format!("code={code}&next=/"))),
+            _ => (path.to_string(), None),
+        };
+        let mut req = Request::builder().method(method).uri(&path);
+        if form.is_some() {
+            req = req.header("Content-Type", "application/x-www-form-urlencoded");
+        }
         if let Some(a) = auth {
             req = req.header("Authorization", format!("Bearer {a}"));
         }
-        let mut req = req.header("User-Agent", "Mozilla/5.0 (iPhone) Safari/604.1").body(Body::empty()).unwrap();
+        let mut req = req.header("User-Agent", "Mozilla/5.0 (iPhone) Safari/604.1").body(form.map_or(Body::empty(), Body::from)).unwrap();
         req.extensions_mut().insert(ConnectInfo::<std::net::SocketAddr>(from.parse().unwrap()));
         let r = router.clone();
         async move { r.oneshot(req).await.unwrap() }
@@ -338,14 +346,16 @@ async fn devices_pair_and_networks_are_enforced() {
     let p: Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let code = p["code"].as_str().unwrap();
     assert!(p["qr_svg"].as_str().unwrap().starts_with("<?xml"));
-    let r = call(Method::GET, &format!("/login?code={code}"), phone, None).await;
+    // Opening the link (or a preview fetching it) does not use the code; the page's form does
+    assert_eq!(call(Method::GET, &format!("/login?code={code}"), phone, None).await.status(), StatusCode::OK);
+    let r = call(Method::POST, &format!("/login?code={code}"), phone, None).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
     let secret = cookie.split(';').next().unwrap().strip_prefix("expmgr_session=").unwrap().to_string();
     assert_eq!(call(Method::GET, "/api/groups", phone, Some(secret.clone())).await.status(), StatusCode::OK);
     // A paired phone cannot pair further devices; the code worked once
     assert_eq!(call(Method::POST, "/api/pair", phone, Some(secret.clone())).await.status(), StatusCode::FORBIDDEN);
-    let again = call(Method::GET, &format!("/login?code={code}"), phone, None).await;
+    let again = call(Method::POST, &format!("/login?code={code}"), phone, None).await;
     assert_eq!(again.headers()["location"], "/login?failed=invalid");
     let list = app.auth.list();
     let device = list.iter().find(|s| s.kind == "device").unwrap();

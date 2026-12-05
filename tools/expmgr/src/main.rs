@@ -56,12 +56,14 @@ enum Command {
         experiments: Option<PathBuf>,
     },
     /// Pair a device (browser): a one-time code, valid for 10 minutes, with login links and a QR code
-    #[command(alias = "url")]
     Pair {
         /// A name for the device (default: from its browser, e.g. "iPhone · Safari")
         #[arg(long, default_value = "")]
         label: String,
     },
+    /// Log in the browser of this machine: opens the UI with a fresh pairing code
+    #[command(alias = "url")]
+    Open,
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -103,10 +105,18 @@ async fn main() -> Result<()> {
             }
             serve(settings, &bind, !no_import).await
         }
+        Command::Open => {
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
+            let url = format!("{}/login?code={}", args.url.trim_end_matches('/'), p["code"].as_str().unwrap_or(""));
+            std::process::Command::new("open").arg(&url).status()?;
+            println!("opened {}", args.url);
+            Ok(())
+        }
         Command::Pair { label } => {
             let client = cli::Client::new(&args.url, &client_key(&settings)?);
             let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
-            println!("Pairing code {}  (one device, valid for 10 minutes)\n", p["code"].as_str().unwrap_or(""));
+            println!("Pairing code {}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
             for u in p["urls"].as_array().into_iter().flatten() {
                 println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
             }

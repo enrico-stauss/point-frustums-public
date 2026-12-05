@@ -31,14 +31,15 @@ experiments of this repository, plus a Python side that logs into SQLite.
 cd tools/expmgr && cargo build --release
 ./target/release/expmgr serve                      # http://127.0.0.1:8770 (this machine only), run from anywhere inside the repository
 ./target/release/expmgr serve --bind 0.0.0.0:8770 --allow 192.168.178.0/24   # also for devices in the home network
-./target/release/expmgr pair                       # pair a browser: one-time code, links and a QR code
+./target/release/expmgr pair                       # pair another device: one-time code, links and a QR code
+./target/release/expmgr open                       # log in the browser of this machine (a fresh code, opened directly)
 ```
 
 ### Access and devices
 
 - **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
   creates a one-time code, valid for 10 minutes; the phone scans the QR code, opens the link or types the code on
-  the login page. Every paired device gets its own session (a cookie with a 256-bit random secret), listed with its
+  the login page (opening a link only fills in the code, the page submits it: link previews cannot use it up). Every paired device gets its own session (a cookie with a 256-bit random secret), listed with its
   last use and address on the System page and in `expmgr devices`, and ended with Revoke / `expmgr revoke ID` /
   logging out. A session ends 90 days after its last use. Devices can only be paired on this machine.
 - **No secrets on the server.** The central database stores SHA-256 hashes of the session secrets and of the CLI key;

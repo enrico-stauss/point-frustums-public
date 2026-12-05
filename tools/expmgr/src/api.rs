@@ -184,13 +184,6 @@ fn is_https(headers: &HeaderMap) -> bool {
     headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
 }
 
-#[derive(Deserialize)]
-struct LoginQuery {
-    code: Option<String>,
-    /// Where to go after logging in: a local path (with an optional #fragment), e.g. /#/exp/x/metrics
-    next: Option<String>,
-}
-
 fn local_target(next: Option<&str>) -> String {
     match next {
         Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && !n.contains("://") => n.to_string(),
@@ -209,27 +202,27 @@ fn redeem(app: &App, code: &str, next: Option<&str>, headers: &HeaderMap, peer: 
             r
         }
         Err(e) => {
+            tracing::warn!("pairing failed from {:?}: {e:#}", peer.ip);
             let reason = if format!("{e}").starts_with("too many") { "limit" } else { "invalid" };
             Redirect::to(&format!("/login?failed={reason}")).into_response()
         }
     }
 }
 
-/// /login?code=... pairs directly (the link and QR code of `expmgr pair`), /login shows the form
-async fn login_page(State(app): S, Extension(peer): Extension<Peer>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
-    match q.code {
-        Some(code) => redeem(&app, &code, q.next.as_deref(), &headers, &peer),
-        None => asset("login.html", LOGIN, "text/html; charset=utf-8"),
-    }
+/// The login page. A pairing link (/login?code=...) does not redeem the code by itself: the page fills it in and
+/// submits it (POST), so that link previews and prefetching (which do not run scripts) cannot use it up
+async fn login_page() -> Response {
+    asset("login.html", LOGIN, "text/html; charset=utf-8")
 }
 
 #[derive(Deserialize)]
 struct LoginForm {
     code: String,
+    next: Option<String>,
 }
 
 async fn login_form(State(app): S, Extension(peer): Extension<Peer>, headers: HeaderMap, axum::Form(form): axum::Form<LoginForm>) -> Response {
-    redeem(&app, &form.code, None, &headers, &peer)
+    redeem(&app, &form.code, form.next.as_deref(), &headers, &peer)
 }
 
 async fn logout(State(app): S, headers: HeaderMap) -> Response {
