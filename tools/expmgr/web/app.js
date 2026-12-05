@@ -1048,6 +1048,51 @@
     return made;
   }
 
+  /* The runs compared with an experiment, shared by its Metrics and Images tabs (kept for the browser session): the
+     same "Compare with…" control (and baseline checkbox) in both tabs, at most 7 runs */
+  const compareState = new Map();
+  function comparedWith(name) {
+    if (!compareState.has(name)) {
+      let v = [];
+      try { v = JSON.parse(sessionStorage.getItem(`expmgr-compare:${name}`) || "[]"); } catch (err) { /* no storage */ }
+      compareState.set(name, Array.isArray(v) ? v : []);
+    }
+    return compareState.get(name);
+  }
+  function setComparedWith(name, list) {
+    compareState.set(name, list);
+    try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(list)); } catch (err) { /* no storage */ }
+  }
+  function compareControlsHtml(all, baseline, selected) {
+    const base = baseline && all.some((x) => x.name === baseline) ? baseline : null;
+    return `${base ? `<label class="check small"><input type="checkbox" id="cmp-base" ${selected.includes(base) ? "checked" : ""}> ★ baseline ${esc(shortOf(base))}</label>` : ""}
+        <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint">${selected.length ? `(${selected.length})` : ""}</span></summary>
+          <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
+            <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
+            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}> ${esc(x.name)} <span class="faint small">${x.summary?.nds ? "NDS " + num(x.summary.nds.last) : ""}</span></label>`).join("")}</div></div></details>`;
+  }
+  function bindCompareControls(root, name, baseline, onChange) {
+    const boxes = () => [...root.querySelectorAll("#cmp-list input")];
+    root.querySelector("#cmp-filter").oninput = (ev) => root.querySelectorAll("#cmp-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
+    const sync = () => {
+      // In the order of selection: runs selected earlier keep their colour/position
+      const checked = boxes().filter((x) => x.checked).map((x) => x.value);
+      const prev = comparedWith(name).filter((n) => checked.includes(n));
+      const sel = [...prev, ...checked.filter((n) => !prev.includes(n))].slice(0, 7);
+      setComparedWith(name, sel);
+      root.querySelector("#cmp-n").textContent = sel.length ? `(${sel.length})` : "";
+      const cb = root.querySelector("#cmp-base");
+      if (cb) cb.checked = sel.includes(baseline);
+      onChange(sel);
+    };
+    boxes().forEach((cb) => (cb.onchange = sync));
+    const cbBase = root.querySelector("#cmp-base");
+    if (cbBase) cbBase.onchange = () => {
+      const box = boxes().find((x) => x.value === baseline);
+      if (box) { box.checked = cbBase.checked; sync(); }
+    };
+  }
+
   async function metricsTab(el, e) {
     let tags;
     try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
@@ -1056,19 +1101,14 @@
     const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
     const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
     const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
-    const hasBaseline = baseline && baseline !== e.name && all.some((x) => x.name === baseline);
-    const st = { x: "epoch", smooth: 0.6, compare: [], robust: true };
+    const st = { x: "epoch", smooth: 0.6, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: true };
     el.innerHTML = `
       <div class="row section">
         <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
         <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
         <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
         <span class="grow"></span>
-        ${hasBaseline ? `<label class="check small"><input type="checkbox" id="cmp-base"> ★ baseline ${esc(shortOf(baseline))}</label>` : ""}
-        <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint"></span></summary>
-          <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
-            <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
-            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}"> ${esc(x.name)} <span class="faint small">${x.summary?.nds ? "NDS " + num(x.summary.nds.last) : ""}</span></label>`).join("")}</div></div></details>
+        ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare)}
       </div>
       <div class="charts" id="key"></div>
       ${g.classes.length ? `<details class="group" id="perclass"><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
@@ -1115,20 +1155,7 @@
     let t = null;
     $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
     $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
-    $("#cmp-filter").oninput = (ev) => el.querySelectorAll("#cmp-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
-    const syncCompare = () => {
-      st.compare = [...el.querySelectorAll("#cmp-list input:checked")].map((x) => x.value).slice(0, 7);
-      $("#cmp-n").textContent = st.compare.length ? `(${st.compare.length})` : "";
-      const cb = $("#cmp-base");
-      if (cb) cb.checked = st.compare.includes(baseline);
-      refill();
-    };
-    el.querySelectorAll("#cmp-list input").forEach((cb) => (cb.onchange = syncCompare));
-    const cbBase = $("#cmp-base");
-    if (cbBase) cbBase.onchange = () => {
-      const box = [...el.querySelectorAll("#cmp-list input")].find((x) => x.value === baseline);
-      if (box) { box.checked = cbBase.checked; syncCompare(); }
-    };
+    bindCompareControls(el, e.name, baseline, (names) => { st.compare = names; refill(); });
     if (e.alive) every(30000, refill);
   }
 
@@ -1252,10 +1279,10 @@
 
   // Images
   /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
-     slider, like the old dashboard's gallery. "Compare with…" puts a second training beside it: the slider drives this
-     experiment, the other one shows its image closest in training progress (by epoch if both runs know their steps per
-     epoch, else by step). The next image is loaded before it replaces the current one. */
-  const galleryCompare = new Map(); // experiment -> compared experiment (kept while the page is open)
+     slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
+     shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
+     epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
+     current one. */
   async function imagesTab(el, e) {
     const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
     const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
@@ -1263,8 +1290,10 @@
     const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
     let list = await load(e.name);
     if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
-    const others = (await api("/experiments")).filter((x) => x.name !== e.name && x.metrics_db);
-    const groups = [...new Set(others.map((x) => x.group))].sort((a, b) => (a === e.group ? -1 : b === e.group ? 1 : a.localeCompare(b)));
+    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
     el.innerHTML = `<div class="gallery">
       <div class="row section gallery-controls">
         <select id="img-tag" aria-label="Kind"></select>
@@ -1272,18 +1301,17 @@
         <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
         <button id="img-next" aria-label="Next image">›</button>
       </div>
-      <div class="row section"><label class="check small">Compare with
-        <select id="img-cmp"><option value="">nothing</option>${groups.map((g) => `<optgroup label="${esc(g)}">${others.filter((x) => x.group === g)
-          .sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="${esc(x.name)}">${esc(shortOf(x.name))}</option>`).join("")}</optgroup>`).join("")}</select></label></div>
+      <div class="row section"><span class="grow"></span>${compareControlsHtml(all, baseline !== e.name ? baseline : null, selected)}</div>
       <div class="gal-panels" id="gal-panels"></div></div>`;
-    const sel = $("#img-tag"), slider = $("#img-slider"), cmpSel = $("#img-cmp");
+    const sel = $("#img-tag"), slider = $("#img-slider");
     const panels = [{ name: e.name, list, spe: e.progress?.steps_per_epoch }];
     let shown = [], pos = 0;
     const panelHtml = (p, k) => `<div class="gal-panel"><div class="gal-head"><b>${esc(shortOf(p.name))}</b>${k ? ` <span class="faint small">${esc(p.group || "")}</span>` : ""}</div>
       <div class="small muted gal-cap" id="gal-cap${k}"></div><a id="gal-link${k}" target="_blank" rel="noopener"><img id="gal-img${k}" alt=""></a></div>`;
     const layout = () => {
       $("#gal-panels").innerHTML = panels.map(panelHtml).join("");
-      $("#gal-panels").classList.toggle("two", panels.length > 1);
+      $("#gal-panels").classList.toggle("two", panels.length === 2);
+      $("#gal-panels").classList.toggle("many", panels.length > 2);
     };
     const fill = () => {
       const kinds = [...new Set(list.map(kindOf))].sort();
@@ -1335,15 +1363,15 @@
       const k = keepPosition && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
       show(k >= 0 ? k : shown.length - 1);
     };
-    const compareWith = async (name) => {
-      galleryCompare.set(e.name, name);
-      panels.length = 1;
-      if (name) {
-        const x = others.find((o) => o.name === name);
+    const compareWith = async (names) => {
+      const loaded = await Promise.all(names.map(async (name) => {
+        const x = all.find((o) => o.name === name);
         let l = [];
         try { l = await load(name); } catch (err) { /* no images */ }
-        panels.push({ name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch });
-      }
+        return { name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch };
+      }));
+      panels.length = 1;
+      panels.push(...loaded);
       layout();
       select(true);
     };
@@ -1352,7 +1380,7 @@
     slider.oninput = () => show(+slider.value);
     $("#img-prev").onclick = () => show(pos - 1);
     $("#img-next").onclick = () => show(pos + 1);
-    cmpSel.onchange = () => compareWith(cmpSel.value);
+    bindCompareControls(el, e.name, baseline, (names) => compareWith(names));
     const key = (ev) => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement !== slider) return;
       if (ev.key === "ArrowLeft") { show(pos - 1); ev.preventDefault(); }
@@ -1360,12 +1388,11 @@
     };
     document.addEventListener("keydown", key);
     onCleanup(() => document.removeEventListener("keydown", key));
-    const remembered = galleryCompare.get(e.name);
-    if (remembered && others.some((o) => o.name === remembered)) { cmpSel.value = remembered; await compareWith(remembered); }
+    if (selected.length) await compareWith(selected);
     else { layout(); select(false); }
-    // Running experiments get new images (either panel); the slider follows them while it is at the newest image
+    // Running experiments get new images (any panel); the slider follows them while it is at the newest image
     every(60000, async () => {
-      if (!e.alive && !panels.slice(1).some((p) => others.find((o) => o.name === p.name)?.alive)) return;
+      if (!e.alive && !panels.slice(1).some((p) => all.find((o) => o.name === p.name)?.alive)) return;
       const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
       if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
       fresh.forEach((l, k) => (panels[k].list = l));

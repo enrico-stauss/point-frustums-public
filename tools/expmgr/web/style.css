@@ -164,6 +164,7 @@ pre.diff .file { color: var(--ink); font-weight: 700; }
 .gallery-controls input[type=range] { flex: 1 1 auto; min-width: 80px; }
 .gal-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .gal-panels.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.gal-panels.many { grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); }
 .gal-head { font-size: 14px; }
 .gal-cap { margin: 2px 0 8px; font-variant-numeric: tabular-nums; min-height: 2.6em; }
 .gallery img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: var(--radius); background: var(--surface); }
@@ -234,7 +235,7 @@ dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); disp
   .hide-phone { display: none; }
   .queue li .name { flex: 1 1 auto; max-width: none; }
   .queue li .qdesc { display: none; }
-  .gal-panels.two { grid-template-columns: minmax(0, 1fr); }
+  .gal-panels.two, .gal-panels.many { grid-template-columns: minmax(0, 1fr); }
   .chart { height: 200px; }
   input, select, textarea { font-size: 16px; } /* no zoom on focus in iOS Safari */
 }
