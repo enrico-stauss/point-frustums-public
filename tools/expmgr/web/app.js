@@ -6,6 +6,10 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const enc = encodeURIComponent;
+  // Experiment ids are <group>/<name>: in URL paths each part is encoded
+  const ep = (id) => String(id).split("/").map(enc).join("/");
+  const groupOf = (id) => String(id).split("/")[0];
+  const shortOf = (id) => String(id).split("/").slice(1).join("/");
   const SERIES = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"];
   const color = (i) => getComputedStyle(document.documentElement).getPropertyValue(SERIES[i % SERIES.length]).trim();
 
@@ -96,7 +100,7 @@
     document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
       a.dataset.nav === (parts[0] === "compare" ? "compare" : parts[0] === "system" ? "system" : "experiments")));
     try {
-      if (parts[0] === "exp" && parts[1]) await experimentPage(main, parts[1], parts[2] || "overview");
+      if (parts[0] === "exp" && parts[1] && parts[2]) await experimentPage(main, `${parts[1]}/${parts[2]}`, parts[3] || "overview");
       else if (parts[0] === "compare") await comparePage(main, query);
       else if (parts[0] === "system") await systemPage(main);
       else await experimentsPage(main);
@@ -112,7 +116,7 @@
     try {
       const s = await api("/system");
       const el = $("#sched");
-      if (s.active.length) el.innerHTML = `${badge("running")} <a href="#/exp/${enc(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`;
+      if (s.active.length) el.innerHTML = `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`;
       else if (s.blocked_by_external) el.innerHTML = `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`;
       else el.innerHTML = `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`;
       if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
@@ -123,9 +127,9 @@
   // --- experiments overview ---------------------------------------------------------------------------------------------
   async function experimentsPage(main) {
     main.innerHTML = `<div class="empty">Loading…</div>`;
-    const state = { sort: "ended", dir: -1, filter: "", selected: new Set() };
+    const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
     const draw = async () => {
-      const [list, sys] = await Promise.all([api("/experiments"), api("/system")]);
+      const [list, sys, groups] = await Promise.all([api("/experiments"), api("/system"), api("/groups")]);
       const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
       const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
       const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
@@ -140,15 +144,20 @@
           <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Start a draft to queue it.</div>`}</ol></div>
         <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
           <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
-        <div class="section"><div class="section-head"><h2>History</h2>
-          <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:220px">
+        <div class="section"><div class="section-head row"><h2>History</h2>
+          <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
+          <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
           <button id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
-          <div class="card" style="padding:0">${historyTable(history, state)}</div></div>`;
+          ${historyGroups(history, list, groups, state)}</div>`;
       if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
       $("#new-exp").onclick = () => newExperimentDialog({});
       bindQueue($("#queue"), queue.map((e) => e.name), draw);
       main.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
       $("#hist-filter").oninput = (ev) => { state.filter = ev.target.value; draw(); };
+      $("#hist-group").onchange = (ev) => { state.group = ev.target.value; draw(); };
+      main.querySelectorAll("details[data-hgroup]").forEach((d) => d.addEventListener("toggle", () => {
+        d.open ? state.closed.delete(d.dataset.hgroup) : state.closed.add(d.dataset.hgroup);
+      }));
       main.querySelectorAll("th[data-sort]").forEach((th) => th.onclick = () => {
         state.dir = state.sort === th.dataset.sort ? -state.dir : -1; state.sort = th.dataset.sort; draw();
       });
@@ -198,7 +207,7 @@
   function runningCard(e) {
     const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
     return `<div class="card exp-card">
-      <div class="title">${badge(phaseOf(e))}<a href="#/exp/${enc(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
+      <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
       ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
       ${progressBlock(e)}${metricLine(e)}</div>`;
   }
@@ -207,7 +216,7 @@
     return `<li data-name="${esc(e.name)}">
       <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
       <span class="pos">${i + 1}</span>
-      <a class="name grow" href="#/exp/${enc(e.name)}">${esc(e.name)}</a>
+      <a class="name grow" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
       <span class="faint small hide-phone">${esc(e.description || "")}</span>
       <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
       <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
@@ -218,18 +227,46 @@
     const err = e.status === "error" ? `<div class="msg err small">${esc((e.error || "").slice(0, 400))}</div>` : "";
     const busy = e.status === "creating" || e.busy;
     return `<div class="card exp-card">
-      <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${enc(e.name)}">${esc(e.name)}</a></div>
+      <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a></div>
       ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
       <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}</div>${err}
-      <div class="row"><a class="btn" href="#/exp/${enc(e.name)}/config">Config</a>
+      <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
         <button class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Start</button>
         <span class="grow"></span>
         <button class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
   }
 
-  function historyTable(list, state) {
+  /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
+  function historyGroups(history, all, groups, state) {
     const f = state.filter.toLowerCase();
-    const rows = list.filter((e) => !f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f));
+    const rows = history.filter((e) => (!state.group || e.group === state.group) && (!f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f)));
+    if (!rows.length) return `<div class="card empty">No runs.</div>`;
+    const byGroup = new Map();
+    for (const e of rows) { if (!byGroup.has(e.group)) byGroup.set(e.group, []); byGroup.get(e.group).push(e); }
+    const last = (e) => e.ended || (e.progress && e.progress.last_beat) || e.created;
+    const order = [...byGroup.keys()].sort((a, b) => Math.max(...byGroup.get(b).map(last)) - Math.max(...byGroup.get(a).map(last)));
+    return order.map((g) => {
+      const info = groups.find((x) => x.name === g) || {};
+      const baseline = all.find((e) => e.name === info.baseline);
+      return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
+        <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
+          ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
+          ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}</summary>
+        ${historyTable(byGroup.get(g), state, baseline)}</details>`;
+    }).join("");
+  }
+
+  /* A delta against the baseline in text ink with a sign glyph (never color alone) */
+  function delta(v, b, higherIsBetter, digits) {
+    if (v === null || v === undefined || b === null || b === undefined || !isFinite(v) || !isFinite(b)) return "";
+    const d = v - b;
+    if (Math.abs(d) < Math.pow(10, -digits) / 2) return `<span class="delta">±0</span>`;
+    const better = higherIsBetter ? d > 0 : d < 0;
+    return `<span class="delta ${better ? "better" : "worse"}">${d > 0 ? "▲" : "▼"}${Math.abs(d).toFixed(digits)}</span>`;
+  }
+
+  function historyTable(list, state, baseline) {
+    const rows = list.slice();
     const key = {
       name: (e) => e.name,
       ended: (e) => e.ended || (e.progress && e.progress.last_beat) || e.created,
@@ -239,26 +276,29 @@
       epochs: (e) => e.progress?.epoch ?? -1,
     }[state.sort];
     rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
-    const bestNds = Math.max(...rows.map((e) => e.summary?.nds?.last ?? -1));
+    if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
+    const b = baseline ? baseline.summary || {} : {};
     const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
-    if (!rows.length) return `<div class="empty" style="padding:14px">No runs.</div>`;
     return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
-      ${th("nds", "NDS", "n")}<th class="n">best</th>${th("map", "mAP", "n")}${th("loss", "Val loss", "n")}</tr></thead><tbody>
+      ${th("nds", "NDS", "n")}${th("map", "mAP", "n")}${th("loss", "Val loss", "n")}</tr></thead><tbody>
       ${rows.map((e) => {
         const s = e.summary || {}, p = e.progress || {};
-        return `<tr><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
-          <td><a href="#/exp/${enc(e.name)}">${esc(e.name)}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
+        const isBase = baseline && e.name === baseline.name;
+        const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
+        return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
+          <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
           <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
           <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
-          <td class="n ${s.nds && s.nds.last === bestNds ? "best" : ""}">${num(s.nds?.last)}</td><td class="n muted">${num(s.nds?.best)}</td>
-          <td class="n">${num(s.map?.last)}</td><td class="n">${num(s.val_loss?.last, 3)}</td></tr>`;
+          <td class="n">${num(s.nds?.last)} ${d(s.nds?.last, b.nds?.last, true, 4)}</td>
+          <td class="n">${num(s.map?.last)} ${d(s.map?.last, b.map?.last, true, 4)}</td>
+          <td class="n">${num(s.val_loss?.last, 3)} ${d(s.val_loss?.last, b.val_loss?.last, false, 3)}</td></tr>`;
       }).join("")}</tbody></table></div>`;
   }
 
   async function action(act, name, after) {
     try {
       if (act === "start") {
-        const r = await api(`/experiments/${enc(name)}/start`, { method: "POST" });
+        const r = await api(`/experiments/${ep(name)}/start`, { method: "POST" });
         toast(`Validating the config of ${name}…`);
         if (after) after();
         const job = await waitJob(r.job);
@@ -266,15 +306,15 @@
         else showError(`The config of ${name} is invalid — not started`, job.log);
       } else if (act === "stop") {
         if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
-        const r = await api(`/experiments/${enc(name)}/stop`, { method: "POST" });
+        const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
         toast(`${name}: ${r.result}`);
       } else if (act === "unqueue") {
-        await api(`/experiments/${enc(name)}/stop`, { method: "POST" });
+        await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
         toast(`${name} is a draft again`);
       } else if (act === "delete") {
         const choice = await deleteDialog(name);
         if (!choice) return;
-        await api(`/experiments/${enc(name)}${choice.withRun ? "?run=1" : ""}`, { method: "DELETE" });
+        await api(`/experiments/${ep(name)}${choice.withRun ? "?run=1" : ""}`, { method: "DELETE" });
         toast(`${name} deleted`);
         if (location.hash.startsWith("#/exp/")) location.hash = "#/";
       } else if (act === "up" || act === "down") {
@@ -371,19 +411,31 @@
   }
 
   // --- new experiment dialog ----------------------------------------------------------------------------------------------
-  async function newExperimentDialog({ parent }) {
-    const [list, files, refs] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs")]);
+  /* <option>s of all experiments, grouped (<optgroup> per group) */
+  function experimentOptions(list, selected, exclude) {
+    const groups = [...new Set(list.map((e) => e.group))].sort();
+    return groups.map((g) => `<optgroup label="${esc(g)}">${list.filter((e) => e.group === g && e.name !== exclude)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((e) => `<option value="${esc(e.name)}" ${e.name === selected ? "selected" : ""}>${esc(shortOf(e.name))}${e.kind === "imported" ? " (TensorBoard: config only)" : ""}</option>`).join("")}</optgroup>`).join("");
+  }
+
+  async function newExperimentDialog({ parent, group }) {
+    const [list, files, refs, groups] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs"), api("/groups")]);
+    const defaultGroup = group || (parent ? groupOf(parent) : "");
     const d = document.createElement("dialog");
     const mode = { v: parent ? "fork" : "fork" };
     d.innerHTML = `
       <div class="dlg-head"><b>New experiment</b></div>
       <form class="dlg-body" id="nf" autocomplete="off">
-        <label class="field">Name <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. cmp-max-ub4-lb2" autofocus>
-          <span class="faint">The branch becomes <code>exp/&lt;name&gt;</code>, the worktree <code>training_logs/experiments/&lt;name&gt;/code</code>.</span></label>
+        <div class="row" style="align-items:flex-start">
+          <label class="field" style="flex:1">Group <input name="group" list="groups" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. cmp" value="${esc(defaultGroup)}">
+            <datalist id="groups">${groups.map((g) => `<option value="${esc(g.name)}">${esc(g.description || "")}</option>`).join("")}</datalist></label>
+          <label class="field" style="flex:2">Name <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. max-ub4-lb2" autofocus></label></div>
+        <span class="faint small" id="nf-paths"></span>
         <div class="field">Start from
           <div class="seg" id="mode"><button type="button" data-m="fork">Fork an experiment</button><button type="button" data-m="files">Config files</button><button type="button" data-m="base">Base config</button></div></div>
         <div data-show="fork"><label class="field">Experiment (its config; its code if it is managed)
-          <select name="parent">${list.map((e) => `<option value="${esc(e.name)}" ${e.name === parent ? "selected" : ""}>${esc(e.name)}${e.kind === "imported" ? " (TensorBoard run: config only)" : ""}</option>`).join("")}</select></label></div>
+          <select name="parent">${experimentOptions(list, parent)}</select></label></div>
         <div data-show="files"><div class="field">Overlays on <code>configs/point_frustums.yaml</code> (in this order)
           <input id="file-filter" placeholder="Filter…"><div class="multi" id="files">${files.map((f) => `<label class="check"><input type="checkbox" value="${esc(f)}"> <span class="mono">${esc(f)}</span></label>`).join("")}</div></div></div>
         <label class="field">Code: branch or commit to start from
@@ -408,6 +460,17 @@
     $("#file-filter", d).oninput = (e) => d.querySelectorAll("#files label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(e.target.value.toLowerCase())));
     $("#nf-cancel", d).onclick = () => d.close();
     d.addEventListener("close", () => d.remove());
+    const form = $("#nf", d);
+    let groupTouched = !!group;
+    const paths = () => {
+      const id = `${form.group.value.trim() || "<group>"}/${form.name.value.trim() || "<name>"}`;
+      $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config <code>experiments/${esc(id)}/config.yaml</code>, worktree and run in <code>training_logs/experiments/${esc(id)}/</code>.`;
+    };
+    form.group.addEventListener("input", () => { groupTouched = true; paths(); });
+    form.name.addEventListener("input", paths);
+    form.parent.addEventListener("change", () => { if (!groupTouched) { form.group.value = groupOf(form.parent.value); paths(); } });
+    if (!form.group.value && mode.v === "fork" && form.parent.value) form.group.value = groupOf(form.parent.value);
+    paths();
     $("#nf", d).onsubmit = async (ev) => {
       ev.preventDefault();
       const f = ev.target, msg = $("#nf-msg", d), ok = $("#nf-ok", d);
@@ -415,7 +478,8 @@
       if (f.val.value.trim()) options.EXPMGR_VAL_SAMPLES = f.val.value.trim();
       if (f.train.value.trim()) options.EXPMGR_TRAIN_PC_EVERY = f.train.value.trim();
       if (f.maxp.value.trim()) options.EXPMGR_MAX_POINTS = f.maxp.value.trim();
-      const body = { name: f.name.value.trim(), description: f.description.value.trim(), options };
+      const body = { group: f.group.value.trim(), name: f.name.value.trim(), description: f.description.value.trim(), options };
+      const id = `${body.group}/${body.name}`;
       if (f.base.value.trim()) body.base_ref = f.base.value.trim();
       if (mode.v === "fork") body.parent = f.parent.value;
       if (mode.v === "files") body.config_files = [...d.querySelectorAll("#files input:checked")].map((x) => x.value);
@@ -426,8 +490,8 @@
         const job = await waitJob(r.job);
         if (job.status === "done") {
           d.close();
-          toast(`${body.name} created — edit its config and code, then start`);
-          location.hash = `#/exp/${enc(body.name)}/config`;
+          toast(`${id} created — edit its config and code, then start`);
+          location.hash = `#/exp/${ep(id)}/config`;
         } else {
           msg.innerHTML = `<div class="msg err">Creation failed<pre>${esc(job.log)}</pre></div>`;
           ok.disabled = false;
@@ -444,14 +508,17 @@
   const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
 
   async function experimentPage(main, name, tab) {
-    const e = await api(`/experiments/${enc(name)}`);
+    const [e, groups] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups")]);
     const managed = e.kind === "managed";
     const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
+    const group = groups.find((g) => g.name === e.group) || {};
+    const isBaseline = group.baseline === e.name;
     main.innerHTML = `
-      <div class="exp-head"><h1>${esc(e.name)}</h1>${badge(phaseOf(e))}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
+      <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}
+        ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
         <div class="actions" id="actions"></div></div>
       ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
-      <nav class="tabs">${tabs.map(([t, l]) => `<a href="#/exp/${enc(name)}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</nav>
+      <nav class="tabs">${tabs.map(([t, l]) => `<a href="#/exp/${ep(name)}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</nav>
       <div id="tab"></div>`;
     const actions = $("#actions");
     const btns = [];
@@ -459,6 +526,8 @@
     if (e.status === "queued") btns.push(`<button data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
     if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
     btns.push(`<button id="fork">Fork…</button>`);
+    btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
+    if (!managed) btns.push(`<button id="move">Move to group…</button>`);
     if (!["running", "preparing", "stopping", "creating"].includes(e.status)) {
       btns.push(`<button id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
       if (managed) btns.push(`<button class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
@@ -466,8 +535,24 @@
     actions.innerHTML = btns.join("");
     actions.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => action(b.dataset.act, name, () => route())));
     $("#fork").onclick = () => newExperimentDialog({ parent: name });
+    $("#baseline").onclick = async () => {
+      try {
+        await api(`/groups/${enc(e.group)}`, { method: "PATCH", json: { baseline: isBaseline ? "" : name } });
+        toast(isBaseline ? `${e.group} has no baseline now` : `${shortOf(name)} is the baseline of ${e.group}`);
+        route();
+      } catch (err) { showError(err.message); }
+    };
+    const mv = $("#move");
+    if (mv) mv.onclick = async () => {
+      const g = prompt(`Move ${name} to which group?`, e.group);
+      if (!g || g === e.group) return;
+      try {
+        const r = await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { group: g.trim() } });
+        location.hash = `#/exp/${ep(r.id)}`;
+      } catch (err) { showError(err.message); }
+    };
     const arch = $("#archive");
-    if (arch) arch.onclick = async () => { await api(`/experiments/${enc(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
+    if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
     const el = $("#tab");
     const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
     await (pages[tab] || overviewTab)(el, e);
@@ -486,7 +571,7 @@
         <div class="grid2 section">
           <div class="card"><h3>Details</h3><dl class="kv">
             <dt>Kind</dt><dd>${esc(e.kind)}</dd>
-            ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${enc(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
+            ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${ep(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
             ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span></dd>` : ""}
             ${e.snapshot_commit ? `<dt>Ran commit</dt><dd class="mono">${esc(e.snapshot_commit.slice(0, 10))}</dd>` : ""}
             ${e.worktree ? `<dt>Worktree</dt><dd class="mono small">${esc(e.worktree)}</dd>` : ""}
@@ -509,7 +594,7 @@
           </div></div>
         ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`;
       $("#save-desc").onclick = async () => {
-        await api(`/experiments/${enc(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
+        await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
         toast("Notes saved");
       };
       const so = $("#save-opts");
@@ -517,82 +602,182 @@
         const o = {};
         for (const [id, k] of [["o-val", "EXPMGR_VAL_SAMPLES"], ["o-train", "EXPMGR_TRAIN_PC_EVERY"], ["o-max", "EXPMGR_MAX_POINTS"]]) if ($("#" + id).value.trim()) o[k] = $("#" + id).value.trim();
         if ($("#o-ignore").checked) o.ignore_external = true;
-        try { await api(`/experiments/${enc(e.name)}`, { method: "PATCH", json: { options: o } }); toast("Saved"); } catch (err) { showError(err.message); }
+        try { await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { options: o } }); toast("Saved"); } catch (err) { showError(err.message); }
       };
     };
     draw(e);
     if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive) {
       every(5000, async () => {
         if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
-        const fresh = await api(`/experiments/${enc(e.name)}`);
+        const fresh = await api(`/experiments/${ep(e.name)}`);
         if (fresh.status !== e.status) route(); else draw(fresh);
       });
     }
   }
 
-  // Config editor
+  // Config: a foldable tree compared with the group's baseline (or any experiment), and the editor
   async function configTab(el, e) {
-    const text = await api(`/experiments/${enc(e.name)}/config`);
+    const [text, groups, all] = await Promise.all([api(`/experiments/${ep(e.name)}/config`), api("/groups"), api("/experiments")]);
     const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const st = {
+      view: "tree", text, saved: text, docs: null, onlyDiff: false, toggled: new Map(),
+      against: baseline && baseline !== e.name ? baseline : e.parent || "",
+    };
+    const againstOptions = () => {
+      const special = [];
+      if (baseline && baseline !== e.name) special.push(`<option value="${esc(baseline)}">★ baseline · ${esc(baseline)}</option>`);
+      if (e.parent && e.parent !== baseline) special.push(`<option value="${esc(e.parent)}">parent · ${esc(e.parent)}</option>`);
+      return `<option value="">nothing</option>${special.join("")}${experimentOptions(all, null, e.name)}`;
+    };
     el.innerHTML = `
-      <div class="row section">
-        ${editable ? `<button class="primary" id="save">Save</button><button id="validate">Validate</button>${e.status === "draft" ? `<button id="save-start">Save &amp; start</button>` : ""}<button id="revert">Revert</button>` : `<span class="muted small">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</span>`}
-        <span id="dirty" class="badge stalled" hidden>unsaved</span><span class="grow"></span>
-        ${e.parent && e.kind === "managed" ? `<button id="show-diff">Diff to ${esc(e.parent)}</button>` : ""}</div>
+      <div class="row section cfg-bar">
+        <div class="seg" id="cfg-view"><button data-v="tree" class="on">Tree</button><button data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
+        <label class="check small">Compare with <select id="cfg-against" style="max-width:280px">${againstOptions()}</select></label>
+        <span class="grow"></span>
+        <span id="dirty" class="badge stalled" hidden>unsaved</span>
+        ${editable ? `<select id="cfg-load" style="max-width:220px" aria-label="Load config from"><option value="">Load config from…</option>
+            <optgroup label="Experiments">${all.filter((x) => x.name !== e.name).sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="exp:${esc(x.name)}">${esc(x.name)}</option>`).join("")}</optgroup>
+            <optgroup label="Config files (overlays on the base config)" id="cfg-files"></optgroup></select>
+          <button class="primary" id="save">Save</button><button id="validate">Validate</button>
+          ${e.status === "draft" ? `<button id="save-start">Save &amp; start</button>` : ""}<button id="revert">Revert</button>` : ""}
+      </div>
+      ${editable ? "" : `<div class="muted small section">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</div>`}
       <div id="cfg-msg"></div>
-      <div class="editor"><div class="gutter" id="gutter"></div><textarea id="cfg" spellcheck="false" autocapitalize="off" autocomplete="off" ${editable ? "" : "readonly"}></textarea></div>`;
+      <div id="tree-view">
+        <div class="row small section"><span id="tree-summary" class="muted"></span><span class="grow"></span>
+          <label class="check"><input type="checkbox" id="only-diff"> Only differences</label>
+          <button class="icon" id="expand">Expand all</button><button class="icon" id="collapse">Collapse all</button></div>
+        <div class="card ctree" id="tree"></div></div>
+      <div id="edit-view" hidden><div class="editor"><div class="gutter" id="gutter"></div><textarea id="cfg" spellcheck="false" autocapitalize="off" autocomplete="off" ${editable ? "" : "readonly"}></textarea></div></div>`;
+    $("#cfg-against").value = st.against;
     const ta = $("#cfg"), gutter = $("#gutter"), dirty = $("#dirty");
     ta.value = text;
-    let saved = text;
     const lines = () => { gutter.textContent = Array.from({ length: ta.value.split("\n").length }, (_, i) => i + 1).join("\n"); };
     lines();
+    const setDirty = () => { dirty.hidden = st.text === st.saved; };
     ta.addEventListener("scroll", () => (gutter.scrollTop = ta.scrollTop));
-    ta.addEventListener("input", () => { lines(); dirty.hidden = ta.value === saved; });
+    ta.addEventListener("input", () => { st.text = ta.value; lines(); setDirty(); });
     ta.addEventListener("keydown", (ev) => {
-      if (ev.key === "Tab" && !ta.readOnly) {
-        ev.preventDefault();
-        const s = ta.selectionStart, en = ta.selectionEnd;
-        ta.setRangeText("  ", s, en, "end");
-        ta.dispatchEvent(new Event("input"));
-      }
+      if (ev.key === "Tab" && !ta.readOnly) { ev.preventDefault(); ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end"); ta.dispatchEvent(new Event("input")); }
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "s") { ev.preventDefault(); save(); }
     });
-    dirtyCheck = () => ta.value !== saved;
+    dirtyCheck = () => st.text !== st.saved;
     const msg = (cls, html) => ($("#cfg-msg").innerHTML = html ? `<div class="msg ${cls}">${html}</div>` : "");
+
+    // --- tree ---
+    const fmtVal = (v) => {
+      if (v === undefined) return "";
+      if (v === null) return `<span class="faint">null</span>`;
+      if (typeof v === "string") return esc(v === "" ? "''" : v);
+      return esc(JSON.stringify(v));
+    };
+    const glyph = { changed: "~", added: "+", removed: "−" };
+    const nodeHtml = (n, depth) => {
+      if (st.onlyDiff && st.against && n.n === 0) return "";
+      const doc = st.docs ? st.docs[n.p] : null;
+      const key = `<span class="ck" ${doc ? `title="${esc(doc)}"` : ""}>${esc(n.k)}</span>${doc ? `<button class="ci" data-doc="${esc(n.p)}" aria-label="Description" title="${esc(doc)}">i</button>` : ""}`;
+      const mark = n.s !== "same" ? `<span class="cm" title="${n.s}">${glyph[n.s]}</span>` : "";
+      if (n.c && n.c.length) {
+        // Open: every node with differences below it (at any depth); without a comparison the top level
+        const dflt = st.against ? n.n > 0 : depth === 0;
+        const open = st.toggled.has(n.p) ? st.toggled.get(n.p) : dflt;
+        const count = n.n ? `<span class="cnt" title="${n.n} difference${n.n > 1 ? "s" : ""} below">${n.n}</span>` : "";
+        return `<details class="cn s-${n.s} ${n.n ? "has" : ""}" data-p="${esc(n.p)}" ${open ? "open" : ""}><summary>${mark}${key}${count}${n.t === "seq" ? `<span class="faint small">[${n.c.length}]</span>` : ""}</summary>
+          <div class="cc">${n.c.map((c) => nodeHtml(c, depth + 1)).join("")}</div></details>`;
+      }
+      let value;
+      if (n.s === "changed") value = `<span class="cv new">${fmtVal(n.v)}</span><span class="cv old" title="${esc(st.against)}">${fmtVal(n.o)}</span>`;
+      else if (n.s === "removed") value = `<span class="cv old">${fmtVal(n.o)}</span>`;
+      else value = `<span class="cv">${n.t === "map" ? "{}" : n.t === "seq" ? "[]" : fmtVal(n.v)}</span>`;
+      return `<div class="cn leaf s-${n.s}" data-p="${esc(n.p)}">${mark}${key}<span class="sep">:</span>${value}</div>`;
+    };
+    let treeSeq = 0;
+    const renderTree = async () => {
+      if (!document.body.contains(el) || !$("#tree")) return; // the tab was left (e.g. the descriptions arrived late)
+      const seq = ++treeSeq;
+      let r;
+      try {
+        r = await api("/config-tree", { method: "POST", json: { text: st.text, against: st.against || null } });
+      } catch (err) { $("#tree").innerHTML = `<div class="msg err">${esc(err.message)}</div>`; return; }
+      if (seq !== treeSeq || !$("#tree")) return;
+      st.tree = r.tree;
+      $("#tree-summary").innerHTML = st.against
+        ? `<b class="num">${r.tree.n}</b> difference${r.tree.n === 1 ? "" : "s"} against <a href="#/exp/${ep(st.against)}/config">${esc(st.against)}</a>${st.text !== st.saved ? " (unsaved edits included)" : ""}`
+        : "No comparison";
+      $("#tree").innerHTML = r.tree.c.map((c) => nodeHtml(c, 0)).join("") || `<div class="empty">Empty config.</div>`;
+    };
+    $("#tree").addEventListener("toggle", (ev) => { const d = ev.target; if (d.dataset && d.dataset.p !== undefined) st.toggled.set(d.dataset.p, d.open); }, true);
+    $("#tree").addEventListener("click", (ev) => {
+      const b = ev.target.closest(".ci");
+      if (!b) return;
+      ev.preventDefault();
+      const row = b.closest(".leaf") || b.closest("summary");
+      const next = row.nextElementSibling;
+      if (next && next.classList.contains("cdoc")) next.remove();
+      else row.insertAdjacentHTML("afterend", `<div class="cdoc">${esc(st.docs[b.dataset.doc])}</div>`);
+    });
+    const setAll = (open) => { const walk = (n) => { if (n.c && n.c.length) { st.toggled.set(n.p, open); n.c.forEach(walk); } }; (st.tree?.c || []).forEach(walk); renderTree(); };
+    $("#expand").onclick = () => setAll(true);
+    $("#collapse").onclick = () => setAll(false);
+    $("#only-diff").onchange = (ev) => { st.onlyDiff = ev.target.checked; renderTree(); };
+    $("#cfg-against").onchange = (ev) => { st.against = ev.target.value; st.toggled.clear(); renderTree(); };
+    el.querySelectorAll("#cfg-view button").forEach((b) => (b.onclick = () => {
+      st.view = b.dataset.v;
+      el.querySelectorAll("#cfg-view button").forEach((x) => x.classList.toggle("on", x === b));
+      $("#tree-view").hidden = st.view !== "tree";
+      $("#edit-view").hidden = st.view !== "edit";
+      if (st.view === "tree") renderTree();
+    }));
+    await renderTree();
+    // Parameter descriptions, derived from the experiment's code (slow the first time: imports the model)
+    api(`/experiments/${ep(e.name)}/config-docs`).then((docs) => { st.docs = docs; if (st.view === "tree") renderTree(); }).catch(() => {});
+
+    // --- editing ---
     const save = async () => {
       try {
-        await api(`/experiments/${enc(e.name)}/config`, { method: "PUT", text: ta.value });
-        saved = ta.value; dirty.hidden = true; msg("ok", "Saved."); return true;
+        await api(`/experiments/${ep(e.name)}/config`, { method: "PUT", text: st.text });
+        st.saved = st.text; setDirty(); msg("ok", "Saved."); return true;
       } catch (err) { msg("err", esc(err.message)); return false; }
     };
-    if (editable) {
-      $("#save").onclick = save;
-      $("#revert").onclick = () => { ta.value = saved; ta.dispatchEvent(new Event("input")); };
-      $("#validate").onclick = async () => {
-        if (!(await save())) return;
-        msg("info", "Validating with LightningCLI (--print_config)…");
-        try {
-          const r = await api(`/experiments/${enc(e.name)}/validate`, { method: "POST" });
-          const job = await waitJob(r.job);
-          job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config<pre>${esc(job.log)}</pre>`);
-        } catch (err) { msg("err", esc(err.message)); }
-      };
-      const ss = $("#save-start");
-      if (ss) ss.onclick = async () => {
-        if (!(await save())) return;
-        msg("info", "Validating, then queueing…");
-        try {
-          const r = await api(`/experiments/${enc(e.name)}/start`, { method: "POST" });
-          const job = await waitJob(r.job);
-          if (job.status === "done") { toast(`${e.name} is queued`); dirtyCheck = null; location.hash = "#/"; }
-          else msg("err", `Invalid config — not started<pre>${esc(job.log)}</pre>`);
-        } catch (err) { msg("err", esc(err.message)); }
-      };
-    }
-    const sd = $("#show-diff");
-    if (sd) sd.onclick = async () => {
-      const d = await api(`/experiments/${enc(e.name)}/diff`);
-      showDiff(`Config: ${e.parent} → ${e.name}`, d.config || "(identical)");
+    if (!editable) return;
+    api("/config-files").then((files) => { $("#cfg-files").innerHTML = files.map((f) => `<option value="file:${esc(f)}">${esc(f)}</option>`).join(""); }).catch(() => {});
+    $("#cfg-load").onchange = async (ev) => {
+      const v = ev.target.value;
+      ev.target.value = "";
+      if (!v) return;
+      if (st.text !== st.saved && !confirm("Replace the unsaved edits?")) return;
+      const [kind, source] = [v.slice(0, v.indexOf(":")), v.slice(v.indexOf(":") + 1)];
+      msg("info", `Loading the config of ${esc(source)}…`);
+      try {
+        const q = kind === "exp" ? `source=${enc(source)}` : `file=${enc(source)}`;
+        const r = await api(`/experiments/${ep(e.name)}/config-from?${q}`);
+        st.text = r.text; ta.value = r.text; lines(); setDirty();
+        msg("info", `Loaded from <b>${esc(source)}</b> (not saved yet): review the differences, refine, then Save.`);
+        renderTree();
+      } catch (err) { msg("err", esc(err.message)); }
+    };
+    $("#save").onclick = async () => { if (await save()) renderTree(); };
+    $("#revert").onclick = () => { st.text = st.saved; ta.value = st.saved; lines(); setDirty(); renderTree(); };
+    $("#validate").onclick = async () => {
+      if (!(await save())) return;
+      msg("info", "Validating with LightningCLI (--print_config)…");
+      try {
+        const r = await api(`/experiments/${ep(e.name)}/validate`, { method: "POST" });
+        const job = await waitJob(r.job);
+        job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config<pre>${esc(job.log)}</pre>`);
+      } catch (err) { msg("err", esc(err.message)); }
+    };
+    const ss = $("#save-start");
+    if (ss) ss.onclick = async () => {
+      if (!(await save())) return;
+      msg("info", "Validating, then queueing…");
+      try {
+        const r = await api(`/experiments/${ep(e.name)}/start`, { method: "POST" });
+        const job = await waitJob(r.job);
+        if (job.status === "done") { toast(`${e.name} is queued`); dirtyCheck = null; location.hash = "#/"; }
+        else msg("err", `Invalid config — not started<pre>${esc(job.log)}</pre>`);
+      } catch (err) { msg("err", esc(err.message)); }
     };
   }
 
@@ -644,10 +829,13 @@
 
   async function metricsTab(el, e) {
     let tags;
-    try { tags = await api(`/experiments/${enc(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
+    try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
     if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
     const g = groupTags(tags);
-    const all = (await api("/experiments")).filter((x) => x.name !== e.name && x.metrics_db);
+    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const hasBaseline = baseline && baseline !== e.name && all.some((x) => x.name === baseline);
     const st = { x: "epoch", smooth: 0.6, compare: [], robust: true };
     el.innerHTML = `
       <div class="row section">
@@ -655,6 +843,7 @@
         <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
         <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
         <span class="grow"></span>
+        ${hasBaseline ? `<label class="check small"><input type="checkbox" id="cmp-base"> ★ baseline ${esc(shortOf(baseline))}</label>` : ""}
         <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint"></span></summary>
           <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
             <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
@@ -714,7 +903,7 @@
       if (!body) return;
       const metrics = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"];
       const tagsWanted = g.classes.flatMap((c) => metrics.map((m) => `Metric/${m}/${c}`)).filter(g.has);
-      const data = await api(`/experiments/${enc(e.name)}/scalars?tags=${tagsWanted.map(enc).join(",")}&max_points=0`);
+      const data = await api(`/experiments/${ep(e.name)}/scalars?tags=${tagsWanted.map(enc).join(",")}&max_points=0`);
       const last = (t) => { const s = data[t]; return s && s.length ? s[s.length - 1][2] : null; };
       body.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Class</th>${metrics.map((m) => `<th class="n">${m}</th>`).join("")}</tr></thead><tbody>
         ${g.classes.map((c) => `<tr><td>${esc(c)}</td>${metrics.map((m) => `<td class="n">${num(last(`Metric/${m}/${c}`), 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
@@ -744,11 +933,19 @@
     $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
     $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
     $("#cmp-filter").oninput = (ev) => el.querySelectorAll("#cmp-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
-    el.querySelectorAll("#cmp-list input").forEach((cb) => (cb.onchange = () => {
+    const syncCompare = () => {
       st.compare = [...el.querySelectorAll("#cmp-list input:checked")].map((x) => x.value).slice(0, 7);
       $("#cmp-n").textContent = st.compare.length ? `(${st.compare.length})` : "";
+      const cb = $("#cmp-base");
+      if (cb) cb.checked = st.compare.includes(baseline);
       refill();
-    }));
+    };
+    el.querySelectorAll("#cmp-list input").forEach((cb) => (cb.onchange = syncCompare));
+    const cbBase = $("#cmp-base");
+    if (cbBase) cbBase.onchange = () => {
+      const box = [...el.querySelectorAll("#cmp-list input")].find((x) => x.value === baseline);
+      if (box) { box.checked = cbBase.checked; syncCompare(); }
+    };
     if (e.alive) every(30000, refill);
   }
 
@@ -758,8 +955,8 @@
     const key = name + "/" + id;
     if (frameCache.has(key)) { const v = frameCache.get(key); frameCache.delete(key); frameCache.set(key, v); return v; }
     const [res, boxes] = await Promise.all([
-      api(`/experiments/${enc(name)}/pointclouds/${id}/points`, { raw: true }),
-      api(`/experiments/${enc(name)}/pointclouds/${id}/boxes`),
+      api(`/experiments/${ep(name)}/pointclouds/${id}/points`, { raw: true }),
+      api(`/experiments/${ep(name)}/pointclouds/${id}/boxes`),
     ]);
     const frame = { points: await res.arrayBuffer(), boxes: boxes.boxes || {}, meta: boxes.meta || {}, n: boxes.n_points };
     frameCache.set(key, frame);
@@ -768,11 +965,11 @@
   }
 
   async function pointcloudsTab(el, e) {
-    const list = await api(`/experiments/${enc(e.name)}/pointclouds`);
+    const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
     const byTag = new Map();
     for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
     const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    const ckpts = e.kind === "managed" ? await api(`/experiments/${enc(e.name)}/checkpoints`).catch(() => []) : [];
+    const ckpts = e.kind === "managed" ? await api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []) : [];
     el.innerHTML = `
       <div class="viewer-wrap">
         <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
@@ -842,7 +1039,7 @@
       go.disabled = true;
       $("#r-msg").textContent = "rendering on the CPU…";
       try {
-        const r = await api(`/experiments/${enc(e.name)}/render`, { method: "POST", json: { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value } });
+        const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value } });
         const job = await waitJob(r.job);
         if (job.status === "done") { toast("Rendered"); route(); } else showError("Rendering failed", job.log);
       } catch (err) { showError(err.message); }
@@ -858,13 +1055,13 @@
 
   // Images
   async function imagesTab(el, e) {
-    const list = await api(`/experiments/${enc(e.name)}/images`);
+    const list = await api(`/experiments/${ep(e.name)}/images`);
     if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
     const tags = [...new Set(list.map((i) => i.tag))].sort();
     el.innerHTML = `<div class="row section"><select id="img-tag"><option value="">All tags (${list.length})</option>${tags.map((t) => `<option>${esc(t)}</option>`).join("")}</select></div><div class="images" id="imgs"></div>`;
     const draw = () => {
       const t = $("#img-tag").value;
-      $("#imgs").innerHTML = list.filter((i) => !t || i.tag === t).slice(0, 60).map((i) => `<figure><img loading="lazy" src="/api/experiments/${enc(e.name)}/images/${i.id}" alt="${esc(i.tag)}"><figcaption>${esc(i.tag)} · step ${i.step}</figcaption></figure>`).join("");
+      $("#imgs").innerHTML = list.filter((i) => !t || i.tag === t).slice(0, 60).map((i) => `<figure><img loading="lazy" src="/api/experiments/${ep(e.name)}/images/${i.id}" alt="${esc(i.tag)}"><figcaption>${esc(i.tag)} · step ${i.step}</figcaption></figure>`).join("");
     };
     $("#img-tag").onchange = draw;
     draw();
@@ -876,7 +1073,7 @@
     el.innerHTML = `<div class="row section"><button id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
     const pre = $("#log");
     const load = async () => {
-      const r = await api(`/experiments/${enc(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
+      const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
       const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
       pre.textContent = r.text || "(empty)";
       $("#log-path").textContent = r.path || "";
@@ -890,7 +1087,7 @@
 
   // Code
   async function codeTab(el, e) {
-    const d = await api(`/experiments/${enc(e.name)}/diff`);
+    const d = await api(`/experiments/${ep(e.name)}/diff`);
     el.innerHTML = `
       <p class="muted small">Changes against the base <span class="mono">${esc(e.base_ref || "")} ${esc((d.base_commit || "").slice(0, 10))}</span>, including uncommitted work in <span class="mono">${esc(e.worktree || "")}</span>. ${e.snapshot_commit ? "At start, everything was committed to the experiment branch." : "Everything is committed to the experiment branch when it starts."}</p>
       <pre class="diff">${d.code ? diffHtml(d.code) : "(no code changes)"}</pre>
@@ -916,11 +1113,11 @@
       $("#c-charts").innerHTML = "";
       const sel = all.filter((x) => names.includes(x.name));
       $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th><th class="n">NDS</th><th class="n">best</th><th class="n">mAP</th><th class="n">Val loss</th></tr></thead><tbody>
-        ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${enc(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
+        ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
           <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
           <td class="n">${num(x.summary?.nds?.last)}</td><td class="n muted">${num(x.summary?.nds?.best)}</td><td class="n">${num(x.summary?.map?.last)}</td><td class="n">${num(x.summary?.val_loss?.last, 3)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
       if (!sel.length) return;
-      const tags = await api(`/experiments/${enc(sel[0].name)}/tags`).catch(() => []);
+      const tags = await api(`/experiments/${ep(sel[0].name)}/tags`).catch(() => []);
       const g = groupTags(tags);
       const tagSel = $("#c-tag");
       const current = tagSel.value;
@@ -931,7 +1128,7 @@
       const extra = options.find((c) => c.key === tagSel.value);
       if (extra && !chosen.includes(extra)) chosen.unshift(extra);
       const tagList = [...new Set(chosen.flatMap((c) => c.tags.map((t) => t.tag)))];
-      const data = await api(`/compare?names=${sel.map((x) => enc(x.name)).join(",")}&tags=${tagList.map(enc).join(",")}`);
+      const data = await api(`/compare?names=${sel.map((x) => ep(x.name)).join(",")}&tags=${tagList.map(enc).join(",")}`);
       for (const c of chosen) {
         const card = document.createElement("div");
         card.className = "card chart-card";
@@ -970,7 +1167,7 @@
         <div class="row section"><h1 class="grow">System</h1><button id="import">Re-import TensorBoard runs</button></div>
         <div class="grid2 section">
           <div class="card"><h3>Scheduler</h3><dl class="kv">
-            <dt>Running</dt><dd>${s.active.map((n) => `<a href="#/exp/${enc(n)}">${esc(n)}</a>`).join(", ") || "–"}</dd>
+            <dt>Running</dt><dd>${s.active.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ") || "–"}</dd>
             <dt>Queue</dt><dd>${s.queue.map(esc).join(" → ") || "–"}</dd>
             <dt>External</dt><dd>${s.block_on_external ? "a training not started by expmgr blocks the queue" : "ignored"}${s.blocked_by_external ? " — <b>blocking now</b>" : ""}</dd>
             <dt>Disk free</dt><dd>${s.disk_free ? (s.disk_free / 1e9).toFixed(1) + " GB" : "–"}</dd>
@@ -979,9 +1176,9 @@
           <div class="card"><h3>Trainings and queue scripts outside of expmgr</h3>
             ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
             <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
-            ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${enc(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
+            ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
-          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${enc(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
+          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
             <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
       $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
       main.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));

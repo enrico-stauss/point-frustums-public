@@ -226,3 +226,48 @@ dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); disp
   .chart { height: 200px; }
   input, select, textarea { font-size: 16px; } /* no zoom on focus in iOS Safari */
 }
+
+/* groups in the history */
+.hgroup { margin-bottom: 12px; }
+.hgroup-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; padding: 10px 14px; cursor: pointer; list-style-position: inside; }
+.hgroup[open] .hgroup-head { border-bottom: 1px solid var(--border); }
+tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.delta { font-size: 11.5px; margin-left: 4px; color: var(--ink-3); }
+.delta.better { color: var(--good-ink); }
+.delta.worse { color: var(--critical); }
+.crumb { color: var(--ink-2); font-weight: 500; }
+
+/* config tree */
+.cfg-bar { gap: 8px; }
+.ctree { padding: 8px 10px; font: 12.5px/1.6 var(--mono); overflow-x: auto; }
+.ctree details > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; padding: 1px 4px; border-radius: 4px; }
+.ctree details > summary::-webkit-details-marker { display: none; }
+.ctree details > summary::before { content: "▸"; color: var(--ink-3); width: 10px; display: inline-block; font-size: 11px; }
+.ctree details[open] > summary::before { content: "▾"; }
+.ctree summary:hover, .ctree .leaf:hover { background: var(--surface-2); }
+.ctree .cc { margin-left: 14px; padding-left: 8px; border-left: 1px solid var(--grid); }
+.ctree .leaf { display: flex; align-items: baseline; gap: 6px; padding: 1px 4px 1px 20px; border-radius: 4px; flex-wrap: wrap; }
+.ctree .ck { color: var(--ink); }
+.ctree .sep { color: var(--ink-3); margin-left: -4px; }
+.ctree .cv { color: var(--ink-2); overflow-wrap: anywhere; }
+.ctree .cv.new { color: var(--ink); font-weight: 650; }
+.ctree .cv.old { text-decoration: line-through; color: var(--ink-3); }
+.ctree .cm { width: 12px; text-align: center; font-weight: 700; margin-left: -16px; }
+.ctree .leaf .cm { margin-left: -16px; }
+.ctree .s-changed > .cm, .ctree .s-changed > summary > .cm { color: var(--serious); }
+.ctree .s-added > .cm, .ctree .s-added > summary > .cm, .ctree .s-added .ck { color: var(--good-ink); }
+.ctree .s-removed > .cm, .ctree .s-removed > summary > .cm, .ctree .s-removed .ck { color: var(--critical); }
+.ctree .leaf.s-changed { background: color-mix(in srgb, var(--serious) 10%, transparent); }
+.ctree .leaf.s-added { background: color-mix(in srgb, var(--good) 10%, transparent); }
+.ctree .leaf.s-removed { background: color-mix(in srgb, var(--critical) 9%, transparent); }
+.ctree details.has > summary > .ck { font-weight: 650; }
+.ctree .cnt { font: 600 11px/1 -apple-system, BlinkMacSystemFont, sans-serif; color: #fff; background: var(--serious); border-radius: 999px; padding: 2px 6px; }
+.ctree .ci { font: italic 600 10px/1 Georgia, serif; min-height: 0; width: 15px; height: 15px; padding: 0; justify-content: center; border-radius: 50%; color: var(--ink-3); border-color: var(--axis); }
+.ctree .cdoc { margin: 2px 0 4px 24px; padding: 4px 8px; font: 12px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; color: var(--ink-2); background: var(--surface-2); border-radius: 6px; max-width: 760px; }
+
+/* descriptions: dotted keys with a tooltip; the (i) for touch screens, on hover elsewhere */
+.ctree .ck[title] { text-decoration: underline dotted var(--axis); text-underline-offset: 3px; cursor: help; }
+@media (hover: hover) {
+  .ctree .ci { opacity: 0; }
+  .ctree .leaf:hover .ci, .ctree summary:hover .ci, .ctree .ci:focus-visible { opacity: 1; }
+}

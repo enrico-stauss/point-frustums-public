@@ -218,11 +218,11 @@ async fn experiment_lifecycle() {
     h.send(Method::PATCH, "/api/groups/g", json!({"baseline": "g/a"})).await;
     assert_eq!(h.get("/api/groups").await[0]["baseline"], "g/a");
     let tree = h.send(Method::POST, "/api/config-tree", json!({"id": "g/b", "against": "g/a"})).await;
-    // b's config differs from a's only in its output paths (default_root_dir and the logger's save_dir)
-    assert_eq!(tree["tree"]["n"], 2, "{}", tree["tree"]);
+    // b's config differs from a's only in its output paths, which do not count
+    assert_eq!(tree["tree"]["n"], 0, "{}", tree["tree"]);
     let edited_b = b_config.as_str().unwrap().replace("log_every_n_steps: 1", "log_every_n_steps: 7");
     let tree = h.send(Method::POST, "/api/config-tree", json!({"text": edited_b, "against": "g/a"})).await;
-    assert_eq!(tree["tree"]["n"], 3);
+    assert_eq!(tree["tree"]["n"], 1);
     let from = h.get("/api/experiments/g/b/config-from?source=g/a").await;
     assert!(from["text"].as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
     let from = h.get("/api/experiments/g/b/config-from?file=overlay.yaml").await;

@@ -38,6 +38,9 @@ pub fn parse(text: &str) -> Result<Yaml> {
     Ok(value)
 }
 
+/// Output locations differ between any two runs by construction: they are not counted as differences
+const OUTPUT_KEYS: [&str; 3] = ["default_root_dir", "save_dir", "dirpath"];
+
 fn json(y: &Yaml) -> Json {
     serde_json::to_value(y).unwrap_or(Json::Null)
 }
@@ -128,7 +131,7 @@ fn build(key: &str, path: &str, this: Option<&Yaml>, other: Option<&Yaml>, compa
         (Some(a), b) => {
             node.v = Some(json(a));
             if let Some(b) = b {
-                if !equal(a, b) {
+                if !equal(a, b) && !OUTPUT_KEYS.contains(&key) {
                     node.o = Some(json(b));
                     node.s = "changed";
                     node.n = 1;
@@ -246,6 +249,13 @@ mod tests {
         let labels: Vec<_> = cb.c.iter().map(|c| (c.k.as_str(), c.s, c.n)).collect();
         assert_eq!(labels, [("[0] A", "same", 0), ("[1] New", "added", 1), ("[2] B", "same", 1), ("[–] Old", "removed", 1)]);
         assert_eq!(find(&n, "cb[2].init_args.m").s, "changed");
+    }
+
+    #[test]
+    fn output_locations_are_not_differences() {
+        let n = t("trainer:\n  default_root_dir: /a\n  max_epochs: 1\n", Some("trainer:\n  default_root_dir: /b\n  max_epochs: 2\n"));
+        assert_eq!(n.n, 1);
+        assert_eq!(find(&n, "trainer.default_root_dir").s, "same");
     }
 
     #[test]

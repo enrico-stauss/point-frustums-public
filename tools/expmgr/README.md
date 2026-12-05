@@ -3,10 +3,14 @@
 A small server (Rust) with a web UI, an HTTP API and a CLI to create, schedule, run, monitor and compare training
 experiments of this repository, plus a Python side that logs into SQLite.
 
-- **Experiments are worktrees.** Each experiment gets a fresh git worktree and branch `exp/<name>`
-  (`training_logs/experiments/<name>/code`) and one complete config file (`experiment.yaml` in the worktree). Code and
-  config can be changed until the experiment is started; at start, everything in the worktree (tracked changes and new
-  files that git does not ignore) is committed onto its branch, so the branch records exactly what ran.
+- **Experiments are worktrees, in groups.** An experiment `<group>/<name>` gets a fresh git worktree and branch
+  `exp/<group>/<name>` (`training_logs/experiments/<group>/<name>/{code,run}`) and one complete config file at
+  `experiments/<group>/<name>/config.yaml` inside its worktree: everything an experiment adds to its branch lives under
+  its own path, so experiment branches merge without conflicts. Code and config can be changed until the experiment is
+  started; at start, everything in the worktree (tracked changes and new files that git does not ignore) is committed
+  onto its branch, so the branch records exactly what ran.
+- **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
+  metric differences to it, and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
 - **Trainings outside of expmgr block the queue** (any `point_frustums fit` process and queue scripts
@@ -16,7 +20,8 @@ experiments of this repository, plus a Python side that logs into SQLite.
   server re-adopts it by pid at the next start.
 - **Metrics in SQLite.** The launcher adds a logger and a callback to the configured ones (TensorBoard keeps working):
   scalars, progress heartbeats (for an exact ETA), events, and point cloud frames go into `run/metrics.db`. Runs logged
-  to TensorBoard before expmgr are imported read-only (and re-imported every 5 min while their training runs).
+  to TensorBoard before expmgr are imported read-only into the group of their name prefix (`cmp-max` → `cmp`; movable)
+  and re-imported every 5 min while their training runs.
 - **Point clouds** are logged compactly (≤ 60k points, int16 cm + intensity, ~220 kB per frame compressed) and rendered
   with WebGL; the browser inflates and uploads them to the GPU without per-point JavaScript.
 
@@ -35,9 +40,20 @@ sets `X-Forwarded-Proto: https`).
 
 Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
 
+## Config viewer
+
+The Config tab shows the config as a foldable tree compared with the group's baseline (or the parent, or any
+experiment): every node shows how many values below it differ, changed/added/removed values are marked (`~ + −`) with
+the other value struck through; "Only differences" hides the rest. Output locations (`default_root_dir`, `save_dir`,
+`dirpath`) differ between any two runs and are not counted. Parameter descriptions (tooltip, or (i) on touch screens)
+are derived from the experiment's own code by `python/expmgr/configdocs.py`: it follows the `class_path`s and the type
+hints of the constructors (dataclasses included) and reads their docstrings (reST, Google, numpydoc) and dataclass field
+comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
+resolved onto the base config (not saved until Save), to refine from there.
+
 ## Workflow
 
-1. **New experiment** (UI button, `expmgr new`, or `POST /api/experiments`): fork an experiment (its code — the commit
+1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
    it ran, or its branch with uncommitted changes — and its config), or resolve overlay config files onto
    `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
 2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
@@ -50,8 +66,10 @@ Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no ex
 
 ```sh
 expmgr ls                                   # table; --json for everything
-expmgr show NAME
-expmgr new NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
+expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr groups ; expmgr baseline GROUP/NAME [--clear]
+expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
 expmgr start NAME [--no-validate] [--ignore-external] [--wait]
 expmgr stop NAME                            # running: SIGINT; queued: back to draft
@@ -72,8 +90,9 @@ every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training fr
 
 Use the CLI (or the HTTP API it wraps) rather than editing files of other experiments:
 
-- Create with `expmgr new NAME --from PARENT --wait`; change code only inside that experiment's worktree
-  (`expmgr show NAME` → `worktree`) and the config through `set-config`; `expmgr validate NAME` before `start`.
+- Create with `expmgr new GROUP/NAME --from PARENT --wait`; change code only inside that experiment's worktree
+  (`expmgr show ID` → `worktree`) and the config through `set-config`; check `expmgr config-diff ID` (against the
+  group's baseline) and `expmgr validate ID` before `start`.
 - Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
   progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
 - Do not stop or reorder experiments you did not start unless asked.
@@ -85,14 +104,18 @@ All under `/api`, JSON unless noted:
 | Method | Path | |
 |---|---|---|
 | GET | `/experiments[?archived=1]` | list with progress and key metrics |
-| POST | `/experiments` | create: `{name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET/PATCH/DELETE | `/experiments/{name}` | details (+ jobs, meta) / `{description?, archived?, options?}` / delete (`?run=1` with the run dir) |
-| GET/PUT | `/experiments/{name}/config` | the complete YAML (text) |
-| POST | `/experiments/{name}/validate`, `/start[?validate=0][&ignore_external=1]`, `/stop` | |
-| GET | `/experiments/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
-| GET | `/experiments/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
-| GET | `/experiments/{name}/images`, `/images/{id}` | imported TensorBoard images |
-| POST | `/experiments/{name}/render` | `{ckpt, indices, split?}` → `{job}` |
+| POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options?, group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
+| GET | `/experiments/{group}/{name}/config-from?source=ID` or `?file=PATH` | a config to start from (output paths rewritten; not saved) |
+| GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
+| POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
+| GET/POST, PATCH | `/groups`, `/groups/{group}` | groups / `{name, description?}` / `{baseline?: ID or "", description?}` |
+| POST | `/experiments/{group}/{name}/validate`, `/start[?validate=0][&ignore_external=1]`, `/stop` | |
+| GET | `/experiments/{group}/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
+| GET | `/experiments/{group}/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
+| GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices, split?}` → `{job}` |
 | PUT | `/queue` | `{order: [all queued names]}` |
 | GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
 | POST | `/import` | `{runs?, if_changed?}` |
@@ -102,13 +125,14 @@ All under `/api`, JSON unless noted:
 
 ```
 tools/expmgr/
-  src/        server: api.rs (HTTP), app.rs (lifecycle, scheduler), db.rs (central DB), metrics.rs (run stores,
+  src/        server: api.rs (HTTP), app.rs (lifecycle, scheduler), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
+              configdocs.py (parameter descriptions)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, token, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
-training_logs/experiments/<name>/{code,run}
+training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
 ```
 
 The compiled extension (`point_frustums/_C*.so`) of a new worktree comes from a cache keyed by the git hashes of

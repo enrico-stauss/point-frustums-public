@@ -485,6 +485,10 @@ impl App {
                 let dir = self.settings.experiment_dir(name);
                 if dir.starts_with(&self.settings.experiments) && dir.exists() {
                     std::fs::remove_dir_all(&dir)?;
+                    // The group's directory, once empty
+                    if let Some(group_dir) = dir.parent().filter(|p| *p != self.settings.experiments) {
+                        let _ = std::fs::remove_dir(group_dir);
+                    }
                 }
             }
         }
