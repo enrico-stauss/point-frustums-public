@@ -1097,7 +1097,11 @@
     let tags;
     try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
     if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
-    const g = groupTags(tags);
+    // The train / val sibling of each tag: a run without a validation yet still shows the validation of the runs it
+    //   is compared with (their series are fetched by tag; a run without the tag has no points)
+    const own = new Set(tags.map((t) => t.name));
+    const siblings = tags.flatMap((t) => { const m = t.name.match(/^(.*)\/(train|val)$/); return m ? [`${m[1]}/${m[2] === "train" ? "val" : "train"}`] : []; });
+    const g = groupTags([...tags, ...[...new Set(siblings)].filter((n) => !own.has(n)).map((name) => ({ name }))]);
     const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
     const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
     const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
