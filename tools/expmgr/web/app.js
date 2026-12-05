@@ -941,19 +941,25 @@
     // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
     const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
     const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
+    // Cards are moved only if they are out of order: moving a node (e.g. under the pointer or with focus) can make the
+    //   browser lose its scroll anchor and jump
+    let pos = 0;
+    const place = (card) => {
+      const at = container.children[pos++] || null;
+      if (at !== card) container.insertBefore(card, at);
+      return card;
+    };
     const newCard = (title) => {
       const old = oldCards.get(title);
       if (old) {
         oldCards.delete(title);
-        container.append(old); // keeps the order of the charts
-        return old;
+        return place(old);
       }
       const card = document.createElement("div");
       card.className = "card chart-card";
       card.dataset.title = title;
       card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
-      container.append(card);
-      return card;
+      return place(card);
     };
     const chartIn = (card, opts) => {
       if (card._chart) card._chart.set(opts);

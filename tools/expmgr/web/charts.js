@@ -138,6 +138,9 @@
       const ordered = [...this.opts.series].sort((a, b) => (a.dash ? 1 : 0) - (b.dash ? 1 : 0)); // solid swatches first
       const s = ordered.filter((x) => !x.hideInLegend && !seen.has(x.label) && seen.add(x.label));
       s.sort((a, b) => this.opts.series.indexOf(a) - this.opts.series.indexOf(b));
+      // A refresh rebuilds the legend: keep the focus on a tool button (just clicked) without scrolling
+      const focused = this.legend.contains(document.activeElement) ? document.activeElement.dataset.a : null;
+      if (focused) queueMicrotask(() => this.tools?.querySelector(`[data-a=${focused}]`)?.focus({ preventScroll: true }));
       this.legend.innerHTML = "";
       // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart to zoom, double-click resets)
       this.tools = document.createElement("span");
