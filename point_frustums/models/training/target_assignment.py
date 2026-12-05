@@ -116,3 +116,72 @@ def sinkhorn(
     # Transport plan pi = diag(a)*K*diag(b)
     pi = torch.exp((v[:, None] + u[None, :] - cost) / eps)
     return pi
+
+
+def dynamic_k(
+    iou: torch.Tensor,
+    n_candidates: torch.Tensor,
+    strategy: str = "iou_sum",
+    min_k: int = 5,
+    max_k: int = 30,
+    quality_mass: float = 3.0,
+    probability: torch.Tensor | None = None,
+    quality_exponents: tuple[float, float] = (0.5, 0.5),
+) -> torch.Tensor:
+    """
+    The dynamic k (supply) of each target in the optimal transport assignment, from the quality of its predictions.
+    :param iou: The IoUs between the predictions and the targets, zero outside the pre-mapping [N, M]
+    :param n_candidates: The number of predictions pre-mapped to each target [M]
+    :param strategy:
+        `iou_sum`:      the sum of the max_k largest IoUs, at least min_k (OTA/SimOTA)
+        `quality_mass`: the number of the largest qualities (in descending order) that accumulate to quality_mass;
+                        max_k if they never do, but at most the number of candidates; at least min_k.
+    :param min_k: The lower bound of k
+    :param max_k: The number of predictions considered per target, the upper bound of k
+    :param quality_mass: The quality mass that the predictions assigned to a target should accumulate
+    :param probability: The predicted probability of the target class [N, M] (quality_mass only); without, the quality
+        is the IoU
+    :param quality_exponents: The exponents (a, b) of the quality p^a * IoU^b (quality_mass only)
+    :return: The dynamic k of each target [M]
+    """
+    if strategy == "iou_sum":
+        top = torch.topk(iou, dim=0, k=min(max_k, iou.shape[0])).values
+        return torch.clamp(top.sum(dim=0), min=min_k)
+    if strategy != "quality_mass":
+        raise ValueError(f"Unknown dynamic k strategy {strategy}.")
+    quality = iou
+    if probability is not None:
+        quality = probability ** quality_exponents[0] * iou.clamp(min=0) ** quality_exponents[1]
+    top = torch.topk(quality, dim=0, k=min(max_k, quality.shape[0])).values
+    # The number of predictions required to reach the quality mass: those whose preceding partial sum is below it
+    partial_sum = torch.cumsum(top, dim=0) - top
+    k = (partial_sum < quality_mass).sum(dim=0)
+    k = torch.minimum(k, n_candidates.to(k))
+    return torch.clamp(k, min=min_k).float()
+
+
+def limit_positives_to_k(match_index: torch.Tensor, pi: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """
+    Keep at most ceil(k) of the predictions assigned to each target, those with the largest share of the transport plan
+    in the column of the target; assign the others to the background.
+    :param match_index: The target index of each prediction, -1 for the background [N]
+    :param pi: The transport plan without the background column [N, M]
+    :param k: The dynamic k of each target [M]
+    :return: The limited target index of each prediction [N]
+    """
+    foreground = match_index >= 0
+    if not foreground.any():
+        return match_index
+    rows = foreground.nonzero()[:, 0]
+    targets = match_index[rows]
+    share = pi[rows, targets]
+    # Sort by the target (stable), within each target by the descending share: the rank within its target
+    order = torch.argsort(share, descending=True, stable=True)
+    order = order[torch.argsort(targets[order], stable=True)]
+    counts = torch.bincount(targets, minlength=pi.shape[1])
+    starts = torch.cumsum(counts, dim=0) - counts
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(order.numel(), device=order.device) - starts[targets[order]]
+    limited = match_index.clone()
+    limited[rows[rank >= torch.ceil(k[targets]).long()]] = -1
+    return limited

@@ -4,6 +4,7 @@ pre-mapping by receptive fields, the cost matrix, the unbalanced Sinkhorn solver
 predictions of a poorly and of a well-trained model in a synthetic scene.
 """
 
+import dataclasses
 from functools import partial
 from math import pi
 from unittest.mock import Mock
@@ -17,7 +18,7 @@ from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_tor
 from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
 from point_frustums.geometry.utils import get_corners_3d, get_featuremap_projection_boundaries, iou_vol_3d
 from point_frustums.models.point_frustums import PointFrustums
-from point_frustums.models.training.target_assignment import match_target_projection_to_receptive_field
+from point_frustums.models.training.target_assignment import dynamic_k, match_target_projection_to_receptive_field
 
 # pylint: disable=protected-access
 
@@ -41,7 +42,13 @@ ASSIGNMENT = TargetAssignment(
 )
 
 
-def module(device: torch.device) -> Mock:
+# The dynamic k from the quality mass (class probability and IoU) instead of the IoU sum, at most ceil(k) positives
+# per target
+QUALITY_MASS = dataclasses.replace(ASSIGNMENT, dynamic_k="quality_mass", quality_mass=3.0, limit_positives_to_k=True)
+ASSIGNMENTS = {"iou_sum": ASSIGNMENT, "quality_mass": QUALITY_MASS}
+
+
+def module(device: torch.device, assignment: TargetAssignment = ASSIGNMENT) -> Mock:
     """
     A PointFrustums mock with the featuremaps of 3 layers on 16 x 128 input frustums (polar 80-120°, azimuthal
     360°): l0 with the stride 1, l1 with the stride 2 and l2 with the stride 4.
@@ -66,7 +73,7 @@ def module(device: torch.device) -> Mock:
     m.receptive_fields_sizes = m.feat_rfs_sizes.to(device)
     m.device = device
     m.annotations.n_classes = N_CLASSES
-    m.target_assignment = ASSIGNMENT
+    m.target_assignment = assignment
     m.trainer.training = False
     m.logging.render_target_assignment = False
     return m
@@ -161,23 +168,44 @@ def pre_mapping(m: Mock, targets: dict) -> torch.Tensor:
     )
 
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("state", ["poorly_trained", "well_trained"])
-def test_assignment_of_poorly_and_well_trained_predictions(state: str, device: str):
-    device = torch.device(device)
-    m = module(device)
+def evaluate(state: str, device: torch.device, assignment: TargetAssignment) -> dict[str, torch.Tensor]:
+    m = module(device, assignment)
     targets, predictions = scene(m, state)
     index = assign(m, targets, predictions, device)
-    n_targets = targets["class"].numel()
-
-    iou = iou_vol_3d(
-        predictions["corners"][:, None],
-        get_corners_3d(targets["center"], targets["wlh"], targets["orientation"])[None],
-    )[0]
+    target_corners = get_corners_3d(targets["center"], targets["wlh"], targets["orientation"])
+    iou = iou_vol_3d(predictions["corners"][:, None], target_corners[None])[0]
     candidates = pre_mapping(m, targets)
     positive = index >= 0
-    per_target = torch.bincount(index[positive], minlength=n_targets)
-    iou_positives = iou[positive.nonzero()[:, 0], index[positive]]
+    return {
+        "index": index,
+        "iou": iou,
+        "candidates": candidates,
+        "per_target": torch.bincount(index[positive], minlength=targets["class"].numel()),
+        "iou_positives": iou[positive.nonzero()[:, 0], index[positive]],
+        "k": dynamic_k(
+            iou * candidates,
+            candidates.sum(dim=0),
+            assignment.dynamic_k,
+            assignment.min_k,
+            assignment.max_k,
+            assignment.quality_mass,
+            predictions["labels"].sigmoid()[:, targets["class"]],
+            assignment.quality_exponents,
+        ),
+        "targets": targets,
+        "predictions": predictions,
+    }
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dynamic", ["iou_sum", "quality_mass"])
+@pytest.mark.parametrize("state", ["poorly_trained", "well_trained"])
+def test_assignment_of_poorly_and_well_trained_predictions(state: str, dynamic: str, device: str):
+    device = torch.device(device)
+    assignment = ASSIGNMENTS[dynamic]
+    r = evaluate(state, device, assignment)
+    index, iou, candidates, per_target = r["index"], r["iou"], r["candidates"], r["per_target"]
+    positive = index >= 0
 
     # Every target is assigned several predictions, all of them among its candidates (the receptive field prior)
     assert (per_target >= 2).all(), per_target
@@ -185,18 +213,33 @@ def test_assignment_of_poorly_and_well_trained_predictions(state: str, device: s
 
     if state == "poorly_trained":
         # Even though no prediction overlaps its target well
-        assert iou_positives.mean() < 0.1
+        assert r["iou_positives"].mean() < 0.1
     else:
-        assert iou_positives.mean() > 0.35
-        for t in range(n_targets):
+        assert r["iou_positives"].mean() > 0.35
+        for t in range(len(per_target)):
             own = index == t
-            # The assigned predictions are the best candidates of the target: no unassigned candidate overlaps the
-            # target better than the worst one assigned, and every good candidate (IoU > 0.5) is assigned
             unassigned = candidates[:, t] & ~own
-            if unassigned.any():
-                assert iou[unassigned, t].max() <= iou[own, t].min(), t
-            assert own[candidates[:, t] & (iou[:, t] > 0.5)].all(), t
+            if dynamic == "iou_sum":
+                # The assigned predictions are the best candidates of the target: no unassigned candidate overlaps the
+                # target better than the worst one assigned, and every good candidate (IoU > 0.5) is assigned
+                if unassigned.any():
+                    assert iou[unassigned, t].max() <= iou[own, t].min(), t
+                assert own[candidates[:, t] & (iou[:, t] > 0.5)].all(), t
+            else:
+                # The best candidate of the target is assigned
+                assert own[candidates[:, t]][iou[candidates[:, t], t].argmax()], t
+
+    if dynamic == "quality_mass":
+        # At most ceil(k) positives per target
+        assert (per_target <= torch.ceil(r["k"])).all(), (per_target, r["k"])
+        if state == "well_trained":
+            # Fewer, but better positives than for the poorly trained predictions and than with the IoU sum
+            poorly = evaluate("poorly_trained", device, assignment)
+            assert per_target.sum() < poorly["per_target"].sum()
+            iou_sum = evaluate(state, device, ASSIGNMENT)
+            assert per_target.sum() < iou_sum["per_target"].sum()
+            assert r["iou_positives"].mean() > iou_sum["iou_positives"].mean()
 
     if device.type != "cpu":
         # The GPU kernels (IoU, Sinkhorn) yield the same assignment as the CPU implementation
-        assert torch.equal(index, assign(module(torch.device("cpu")), targets, predictions, torch.device("cpu")))
+        assert torch.equal(index, evaluate(state, torch.device("cpu"), assignment)["index"])
