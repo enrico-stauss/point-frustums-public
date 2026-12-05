@@ -70,6 +70,42 @@
   }
   const badge = (state) => `<span class="badge ${esc(state)}">${esc(state)}</span>`;
 
+  /* Update the content of `target` to `html` in place (periodic refreshes): unchanged nodes stay, so nothing flashes and
+     scroll position, focus, open <details> and typed text survive. Handlers must be set as properties (onclick = …),
+     not with addEventListener, because the elements are reused. */
+  function morph(target, html) {
+    const next = document.createElement(target.tagName);
+    next.innerHTML = html;
+    morphChildren(target, next);
+  }
+  function morphChildren(a, b) {
+    const want = [...b.childNodes];
+    want.forEach((y, i) => {
+      const x = a.childNodes[i];
+      if (!x) { a.appendChild(y); return; }
+      const same = x.nodeType === y.nodeType && x.nodeName === y.nodeName &&
+        (x.nodeType !== 1 || (x.id === y.id && x.getAttribute("data-name") === y.getAttribute("data-name")));
+      if (!same) { a.replaceChild(y, x); return; }
+      if (x.nodeType !== 1) { if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; return; }
+      for (const { name, value } of [...y.attributes]) {
+        if (x.tagName === "DETAILS" && name === "open") continue;
+        if (x.getAttribute(name) !== value) x.setAttribute(name, value);
+      }
+      for (const { name } of [...x.attributes]) {
+        if (x.tagName === "DETAILS" && name === "open") continue;
+        if (!y.hasAttribute(name)) x.removeAttribute(name);
+      }
+      if (x === document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(x.tagName)) return;
+      if (x.tagName === "INPUT") {
+        if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
+        else if (x.value !== (y.getAttribute("value") ?? "")) x.value = y.getAttribute("value") ?? "";
+      }
+      morphChildren(x, y);
+      if (x.tagName === "TEXTAREA" && x.value !== x.defaultValue) x.value = x.defaultValue;
+    });
+    while (a.childNodes.length > want.length) a.removeChild(a.lastChild);
+  }
+
   // --- routing ----------------------------------------------------------------------------------------------------------
   let cleanups = [];
   let dirtyCheck = null;
@@ -116,9 +152,9 @@
     try {
       const s = await api("/system");
       const el = $("#sched");
-      if (s.active.length) el.innerHTML = `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`;
-      else if (s.blocked_by_external) el.innerHTML = `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`;
-      else el.innerHTML = `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`;
+      if (s.active.length) morph(el, `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      else if (s.blocked_by_external) morph(el, `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      else morph(el, `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`);
       if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
     } catch (e) { /* offline */ }
   }
@@ -135,7 +171,7 @@
       const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
       const history = list.filter((e) => !running.includes(e) && !queue.includes(e) && !drafts.includes(e));
       const focused = document.activeElement && document.activeElement.id === "hist-filter";
-      main.innerHTML = `
+      morph(main, `
         <div class="row section"><h1 class="grow">Experiments</h1>
           <button class="primary" id="new-exp">＋ New experiment</button></div>
         <div class="section"><div class="section-head"><h2>Running</h2></div>
@@ -148,14 +184,14 @@
           <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
           <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
           <button id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
-          ${historyGroups(history, list, groups, state)}</div>`;
+          ${historyGroups(history, list, groups, state)}</div>`);
       if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
       $("#new-exp").onclick = () => newExperimentDialog({});
       bindQueue($("#queue"), queue.map((e) => e.name), draw);
-      main.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
+      main.querySelectorAll("[data-act]").forEach((b) => (b.onclick = (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
       $("#hist-filter").oninput = (ev) => { state.filter = ev.target.value; draw(); };
       $("#hist-group").onchange = (ev) => { state.group = ev.target.value; draw(); };
-      main.querySelectorAll("details[data-hgroup]").forEach((d) => d.addEventListener("toggle", () => {
+      main.querySelectorAll("details[data-hgroup]").forEach((d) => (d.ontoggle = () => {
         d.open ? state.closed.delete(d.dataset.hgroup) : state.closed.add(d.dataset.hgroup);
       }));
       main.querySelectorAll("th[data-sort]").forEach((th) => th.onclick = () => {
@@ -361,7 +397,7 @@
   function bindQueue(ol, names, after) {
     if (!ol) return;
     ol.querySelectorAll(".handle").forEach((handle) => {
-      handle.addEventListener("pointerdown", (ev) => {
+      handle.onpointerdown = (ev) => {
         ev.preventDefault();
         const li = handle.closest("li");
         const items = [...ol.children];
@@ -406,7 +442,7 @@
         handle.addEventListener("pointermove", move);
         handle.addEventListener("pointerup", up);
         handle.addEventListener("pointercancel", up);
-      });
+      };
     });
   }
 
@@ -565,7 +601,7 @@
       const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
       const opts = e.options || {};
       const editable = e.kind === "managed" && !["running", "preparing", "stopping"].includes(e.status);
-      el.innerHTML = `
+      morph(el, `
         ${failed}
         ${p ? `<div class="card section">${progressBlock(e)}${metricLine(e) ? `<div style="margin-top:8px">${metricLine(e)}</div>` : ""}</div>` : ""}
         <div class="grid2 section">
@@ -592,7 +628,7 @@
             <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
             ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
-        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`;
+        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`);
       $("#save-desc").onclick = async () => {
         await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
         toast("Notes saved");
