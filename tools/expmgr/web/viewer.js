@@ -7,7 +7,7 @@
 
   const VS_POINTS = `
     attribute vec3 aPos; attribute float aInt;
-    uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1;
+    uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1; uniform float uI0; uniform float uI1;
     varying vec3 vColor;
     vec3 ramp(float t) {               // dark blue -> cyan -> yellow -> white (readable on the dark background)
       t = clamp(t, 0.0, 1.0);
@@ -19,7 +19,7 @@
       gl_Position = uMVP * vec4(p, 1.0);
       gl_PointSize = uSize;
       float t = uMode == 0 ? (p.z - uZ0) / (uZ1 - uZ0)
-              : uMode == 1 ? sqrt(aInt)
+              : uMode == 1 ? sqrt(clamp((aInt - uI0) / (uI1 - uI0), 0.0, 1.0))
               : length(p.xy) / 60.0;
       vColor = uMode == 3 ? vec3(0.78) : ramp(t);
     }`;
@@ -91,7 +91,7 @@
       this.gridBuf = gl.createBuffer();
       this.nPoints = 0;
       this.nLineVerts = 0;
-      this.settings = { mode: 0, size: 2, gt: true, det: true, minScore: 0.3, classes: null };
+      this.settings = { mode: 1, size: 2, gt: true, det: true, minScore: 0.3, classes: null };
       this.cam = { yaw: Math.PI + 0.35, pitch: 0.6, dist: 55, target: [12, 0, 0] };
       this.frame = null;
       this.buildGrid();
@@ -138,8 +138,16 @@
       const view = new DataView(frame.points);
       const zs = [];
       const stride = Math.max(1, Math.floor(this.nPoints / 4000));
-      for (let i = 0; i < this.nPoints; i += stride) zs.push(view.getInt16(i * 8 + 4, true) / 100);
+      const is = [];
+      for (let i = 0; i < this.nPoints; i += stride) {
+        zs.push(view.getInt16(i * 8 + 4, true) / 100);
+        is.push(view.getUint8(i * 8 + 6) / 255);
+      }
       zs.sort((a, b) => a - b);
+      is.sort((a, b) => a - b);
+      // intensity range for the intensity coloring (lidar intensities are heavily skewed towards low values)
+      this.i0 = is[Math.floor(is.length * 0.01)] ?? 0;
+      this.i1 = Math.max(is[Math.floor(is.length * 0.99)] ?? 1, this.i0 + 4 / 255);
       this.z0 = zs[Math.floor(zs.length * 0.02)] ?? -2;
       this.z1 = zs[Math.floor(zs.length * 0.98)] ?? 2;
       if (this.z1 - this.z0 < 0.5) this.z1 = this.z0 + 0.5;
@@ -235,6 +243,8 @@
         gl.uniform1i(gl.getUniformLocation(this.pts, "uMode"), this.settings.mode);
         gl.uniform1f(gl.getUniformLocation(this.pts, "uZ0"), this.z0);
         gl.uniform1f(gl.getUniformLocation(this.pts, "uZ1"), this.z1);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uI0"), this.i0);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uI1"), this.i1);
         gl.drawArrays(gl.POINTS, 0, this.nPoints);
         gl.disableVertexAttribArray(aInt);
       }

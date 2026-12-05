@@ -27,6 +27,8 @@ pub struct App {
     busy: Mutex<HashSet<String>>,
     wake: tokio::sync::Notify,
     last_reimport: Mutex<f64>,
+    /// Legacy runs that were training at the last re-import (imported once more when they end)
+    last_running: Mutex<HashSet<String>>,
     /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
 }
@@ -91,6 +93,7 @@ impl App {
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
+            last_running: Mutex::new(HashSet::new()),
             progress_cache: Mutex::new(HashMap::new()),
         }))
     }
@@ -626,31 +629,27 @@ impl App {
         let due = now() - *self.last_reimport.lock().unwrap() >= self.settings.reimport_every.as_secs_f64();
         if due {
             *self.last_reimport.lock().unwrap() = now();
+            // Running runs (also new ones, started by the shell queue), plus the runs that ended since the last
+            // re-import, so that their import is complete
             let running = self.running_legacy_runs();
-            if !running.is_empty() {
+            let mut runs = running.clone();
+            runs.extend(std::mem::replace(&mut *self.last_running.lock().unwrap(), running));
+            if !runs.is_empty() {
                 let app = self.clone();
                 tokio::spawn(async move {
-                    let _ = app.import(Some(running.into_iter().collect()), false).await;
+                    let _ = app.import(Some(runs.into_iter().collect()), false).await;
                 });
             }
         }
         Ok(())
     }
 
-    /// Imported runs with a live training process
+    /// Legacy runs (directory names under the legacy logs) with a live training process, imported or not yet
     pub fn running_legacy_runs(&self) -> HashSet<String> {
         let trainings: Vec<_> = procs::training_processes().into_iter().filter(|p| p.kind == "training").collect();
-        let names = procs::legacy_run_names(&trainings);
-        self.db()
-            .list(true)
-            .unwrap_or_default()
+        procs::legacy_run_names(&trainings)
             .into_iter()
-            .filter(|e| {
-                // Legacy runs are known by the name of their directory (the id may carry another group)
-                let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
-                e.kind == "imported" && run.is_some_and(|r| names.contains(&r))
-            })
-            .map(|e| e.name)
+            .filter(|name| self.settings.legacy_logs.join(name).join("lightning_logs").is_dir())
             .collect()
     }
 
@@ -798,7 +797,11 @@ impl App {
     /// Whether the experiment's process is alive (None: unknown, decided by the heartbeat age)
     pub fn alive(&self, e: &Experiment, legacy_running: &HashSet<String>) -> Option<bool> {
         match e.kind.as_str() {
-            "imported" => legacy_running.contains(&e.name).then_some(true),
+            "imported" => {
+                // Legacy runs are known by the name of their directory (the id carries the group)
+                let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
+                run.is_some_and(|r| legacy_running.contains(&r)).then_some(true)
+            }
             _ => Some(e.status.active() && e.pid.is_some_and(procs::alive)),
         }
     }

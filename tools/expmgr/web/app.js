@@ -982,7 +982,7 @@
             <div class="small muted num" id="pc-step-label"></div>
             <div class="small faint" id="pc-info" style="margin-top:6px"></div></div>
           <div class="card"><h3>Display</h3>
-            <label class="field">Color by <select id="pc-mode"><option value="0">Height</option><option value="1">Intensity</option><option value="2">Range</option><option value="3">Gray</option></select></label>
+            <label class="field">Color by <select id="pc-mode"><option value="1">Intensity</option><option value="0">Height</option><option value="2">Range</option><option value="3">Gray</option></select></label>
             <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="2"></label>
             <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" checked><span class="swatch" style="background:#2fd65a"></span>Targets</label>
               <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label></div>
