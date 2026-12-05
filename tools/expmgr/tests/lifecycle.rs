@@ -146,101 +146,122 @@ async fn experiment_lifecycle() {
     assert_eq!(status, StatusCode::OK);
 
     // Create from the base config and an overlay
-    let r = h.send(Method::POST, "/api/experiments", json!({"name": "a", "config_files": ["overlay.yaml"], "description": "first"})).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"], "description": "first"})).await;
     let job = h.wait_job(r["job"].as_i64().unwrap()).await;
     assert_eq!(job["status"], "done", "{job}");
-    let a = h.get("/api/experiments/a").await;
-    assert_eq!((a["status"].as_str(), a["branch"].as_str()), (Some("draft"), Some("exp/a")));
+    let a = h.get("/api/experiments/g/a").await;
+    assert_eq!((a["status"].as_str(), a["branch"].as_str()), (Some("draft"), Some("exp/g/a")));
     let worktree = PathBuf::from(a["worktree"].as_str().unwrap());
     let run_dir = a["run_dir"].as_str().unwrap().to_string();
-    let config = h.get("/api/experiments/a/config").await;
+    let config = h.get("/api/experiments/g/a/config").await;
     let config = config.as_str().unwrap().to_string();
     assert!(config.contains("max_epochs: 2") && config.contains("toy.ToyModel"), "{config}");
     assert!(config.contains(&format!("default_root_dir: {run_dir}")) && !config.contains("should-be-rewritten"));
     // Duplicate names are rejected
-    let (status, _) = h.call(Method::POST, "/api/experiments", Some(json!({"name": "a"})), true).await;
+    let (status, _) = h.call(Method::POST, "/api/experiments", Some(json!({"group": "g", "name": "a"})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Edit the config and the code before starting
     let edited = config.replace("log_every_n_steps: 2", "log_every_n_steps: 1");
-    h.send(Method::PUT, "/api/experiments/a/config", Value::String(edited.clone())).await;
+    h.send(Method::PUT, "/api/experiments/g/a/config", Value::String(edited.clone())).await;
     std::fs::write(worktree.join("note.txt"), "a code change\n").unwrap();
-    let diff = h.get("/api/experiments/a/diff").await;
+    let diff = h.get("/api/experiments/g/a/diff").await;
     assert!(diff["code"].as_str().unwrap().contains("note.txt"));
 
     // Start: validated, queued, run, finished
-    let r = h.send(Method::POST, "/api/experiments/a/start", json!({})).await;
+    let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
     let job = h.wait_job(r["job"].as_i64().unwrap()).await;
     assert_eq!(job["status"], "done", "{job}");
-    let a = h.wait_status("a", &["finished", "failed"], 180).await;
+    let a = h.wait_status("g/a", &["finished", "failed"], 180).await;
     assert_eq!(a["status"], "finished", "{a}");
     assert_eq!(a["progress"]["phase"], "finished");
     assert_eq!(a["progress"]["fraction"], 1.0);
     assert!(a["summary"]["nds"]["last"].as_f64().is_some());
-    let tags = h.get("/api/experiments/a/tags").await;
+    let tags = h.get("/api/experiments/g/a/tags").await;
     let names: Vec<&str> = tags.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"Loss/sum/train") && names.contains(&"Metric/NDS/val"), "{names:?}");
-    let scalars = h.get("/api/experiments/a/scalars?tags=Loss/sum/train,epoch").await;
+    let scalars = h.get("/api/experiments/g/a/scalars?tags=Loss/sum/train,epoch").await;
     assert_eq!(scalars["Loss/sum/train"].as_array().unwrap().len(), 16); // 2 epochs x 8 steps, logged every step
-    let events = h.get("/api/experiments/a/events").await;
+    let events = h.get("/api/experiments/g/a/events").await;
     assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "fit_end"));
     assert!(Path::new(&run_dir).join("lightning_logs/version_0").is_dir(), "TensorBoard logs in the run dir");
-    let log = h.get("/api/experiments/a/log").await;
+    let log = h.get("/api/experiments/g/a/log").await;
     assert!(log["size"].as_u64().unwrap() > 0);
     // The snapshot commit holds the config and the code change; the worktree is clean
     let snapshot = a["snapshot_commit"].as_str().unwrap().to_string();
     let files = sh(repo.path(), &["git", "ls-tree", "-r", "--name-only", &snapshot]);
-    assert!(files.contains("note.txt") && files.contains("experiment.yaml"));
-    assert_eq!(sh(repo.path(), &["git", "rev-parse", "exp/a"]), snapshot);
+    assert!(files.contains("note.txt") && files.contains("experiments/g/a/config.yaml"));
+    assert_eq!(sh(repo.path(), &["git", "rev-parse", "exp/g/a"]), snapshot);
     assert_eq!(sh(&worktree, &["git", "status", "--porcelain"]), "");
     // Finished experiments are read-only
-    let (status, _) = h.call(Method::PUT, "/api/experiments/a/config", Some(Value::String("x".into())), true).await;
+    let (status, _) = h.call(Method::PUT, "/api/experiments/g/a/config", Some(Value::String("x".into())), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let checkpoints = h.get("/api/experiments/a/checkpoints").await;
+    let checkpoints = h.get("/api/experiments/g/a/checkpoints").await;
     assert!(!checkpoints.as_array().unwrap().is_empty());
 
     // Fork: code from the snapshot, the config of the parent
-    let r = h.send(Method::POST, "/api/experiments", json!({"name": "b", "parent": "a"})).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
     assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
-    let b = h.get("/api/experiments/b").await;
+    let b = h.get("/api/experiments/g/b").await;
     assert_eq!(b["base_commit"].as_str(), Some(snapshot.as_str()));
-    let b_config = h.get("/api/experiments/b/config").await;
+    let b_config = h.get("/api/experiments/g/b/config").await;
     assert!(b_config.as_str().unwrap().contains("log_every_n_steps: 1"));
     assert!(b_config.as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
-    let diff = h.get("/api/experiments/b/diff").await;
-    assert!(diff["config"].as_str().unwrap().contains("experiments/b/run"));
+    let diff = h.get("/api/experiments/g/b/diff").await;
+    assert!(diff["config"].as_str().unwrap().contains("experiments/g/b/run"));
+
+    // Groups and baselines; the config tree against the baseline; a config from another experiment
+    let groups = h.get("/api/groups").await;
+    assert_eq!(groups[0]["name"], "g");
+    let (status, _) = h.call(Method::PATCH, "/api/groups/g", Some(json!({"baseline": "other/x"})), true).await;
+    assert!(status.is_client_error());
+    h.send(Method::PATCH, "/api/groups/g", json!({"baseline": "g/a"})).await;
+    assert_eq!(h.get("/api/groups").await[0]["baseline"], "g/a");
+    let tree = h.send(Method::POST, "/api/config-tree", json!({"id": "g/b", "against": "g/a"})).await;
+    // b's config differs from a's only in its output paths (default_root_dir and the logger's save_dir)
+    assert_eq!(tree["tree"]["n"], 2, "{}", tree["tree"]);
+    let edited_b = b_config.as_str().unwrap().replace("log_every_n_steps: 1", "log_every_n_steps: 7");
+    let tree = h.send(Method::POST, "/api/config-tree", json!({"text": edited_b, "against": "g/a"})).await;
+    assert_eq!(tree["tree"]["n"], 3);
+    let from = h.get("/api/experiments/g/b/config-from?source=g/a").await;
+    assert!(from["text"].as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
+    let from = h.get("/api/experiments/g/b/config-from?file=overlay.yaml").await;
+    assert!(from["text"].as_str().unwrap().contains("max_epochs: 2"));
+    let docs = h.get("/api/experiments/g/b/config-docs").await;
+    assert!(docs["trainer.max_epochs"].as_str().unwrap().to_lowercase().contains("epoch"), "{docs}");
+    assert_eq!(docs["model.init_args.fail_at_step"], "Raise an exception at this global step (a failing training)");
 
     // An invalid config is not queued
-    h.send(Method::PUT, "/api/experiments/b/config", Value::String("trainer: {max_epochs: not-a-number}\n".into())).await;
-    let r = h.send(Method::POST, "/api/experiments/b/start", json!({})).await;
+    h.send(Method::PUT, "/api/experiments/g/b/config", Value::String("trainer: {max_epochs: not-a-number}\n".into())).await;
+    let r = h.send(Method::POST, "/api/experiments/g/b/start", json!({})).await;
     let job = h.wait_job(r["job"].as_i64().unwrap()).await;
     assert_eq!(job["status"], "failed");
-    assert_eq!(h.get("/api/experiments/b").await["status"], "draft");
+    assert_eq!(h.get("/api/experiments/g/b").await["status"], "draft");
 
     // Stop a running experiment; queue two more behind it, reorder, unqueue
     let slow = edited.replace("max_epochs: 2", "max_epochs: 50").replace("sleep: 0.0", "sleep: 0.2");
     assert!(slow.contains("sleep: 0.2"), "{slow}");
     for name in ["c", "d", "e"] {
-        let r = h.send(Method::POST, "/api/experiments", json!({"name": name, "parent": "a"})).await;
+        let r = h.send(Method::POST, "/api/experiments", json!({"name": name, "parent": "g/a"})).await;
         assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
-        h.send(Method::PUT, &format!("/api/experiments/{name}/config"), Value::String(slow.clone())).await;
+        h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(slow.clone())).await;
     }
-    h.send(Method::POST, "/api/experiments/c/start?validate=0", json!({})).await;
-    let c = h.wait_status("c", &["running"], 60).await;
-    h.send(Method::POST, "/api/experiments/d/start?validate=0", json!({})).await;
-    h.send(Method::POST, "/api/experiments/e/start?validate=0", json!({})).await;
-    assert_eq!(h.get("/api/system").await["queue"], json!(["d", "e"]));
-    let (status, _) = h.call(Method::PUT, "/api/queue", Some(json!({"order": ["e"]})), true).await;
+    h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
+    let c = h.wait_status("g/c", &["running"], 60).await;
+    h.send(Method::POST, "/api/experiments/g/d/start?validate=0", json!({})).await;
+    h.send(Method::POST, "/api/experiments/g/e/start?validate=0", json!({})).await;
+    assert_eq!(h.get("/api/system").await["queue"], json!(["g/d", "g/e"]));
+    let (status, _) = h.call(Method::PUT, "/api/queue", Some(json!({"order": ["g/e"]})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    h.send(Method::PUT, "/api/queue", json!({"order": ["e", "d"]})).await;
-    assert_eq!(h.get("/api/system").await["queue"], json!(["e", "d"]));
+    h.send(Method::PUT, "/api/queue", json!({"order": ["g/e", "g/d"]})).await;
+    assert_eq!(h.get("/api/system").await["queue"], json!(["g/e", "g/d"]));
     for name in ["d", "e"] {
-        assert_eq!(h.send(Method::POST, &format!("/api/experiments/{name}/stop"), json!({})).await["result"], "unqueued");
+        assert_eq!(h.send(Method::POST, &format!("/api/experiments/g/{name}/stop"), json!({})).await["result"], "unqueued");
     }
     // Wait for heartbeats, then the progress of the running experiment has a speed and an ETA
     let mut c_now = c;
     for _ in 0..150 {
-        c_now = h.get("/api/experiments/c").await;
+        c_now = h.get("/api/experiments/g/c").await;
         if c_now["progress"]["eta"].is_number() {
             break;
         }
@@ -251,18 +272,18 @@ async fn experiment_lifecycle() {
     let pid = c_now["pid"].as_i64().unwrap();
     // Detached: not a descendant of the server (survives it, however it is stopped)
     assert_eq!(sh(Path::new("/"), &["ps", "-o", "ppid=", "-p", &pid.to_string()]), "1");
-    h.send(Method::POST, "/api/experiments/c/stop", json!({})).await;
-    let c = h.wait_status("c", &["stopped", "failed", "finished"], 120).await;
+    h.send(Method::POST, "/api/experiments/g/c/stop", json!({})).await;
+    let c = h.wait_status("g/c", &["stopped", "failed", "finished"], 120).await;
     assert_eq!(c["status"], "stopped", "{c}");
     assert!(!expmgr::procs::alive(pid));
-    assert_eq!(h.get("/api/experiments/d").await["status"], "draft");
+    assert_eq!(h.get("/api/experiments/g/d").await["status"], "draft");
 
     // Delete (worktree and run dir; the branch stays)
-    let (status, _) = h.call(Method::DELETE, "/api/experiments/b?run=1", None, true).await;
+    let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b?run=1", None, true).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!h.app.settings.experiment_dir("b").exists());
-    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/b"]).trim_start_matches(['*', ' ']), "exp/b");
-    let (status, _) = h.call(Method::GET, "/api/experiments/b", None, true).await;
+    assert!(!h.app.settings.experiment_dir("g/b").exists());
+    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/g/b"]).trim_start_matches(['*', ' ']), "exp/g/b");
+    let (status, _) = h.call(Method::GET, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -270,18 +291,18 @@ async fn experiment_lifecycle() {
 async fn failed_run_is_reported() {
     let repo = project();
     let h = harness(repo.path()).await;
-    let r = h.send(Method::POST, "/api/experiments", json!({"name": "f"})).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
     assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
-    let config = h.get("/api/experiments/f/config").await.as_str().unwrap().to_string();
+    let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().to_string();
     let failing = config.replace("fail_at_step: -1", "fail_at_step: 3");
     assert!(failing.contains("fail_at_step: 3"), "{failing}");
-    h.send(Method::PUT, "/api/experiments/f/config", Value::String(failing)).await;
-    h.send(Method::POST, "/api/experiments/f/start?validate=0", json!({})).await;
-    let f = h.wait_status("f", &["finished", "failed"], 120).await;
+    h.send(Method::PUT, "/api/experiments/g/f/config", Value::String(failing)).await;
+    h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
+    let f = h.wait_status("g/f", &["finished", "failed"], 120).await;
     assert_eq!(f["status"], "failed");
     assert!(f["error"].as_str().unwrap().contains("toy failure"), "{f}");
     assert_eq!(f["progress"]["phase"], "failed");
     // A failed experiment can be edited? No: it ran; fork it instead
-    let (status, _) = h.call(Method::POST, "/api/experiments/f/start", Some(json!({})), true).await;
+    let (status, _) = h.call(Method::POST, "/api/experiments/g/f/start", Some(json!({})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

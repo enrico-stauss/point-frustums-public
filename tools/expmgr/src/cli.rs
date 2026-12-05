@@ -17,9 +17,12 @@ pub enum ClientCommand {
     },
     /// Show one experiment (JSON)
     Show { name: String },
-    /// Create an experiment: a worktree and branch exp/<name>, and its complete config
+    /// Create an experiment `<group>/<name>`: a worktree and branch exp/<group>/<name>, and its complete config
     New {
+        /// `<group>/<name>`, or `<name>` with --group or a parent (whose group it joins)
         name: String,
+        #[arg(long)]
+        group: Option<String>,
         /// Fork this experiment (code and config)
         #[arg(long)]
         from: Option<String>,
@@ -121,6 +124,20 @@ pub enum ClientCommand {
     },
     /// Scheduler and machine state
     System,
+    /// Groups with their baselines
+    Groups,
+    /// Set (or with --clear unset) the baseline of the experiment's group
+    Baseline {
+        id: String,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// The config values that differ from another experiment (default: the group's baseline)
+    ConfigDiff {
+        id: String,
+        #[arg(long)]
+        against: Option<String>,
+    },
 }
 
 pub struct Client {
@@ -194,6 +211,11 @@ impl Client {
     }
 }
 
+/// An experiment id `<group>/<name>` as a URL path (each part encoded)
+fn id_path(id: &str) -> String {
+    id.split('/').map(enc).collect::<Vec<_>>().join("/")
+}
+
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -245,8 +267,12 @@ impl ClientCommand {
                     );
                 }
             }
-            ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", enc(&name)))?),
-            ClientCommand::New { name, from, base, configs, description, options, wait } => {
+            ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),
+            ClientCommand::New { name, group, from, base, configs, description, options, wait } => {
+                let (group, name) = match name.split_once('/') {
+                    Some((g, n)) => (Some(g.to_string()), n.to_string()),
+                    None => (group, name),
+                };
                 let mut opts = serde_json::Map::new();
                 for o in options {
                     let (k, v) = o.split_once('=').context("options are KEY=VALUE")?;
@@ -255,7 +281,7 @@ impl ClientCommand {
                 let r = c.send(
                     "POST",
                     "/api/experiments",
-                    Some(json!({"name": name, "parent": from, "base_ref": base, "config_files": configs,
+                    Some(json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
                                 "description": description, "options": opts})),
                 )?;
                 if wait {
@@ -268,17 +294,17 @@ impl ClientCommand {
                     print(&r);
                 }
             }
-            ClientCommand::Config { name } => print!("{}", c.get_text(&format!("/api/experiments/{}/config", enc(&name)))?),
+            ClientCommand::Config { name } => print!("{}", c.get_text(&format!("/api/experiments/{}/config", id_path(&name)))?),
             ClientCommand::SetConfig { name, file } => {
                 let text = if file == "-" {
                     std::io::read_to_string(std::io::stdin())?
                 } else {
                     std::fs::read_to_string(&file)?
                 };
-                print(&c.put_text(&format!("/api/experiments/{}/config", enc(&name)), &text)?);
+                print(&c.put_text(&format!("/api/experiments/{}/config", id_path(&name)), &text)?);
             }
             ClientCommand::Validate { name } => {
-                let r = c.send("POST", &format!("/api/experiments/{}/validate", enc(&name)), None)?;
+                let r = c.send("POST", &format!("/api/experiments/{}/validate", id_path(&name)), None)?;
                 let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
                 println!("{}", job["log"].as_str().unwrap_or(""));
                 if job["status"] != "done" {
@@ -294,7 +320,7 @@ impl ClientCommand {
                     q.push("ignore_external=1");
                 }
                 let q = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
-                let r = c.send("POST", &format!("/api/experiments/{}/start{q}", enc(&name)), None)?;
+                let r = c.send("POST", &format!("/api/experiments/{}/start{q}", id_path(&name)), None)?;
                 if let (true, Some(id)) = (wait, r["job"].as_i64()) {
                     let job = c.wait_job(id)?;
                     if job["status"] != "done" {
@@ -306,7 +332,7 @@ impl ClientCommand {
                     print(&r);
                 }
             }
-            ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", enc(&name)), None)?),
+            ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
             ClientCommand::Queue { order } => {
                 if order.is_empty() {
                     print(&c.get("/api/system")?["queue"]);
@@ -314,18 +340,18 @@ impl ClientCommand {
                     print(&c.send("PUT", "/api/queue", Some(json!({"order": order})))?);
                 }
             }
-            ClientCommand::Tags { name } => print(&c.get(&format!("/api/experiments/{}/tags", enc(&name)))?),
+            ClientCommand::Tags { name } => print(&c.get(&format!("/api/experiments/{}/tags", id_path(&name)))?),
             ClientCommand::Scalars { name, tags, max_points } => print(&c.get(&format!(
                 "/api/experiments/{}/scalars?tags={}&max_points={max_points}",
-                enc(&name),
+                id_path(&name),
                 enc(&tags)
             ))?),
             ClientCommand::Log { name, bytes } => {
-                let r = c.get(&format!("/api/experiments/{}/log?bytes={bytes}", enc(&name)))?;
+                let r = c.get(&format!("/api/experiments/{}/log?bytes={bytes}", id_path(&name)))?;
                 println!("{}", r["text"].as_str().unwrap_or(""));
             }
             ClientCommand::Diff { name } => {
-                let r = c.get(&format!("/api/experiments/{}/diff", enc(&name)))?;
+                let r = c.get(&format!("/api/experiments/{}/diff", id_path(&name)))?;
                 if let Some(code) = r["code"].as_str() {
                     println!("### code (against {})\n{code}", r["base_commit"].as_str().unwrap_or("?"));
                 }
@@ -336,12 +362,12 @@ impl ClientCommand {
             ClientCommand::Render { name, ckpt, indices, split } => {
                 let r = c.send(
                     "POST",
-                    &format!("/api/experiments/{}/render", enc(&name)),
+                    &format!("/api/experiments/{}/render", id_path(&name)),
                     Some(json!({"ckpt": ckpt, "indices": indices, "split": split})),
                 )?;
                 print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
             }
-            ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", enc(&name)))?),
+            ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", id_path(&name)))?),
             ClientCommand::Edit { name, description, archive, unarchive } => {
                 let mut body = serde_json::Map::new();
                 if let Some(d) = description {
@@ -350,14 +376,14 @@ impl ClientCommand {
                 if archive || unarchive {
                     body.insert("archived".into(), json!(archive));
                 }
-                print(&c.send("PATCH", &format!("/api/experiments/{}", enc(&name)), Some(Value::Object(body)))?);
+                print(&c.send("PATCH", &format!("/api/experiments/{}", id_path(&name)), Some(Value::Object(body)))?);
             }
             ClientCommand::Delete { name, with_run, yes } => {
                 if !yes {
                     bail!("deleting removes the worktree (and with --with-run the run directory); pass --yes");
                 }
                 let q = if with_run { "?run=1" } else { "" };
-                print(&c.send("DELETE", &format!("/api/experiments/{}{q}", enc(&name)), None)?);
+                print(&c.send("DELETE", &format!("/api/experiments/{}{q}", id_path(&name)), None)?);
             }
             ClientCommand::Import { runs } => {
                 let body = if runs.is_empty() { json!({}) } else { json!({"runs": runs}) };
@@ -368,6 +394,40 @@ impl ClientCommand {
                 print(&c.get(&format!("/api/jobs{q}"))?);
             }
             ClientCommand::System => print(&c.get("/api/system")?),
+            ClientCommand::Groups => print(&c.get("/api/groups")?),
+            ClientCommand::Baseline { id, clear } => {
+                let group = id.split_once('/').context("ids are <group>/<name>")?.0;
+                let baseline = if clear { String::new() } else { id.clone() };
+                print(&c.send("PATCH", &format!("/api/groups/{}", enc(group)), Some(json!({"baseline": baseline})))?);
+            }
+            ClientCommand::ConfigDiff { id, against } => {
+                let against = match against {
+                    Some(a) => a,
+                    None => {
+                        let group = id.split_once('/').context("ids are <group>/<name>")?.0;
+                        let groups = c.get("/api/groups")?;
+                        groups
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|g| g["name"] == group)
+                            .and_then(|g| g["baseline"].as_str().map(String::from))
+                            .context("the group has no baseline; pass --against")?
+                    }
+                };
+                let r = c.send("POST", "/api/config-tree", Some(json!({"id": id, "against": against})))?;
+                println!("{} differences against {against}", r["tree"]["n"]);
+                fn leaves(n: &Value) {
+                    if n["n"].as_u64().unwrap_or(0) == 0 {
+                        return;
+                    }
+                    match n["c"].as_array() {
+                        Some(children) if !children.is_empty() => children.iter().for_each(leaves),
+                        _ => println!("{} {}: {} -> {}", n["s"].as_str().unwrap_or(""), n["p"].as_str().unwrap_or(""), n["o"], n["v"]),
+                    }
+                }
+                leaves(&r["tree"]);
+            }
         }
         Ok(())
     }

@@ -48,23 +48,28 @@ const ICON: &str = include_str!("../web/icon.svg");
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/experiments", get(list).post(create))
-        .route("/experiments/{name}", get(show).patch(patch).delete(delete))
-        .route("/experiments/{name}/config", get(get_config).put(put_config))
-        .route("/experiments/{name}/validate", post(validate))
-        .route("/experiments/{name}/start", post(start))
-        .route("/experiments/{name}/stop", post(stop))
-        .route("/experiments/{name}/diff", get(diff))
-        .route("/experiments/{name}/log", get(log))
-        .route("/experiments/{name}/tags", get(tags))
-        .route("/experiments/{name}/scalars", get(scalars))
-        .route("/experiments/{name}/events", get(events))
-        .route("/experiments/{name}/pointclouds", get(pointclouds))
-        .route("/experiments/{name}/pointclouds/{id}/points", get(pointcloud_points))
-        .route("/experiments/{name}/pointclouds/{id}/boxes", get(pointcloud_boxes))
-        .route("/experiments/{name}/images", get(images))
-        .route("/experiments/{name}/images/{id}", get(image))
-        .route("/experiments/{name}/checkpoints", get(checkpoints))
-        .route("/experiments/{name}/render", post(render))
+        .route("/experiments/{group}/{name}", get(show).patch(patch).delete(delete))
+        .route("/experiments/{group}/{name}/config", get(get_config).put(put_config))
+        .route("/experiments/{group}/{name}/validate", post(validate))
+        .route("/experiments/{group}/{name}/start", post(start))
+        .route("/experiments/{group}/{name}/stop", post(stop))
+        .route("/experiments/{group}/{name}/diff", get(diff))
+        .route("/experiments/{group}/{name}/log", get(log))
+        .route("/experiments/{group}/{name}/tags", get(tags))
+        .route("/experiments/{group}/{name}/scalars", get(scalars))
+        .route("/experiments/{group}/{name}/events", get(events))
+        .route("/experiments/{group}/{name}/pointclouds", get(pointclouds))
+        .route("/experiments/{group}/{name}/pointclouds/{id}/points", get(pointcloud_points))
+        .route("/experiments/{group}/{name}/pointclouds/{id}/boxes", get(pointcloud_boxes))
+        .route("/experiments/{group}/{name}/images", get(images))
+        .route("/experiments/{group}/{name}/images/{id}", get(image))
+        .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
+        .route("/experiments/{group}/{name}/render", post(render))
+        .route("/experiments/{group}/{name}/config-from", get(config_from))
+        .route("/experiments/{group}/{name}/config-docs", get(config_docs))
+        .route("/config-tree", post(config_tree))
+        .route("/groups", get(groups).post(create_group))
+        .route("/groups/{group}", axum::routing::patch(patch_group))
         .route("/queue", put(reorder))
         .route("/jobs", get(jobs))
         .route("/jobs/{id}", get(job))
@@ -258,7 +263,8 @@ async fn create(State(app): S, Json(req): Json<CreateRequest>) -> ApiResult<Json
     Ok(Json(json!({"name": name, "job": job})))
 }
 
-async fn show(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(&app, &e, &legacy, true);
@@ -276,12 +282,15 @@ async fn show(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<V
 
 #[derive(Deserialize)]
 struct PatchBody {
+    /// Move an imported run to another group (returns the new id)
+    group: Option<String>,
     description: Option<String>,
     archived: Option<bool>,
     options: Option<Value>,
 }
 
-async fn patch(State(app): S, UrlPath(name): UrlPath<String>, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
+async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let mut set: Vec<(&str, rusqlite::types::Value)> = vec![];
     if let Some(d) = body.description {
@@ -300,7 +309,11 @@ async fn patch(State(app): S, UrlPath(name): UrlPath<String>, Json(body): Json<P
         set.push(("options", o.to_string().into()));
     }
     app.db().update(&name, &set)?;
-    Ok(Json(json!({"ok": true})))
+    let mut id = name.clone();
+    if let Some(group) = body.group {
+        id = app.db().regroup_imported(&name, &group)?;
+    }
+    Ok(Json(json!({"ok": true, "id": id})))
 }
 
 #[derive(Deserialize)]
@@ -308,22 +321,26 @@ struct DeleteQuery {
     run: Option<u8>,
 }
 
-async fn delete(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+async fn delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     app.delete(&name, q.run == Some(1)).await?;
     Ok(Json(json!({"ok": true})))
 }
 
-async fn get_config(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Response> {
+async fn get_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Response> {
+    let name = format!("{g}/{n}");
     let text = app.read_config(&name)?;
     Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
 }
 
-async fn put_config(State(app): S, UrlPath(name): UrlPath<String>, body: String) -> ApiResult<Json<Value>> {
+async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: String) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     app.write_config(&name, &body)?;
     Ok(Json(json!({"ok": true})))
 }
 
-async fn validate(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn validate(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     Ok(Json(json!({"job": app.validate_job(&name, false)?})))
 }
 
@@ -335,7 +352,8 @@ struct StartQuery {
 }
 
 /// Start = validate the config, then queue (`?validate=0` queues directly)
-async fn start(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
+async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     if let Some(flag) = q.ignore_external {
         let e = app.get(&name)?;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
@@ -349,11 +367,13 @@ async fn start(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<St
     Ok(Json(json!({"job": app.validate_job(&name, true)?})))
 }
 
-async fn stop(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     Ok(Json(json!({"result": app.stop(&name)?})))
 }
 
-async fn diff(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn diff(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     if e.kind != "managed" {
         return Ok(Json(json!({"code": null, "config": null})));
@@ -384,7 +404,8 @@ struct LogQuery {
 }
 
 /// The tail of the run's console log, with progress bar redraws (\r) collapsed to their last state
-async fn log(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
+async fn log(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     use std::io::{Read, Seek, SeekFrom};
     let e = app.get(&name)?;
     let path = PathBuf::from(e.run_dir.as_deref().unwrap_or_default()).join("run.log");
@@ -408,7 +429,8 @@ fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
     metrics::open(Path::new(&path))
 }
 
-async fn tags(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn tags(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     Ok(Json(serde_json::to_value(metrics::tags(&conn)?).unwrap()))
 }
@@ -428,7 +450,8 @@ fn series_json(conn: &rusqlite::Connection, tags: &str, max_points: usize) -> an
     Ok(Value::Object(out))
 }
 
-async fn scalars(State(app): S, UrlPath(name): UrlPath<String>, Query(q): Query<ScalarsQuery>) -> ApiResult<Json<Value>> {
+async fn scalars(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ScalarsQuery>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     Ok(Json(series_json(&conn, &q.tags, q.max_points.unwrap_or(1500))?))
 }
@@ -457,7 +480,8 @@ async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> ApiResult<Json
     Ok(Json(Value::Object(out)))
 }
 
-async fn events(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn events(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     let events: Vec<Value> = metrics::events(&conn)?
         .into_iter()
@@ -466,13 +490,15 @@ async fn events(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json
     Ok(Json(Value::Array(events)))
 }
 
-async fn pointclouds(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn pointclouds(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
     Ok(Json(serde_json::to_value(metrics::pointclouds(&conn)?).unwrap()))
 }
 
 /// The zlib compressed records, served as `Content-Encoding: deflate` (the browser inflates them natively)
-async fn pointcloud_points(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Response> {
+async fn pointcloud_points(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Response> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     let data = metrics::pointcloud_points(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?;
     Ok((
@@ -486,23 +512,27 @@ async fn pointcloud_points(State(app): S, UrlPath((name, id)): UrlPath<(String, 
         .into_response())
 }
 
-async fn pointcloud_boxes(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Json<Value>> {
+async fn pointcloud_boxes(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     Ok(Json(metrics::pointcloud_boxes(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?))
 }
 
-async fn images(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn images(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
     Ok(Json(serde_json::to_value(metrics::images(&conn)?).unwrap()))
 }
 
-async fn image(State(app): S, UrlPath((name, id)): UrlPath<(String, i64)>) -> ApiResult<Response> {
+async fn image(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Response> {
+    let name = format!("{g}/{n}");
     let conn = store(&app, &name)?;
     let (mime, data) = metrics::image(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such image".into()))?;
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=86400".to_string())], data).into_response())
 }
 
-async fn checkpoints(State(app): S, UrlPath(name): UrlPath<String>) -> ApiResult<Json<Value>> {
+async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let Some(run) = e.run_dir.as_deref() else { return Ok(Json(json!([]))) };
     let mut out = vec![];
@@ -533,7 +563,8 @@ struct RenderBody {
     split: Option<String>,
 }
 
-async fn render(State(app): S, UrlPath(name): UrlPath<String>, Json(b): Json<RenderBody>) -> ApiResult<Json<Value>> {
+async fn render(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<RenderBody>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
     let job = app.render_job(&name, &b.ckpt, &b.indices, b.split.as_deref().unwrap_or("val"))?;
     Ok(Json(json!({"job": job})))
 }
@@ -627,4 +658,97 @@ async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
     }
     files.sort();
     Ok(Json(json!(files)))
+}
+
+// --- groups, config tree, config sources, parameter descriptions -----------------------------------------------------
+async fn groups(State(app): S) -> ApiResult<Json<Value>> {
+    let db = app.db();
+    let experiments = db.list(true)?;
+    let out: Vec<Value> = db
+        .groups()?
+        .into_iter()
+        .map(|g| {
+            let n = experiments.iter().filter(|e| e.group == g.name && !e.archived).count();
+            let mut v = serde_json::to_value(&g).unwrap();
+            v["count"] = json!(n);
+            v
+        })
+        .collect();
+    Ok(Json(Value::Array(out)))
+}
+
+#[derive(Deserialize)]
+struct GroupBody {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn create_group(State(app): S, Json(b): Json<GroupBody>) -> ApiResult<Json<Value>> {
+    let db = app.db();
+    db.ensure_group(&b.name)?;
+    if !b.description.is_empty() {
+        db.set_group_description(&b.name, &b.description)?;
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct GroupPatch {
+    /// The id of the baseline experiment; "" clears it
+    baseline: Option<String>,
+    description: Option<String>,
+}
+
+async fn patch_group(State(app): S, UrlPath(group): UrlPath<String>, Json(b): Json<GroupPatch>) -> ApiResult<Json<Value>> {
+    let db = app.db();
+    if let Some(baseline) = b.baseline {
+        db.set_baseline(&group, if baseline.is_empty() { None } else { Some(&baseline) })?;
+    }
+    if let Some(d) = b.description {
+        db.set_group_description(&group, &d)?;
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct TreeBody {
+    /// The config text (e.g. unsaved edits); default: the config of `id`
+    text: Option<String>,
+    id: Option<String>,
+    /// The id of the experiment to compare with
+    against: Option<String>,
+}
+
+/// The config as a foldable tree, compared with another experiment's config (see configtree.rs)
+async fn config_tree(State(app): S, Json(b): Json<TreeBody>) -> ApiResult<Json<Value>> {
+    let text = match (&b.text, &b.id) {
+        (Some(t), _) => t.clone(),
+        (None, Some(id)) => app.read_config(id)?,
+        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "give text or id".into())),
+    };
+    let this = crate::configtree::parse(&text)?;
+    let other = match b.against.as_deref().filter(|a| !a.is_empty()) {
+        Some(a) => Some(crate::configtree::parse(&app.read_config(a)?).map_err(|e| anyhow::anyhow!("{a}: {e:#}"))?),
+        None => None,
+    };
+    let tree = crate::configtree::tree(&this, other.as_ref());
+    Ok(Json(json!({"tree": tree, "against": b.against})))
+}
+
+#[derive(Deserialize)]
+struct FromQuery {
+    source: Option<String>,
+    file: Option<String>,
+}
+
+async fn config_from(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<FromQuery>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    let text = app.config_from(&name, q.source.as_deref(), q.file.as_deref()).await?;
+    Ok(Json(json!({"text": text})))
+}
+
+async fn config_docs(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    Ok(Json(app.config_docs(&name).await?))
 }

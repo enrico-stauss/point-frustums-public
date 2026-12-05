@@ -3,6 +3,7 @@
 pub mod api;
 pub mod app;
 pub mod cli;
+pub mod configtree;
 pub mod db;
 pub mod git;
 pub mod metrics;

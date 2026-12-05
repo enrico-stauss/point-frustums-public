@@ -11,6 +11,11 @@ from torch.utils.data import DataLoader, TensorDataset
 
 class ToyModel(LightningModule):
     def __init__(self, lr: float = 0.05, sleep: float = 0.0, fail_at_step: int = -1):
+        """
+        :param lr: The learning rate of SGD
+        :param sleep: Seconds to sleep in every training step (a slow training)
+        :param fail_at_step: Raise an exception at this global step (a failing training)
+        """
         super().__init__()
         self.save_hyperparameters()
         self.layer = torch.nn.Linear(4, 1)

@@ -130,3 +130,35 @@ def test_importer_merges_resumed_versions(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_configdocs_reads_docstrings_and_field_comments():
+    from expmgr.configdocs import describe
+
+    config = {
+        "seed_everything": 1,
+        "model": {
+            "class_path": "docs_fixture.Model",
+            "init_args": {
+                "lr": 0.1,
+                "encoder": {
+                    "class_path": "docs_fixture.Encoder",
+                    "init_args": {"width": 2, "window": {"lo": 0, "hi": 2}},
+                },
+                "parts": [{"lo": 1, "hi": 2}],
+                "undocumented": 3,
+            },
+        },
+        "trainer": {"max_epochs": 3},
+    }
+    d = describe(config)
+    assert d["model.init_args.lr"] == "Learning rate."
+    assert d["model.init_args.encoder"] == "The encoder module."
+    assert d["model.init_args.encoder"].startswith("The encoder")
+    assert d["model.init_args.encoder.init_args.width"] == "Number of channels"
+    assert d["model.init_args.encoder.init_args.window.lo"] == "Lower edge in degrees"
+    assert d["model.init_args.encoder.init_args.window.hi"] == "Upper edge in degrees"
+    assert d["model.init_args.parts[0].hi"] == "Upper edge in degrees"
+    assert "model.init_args.undocumented" not in d
+    assert "epoch" in d["trainer.max_epochs"].lower()
+    assert d["seed_everything"].startswith("Set to an int")
