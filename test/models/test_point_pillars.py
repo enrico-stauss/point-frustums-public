@@ -1,0 +1,122 @@
+from math import pi
+
+import pytest
+import torch
+
+from point_frustums.config_dataclasses.point_frustums import Logging, Predictions
+from point_frustums.geometry.rotation_matrix import rotation_matrix_to_yaw, rz_from_yaw
+from point_frustums.geometry.utils import angle_to_neg_pi_to_pi
+from point_frustums.models.point_pillars import PillarFeatureNet, PointPillars, PointPillarsModel, limit_period
+
+# pylint: disable=protected-access
+
+
+def module(n_cells: int = 16, extent: float = 8.0, **kwargs) -> PointPillars:
+    model = PointPillarsModel(n_cells=n_cells, extent=extent, channels=[8, 8], n_convs=[1, 1], strides=[1, 2], n_up=8)
+    return PointPillars(model=model, predictions=Predictions(score_threshold=0.0), logging=Logging(), **kwargs)
+
+
+def targets(n: int = 3, seed: int = 0) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    classes = torch.tensor([1, 0, 7])[:n]
+    sizes = torch.tensor([[1.9, 4.6, 1.7], [0.6, 0.7, 1.7], [0.4, 0.4, 1.0]])[:n]
+    center = torch.cat((torch.rand(n, 2, generator=g) * 10 - 5, torch.full((n, 1), -0.9)), dim=1)
+    yaw = torch.rand(n, generator=g) * 2 * pi - pi
+    return {
+        "class": classes,
+        "center": center,
+        "wlh": sizes,
+        "orientation": rz_from_yaw(yaw),
+        "velocity": torch.rand(n, 3, generator=g),
+        "attribute": torch.tensor([0, 3, -1])[:n],
+    }
+
+
+def test_limit_period():
+    x = torch.linspace(-10, 10, 101)
+    y = limit_period(x, 0.3, pi)
+    assert torch.all((y >= 0.3) & (y < 0.3 + pi))
+    assert torch.allclose(torch.sin(2 * (y - x)), torch.zeros_like(x), atol=1e-5)
+
+
+def test_box_coder_roundtrip():
+    m = module()
+    t = targets()
+    yaw = rotation_matrix_to_yaw(t["orientation"])
+    anchors = m.anchors[[0, 1, 5, 17]][:3]
+    encoded = m._encode_box(anchors, t["center"], t["wlh"], yaw)
+    direction = torch.nn.functional.one_hot(m._direction_target(yaw), 2).float()
+    center, wlh, yaw_decoded = m._decode_box(anchors, encoded, direction)
+    assert torch.allclose(center, t["center"], atol=1e-5)
+    assert torch.allclose(wlh, t["wlh"], atol=1e-5)
+    assert torch.allclose(angle_to_neg_pi_to_pi(yaw_decoded - yaw), torch.zeros_like(yaw), atol=1e-5)
+
+
+def test_anchor_layout_matches_head_output():
+    m = module()
+    out = m.model({"LIDAR_TOP": [torch.randn(50, 8) * 4]})
+    n_anchors = m.model.n_classes * m.model.n_rotations
+    assert out["class"].shape == (1, 16 * 16 * n_anchors)
+    assert out["box"].shape == (1, 16 * 16 * n_anchors, 7)
+    assert m.anchors.shape == (16 * 16 * n_anchors, 7)
+    # (y, x, anchor) order: the second cell is one cell further along x
+    assert torch.allclose(m.anchors[n_anchors, :2] - m.anchors[0, :2], torch.tensor([1.0, 0.0]))
+    assert torch.allclose(m.anchors[16 * n_anchors, :2] - m.anchors[0, :2], torch.tensor([0.0, 1.0]))
+    assert m.anchors_class[:n_anchors].tolist() == torch.arange(10).repeat_interleave(2).tolist()
+
+
+def test_assignment():
+    m = module()
+    t = targets()
+    index = m.assign(t)
+    for j in range(3):
+        assigned = torch.nonzero(index == j)[:, 0]
+        assert len(assigned) >= 1, "each target gets at least its best anchor"
+        assert torch.all(m.anchors_class[assigned] == t["class"][j])
+        # The assigned anchors are close to the target
+        assert (m.anchors[assigned, :2] - t["center"][j, :2]).norm(dim=-1).max() < 3
+    assert (index == -1).sum() > 0.9 * len(index)
+
+
+def test_pillar_features_max_per_pillar():
+    net = PillarFeatureNet(n_cells=4, extent=2.0, n_channels=6).eval()
+    points = torch.tensor([[0.2, 0.2, 0, 0, 0], [0.7, 0.3, 1, 1, 1], [-1.5, 1.5, 0, 0, 0], [9.0, 0, 0, 0, 0]])
+    image = net([torch.cat((points, torch.zeros(4, 3)), dim=1)])
+    assert image.shape == (1, 6, 4, 4)
+    occupied = image.abs().sum(dim=1)[0] > 0
+    # x 0.2 / 0.7 -> column 2, y 0.2 / 0.3 -> row 2; (-1.5, 1.5) -> row 3, column 0; x = 9 is outside
+    assert occupied.nonzero().tolist() == [[2, 2], [3, 0]]
+
+
+def test_parameter_count_matches_the_baseline():
+    n = sum(p.numel() for p in PointPillarsModel().parameters())
+    assert 2.2e6 < n < 2.6e6  # PointFrustums cmp-max: 2.44M
+
+
+@pytest.mark.parametrize("seed", [0])
+def test_training_reduces_the_loss_and_detects(seed):
+    torch.manual_seed(seed)
+    m = module()
+    t = targets()
+    # Points on the targets so that the pillars carry the information
+    points = torch.cat([c + torch.randn(40, 3) * 0.2 for c in t["center"]] + [torch.randn(40, 3) * 6])
+    lidar = {"LIDAR_TOP": [torch.cat((points, torch.zeros(len(points), 5)), dim=1)]}
+    ego = [torch.zeros(3)]
+    optimizer = torch.optim.Adam(m.parameters(), lr=1e-2)
+    first = None
+    for _ in range(150):
+        losses = m.get_losses(m.model(lidar), [t], ego)
+        loss = m.sum_losses(losses)
+        first = first if first is not None else loss.item()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    assert loss.item() < 0.2 * first
+    m.eval()
+    with torch.no_grad():
+        detections = m.get_detections(m.model(lidar), ego)[0]
+    top = detections["score"].argsort(descending=True)[:3]
+    assert sorted(detections["class"][top].tolist()) == sorted(t["class"].tolist())
+    for j in range(3):
+        same = detections["class"][top] == t["class"][j]
+        assert (detections["center"][top][same] - t["center"][j]).norm(dim=-1).min() < 0.3
