@@ -65,6 +65,8 @@ A `LightningDataModule` configures and conveniently provides `DataLoader`s for t
 #### Point Cloud Data
 PCs are loaded with channels {`x`, `y`, `z`, `intensity`, `timestamp`, `r`, `theta`, `phi`} where the timestamp is interpolated based on the azimuth and the rotation frequency. 
 The batch of PCs is stored in a list of tensors to respect the irregular format.
+The parameters of the `Normalize` augmentation and the `std` of the frustum encoder's decorators are computed for a
+configuration over a whole split with `scripts/compute_lidar_statistics.py` (streamed, pooled over all points).
 
 #### Camera Data
 Camera images are loaded and stacked on dimension zero.
