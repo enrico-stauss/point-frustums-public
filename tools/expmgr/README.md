@@ -51,6 +51,13 @@ hints of the constructors (dataclasses included) and reads their docstrings (reS
 comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
 resolved onto the base config (not saved until Save), to refine from there.
 
+## Rendering from checkpoints
+
+Point clouds with targets and detections can be rendered from any checkpoint (CPU, so that it does not compete with a
+training), also of imported runs: they render with the config saved next to the checkpoint and the code of the worktree
+the queue scripts ran them with (`<run>:code-<x>` or the only `training_logs/code-<x>` in a script that names the run;
+else chosen in the UI, and remembered). Rendered frames are kept when a run is re-imported.
+
 ## Workflow
 
 1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
@@ -76,7 +83,8 @@ expmgr stop NAME                            # running: SIGINT; queued: back to d
 expmgr queue [NAME ...]                     # show / set the order
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
-expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt --indices 0,1000,fd84203967684...   # indices or sample tokens
+expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
+                                            # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system
 ```
 
@@ -115,7 +123,8 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
 | GET | `/experiments/{group}/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
 | GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
-| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices (dataset indices or sample tokens, comma separated), split?}` → `{job}` |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
 | PUT | `/queue` | `{order: [all queued names]}` |
 | GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
 | POST | `/import` | `{runs?, if_changed?}` |

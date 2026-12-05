@@ -886,39 +886,128 @@ impl App {
     }
 
     // --- render --------------------------------------------------------------------------------------------------------
-    pub fn render_job(self: &Arc<Self>, name: &str, ckpt: &str, indices: &str, split: &str) -> Result<i64> {
-        let e = self.get(name)?;
-        if e.kind != "managed" {
-            bail!("rendering needs the experiment's code (managed experiments only)");
+    /// The code an imported (legacy) run ran with: the queue scripts (`training_logs/configs-*/run_*.sh`) name it as
+    /// `<run>:code-<x>` or, in a script that mentions the run, as the only `training_logs/code-<x>` worktree
+    pub fn legacy_code_dir(&self, e: &Experiment) -> Option<PathBuf> {
+        // The worktree chosen for an earlier render of this run
+        if let Some(w) = e.worktree.as_deref().map(PathBuf::from).filter(|w| w.is_dir()) {
+            return Some(w);
         }
+        let run = Path::new(e.run_dir.as_deref()?).file_name()?.to_string_lossy().to_string();
+        let logs = &self.settings.legacy_logs;
+        let mut scripts: Vec<PathBuf> = std::fs::read_dir(logs)
+            .ok()?
+            .flatten()
+            .map(|d| d.path())
+            .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("configs-")))
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()))
+            .filter(|f| f.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("run_") && n.ends_with(".sh") }))
+            .collect();
+        scripts.sort();
+        let word = |text: &str, at: usize, len: usize| {
+            let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '-' || c == '_'));
+            ok(text[..at].chars().next_back()) && ok(text[at + len..].chars().next())
+        };
+        let code_name = |s: &str| s.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')).collect::<String>();
+        let mut fallback = None;
+        for script in scripts {
+            let Ok(text) = std::fs::read_to_string(&script) else { continue };
+            // Without comments (they mention other runs)
+            let text: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
+            let mentions: Vec<usize> = text.match_indices(&run).map(|(i, _)| i).filter(|&i| word(&text, i, run.len())).collect();
+            for &i in &mentions {
+                if let Some(rest) = text[i + run.len()..].strip_prefix(":code-") {
+                    let dir = logs.join(format!("code-{}", code_name(rest)));
+                    if dir.is_dir() {
+                        return Some(dir);
+                    }
+                }
+            }
+            if !mentions.is_empty() && fallback.is_none() {
+                let mut dirs: Vec<String> = text.match_indices("training_logs/code-").map(|(i, m)| code_name(&text[i + m.len()..])).collect();
+                dirs.sort();
+                dirs.dedup();
+                if let [only] = dirs.as_slice() {
+                    let dir = logs.join(format!("code-{only}"));
+                    if dir.is_dir() {
+                        fallback = Some(dir);
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    /// The worktrees of the repository (candidates for the code of a render)
+    pub async fn worktrees(&self) -> Vec<PathBuf> {
+        let out = procs::run("git", &["worktree", "list", "--porcelain"], &self.settings.repo, &[]).await;
+        out.map(|o| o.stdout.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).collect()).unwrap_or_default()
+    }
+
+    /// Render frames from a checkpoint (CPU). `samples`: dataset indices or sample tokens separated by commas or
+    /// whitespace; empty or `random`: a random sample. `code`: the worktree to run with (imported runs; default: the
+    /// one the queue scripts name)
+    pub async fn render_job(self: &Arc<Self>, name: &str, ckpt: &str, samples: &str, split: &str, code: Option<&str>) -> Result<i64> {
+        let e = self.get(name)?;
         let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
         let ckpt_path = run_dir.join(ckpt);
         let ckpt_path = ckpt_path.canonicalize().with_context(|| format!("checkpoint {ckpt}"))?;
         if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
             bail!("the checkpoint must be a .ckpt file inside the run directory");
         }
-        // Dataset indices or nuScenes sample tokens (32 hex digits)
-        let valid = |i: &str| i.parse::<u32>().is_ok() || (i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit()));
-        if !indices.split(',').map(str::trim).filter(|i| !i.is_empty()).all(valid) {
-            bail!("samples must be comma separated dataset indices or sample tokens");
+        // Dataset indices, nuScenes sample tokens (32 hex digits) or `random`
+        let valid = |i: &str| {
+            i == "random" || i.parse::<u32>().is_ok() || (i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit()))
+        };
+        let mut items: Vec<&str> = samples.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|i| !i.is_empty()).collect();
+        if items.is_empty() {
+            items.push("random");
+        }
+        if items.len() > 20 || !items.iter().all(|i| valid(i)) {
+            bail!("samples: up to 20 dataset indices, sample tokens or `random`, separated by spaces or commas");
         }
         if !matches!(split, "val" | "train") {
             bail!("split must be val or train");
         }
-        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
-        let config = self.config_path(&e)?.display().to_string();
+        let (worktree, config) = match e.kind.as_str() {
+            "managed" => {
+                if code.is_some_and(|c| !c.is_empty()) {
+                    bail!("a managed experiment renders with its own worktree");
+                }
+                (PathBuf::from(e.worktree.as_deref().context("no worktree")?), self.config_path(&e)?)
+            }
+            _ => {
+                // The config LightningCLI saved next to the checkpoints of this version
+                let config = ckpt_path.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file());
+                let config = config.context("no config.yaml next to the checkpoint")?;
+                let worktree = match code.filter(|c| !c.is_empty()) {
+                    Some(c) => {
+                        let c = PathBuf::from(c);
+                        if !self.worktrees().await.contains(&c) {
+                            bail!("{} is not a worktree of the repository", c.display());
+                        }
+                        // Remembered as the code of this run
+                        self.db().update(name, &[("worktree", s(c.display().to_string()))])?;
+                        c
+                    }
+                    None => self.legacy_code_dir(&e).context("unknown code of this run: choose its worktree")?,
+                };
+                (worktree, config)
+            }
+        };
+        let config = config.display().to_string();
         let db_path = e.metrics_db.clone().context("no metrics store")?;
         let job = self.db().job_start(Some(name), "render")?;
         let app = self.clone();
-        let (ckpt, indices, split) = (ckpt_path.display().to_string(), indices.to_string(), split.to_string());
+        let (ckpt, samples, split) = (ckpt_path.display().to_string(), items.join(","), split.to_string());
         tokio::spawn(async move {
             let args = [
-                "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &indices,
+                "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &samples,
                 "--split", &split,
             ];
             let out = app.python(&worktree, &args).await;
             let (ok, log) = match out {
-                Ok(o) => (o.ok, o.log()),
+                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
                 Err(e) => (false, format!("{e:#}")),
             };
             let _ = app.db().job_end(job, ok, &procs::tail(&log, 6000), None);

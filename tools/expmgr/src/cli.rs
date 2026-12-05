@@ -88,11 +88,14 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         ckpt: String,
-        /// Comma separated dataset indices or nuScenes sample tokens
-        #[arg(long, default_value = "0")]
+        /// Dataset indices, nuScenes sample tokens or `random` (comma separated); default: a random sample
+        #[arg(long, default_value = "")]
         indices: String,
         #[arg(long, default_value = "val")]
         split: String,
+        /// The worktree to run with (imported runs; default: the one the queue scripts name)
+        #[arg(long)]
+        code: Option<String>,
     },
     /// List the checkpoints of a run
     Checkpoints { name: String },
@@ -359,11 +362,11 @@ impl ClientCommand {
                     println!("### config (against the parent)\n{config}");
                 }
             }
-            ClientCommand::Render { name, ckpt, indices, split } => {
+            ClientCommand::Render { name, ckpt, indices, split, code } => {
                 let r = c.send(
                     "POST",
                     &format!("/api/experiments/{}/render", id_path(&name)),
-                    Some(json!({"ckpt": ckpt, "indices": indices, "split": split})),
+                    Some(json!({"ckpt": ckpt, "indices": indices, "split": split, "code": code})),
                 )?;
                 print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
             }

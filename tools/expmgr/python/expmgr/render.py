@@ -5,13 +5,16 @@ frames (points, targets, detections) into a metrics store.
 
     python -m expmgr.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000 [--split val]
 
-`--indices` takes dataset indices or nuScenes sample tokens. A token is looked up in the token list of the optimized
+`--indices` takes dataset indices, nuScenes sample tokens or `random` (separated by commas or spaces; empty: one random
+sample). A token is looked up in the token list of the optimized
 dataset (stored with its target counts, in index order) or of the nuScenes dataset; no sample is read for the lookup.
 """
 
 import argparse
 import json
 import os
+import random
+import re
 import sys
 import tempfile
 import types
@@ -52,6 +55,10 @@ def resolve_samples(samples: list[str], dm, dataset, split: str) -> Indices:
     out.tokens = {}
     tokens = None
     for sample in samples:
+        if sample == "random":
+            choices = [i for i in range(len(dataset)) if i not in out]
+            out.append(random.choice(choices))
+            continue
         if sample.isdigit() and len(sample) != 32:  # a token is 32 hex digits
             out.append(int(sample))
             continue
@@ -84,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--max-points", type=int, default=60000)
     args = parser.parse_args(argv)
-    samples = [i.strip() for i in args.indices.split(",") if i.strip()]
+    samples = [i for i in re.split(r"[\s,;]+", args.indices) if i] or ["random"]
 
     # The experiment's config is a `fit` config: without a subcommand, the subcommand's own keys (ckpt_path,
     # weights_only, ...) are rejected; keep the sections of the LightningCLI itself

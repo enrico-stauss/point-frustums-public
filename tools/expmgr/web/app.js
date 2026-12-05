@@ -1094,7 +1094,17 @@
     const byTag = new Map();
     for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
     const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    const ckpts = e.kind === "managed" ? await api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []) : [];
+    const [ckpts, info] = await Promise.all([
+      api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
+      api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
+    ]);
+    ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
+    const canRender = ckpts.length > 0;
+    const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
+    // Imported runs: the worktree the run's code is in (guessed from the queue scripts; selectable)
+    const codeSel = e.kind === "managed" ? "" : `<label class="field" style="margin-top:6px">Code <select id="r-code">
+        ${info.code ? "" : `<option value="">unknown, choose the worktree</option>`}
+        ${info.worktrees.map((w) => `<option value="${esc(w)}" ${w === info.code ? "selected" : ""}>${esc(rel(w))}</option>`).join("")}</select></label>`;
     el.innerHTML = `
       <div class="viewer-wrap">
         <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
@@ -1114,13 +1124,15 @@
             <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">0.30</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="0.3"></label>
             <div id="pc-classes" class="row small" style="margin-top:6px"></div>
             <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
-          ${e.kind === "managed" ? `<div class="card"><h3>Render from checkpoint</h3>
-            <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("") || "<option value=''>none yet</option>"}</select></label>
-            <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="0,1000" autocapitalize="off" spellcheck="false" title="Comma separated: dataset indices or nuScenes sample tokens"></label>
+          ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
+            <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("")}</select></label>
+            ${codeSel}
+            <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
               <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
-            <div class="row" style="margin-top:8px"><button id="r-go" ${ckpts.length ? "" : "disabled"}>Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
+            <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
+            <div class="row" style="margin-top:8px"><button id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
         </div></div>`;
-    if (!list.length && e.kind !== "managed") return;
+    if (!list.length && !canRender) return;
     let viewer;
     try { viewer = new PointViewer($("#viewer")); } catch (err) { $("#viewer").innerHTML = `<div class="loading">${esc(err.message)}</div>`; return; }
     onCleanup(() => viewer.destroy());
@@ -1164,7 +1176,9 @@
       go.disabled = true;
       $("#r-msg").textContent = "rendering on the CPU…";
       try {
-        const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value } });
+        const body = { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value };
+        if ($("#r-code")) body.code = $("#r-code").value;
+        const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: body });
         const job = await waitJob(r.job);
         if (job.status === "done") { toast("Rendered"); route(); } else showError("Rendering failed", job.log);
       } catch (err) { showError(err.message); }

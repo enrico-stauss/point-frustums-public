@@ -126,6 +126,16 @@ def test_importer_merges_resumed_versions(tmp_path):
     assert json.loads(meta["schedule"])["max_epochs"] == 3 and json.loads(meta["status"]) == "imported"
     # --if-changed skips the unchanged run
     assert main(["--logs", str(logs), "--out", str(tmp_path / "imported"), "--if-changed"]) == 0
+    # A re-import keeps the frames rendered from checkpoints (they exist only in the store)
+    from expmgr.store import MetricsStore
+
+    store = MetricsStore(db)
+    store.add_pointcloud(tag="val/1", step=5, epoch=0, source="checkpoint:last.ckpt", sample=None, n_points=1,
+                         meta={}, points=b"x" * 8, boxes={})  # fmt: skip
+    store.close()
+    assert main(["--logs", str(logs), "--out", str(tmp_path / "imported")]) == 0
+    assert rows(db, "SELECT tag, source FROM pointclouds") == [("val/1", "checkpoint:last.ckpt")]
+    assert rows(db, "PRAGMA journal_mode")[0][0] == "delete"
 
 
 if __name__ == "__main__":
@@ -178,3 +188,13 @@ def test_render_resolves_sample_tokens():
         resolve_samples(["f" * 32], dm, dataset, "val")
     with pytest.raises(RuntimeError, match="no sample token list"):
         resolve_samples([tokens[0]], dm, SimpleNamespace(), "val")
+
+
+def test_render_random_samples():
+    from types import SimpleNamespace
+
+    from expmgr.render import resolve_samples
+
+    dataset = [None] * 3
+    out = resolve_samples(["random", "random", "1"], SimpleNamespace(streaming_data_root=None), dataset, "val")
+    assert len(out) == 3 and all(0 <= i < 3 for i in out) and len(set(out[:2])) == 2

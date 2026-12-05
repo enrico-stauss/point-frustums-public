@@ -65,6 +65,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/images/{id}", get(image))
         .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
         .route("/experiments/{group}/{name}/render", post(render))
+        .route("/experiments/{group}/{name}/render-info", get(render_info))
         .route("/experiments/{group}/{name}/config-from", get(config_from))
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
@@ -559,14 +560,28 @@ async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) 
 #[derive(Deserialize)]
 struct RenderBody {
     ckpt: String,
+    #[serde(default)]
     indices: String,
     split: Option<String>,
+    code: Option<String>,
 }
 
 async fn render(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<RenderBody>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    let job = app.render_job(&name, &b.ckpt, &b.indices, b.split.as_deref().unwrap_or("val"))?;
+    let job = app.render_job(&name, &b.ckpt, &b.indices, b.split.as_deref().unwrap_or("val"), b.code.as_deref()).await?;
     Ok(Json(json!({"job": job})))
+}
+
+/// What a render runs with: the code (managed: the experiment's worktree; imported: the guess from the queue
+/// scripts) and the worktrees to choose from (imported runs)
+async fn render_info(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    let e = app.get(&name)?;
+    if e.kind == "managed" {
+        return Ok(Json(json!({"code": e.worktree, "worktrees": []})));
+    }
+    let worktrees = app.worktrees().await;
+    Ok(Json(json!({"code": app.legacy_code_dir(&e), "worktrees": worktrees})))
 }
 
 #[derive(Deserialize)]
