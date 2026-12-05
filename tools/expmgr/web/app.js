@@ -898,27 +898,35 @@
   async function fillCharts(container, charts, names, st, instances) {
     const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
     const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
-    // Swap the charts of this container only now that the data is here, and keep its height meanwhile: the page must not
-    //   get shorter during a refresh (the browser would move the view up)
-    container.style.minHeight = `${container.offsetHeight}px`;
-    for (const old of container._charts || []) {
-      old.destroy();
-      const i = instances.indexOf(old);
-      if (i >= 0) instances.splice(i, 1);
-    }
-    container.querySelectorAll(".chart-card").forEach((n) => n.remove());
+    // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
+    //   position; charts that are gone are removed at the end
+    const oldCards = new Map([...container.querySelectorAll(".chart-card")].map((card) => [card.dataset.title, card]));
     const made = [];
-    container._charts = made;
-    requestAnimationFrame(() => requestAnimationFrame(() => (container.style.minHeight = "")));
     // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
     const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
     const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
     const newCard = (title) => {
+      const old = oldCards.get(title);
+      if (old) {
+        oldCards.delete(title);
+        container.append(old); // keeps the order of the charts
+        return old;
+      }
       const card = document.createElement("div");
       card.className = "card chart-card";
+      card.dataset.title = title;
       card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
       container.append(card);
       return card;
+    };
+    const chartIn = (card, opts) => {
+      if (card._chart) card._chart.set(opts);
+      else {
+        card._chart = new Charts.LineChart(card.querySelector(".chart-title").nextElementSibling, opts);
+        instances.push(card._chart);
+      }
+      made.push(card._chart);
+      return card._chart;
     };
     const pct = (v) => (v === null || v === undefined || !isFinite(v) ? "–" : `${+(100 * v).toFixed(1)} %`);
     for (const c of charts) {
@@ -930,9 +938,7 @@
           const series = stackSeries(c, d, xOf(d));
           if (!series.length) return;
           const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
-          const chart = new Charts.LineChart(card.lastElementChild, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`) });
-          made.push(chart);
-          instances.push(chart);
+          chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`) });
         });
         continue;
       }
@@ -940,9 +946,7 @@
         const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
         const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
         const show = (card, series) => {
-          const chart = new Charts.LineChart(card.lastElementChild, { ...opts, series, stateKey: key(`${c.key}|${card.querySelector(".chart-title").textContent}`) });
-          made.push(chart);
-          instances.push(chart);
+          chartIn(card, { ...opts, series, stateKey: key(`${c.key}|${card.dataset.title}`) });
         };
         if (names.length === 1) {
           // All levels of this run in one chart
@@ -988,13 +992,16 @@
           });
         }
       });
-      if (names.length > 1) {
-        const pair = c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
-        if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-      }
-      const chart = new Charts.LineChart(card.lastElementChild, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key) });
-      made.push(chart);
-      instances.push(chart);
+      const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
+      card.querySelector(".chart-title .sub")?.remove();
+      if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
+      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key) });
+    }
+    for (const card of oldCards.values()) {
+      const i = instances.indexOf(card._chart);
+      if (i >= 0) instances.splice(i, 1);
+      card._chart?.destroy();
+      card.remove();
     }
     return made;
   }
