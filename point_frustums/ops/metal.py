@@ -13,6 +13,8 @@ from pathlib import Path
 import torch
 
 _CSRC = Path(__file__).parent / "csrc"
+# The SIMD group size of Apple GPUs (the NMS kernel assigns one SIMD group to each box)
+_SIMD_WIDTH = 32
 _HEADERS = ("iou_box3d/iou_utils.h", "nms/nms_utils.h")
 
 _KERNELS = """
@@ -64,36 +66,44 @@ kernel void nms_box_meta_kernel(
   ComputeBoxMeta(boxes + 24 * n, meta + kBoxMetaSize * n);
 }
 
-// One thread per (lower score, higher score) pair, equivalent to the CPU/CUDA implementation: box i is marked as
-// duplicate if a box j of the same class with a higher score is close enough and the IoU reaches the threshold.
+// One SIMD group (32 threads on Apple GPUs) per box i = order[p], equivalent to the CPU/CUDA implementation: the lanes
+// evaluate the higher-scoring boxes of the same label (order[p + 1], ..., order[segment_end[p] - 1]) in chunks of 32
+// and stop as soon as any lane finds a duplicate (close enough and IoU >= iou_threshold).
 kernel void nms_duplicates_kernel(
-    device const float* boxes [[buffer(0)]],      // (N, 8, 3)
-    device const float* meta [[buffer(1)]],       // (N, kBoxMetaSize)
-    device const int* labels [[buffer(2)]],       // (N,)
-    device const long* sort_idx [[buffer(3)]],    // (N,) ascending score
-    device bool* is_duplicate [[buffer(4)]],      // (N,)
+    device const float* boxes [[buffer(0)]],        // (N, 8, 3)
+    device const float* meta [[buffer(1)]],         // (N, kBoxMetaSize)
+    device const long* order [[buffer(2)]],         // (N,) by label, then ascending score
+    device const long* segment_end [[buffer(3)]],   // (N,) end of the label segment
+    device bool* is_duplicate [[buffer(4)]],        // (N,)
     constant long& N [[buffer(5)]],
     constant float& iou_threshold [[buffer(6)]],
     constant float& distance_threshold [[buffer(7)]],
-    uint2 idx [[thread_position_in_grid]]) {
-  const long tid_i = idx.x;
-  const long tid_j = idx.y;
-  if (tid_i >= N || tid_j >= N || tid_i >= tid_j) {
-    return;
+    uint2 idx [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_width [[threads_per_simdgroup]]) {
+  const long p = idx.y;
+  if (p >= N) {
+    return;  // uniform within the SIMD group, all lanes share p
   }
-  const long i = sort_idx[tid_i];
-  const long j = sort_idx[tid_j];
-  if (labels[i] != labels[j] || is_duplicate[i]) {
-    return;
-  }
-  if (ExceedsDistance(meta + kBoxMetaSize * i, meta + kBoxMetaSize * j, distance_threshold)) {
-    return;
-  }
-  float vol, iou;
-  iou_box3d::BoxOverlap(boxes + 24 * i, boxes + 24 * j, vol, iou);
-  if (iou >= iou_threshold) {
-    // Several threads may write here concurrently, but all of them write the same value.
-    is_duplicate[i] = true;
+  const long i = order[p];
+  const long end = segment_end[p];
+  for (long base = p + 1; base < end; base += simd_width) {
+    const long q = base + lane;
+    bool found = false;
+    if (q < end) {
+      const long j = order[q];
+      if (!ExceedsDistance(meta + kBoxMetaSize * i, meta + kBoxMetaSize * j, distance_threshold)) {
+        float vol, iou;
+        iou_box3d::BoxOverlap(boxes + 24 * i, boxes + 24 * j, vol, iou);
+        found = iou >= iou_threshold;
+      }
+    }
+    if (simd_any(found)) {
+      if (lane == 0) {
+        is_duplicate[i] = true;
+      }
+      return;
+    }
   }
 }
 """
@@ -144,6 +154,19 @@ def iou_box3d_pairwise(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torc
     return vols, ious
 
 
+def _class_segments(labels: torch.Tensor, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The order of the boxes for the NMS, as ClassSegments in csrc/nms/nms_segments.h: grouped by label and within each
+    label by ascending score, and the end of the label segment of each position (searchsorted, without a
+    synchronization with the host).
+    """
+    by_score = scores.argsort(stable=True)
+    order = by_score[labels[by_score].argsort(stable=True)]
+    sorted_labels = labels[order]
+    segment_end = torch.searchsorted(sorted_labels, sorted_labels, right=True)
+    return order.to(torch.int64).contiguous(), segment_end.to(torch.int64).contiguous()
+
+
 def nms(
     labels: torch.Tensor,
     scores: torch.Tensor,
@@ -160,14 +183,24 @@ def nms(
         return torch.empty((0,), dtype=torch.bool, device=boxes.device)
     boxes = boxes.contiguous()
     labels = labels.to(torch.int32).contiguous()
-    sort_idx = scores.argsort().to(torch.int64).contiguous()
+    order, segment_end = _class_segments(labels, scores)
 
     lib = _library()
     meta = torch.empty((n, 4), dtype=torch.float32, device=boxes.device)
     lib.nms_box_meta_kernel(boxes, meta, n, threads=n)
     is_duplicate = torch.zeros((n,), dtype=torch.bool, device=boxes.device)
+    # One SIMD group per box: the threadgroups are one row of 32 threads (the SIMD width of Apple GPUs)
     lib.nms_duplicates_kernel(
-        boxes, meta, labels, sort_idx, is_duplicate, n, float(iou_threshold), float(distance_threshold), threads=(n, n)
+        boxes,
+        meta,
+        order,
+        segment_end,
+        is_duplicate,
+        n,
+        float(iou_threshold),
+        float(distance_threshold),
+        threads=(_SIMD_WIDTH, n),
+        group_size=(_SIMD_WIDTH, 1),
     )
     return is_duplicate.logical_not()
 

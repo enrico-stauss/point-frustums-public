@@ -131,15 +131,15 @@ def test_iou_matches_monte_carlo_reference_for_arbitrary_rotations(device: str):
 def nms_reference(labels, scores, boxes_, iou_threshold, distance_threshold) -> torch.Tensor:
     """
     The rule of the NMS kernels: a box is removed if any box of the same label with a higher score (whether that one
-    is kept or not) overlaps it with an IoU >= iou_threshold. Pairs whose center distance divided by the volume of the
-    lower scoring box exceeds distance_threshold are skipped.
+    is kept or not) overlaps it with an IoU >= iou_threshold. Pairs whose center distance exceeds distance_threshold
+    times the sum of their half diagonals are skipped.
     """
     centers = boxes_.double().mean(dim=1)
-    volumes = torch.stack([_volume(b) for b in boxes_])
+    radii = (boxes_.double() - centers[:, None]).norm(dim=-1).max(dim=1).values
     keep = torch.ones(len(scores), dtype=torch.bool)
     for i in range(len(scores)):
         for j in torch.nonzero((scores > scores[i]) & (labels == labels[i]))[:, 0].tolist():
-            if (centers[i] - centers[j]).norm() / volumes[i] > distance_threshold:
+            if (centers[i] - centers[j]).norm() > distance_threshold * (radii[i] + radii[j]):
                 continue
             if iou_yaw_reference(boxes_[i], boxes_[j]) >= iou_threshold:
                 keep[i] = False
@@ -148,7 +148,7 @@ def nms_reference(labels, scores, boxes_, iou_threshold, distance_threshold) -> 
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("distance_threshold", [1e9, 0.5])
+@pytest.mark.parametrize("distance_threshold", [1e9, 1.0, 0.3])
 def test_nms_matches_reference(device: str, distance_threshold: float):
     g = torch.Generator().manual_seed(7)
     b1, b2 = boxes(60, yaw_only=True, seed=7)
@@ -163,3 +163,44 @@ def test_nms_matches_reference(device: str, distance_threshold: float):
     assert 0 < (~reference).sum() < 60
     keep = nms_3d(labels.to(device), scores.to(device), candidates.to(device), 0.4, distance_threshold)
     assert torch.equal(keep.cpu(), reference)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_pre_check_is_exact_for_small_and_large_boxes(device: str):
+    """With the default distance_threshold (1) the pre-check only skips pairs that cannot overlap: duplicates of small
+    boxes (pedestrian, traffic cone) are removed like those of large boxes (car, bus)."""
+    g = torch.Generator().manual_seed(3)
+    sizes = torch.tensor([[0.41, 0.41, 1.07], [0.67, 0.73, 1.77], [1.96, 4.63, 1.74], [2.94, 11.2, 3.47]])
+    n = 40
+    wlh = sizes[torch.arange(n) % 4]
+    centers = torch.randn(n, 3, generator=g) * 8
+    yaw = torch.rand(n, generator=g) * 2 * torch.pi
+    axis = torch.tensor([[0.0, 0.0, 1.0]]).expand(n, 3)
+    first = get_corners_3d(centers, wlh, rotation_matrix_from_axis_angle(axis=axis, angle=yaw))
+    # A duplicate of every box: shifted by 10% of its shortest edge along each axis, rotated by 3 degrees
+    shift = 0.1 * wlh.min(dim=-1, keepdim=True).values * torch.randn(n, 3, generator=g).sign()
+    second = get_corners_3d(centers + shift, wlh, rotation_matrix_from_axis_angle(axis=axis, angle=yaw + 0.05))
+    candidates = torch.cat([first, second]).float()
+    labels = (torch.arange(n) % 4).repeat(2).int()
+    scores = torch.randperm(2 * n, generator=g).float() / (2 * n)
+    exhaustive = nms_3d(labels.to(device), scores.to(device), candidates.to(device), 0.4, 1e9).cpu()
+    default = nms_3d(labels.to(device), scores.to(device), candidates.to(device), 0.4).cpu()
+    assert torch.equal(default, exhaustive)
+    # Every pair loses one box, the small ones included
+    assert (~exhaustive.view(2, n)).any(dim=0).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_compares_only_boxes_of_the_same_label(device: str):
+    """Identical boxes are only removed within a label: with one label per box all are kept, with a single label all
+    but the best scoring one are removed."""
+    box = get_corners_3d(torch.zeros(1, 3), torch.tensor([[1.9, 4.6, 1.6]]), torch.eye(3)[None]).float()
+    boxes_ = box.repeat(6, 1, 1)
+    scores = torch.tensor([0.1, 0.6, 0.3, 0.9, 0.5, 0.2])
+    keep = nms_3d(torch.arange(6).int().to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert keep.all()
+    keep = nms_3d(torch.zeros(6).int().to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert torch.equal(keep, scores == scores.max())
+    labels = torch.tensor([2, 0, 2, 0, 1, 2]).int()
+    keep = nms_3d(labels.to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
+    assert torch.equal(keep, torch.tensor([False, False, True, True, True, False]))
