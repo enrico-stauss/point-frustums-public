@@ -1,0 +1,419 @@
+# pytorch_lightning==2.6.6
+seed_everything: 42
+trainer:
+  accelerator: mps
+  strategy: auto
+  devices: auto
+  num_nodes: 1
+  precision: null
+  logger:
+  - class_path: pytorch_lightning.loggers.TensorBoardLogger
+    init_args:
+      save_dir: /Users/enricostauss/PycharmProjects/point-frustums-public/training_logs/experiments/cmp/pointpillars/run
+      name: lightning_logs
+      version: null
+      log_graph: false
+      default_hp_metric: true
+      prefix: ''
+      sub_dir: null
+      comment: ''
+      purge_step: null
+      max_queue: 10
+      flush_secs: 120
+      filename_suffix: ''
+  callbacks:
+  - class_path: pytorch_lightning.callbacks.LearningRateMonitor
+    init_args:
+      logging_interval: null
+      log_momentum: false
+      log_weight_decay: false
+  - class_path: point_frustums.callbacks.TargetExposureMonitor
+  - class_path: pytorch_lightning.callbacks.ModelCheckpoint
+    init_args:
+      dirpath: null
+      filename: null
+      monitor: Metric/NDS/val
+      verbose: false
+      save_last: null
+      save_top_k: 1
+      save_on_exception: false
+      save_weights_only: false
+      mode: max
+      auto_insert_metric_name: false
+      every_n_train_steps: null
+      train_time_interval: null
+      every_n_epochs: null
+      save_on_train_epoch_end: false
+      enable_version_counter: true
+  - class_path: pytorch_lightning.callbacks.ModelCheckpoint
+    init_args:
+      dirpath: null
+      filename: last
+      monitor: null
+      verbose: false
+      save_last: null
+      save_top_k: 1
+      save_on_exception: false
+      save_weights_only: false
+      mode: min
+      auto_insert_metric_name: true
+      every_n_train_steps: null
+      train_time_interval: null
+      every_n_epochs: null
+      save_on_train_epoch_end: false
+      enable_version_counter: false
+  fast_dev_run: false
+  max_epochs: 12
+  min_epochs: null
+  max_steps: -1
+  min_steps: null
+  max_time: null
+  limit_train_batches: null
+  limit_val_batches: null
+  limit_test_batches: null
+  limit_predict_batches: null
+  overfit_batches: 0.0
+  val_check_interval: null
+  check_val_every_n_epoch: 2
+  num_sanity_val_steps: 0
+  log_every_n_steps: 1
+  enable_checkpointing: null
+  enable_progress_bar: null
+  enable_model_summary: null
+  accumulate_grad_batches: 1
+  gradient_clip_val: 1
+  gradient_clip_algorithm: norm
+  deterministic: null
+  benchmark: null
+  inference_mode: true
+  use_distributed_sampler: true
+  profiler: null
+  detect_anomaly: false
+  barebones: false
+  plugins: null
+  sync_batchnorm: false
+  reload_dataloaders_every_n_epochs: 0
+  default_root_dir: /Users/enricostauss/PycharmProjects/point-frustums-public/training_logs/experiments/cmp/pointpillars/run
+  enable_autolog_hparams: true
+  model_registry: null
+model:
+  class_path: point_frustums.models.point_pillars.PointPillars
+  init_args:
+    model:
+      class_path: point_frustums.models.point_pillars.PointPillarsModel
+      init_args:
+        # 120 x 120 pillars of 0.853 m: as many cells as l0 of the baseline (360 x 40)
+        n_cells: 120
+        extent: 51.2
+        n_channels_pillars: 64
+        # Levels at strides 1/2/4/8 as the FPN of the baseline, each upsampled to the grid and concatenated (4 x 64)
+        channels: [64, 96, 128, 128]
+        n_convs: [3, 4, 4, 4]
+        strides: [1, 2, 2, 2]
+        n_up: 64
+        n_classes: 10
+        n_attributes: 8
+        n_rotations: 2
+        sensor: LIDAR_TOP
+    # Anchors (per-class mean size and height from the training data) and IoU thresholds: the defaults in point_pillars.py
+    direction_offset: 0.7853981633974483
+    loss_weights: {class: 1.0, box: 2.0, direction: 0.2, velocity: 0.4, attribute: 0.2}
+    focal_alpha: 0.25
+    focal_gamma: 2.0
+    box_beta: 0.1111111111111111
+    predictions:
+      score_vfl_factor: 0.0
+      score_threshold: 0.05
+      top_k: 1000
+      n_detections: 100
+      nms_threshold: 0.4
+    logging:
+      frequency_log_train_sample: 10000
+      frequency_log_val_sample: null
+      render_target_assignment: false
+    # Optimizer and schedule as the baseline cmp-max: AdamW (weight decay 0.01), one cycle with peak 5e-3
+    lr: 0.005
+    lr_schedule: one_cycle
+    warmup_steps: 0
+data:
+  class_path: point_frustums.dataloaders.NuScenesDataModule
+  init_args:
+    dataset:
+      name: NuScenes
+      version: v1.0-mini
+      sensors:
+        LIDAR_TOP:
+          active: true
+          modality: lidar
+          channels_out:
+          - x
+          - y
+          - z
+          - intensity
+          - timestamp
+          - radial
+          - polar
+          - azimuthal
+          angle_of_view_degrees:
+            polar: 40
+            azimuthal: 360
+          orientation_degrees:
+            polar: 0
+            azimuthal: -90
+          sweeps: 10
+          resolution: null
+        CAM_FRONT:
+          active: false
+          modality: camera
+          channels_out:
+          - r
+          - g
+          - b
+          angle_of_view_degrees:
+            polar: 40
+            azimuthal: 70
+          orientation_degrees:
+            polar: 90
+            azimuthal: 0
+          sweeps: null
+          resolution:
+            polar: 900
+            azimuthal: 1600
+      annotations:
+        coos: LIDAR_TOP
+        visibility: 0.0
+        class_aliases:
+        - pedestrian
+        - car
+        - bus
+        - bicycle
+        - truck
+        - trailer
+        - construction_vehicle
+        - traffic_cone
+        - barrier
+        - motorcycle
+        alias_to_class:
+          pedestrian: human.pedestrian
+          car: vehicle.car
+          bus: vehicle.bus
+          bicycle: vehicle.bicycle
+          truck: vehicle.truck
+          trailer: vehicle.trailer
+          construction_vehicle: vehicle.construction
+          traffic_cone: movable_object.trafficcone
+          barrier: movable_object.barrier
+          motorcycle: vehicle.motorcycle
+        alias_to_category:
+          pedestrian: pedestrian
+          car: vehicle
+          bus: vehicle
+          bicycle: cycle
+          truck: vehicle
+          trailer: vehicle
+          construction_vehicle: vehicle
+          traffic_cone: other
+          barrier: other
+          motorcycle: cycle
+        category_to_attributes:
+          pedestrian:
+          - moving
+          - standing
+          - sitting_lying_down
+          vehicle:
+          - moving
+          - parked
+          - stopped
+          cycle:
+          - with_rider
+          - without_rider
+          other:
+          - void
+      load_velocity: true
+      load_can: true
+    augmentations:
+      train:
+      - class_path: point_frustums.augmentations.SubsampleData
+        init_args:
+          drop_ratio: 0.4
+          n_max: 1000000
+          apply_to:
+          - lidar
+      - class_path: point_frustums.augmentations.RandomFlipHorizontal
+        init_args:
+          dimension_mapping_lidar:
+            y: 1
+            azimuthal: 7
+          probability: 0.5
+          apply_to:
+          - targets
+          - lidar
+      - class_path: point_frustums.augmentations.RandomRotate
+        init_args:
+          dimension_mapping_lidar:
+            x: 0
+            y: 1
+            z: 2
+            azimuthal: 7
+          probability: 0.8
+          apply_to:
+          - targets
+          - lidar
+      - class_path: point_frustums.augmentations.Normalize
+        init_args:
+          lidar:
+            channels:
+            - 2
+            - 3
+            - 4
+            - 5
+            mean:
+            - -0.6121
+            - 18.2659
+            - 0.2472
+            - 13.51
+            std:
+            - 2.1382
+            - 20.4559
+            - 0.1445
+            - 12.9925
+          camera:
+            channels:
+            - 0
+            - 1
+            - 2
+            mean:
+            - 123.675
+            - 116.28
+            - 103.53
+            std:
+            - 58.395
+            - 57.12
+            - 57.375
+          radar: null
+          apply_to:
+          - lidar
+      val:
+      - class_path: point_frustums.augmentations.Normalize
+        init_args:
+          lidar:
+            channels:
+            - 2
+            - 3
+            - 4
+            - 5
+            mean:
+            - -0.6121
+            - 18.2659
+            - 0.2472
+            - 13.51
+            std:
+            - 2.1382
+            - 20.4559
+            - 0.1445
+            - 12.9925
+          camera:
+            channels:
+            - 0
+            - 1
+            - 2
+            mean:
+            - 123.675
+            - 116.28
+            - 103.53
+            std:
+            - 58.395
+            - 57.12
+            - 57.375
+          radar: null
+          apply_to:
+          - lidar
+      test:
+      - class_path: point_frustums.augmentations.Normalize
+        init_args:
+          lidar:
+            channels:
+            - 2
+            - 3
+            - 4
+            - 5
+            mean:
+            - -0.6121
+            - 18.2659
+            - 0.2472
+            - 13.51
+            std:
+            - 2.1382
+            - 20.4559
+            - 0.1445
+            - 12.9925
+          camera:
+            channels:
+            - 0
+            - 1
+            - 2
+            mean:
+            - 123.675
+            - 116.28
+            - 103.53
+            std:
+            - 58.395
+            - 57.12
+            - 57.375
+          radar: null
+          apply_to:
+          - lidar
+      predict:
+      - class_path: point_frustums.augmentations.Normalize
+        init_args:
+          lidar:
+            channels:
+            - 2
+            - 3
+            - 4
+            - 5
+            mean:
+            - -0.6121
+            - 18.2659
+            - 0.2472
+            - 13.51
+            std:
+            - 2.1382
+            - 20.4559
+            - 0.1445
+            - 12.9925
+          camera:
+            channels:
+            - 0
+            - 1
+            - 2
+            mean:
+            - 123.675
+            - 116.28
+            - 103.53
+            std:
+            - 58.395
+            - 57.12
+            - 57.375
+          radar: null
+          apply_to:
+          - lidar
+    predict_split: val
+    data_root: null
+    streaming_data_root: /Users/enricostauss/PycharmProjects/point-frustums-public/litdata/nuscenes-trainval-lidar
+    streaming_chunk_size: 50
+    streaming_cache_size: 16GB
+    batch_size: 4
+    num_workers: 4
+    pin_memory: true
+    persistent_workers: true
+    drop_last: false
+    sampling:
+      strategy: target_count
+      class_weights: null
+      max_frame_weight: null
+      num_samples: null
+optimizer: null
+lr_scheduler: null
+ckpt_path: null
+weights_only: null
