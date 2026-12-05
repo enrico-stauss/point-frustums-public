@@ -1251,17 +1251,81 @@
   }
 
   // Images
+  /* Images: all images stacked in the order of training (step, then sample), one shown at a time and selected with a
+     slider, like the old dashboard's gallery; the next image is loaded before it replaces the current one */
   async function imagesTab(el, e) {
-    const list = await api(`/experiments/${ep(e.name)}/images`);
+    const load = async () => (await api(`/experiments/${ep(e.name)}/images`))
+      .sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
+    let list = await load();
     if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
-    const tags = [...new Set(list.map((i) => i.tag))].sort();
-    el.innerHTML = `<div class="row section"><select id="img-tag"><option value="">All tags (${list.length})</option>${tags.map((t) => `<option>${esc(t)}</option>`).join("")}</select></div><div class="images" id="imgs"></div>`;
-    const draw = () => {
-      const t = $("#img-tag").value;
-      $("#imgs").innerHTML = list.filter((i) => !t || i.tag === t).slice(0, 60).map((i) => `<figure><img loading="lazy" src="/api/experiments/${ep(e.name)}/images/${i.id}" alt="${esc(i.tag)}"><figcaption>${esc(i.tag)} · step ${i.step}</figcaption></figure>`).join("");
+    const tags = () => [...new Set(list.map((i) => i.tag.split(":")[0]))].sort();
+    el.innerHTML = `<div class="gallery">
+      <div class="row section gallery-controls">
+        <select id="img-tag" aria-label="Kind"></select>
+        <button id="img-prev" aria-label="Previous image">‹</button>
+        <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
+        <button id="img-next" aria-label="Next image">›</button>
+      </div>
+      <div class="small muted" id="img-cap"></div>
+      <a id="img-link" target="_blank" rel="noopener"><img id="img" alt=""></a></div>`;
+    const sel = $("#img-tag"), slider = $("#img-slider"), img = $("#img");
+    const spe = e.progress?.steps_per_epoch;
+    let shown = [], pos = 0, want = null;
+    const fill = () => {
+      const t = tags();
+      const cur = sel.value;
+      sel.innerHTML = (t.length > 1 ? `<option value="">All (${list.length})</option>` : "") +
+        t.map((x) => `<option value="${esc(x)}">${esc(x)} (${list.filter((i) => i.tag.split(":")[0] === x).length})</option>`).join("");
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+      sel.hidden = t.length < 2 && !t[0];
     };
-    $("#img-tag").onchange = draw;
-    draw();
+    const show = (k) => {
+      if (!shown.length) return;
+      pos = Math.max(0, Math.min(shown.length - 1, k));
+      slider.value = pos;
+      const it = shown[pos];
+      const sample = it.tag.includes(":") ? it.tag.split(":").slice(1).join(":").trim() : it.tag;
+      $("#img-cap").textContent = `${pos + 1} / ${shown.length} · step ${it.step.toLocaleString()}` +
+        (spe ? ` · epoch ${(it.step / spe).toFixed(2)}` : "") + ` · ${sample}`;
+      const src = `/api/experiments/${ep(e.name)}/images/${it.id}`;
+      want = src;
+      const pre = new Image();
+      pre.onload = () => { if (want === src) { img.src = src; img.alt = it.tag; $("#img-link").href = src; } };
+      pre.src = src;
+      // Warm the neighbours so that scrubbing stays smooth
+      [pos - 1, pos + 1].filter((x) => x >= 0 && x < shown.length).forEach((x) => { new Image().src = `/api/experiments/${ep(e.name)}/images/${shown[x].id}`; });
+    };
+    const select = (keepNewest) => {
+      const t = sel.value;
+      const atEnd = !shown.length || pos === shown.length - 1;
+      const current = shown[pos]?.id;
+      shown = list.filter((i) => !t || i.tag.split(":")[0] === t);
+      slider.max = Math.max(0, shown.length - 1);
+      slider.disabled = shown.length < 2;
+      const k = keepNewest && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
+      show(k >= 0 ? k : shown.length - 1);
+    };
+    fill();
+    select(false);
+    sel.onchange = () => select(false);
+    slider.oninput = () => show(+slider.value);
+    $("#img-prev").onclick = () => show(pos - 1);
+    $("#img-next").onclick = () => show(pos + 1);
+    const key = (ev) => {
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement !== slider) return;
+      if (ev.key === "ArrowLeft") { show(pos - 1); ev.preventDefault(); }
+      if (ev.key === "ArrowRight") { show(pos + 1); ev.preventDefault(); }
+    };
+    document.addEventListener("keydown", key);
+    onCleanup(() => document.removeEventListener("keydown", key));
+    // A running experiment: new images are added; the slider follows them while it is at the newest image
+    if (e.alive) every(60000, async () => {
+      const fresh = await load();
+      if (fresh.length === list.length) return;
+      list = fresh;
+      fill();
+      select(true);
+    });
   }
 
   // Log

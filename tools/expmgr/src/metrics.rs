@@ -382,7 +382,7 @@ pub struct ImageInfo {
 
 pub fn images(conn: &Connection) -> Result<Vec<ImageInfo>> {
     let mut stmt =
-        conn.prepare("SELECT id, tag, step, length(data) FROM images ORDER BY step DESC, tag LIMIT 500")?;
+        conn.prepare("SELECT id, tag, step, length(data) FROM images ORDER BY step DESC, tag LIMIT 5000")?;
     let rows =
         stmt.query_map([], |r| Ok(ImageInfo { id: r.get(0)?, tag: r.get(1)?, step: r.get(2)?, bytes: r.get(3)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
