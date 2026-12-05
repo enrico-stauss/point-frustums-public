@@ -1251,14 +1251,20 @@
   }
 
   // Images
-  /* Images: all images stacked in the order of training (step, then sample), one shown at a time and selected with a
-     slider, like the old dashboard's gallery; the next image is loaded before it replaces the current one */
+  /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
+     slider, like the old dashboard's gallery. "Compare with…" puts a second training beside it: the slider drives this
+     experiment, the other one shows its image closest in training progress (by epoch if both runs know their steps per
+     epoch, else by step). The next image is loaded before it replaces the current one. */
+  const galleryCompare = new Map(); // experiment -> compared experiment (kept while the page is open)
   async function imagesTab(el, e) {
-    const load = async () => (await api(`/experiments/${ep(e.name)}/images`))
-      .sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
-    let list = await load();
+    const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
+    const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
+    const kindOf = (i) => i.tag.split(":")[0];
+    const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
+    let list = await load(e.name);
     if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
-    const tags = () => [...new Set(list.map((i) => i.tag.split(":")[0]))].sort();
+    const others = (await api("/experiments")).filter((x) => x.name !== e.name && x.metrics_db);
+    const groups = [...new Set(others.map((x) => x.group))].sort((a, b) => (a === e.group ? -1 : b === e.group ? 1 : a.localeCompare(b)));
     el.innerHTML = `<div class="gallery">
       <div class="row section gallery-controls">
         <select id="img-tag" aria-label="Kind"></select>
@@ -1266,51 +1272,87 @@
         <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
         <button id="img-next" aria-label="Next image">›</button>
       </div>
-      <div class="small muted" id="img-cap"></div>
-      <a id="img-link" target="_blank" rel="noopener"><img id="img" alt=""></a></div>`;
-    const sel = $("#img-tag"), slider = $("#img-slider"), img = $("#img");
-    const spe = e.progress?.steps_per_epoch;
-    let shown = [], pos = 0, want = null;
-    const fill = () => {
-      const t = tags();
-      const cur = sel.value;
-      sel.innerHTML = (t.length > 1 ? `<option value="">All (${list.length})</option>` : "") +
-        t.map((x) => `<option value="${esc(x)}">${esc(x)} (${list.filter((i) => i.tag.split(":")[0] === x).length})</option>`).join("");
-      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-      sel.hidden = t.length < 2 && !t[0];
+      <div class="row section"><label class="check small">Compare with
+        <select id="img-cmp"><option value="">nothing</option>${groups.map((g) => `<optgroup label="${esc(g)}">${others.filter((x) => x.group === g)
+          .sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="${esc(x.name)}">${esc(shortOf(x.name))}</option>`).join("")}</optgroup>`).join("")}</select></label></div>
+      <div class="gal-panels" id="gal-panels"></div></div>`;
+    const sel = $("#img-tag"), slider = $("#img-slider"), cmpSel = $("#img-cmp");
+    const panels = [{ name: e.name, list, spe: e.progress?.steps_per_epoch }];
+    let shown = [], pos = 0;
+    const panelHtml = (p, k) => `<div class="gal-panel"><div class="gal-head"><b>${esc(shortOf(p.name))}</b>${k ? ` <span class="faint small">${esc(p.group || "")}</span>` : ""}</div>
+      <div class="small muted gal-cap" id="gal-cap${k}"></div><a id="gal-link${k}" target="_blank" rel="noopener"><img id="gal-img${k}" alt=""></a></div>`;
+    const layout = () => {
+      $("#gal-panels").innerHTML = panels.map(panelHtml).join("");
+      $("#gal-panels").classList.toggle("two", panels.length > 1);
     };
+    const fill = () => {
+      const kinds = [...new Set(list.map(kindOf))].sort();
+      const cur = sel.value;
+      sel.innerHTML = (kinds.length > 1 ? `<option value="">All (${list.length})</option>` : "") +
+        kinds.map((x) => `<option value="${esc(x)}">${esc(x)} (${list.filter((i) => kindOf(i) === x).length})</option>`).join("");
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+    };
+    const ofKind = (l) => l.filter((i) => !sel.value || kindOf(i) === sel.value);
+    // Training progress of an image: epochs if every shown run knows its steps per epoch, else steps
+    const byEpoch = () => panels.every((p) => p.spe);
+    const progressOf = (p, i) => (byEpoch() ? i.step / p.spe : i.step);
+    const fmt = (p, i) => `step ${i.step.toLocaleString()}` + (p.spe ? ` · epoch ${(i.step / p.spe).toFixed(2)}` : "");
+    const put = (k, src, alt) => {
+      const img = $(`#gal-img${k}`);
+      if (!img) return;
+      img.dataset.want = src;
+      const pre = new Image();
+      pre.onload = () => { if (img.dataset.want === src) { img.src = src; img.alt = alt; $(`#gal-link${k}`).href = src; } };
+      pre.src = src;
+    };
+    const srcOf = (p, i) => `/api/experiments/${ep(p.name)}/images/${i.id}`;
     const show = (k) => {
       if (!shown.length) return;
       pos = Math.max(0, Math.min(shown.length - 1, k));
       slider.value = pos;
-      const it = shown[pos];
-      const sample = it.tag.includes(":") ? it.tag.split(":").slice(1).join(":").trim() : it.tag;
-      $("#img-cap").textContent = `${pos + 1} / ${shown.length} · step ${it.step.toLocaleString()}` +
-        (spe ? ` · epoch ${(it.step / spe).toFixed(2)}` : "") + ` · ${sample}`;
-      const src = `/api/experiments/${ep(e.name)}/images/${it.id}`;
-      want = src;
-      const pre = new Image();
-      pre.onload = () => { if (want === src) { img.src = src; img.alt = it.tag; $("#img-link").href = src; } };
-      pre.src = src;
-      // Warm the neighbours so that scrubbing stays smooth
-      [pos - 1, pos + 1].filter((x) => x >= 0 && x < shown.length).forEach((x) => { new Image().src = `/api/experiments/${ep(e.name)}/images/${shown[x].id}`; });
+      const lead = panels[0], it = shown[pos];
+      $("#gal-cap0").textContent = `${pos + 1} / ${shown.length} · ${fmt(lead, it)} · ${sampleOf(it)}`;
+      put(0, srcOf(lead, it), it.tag);
+      [pos - 1, pos + 1].filter((x) => x >= 0 && x < shown.length).forEach((x) => { new Image().src = srcOf(lead, shown[x]); });
+      panels.slice(1).forEach((p, n) => {
+        const k2 = n + 1, l = ofKind(p.list);
+        if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
+        const target = progressOf(lead, it);
+        const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+        const unit = byEpoch() ? "epochs" : "steps";
+        const off = progressOf(p, best) - target;
+        $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+          (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
+        put(k2, srcOf(p, best), best.tag);
+      });
     };
-    const select = (keepNewest) => {
-      const t = sel.value;
+    const select = (keepPosition) => {
       const atEnd = !shown.length || pos === shown.length - 1;
       const current = shown[pos]?.id;
-      shown = list.filter((i) => !t || i.tag.split(":")[0] === t);
+      shown = ofKind(list);
       slider.max = Math.max(0, shown.length - 1);
       slider.disabled = shown.length < 2;
-      const k = keepNewest && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
+      const k = keepPosition && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
       show(k >= 0 ? k : shown.length - 1);
     };
+    const compareWith = async (name) => {
+      galleryCompare.set(e.name, name);
+      panels.length = 1;
+      if (name) {
+        const x = others.find((o) => o.name === name);
+        let l = [];
+        try { l = await load(name); } catch (err) { /* no images */ }
+        panels.push({ name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch });
+      }
+      layout();
+      select(true);
+    };
     fill();
-    select(false);
     sel.onchange = () => select(false);
     slider.oninput = () => show(+slider.value);
     $("#img-prev").onclick = () => show(pos - 1);
     $("#img-next").onclick = () => show(pos + 1);
+    cmpSel.onchange = () => compareWith(cmpSel.value);
     const key = (ev) => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement !== slider) return;
       if (ev.key === "ArrowLeft") { show(pos - 1); ev.preventDefault(); }
@@ -1318,11 +1360,16 @@
     };
     document.addEventListener("keydown", key);
     onCleanup(() => document.removeEventListener("keydown", key));
-    // A running experiment: new images are added; the slider follows them while it is at the newest image
-    if (e.alive) every(60000, async () => {
-      const fresh = await load();
-      if (fresh.length === list.length) return;
-      list = fresh;
+    const remembered = galleryCompare.get(e.name);
+    if (remembered && others.some((o) => o.name === remembered)) { cmpSel.value = remembered; await compareWith(remembered); }
+    else { layout(); select(false); }
+    // Running experiments get new images (either panel); the slider follows them while it is at the newest image
+    every(60000, async () => {
+      if (!e.alive && !panels.slice(1).some((p) => others.find((o) => o.name === p.name)?.alive)) return;
+      const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
+      if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
+      fresh.forEach((l, k) => (panels[k].list = l));
+      list = panels[0].list;
       fill();
       select(true);
     });
