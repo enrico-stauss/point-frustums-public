@@ -898,8 +898,18 @@
   async function fillCharts(container, charts, names, st, instances) {
     const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
     const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
+    // Swap the charts of this container only now that the data is here, and keep its height meanwhile: the page must not
+    //   get shorter during a refresh (the browser would move the view up)
+    container.style.minHeight = `${container.offsetHeight}px`;
+    for (const old of container._charts || []) {
+      old.destroy();
+      const i = instances.indexOf(old);
+      if (i >= 0) instances.splice(i, 1);
+    }
     container.querySelectorAll(".chart-card").forEach((n) => n.remove());
     const made = [];
+    container._charts = made;
+    requestAnimationFrame(() => requestAnimationFrame(() => (container.style.minHeight = "")));
     // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
     const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
     const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
@@ -930,7 +940,7 @@
         const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
         const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
         const show = (card, series) => {
-          const chart = new Charts.LineChart(card.lastElementChild, { ...opts, series });
+          const chart = new Charts.LineChart(card.lastElementChild, { ...opts, series, stateKey: key(`${c.key}|${card.querySelector(".chart-title").textContent}`) });
           made.push(chart);
           instances.push(chart);
         };
@@ -1043,7 +1053,6 @@
     if (pc) pc.addEventListener("toggle", () => { if (pc.open) perClass(); });
 
     const refill = async () => {
-      instances.splice(0).forEach((c) => c.destroy());
       const containers = [...loaded.keys()];
       loaded.clear();
       for (const c of containers) {
@@ -1285,7 +1294,6 @@
       await fill($("#c-key"), g.key);
     };
     const refill = async () => {
-      instances.splice(0).forEach((c) => c.destroy());
       for (const [container, charts] of loaded) await fillCharts(container, charts, names.filter((n) => all.some((x) => x.name === n)), st, instances);
     };
     const sync = () => { history.replaceState(null, "", "#/compare?names=" + names.map(enc).join(",")); lastHash = location.hash; };
