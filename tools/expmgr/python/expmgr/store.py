@@ -1,0 +1,157 @@
+"""
+The metrics store of one run: a single SQLite file (WAL mode) written by the training process and read concurrently by
+the expmgr server. The schema is shared with the Rust reader (tools/expmgr/src/metrics.rs); bump SCHEMA_VERSION on
+incompatible changes.
+
+Tables
+- meta(key, value): JSON values (status, config, schedule: max_epochs, steps, ...)
+- tags(id, name): scalar tag names
+- scalars(tag_id, step, wall_time, value)
+- progress(wall_time, step, epoch, phase, batch, batches): heartbeats (throttled), the basis of speed and ETA
+- events(wall_time, kind, step, epoch, data): fit/epoch/validation boundaries and exceptions
+- images(id, tag, step, wall_time, mime, data)
+- pointclouds(id, tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes): `points` is a zlib
+  compressed array of N records [x, y, z: int16 in cm, intensity: uint8, pad: uint8], `boxes` JSON with box corners
+"""
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS scalars (tag_id INTEGER NOT NULL, step INTEGER NOT NULL, wall_time REAL NOT NULL,
+                                    value REAL);
+CREATE INDEX IF NOT EXISTS scalars_tag_step ON scalars (tag_id, step);
+CREATE TABLE IF NOT EXISTS progress (wall_time REAL NOT NULL, step INTEGER NOT NULL, epoch INTEGER NOT NULL,
+                                     phase TEXT NOT NULL, batch INTEGER, batches INTEGER);
+CREATE INDEX IF NOT EXISTS progress_time ON progress (wall_time);
+CREATE TABLE IF NOT EXISTS events (wall_time REAL NOT NULL, kind TEXT NOT NULL, step INTEGER, epoch INTEGER,
+                                   data TEXT);
+CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, step INTEGER NOT NULL,
+                                   wall_time REAL NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS pointclouds (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, step INTEGER NOT NULL,
+                                        epoch INTEGER, wall_time REAL NOT NULL, source TEXT NOT NULL, sample TEXT,
+                                        n_points INTEGER NOT NULL, meta TEXT NOT NULL, points BLOB NOT NULL,
+                                        boxes TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS pointclouds_tag_step ON pointclouds (tag, step);
+"""
+
+
+class MetricsStore:
+    """
+    Buffered writer. Scalars and heartbeats are buffered and committed at most every `flush_secs` (and on flush()),
+    everything else is committed immediately. Thread-safe (the DataLoader does not write, but callbacks may run from
+    other threads in some strategies).
+    """
+
+    def __init__(self, path: str, flush_secs: float = 5.0):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.flush_secs = flush_secs
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.executescript(SCHEMA)
+        self._tags: dict[str, int] = dict((name, i) for i, name in self._db.execute("SELECT id, name FROM tags"))
+        self._scalars: list[tuple] = []
+        self._progress: list[tuple] = []
+        self._last_flush = time.time()
+        self.set_meta("schema_version", SCHEMA_VERSION)
+        self._db.commit()
+
+    # --- meta -------------------------------------------------------------------------------------------------------
+    def set_meta(self, key: str, value: Any, commit: bool = True):
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value, default=str)),
+            )
+            if commit:
+                self._db.commit()
+
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return default if row is None else json.loads(row[0])
+
+    # --- scalars and heartbeats (buffered) ------------------------------------------------------------------------
+    def _tag_id(self, name: str) -> int:
+        tag_id = self._tags.get(name)
+        if tag_id is None:
+            tag_id = self._db.execute("INSERT INTO tags (name) VALUES (?)", (name,)).lastrowid
+            self._tags[name] = tag_id
+        return tag_id
+
+    def add_scalars(self, values: dict[str, float], step: int, wall_time: float | None = None):
+        wall_time = time.time() if wall_time is None else wall_time
+        with self._lock:
+            for name, value in values.items():
+                self._scalars.append((self._tag_id(name), int(step), wall_time, _finite_or_none(value)))
+        self._maybe_flush()
+
+    def add_progress(self, step: int, epoch: int, phase: str, batch: int | None, batches: int | None,
+                     wall_time: float | None = None):  # fmt: skip
+        with self._lock:
+            self._progress.append((time.time() if wall_time is None else wall_time, step, epoch, phase, batch, batches))
+        self._maybe_flush()
+
+    def _maybe_flush(self):
+        if time.time() - self._last_flush >= self.flush_secs:
+            self.flush()
+
+    def flush(self):
+        with self._lock:
+            if self._scalars:
+                self._db.executemany("INSERT INTO scalars VALUES (?, ?, ?, ?)", self._scalars)
+            if self._progress:
+                self._db.executemany("INSERT INTO progress VALUES (?, ?, ?, ?, ?, ?)", self._progress)
+            self._db.commit()
+            self._scalars, self._progress = [], []
+            self._last_flush = time.time()
+
+    # --- unbuffered -----------------------------------------------------------------------------------------------
+    def add_event(self, kind: str, step: int | None = None, epoch: int | None = None, data: Any = None):
+        self.flush()  # Keep the order of heartbeats and events
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                (time.time(), kind, step, epoch, None if data is None else json.dumps(data, default=str)),
+            )
+            self._db.commit()
+
+    def add_image(self, tag: str, step: int, data: bytes, mime: str = "image/png", wall_time: float | None = None):
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO images (tag, step, wall_time, mime, data) VALUES (?, ?, ?, ?, ?)",
+                (tag, int(step), time.time() if wall_time is None else wall_time, mime, data),
+            )
+            self._db.commit()
+
+    def add_pointcloud(self, tag: str, step: int, epoch: int | None, source: str, sample: str | None, n_points: int,
+                       meta: dict, points: bytes, boxes: dict):  # fmt: skip
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tag, int(step), epoch, time.time(), source, sample, n_points, json.dumps(meta), points,
+                 json.dumps(boxes, separators=(",", ":"))),
+            )  # fmt: skip
+            self._db.commit()
+
+    def close(self):
+        self.flush()
+        with self._lock:
+            self._db.close()
+
+
+def _finite_or_none(value) -> float | None:
+    value = float(value)
+    return value if value == value and value not in (float("inf"), float("-inf")) else None

@@ -1,0 +1,651 @@
+//! The central database: experiments (managed and imported), their place in the queue, and jobs (creation,
+//! validation, rendering, import). Each run's metrics live in a separate store (see metrics.rs).
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS experiments (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,                 -- managed | imported
+    status TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    parent TEXT,                        -- the experiment it was forked from
+    base_ref TEXT,                      -- what the branch was created from (as given)
+    base_commit TEXT,                   -- ... resolved to a commit
+    branch TEXT,
+    worktree TEXT,
+    run_dir TEXT,
+    metrics_db TEXT,
+    queue_pos REAL,
+    created REAL NOT NULL,
+    queued_at REAL,
+    started REAL,
+    ended REAL,
+    pid INTEGER,
+    snapshot_commit TEXT,
+    exit_code INTEGER,
+    error TEXT,
+    options TEXT NOT NULL DEFAULT '{}', -- JSON: environment of the launcher (point cloud samples, ...)
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS groups (
+    name TEXT PRIMARY KEY,
+    baseline TEXT,                      -- the id of the group's baseline experiment
+    description TEXT NOT NULL DEFAULT '',
+    created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    experiment TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,               -- running | done | failed
+    created REAL NOT NULL,
+    ended REAL,
+    log TEXT NOT NULL DEFAULT '',
+    result TEXT
+);
+";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// The worktree, branch and config are being prepared
+    Creating,
+    /// Editable; waits for Start
+    Draft,
+    /// Started: config validated, waits for its turn
+    Queued,
+    /// Its turn: snapshot of the worktree, extension, launch
+    Preparing,
+    Running,
+    /// Stop requested, waiting for the process to exit
+    Stopping,
+    Finished,
+    Failed,
+    Stopped,
+    /// Creation failed
+    Error,
+    /// A TensorBoard run imported read-only
+    Imported,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Creating => "creating",
+            Status::Draft => "draft",
+            Status::Queued => "queued",
+            Status::Preparing => "preparing",
+            Status::Running => "running",
+            Status::Stopping => "stopping",
+            Status::Finished => "finished",
+            Status::Failed => "failed",
+            Status::Stopped => "stopped",
+            Status::Error => "error",
+            Status::Imported => "imported",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "creating" => Status::Creating,
+            "draft" => Status::Draft,
+            "queued" => Status::Queued,
+            "preparing" => Status::Preparing,
+            "running" => Status::Running,
+            "stopping" => Status::Stopping,
+            "finished" => Status::Finished,
+            "failed" => Status::Failed,
+            "stopped" => Status::Stopped,
+            "error" => Status::Error,
+            "imported" => Status::Imported,
+            _ => bail!("unknown status {s}"),
+        })
+    }
+
+    /// The config and code may be edited
+    pub fn editable(self) -> bool {
+        matches!(self, Status::Draft | Status::Queued | Status::Error)
+    }
+
+    /// A process exists (or is about to)
+    pub fn active(self) -> bool {
+        matches!(self, Status::Preparing | Status::Running | Status::Stopping)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Experiment {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub status: Status,
+    pub description: String,
+    pub parent: Option<String>,
+    pub base_ref: Option<String>,
+    pub base_commit: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub run_dir: Option<String>,
+    pub metrics_db: Option<String>,
+    pub queue_pos: Option<f64>,
+    pub created: f64,
+    pub queued_at: Option<f64>,
+    pub started: Option<f64>,
+    pub ended: Option<f64>,
+    pub pid: Option<i64>,
+    pub snapshot_commit: Option<String>,
+    pub exit_code: Option<i64>,
+    pub error: Option<String>,
+    pub options: serde_json::Value,
+    pub stop_requested: bool,
+    pub archived: bool,
+    /// The group (first part of the id `<group>/<name>`)
+    pub group: String,
+    /// The config file inside the worktree (`experiments/<group>/<name>/config.yaml`; `experiment.yaml` before groups)
+    pub config_rel: String,
+}
+
+impl Experiment {
+    /// The name within the group (second part of the id)
+    pub fn short(&self) -> &str {
+        self.name.split_once('/').map_or(&self.name, |(_, n)| n)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Group {
+    pub name: String,
+    pub baseline: Option<String>,
+    pub description: String,
+    pub created: f64,
+}
+
+const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
+    metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
+    stop_requested, archived, grp, config_rel";
+
+fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
+    let status: String = row.get(3)?;
+    let options: String = row.get(21)?;
+    Ok(Experiment {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        status: Status::parse(&status).unwrap_or(Status::Error),
+        description: row.get(4)?,
+        parent: row.get(5)?,
+        base_ref: row.get(6)?,
+        base_commit: row.get(7)?,
+        branch: row.get(8)?,
+        worktree: row.get(9)?,
+        run_dir: row.get(10)?,
+        metrics_db: row.get(11)?,
+        queue_pos: row.get(12)?,
+        created: row.get(13)?,
+        queued_at: row.get(14)?,
+        started: row.get(15)?,
+        ended: row.get(16)?,
+        pid: row.get(17)?,
+        snapshot_commit: row.get(18)?,
+        exit_code: row.get(19)?,
+        error: row.get(20)?,
+        options: serde_json::from_str(&options).unwrap_or(serde_json::json!({})),
+        stop_requested: row.get::<_, i64>(22)? != 0,
+        archived: row.get::<_, i64>(23)? != 0,
+        group: row.get(24)?,
+        config_rel: row.get(25)?,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub experiment: Option<String>,
+    pub kind: String,
+    pub status: String,
+    pub created: f64,
+    pub ended: Option<f64>,
+    pub log: String,
+    pub result: Option<serde_json::Value>,
+}
+
+pub fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub struct Db {
+    pub conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("open {path:?}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 10000)?;
+        conn.execute_batch(SCHEMA)?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Experiments before groups: add the columns, move every experiment into a group (managed: `default`, imported:
+    /// the prefix of the run name up to the first '-') and seed the known baselines
+    fn migrate(&self) -> Result<()> {
+        let has_group: bool =
+            self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('experiments') WHERE name = 'grp'", [], |r| r.get::<_, i64>(0))? > 0;
+        if has_group {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
+             ALTER TABLE experiments ADD COLUMN config_rel TEXT NOT NULL DEFAULT 'experiment.yaml';",
+        )?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare("SELECT name, kind FROM experiments")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (name, kind) in rows {
+            if name.contains('/') {
+                continue;
+            }
+            let group = if kind == "imported" { legacy_group(&name) } else { "default".to_string() };
+            let id = format!("{group}/{name}");
+            self.conn.execute("UPDATE experiments SET name = ?, grp = ? WHERE name = ?", params![id, group, name])?;
+            self.conn.execute("UPDATE experiments SET parent = ? WHERE parent = ?", params![id, name])?;
+            self.conn.execute("UPDATE jobs SET experiment = ? WHERE experiment = ?", params![id, name])?;
+            self.ensure_group(&group)?;
+        }
+        for (group, baseline) in [("cmp", "cmp/cmp-max"), ("ot", "ot/ot-baseline")] {
+            if self.get(baseline)?.is_some() {
+                self.conn.execute("UPDATE groups SET baseline = ? WHERE name = ? AND baseline IS NULL", params![baseline, group])?;
+            }
+        }
+        Ok(())
+    }
+
+    // --- groups ------------------------------------------------------------------------------------------------------
+    pub fn ensure_group(&self, name: &str) -> Result<()> {
+        validate_name(name)?;
+        self.conn.execute("INSERT OR IGNORE INTO groups (name, created) VALUES (?, ?)", params![name, now()])?;
+        Ok(())
+    }
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let mut stmt = self.conn.prepare("SELECT name, baseline, description, created FROM groups ORDER BY name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Group { name: r.get(0)?, baseline: r.get(1)?, description: r.get(2)?, created: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn group(&self, name: &str) -> Result<Option<Group>> {
+        Ok(self.groups()?.into_iter().find(|g| g.name == name))
+    }
+
+    /// Set (or with None clear) the group's baseline; it must be an experiment of the group
+    pub fn set_baseline(&self, group: &str, baseline: Option<&str>) -> Result<()> {
+        self.group(group)?.with_context(|| format!("no group {group}"))?;
+        if let Some(b) = baseline {
+            let e = self.must_get(b)?;
+            if e.group != group {
+                bail!("{b} is not in group {group}");
+            }
+        }
+        self.conn.execute("UPDATE groups SET baseline = ? WHERE name = ?", params![baseline, group])?;
+        Ok(())
+    }
+
+    pub fn set_group_description(&self, group: &str, description: &str) -> Result<()> {
+        self.group(group)?.with_context(|| format!("no group {group}"))?;
+        self.conn.execute("UPDATE groups SET description = ? WHERE name = ?", params![description, group])?;
+        Ok(())
+    }
+
+    /// Move an imported run into another group (managed experiments live in their group's directories)
+    pub fn regroup_imported(&self, id: &str, group: &str) -> Result<String> {
+        let e = self.must_get(id)?;
+        if e.kind != "imported" {
+            bail!("only imported runs can change their group (a managed experiment's worktree and branch are named after it)");
+        }
+        self.ensure_group(group)?;
+        let new_id = format!("{group}/{}", e.short());
+        if new_id == id {
+            return Ok(new_id);
+        }
+        if self.get(&new_id)?.is_some() {
+            bail!("{new_id} exists already");
+        }
+        self.conn.execute("UPDATE experiments SET name = ?, grp = ? WHERE name = ?", params![new_id, group, id])?;
+        self.conn.execute("UPDATE experiments SET parent = ? WHERE parent = ?", params![new_id, id])?;
+        self.conn.execute("UPDATE groups SET baseline = NULL WHERE baseline = ?", [id])?;
+        self.conn.execute("UPDATE jobs SET experiment = ? WHERE experiment = ?", params![new_id, id])?;
+        Ok(new_id)
+    }
+
+    pub fn list(&self, include_archived: bool) -> Result<Vec<Experiment>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM experiments {} ORDER BY created DESC",
+            if include_archived { "" } else { "WHERE archived = 0" }
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], experiment_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<Experiment>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {COLUMNS} FROM experiments WHERE name = ?"), [name], experiment_from_row)
+            .optional()?)
+    }
+
+    pub fn must_get(&self, name: &str) -> Result<Experiment> {
+        self.get(name)?.with_context(|| format!("no experiment named {name}"))
+    }
+
+    pub fn with_status(&self, status: Status) -> Result<Vec<Experiment>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM experiments WHERE status = ? ORDER BY queue_pos, created"
+        ))?;
+        let rows = stmt.query_map([status.as_str()], experiment_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_managed(
+        &self,
+        name: &str,
+        config_rel: &str,
+        description: &str,
+        parent: Option<&str>,
+        base_ref: &str,
+        branch: &str,
+        worktree: &str,
+        run_dir: &str,
+        options: &serde_json::Value,
+    ) -> Result<()> {
+        let (group, _) = split_id(name)?;
+        self.ensure_group(group)?;
+        let metrics_db = format!("{run_dir}/metrics.db");
+        self.conn.execute(
+            "INSERT INTO experiments (name, grp, config_rel, kind, status, description, parent, base_ref, branch, worktree, \
+             run_dir, metrics_db, created, options) VALUES (?, ?, ?, 'managed', 'creating', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![name, group, config_rel, description, parent, base_ref, branch, worktree, run_dir, metrics_db, now(),
+                    options.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Insert or update an imported run, identified by its source directory (its metrics store is replaced by every
+    /// import; a run that was moved to another group stays there). New runs go to the group of their name prefix.
+    pub fn upsert_imported(&self, run: &str, source: &str, metrics_db: &str) -> Result<String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT name FROM experiments WHERE kind = 'imported' AND run_dir = ?", [source], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = existing {
+            self.conn.execute("UPDATE experiments SET metrics_db = ? WHERE name = ?", params![metrics_db, id])?;
+            return Ok(id);
+        }
+        let group = legacy_group(run);
+        self.ensure_group(&group)?;
+        let mut id = format!("{group}/{run}");
+        if self.get(&id)?.is_some() {
+            id = format!("{group}/{run}-tb");
+        }
+        self.conn.execute(
+            "INSERT INTO experiments (name, grp, kind, status, run_dir, metrics_db, created) \
+             VALUES (?, ?, 'imported', 'imported', ?, ?, ?)",
+            params![id, group, source, metrics_db, now()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn set_status(&self, name: &str, status: Status) -> Result<()> {
+        self.conn.execute("UPDATE experiments SET status = ? WHERE name = ?", params![status.as_str(), name])?;
+        Ok(())
+    }
+
+    /// Update arbitrary columns (names are compile-time constants of the callers)
+    pub fn update(&self, name: &str, assignments: &[(&str, rusqlite::types::Value)]) -> Result<()> {
+        if assignments.is_empty() {
+            return Ok(());
+        }
+        let set: Vec<String> = assignments.iter().map(|(column, _)| format!("{column} = ?")).collect();
+        let sql = format!("UPDATE experiments SET {} WHERE name = ?", set.join(", "));
+        let mut values: Vec<rusqlite::types::Value> = assignments.iter().map(|(_, v)| v.clone()).collect();
+        values.push(name.to_string().into());
+        self.conn.execute(&sql, rusqlite::params_from_iter(values))?;
+        Ok(())
+    }
+
+    pub fn delete(&self, name: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM experiments WHERE name = ?", [name])?;
+        Ok(())
+    }
+
+    /// Append to the end of the queue
+    pub fn enqueue(&self, name: &str) -> Result<()> {
+        let max: Option<f64> =
+            self.conn.query_row("SELECT MAX(queue_pos) FROM experiments WHERE status = 'queued'", [], |r| r.get(0))?;
+        self.conn.execute(
+            "UPDATE experiments SET status = 'queued', queue_pos = ?, queued_at = ?, error = NULL WHERE name = ?",
+            params![max.unwrap_or(0.0) + 1.0, now(), name],
+        )?;
+        Ok(())
+    }
+
+    /// Set the order of the queue; `names` must be exactly the queued experiments
+    pub fn reorder(&mut self, names: &[String]) -> Result<()> {
+        let queued: std::collections::BTreeSet<String> =
+            self.with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
+        let given: std::collections::BTreeSet<String> = names.iter().cloned().collect();
+        if queued != given || given.len() != names.len() {
+            bail!("the new order must contain each queued experiment exactly once (queued: {queued:?})");
+        }
+        let tx = self.conn.transaction()?;
+        for (i, name) in names.iter().enumerate() {
+            tx.execute("UPDATE experiments SET queue_pos = ? WHERE name = ?", params![(i + 1) as f64, name])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --- jobs --------------------------------------------------------------------------------------------------------
+    pub fn job_start(&self, experiment: Option<&str>, kind: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO jobs (experiment, kind, status, created) VALUES (?, ?, 'running', ?)",
+            params![experiment, kind, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn job_end(&self, id: i64, ok: bool, log: &str, result: Option<&serde_json::Value>) -> Result<()> {
+        let tail: String = {
+            let chars: Vec<char> = log.chars().collect();
+            chars[chars.len().saturating_sub(20000)..].iter().collect()
+        };
+        self.conn.execute(
+            "UPDATE jobs SET status = ?, ended = ?, log = ?, result = ? WHERE id = ?",
+            params![if ok { "done" } else { "failed" }, now(), tail, result.map(|r| r.to_string()), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn jobs(&self, experiment: Option<&str>, limit: usize) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, experiment, kind, status, created, ended, log, result FROM jobs \
+             WHERE (?1 IS NULL OR experiment = ?1) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![experiment, limit as i64], |r| {
+            let result: Option<String> = r.get(7)?;
+            Ok(Job {
+                id: r.get(0)?,
+                experiment: r.get(1)?,
+                kind: r.get(2)?,
+                status: r.get(3)?,
+                created: r.get(4)?,
+                ended: r.get(5)?,
+                log: r.get(6)?,
+                result: result.and_then(|s| serde_json::from_str(&s).ok()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Jobs left running by a previous server process can never finish
+    pub fn fail_orphaned_jobs(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' WHERE status = 'running'",
+            [now()],
+        )?;
+        Ok(())
+    }
+}
+
+/// The group of a legacy run: its name up to the first '-' (cmp-max -> cmp)
+pub fn legacy_group(run: &str) -> String {
+    let prefix = run.split('-').next().unwrap_or(run);
+    if validate_name(prefix).is_ok() { prefix.to_string() } else { "legacy".to_string() }
+}
+
+/// An experiment id `<group>/<name>`
+pub fn split_id(id: &str) -> Result<(&str, &str)> {
+    let (group, name) = id.split_once('/').with_context(|| format!("experiment ids are <group>/<name>, got {id:?}"))?;
+    validate_name(group)?;
+    validate_name(name)?;
+    Ok((group, name))
+}
+
+/// Group and experiment names become directory and branch names
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 80
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.starts_with(['.', '-'])
+        && !name.contains("..")
+        && !name.ends_with(".lock");
+    if !ok {
+        bail!("invalid name {name:?}: use letters, digits, '-', '_' and '.' (not leading), at most 80 characters");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("x.db")).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn queue_order_and_reorder() {
+        let (_dir, mut db) = db();
+        for name in ["g/a", "g/b", "g/c"] {
+            db.insert_managed(name, "c.yaml", "", None, "main", "exp/x", "/w", "/r", &serde_json::json!({})).unwrap();
+            db.set_status(name, Status::Draft).unwrap();
+        }
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        db.enqueue("g/b").unwrap();
+        db.enqueue("g/a").unwrap();
+        let order: Vec<_> = db.with_status(Status::Queued).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(order, ["g/b", "g/a"]);
+        db.reorder(&ids(&["g/a", "g/b"])).unwrap();
+        let order: Vec<_> = db.with_status(Status::Queued).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(order, ["g/a", "g/b"]);
+        assert!(db.reorder(&ids(&["g/a"])).is_err());
+        assert!(db.reorder(&ids(&["g/a", "g/b", "g/c"])).is_err());
+        assert!(db.reorder(&ids(&["g/a", "g/a"])).is_err());
+        db.set_status("g/a", Status::Draft).unwrap();
+        db.enqueue("g/a").unwrap();
+        let order: Vec<_> = db.with_status(Status::Queued).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(order, ["g/b", "g/a"]);
+        let e = db.must_get("g/a").unwrap();
+        assert_eq!((e.group.as_str(), e.short(), e.config_rel.as_str()), ("g", "a", "c.yaml"));
+    }
+
+    #[test]
+    fn imported_runs_groups_and_baselines() {
+        let (_dir, db) = db();
+        db.insert_managed("cmp/x", "c.yaml", "", None, "main", "exp/x", "/w", "/r", &serde_json::json!({})).unwrap();
+        // New imported runs go to the group of their prefix; a clash with a managed id gets a suffix
+        assert_eq!(db.upsert_imported("cmp-max", "/legacy/cmp-max", "/s/1.db").unwrap(), "cmp/cmp-max");
+        assert_eq!(db.upsert_imported("x", "/legacy/x", "/s/x.db").unwrap(), "x/x");
+        assert_eq!(db.must_get("cmp/x").unwrap().kind, "managed");
+        // Re-imports update the same row, also after it moved to another group
+        assert_eq!(db.regroup_imported("cmp/cmp-max", "base").unwrap(), "base/cmp-max");
+        assert_eq!(db.upsert_imported("cmp-max", "/legacy/cmp-max", "/s/2.db").unwrap(), "base/cmp-max");
+        assert_eq!(db.must_get("base/cmp-max").unwrap().metrics_db.as_deref(), Some("/s/2.db"));
+        assert!(db.regroup_imported("cmp/x", "base").is_err(), "managed experiments cannot move");
+        // Baselines must be members of the group
+        db.set_baseline("base", Some("base/cmp-max")).unwrap();
+        assert_eq!(db.group("base").unwrap().unwrap().baseline.as_deref(), Some("base/cmp-max"));
+        assert!(db.set_baseline("cmp", Some("base/cmp-max")).is_err());
+        assert!(db.set_baseline("nope", None).is_err());
+        // Moving the baseline out of its group clears it
+        db.regroup_imported("base/cmp-max", "other").unwrap();
+        assert_eq!(db.group("base").unwrap().unwrap().baseline, None);
+        assert_eq!(legacy_group("parts12-const-20ep"), "parts12");
+        assert!(split_id("a/b").is_ok() && split_id("ab").is_err() && split_id("a/b/c").is_err());
+    }
+
+    #[test]
+    fn migration_moves_experiments_into_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // The schema before groups
+            let conn = Connection::open(&path).unwrap();
+            let old = SCHEMA.replace("CREATE TABLE IF NOT EXISTS groups (", "CREATE TABLE IF NOT EXISTS unused (");
+            conn.execute_batch(&old).unwrap();
+            for (name, kind) in [("cmp-max", "imported"), ("ot-baseline", "imported"), ("demo", "managed")] {
+                conn.execute("INSERT INTO experiments (name, kind, status, created, parent) VALUES (?, ?, 'imported', 0, ?)",
+                             params![name, kind, if name == "demo" { Some("cmp-max") } else { None }]).unwrap();
+            }
+        }
+        let db = Db::open(&path).unwrap();
+        let names: Vec<String> = db.list(true).unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"cmp/cmp-max".into()) && names.contains(&"default/demo".into()));
+        assert_eq!(db.must_get("default/demo").unwrap().parent.as_deref(), Some("cmp/cmp-max"));
+        assert_eq!(db.must_get("default/demo").unwrap().config_rel, "experiment.yaml");
+        assert_eq!(db.group("cmp").unwrap().unwrap().baseline.as_deref(), Some("cmp/cmp-max"));
+        assert_eq!(db.group("ot").unwrap().unwrap().baseline.as_deref(), Some("ot/ot-baseline"));
+        drop(db);
+        Db::open(&path).unwrap(); // idempotent
+    }
+
+    #[test]
+    fn names() {
+        for ok in ["cmp-max", "a.b_c-1", "X"] {
+            validate_name(ok).unwrap();
+        }
+        for bad in ["", "-a", ".a", "a/b", "a..b", "a b", "a.lock", "ä"] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn jobs_roundtrip() {
+        let (_dir, db) = db();
+        let id = db.job_start(Some("g/x"), "validate").unwrap();
+        db.job_end(id, false, "boom", Some(&serde_json::json!({"a": 1}))).unwrap();
+        let jobs = db.jobs(Some("g/x"), 10).unwrap();
+        assert_eq!((jobs[0].status.as_str(), jobs[0].log.as_str()), ("failed", "boom"));
+        db.job_start(None, "import").unwrap();
+        db.fail_orphaned_jobs().unwrap();
+        assert!(db.jobs(None, 10).unwrap().iter().all(|j| j.status == "failed"));
+    }
+}

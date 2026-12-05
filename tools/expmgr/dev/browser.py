@@ -1,0 +1,215 @@
+"""
+Drive headless Chrome over the DevTools protocol (standard library only) to screenshot and exercise the expmgr web UI,
+including phone emulation (headless windows cannot be narrower than 500 px) and touch input.
+
+    python tools/expmgr/dev/browser.py SCRIPT.json
+
+The script is a JSON list of steps:
+    {"device": "phone" | "desktop"}
+    {"goto": "http://127.0.0.1:8770/login?code=...&next=/%23/"}  (code: expmgr pair)
+    {"wait": 2.5}
+    {"eval": "js expression"}                      -> prints the result
+    {"shot": "/path/out.png"}                       -> full page (viewport) screenshot
+    {"touch_drag": [x0, y0, x1, y1]}               -> a touch drag (pointer events) in CSS pixels
+    {"mouse_drag": [x0, y0, x1, y1]}
+    {"click": [x, y]}
+Uncaught exceptions and console errors of the page are printed at the end (and make the exit code 1).
+"""
+
+import base64
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DEVICES = {
+    "phone": {"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": True},
+    "desktop": {"width": 1400, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
+}
+
+
+class WebSocket:
+    def __init__(self, url: str):
+        assert url.startswith("ws://")
+        host_port, path = url[5:].split("/", 1)
+        host, port = host_port.split(":")
+        self.sock = socket.create_connection((host, int(port)))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            (f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode()
+        )  # fmt: skip
+        response = b""
+        while b"\r\n\r\n" not in response:
+            response += self.sock.recv(4096)
+        assert b" 101 " in response.split(b"\r\n")[0], response
+        self.buffer = response.split(b"\r\n\r\n", 1)[1]
+
+    def send(self, text: str):
+        payload = text.encode()
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.sock.sendall(bytes(header) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buffer) < n:
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                raise ConnectionError("closed")
+            self.buffer += chunk
+        out, self.buffer = self.buffer[:n], self.buffer[n:]
+        return out
+
+    def recv(self) -> str:
+        message = b""
+        while True:
+            b0, b1 = self._read(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            message += self._read(n)
+            if b0 & 0x80:
+                return message.decode("utf-8", "replace")
+
+
+class Page:
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self.next_id = 0
+        self.errors: list[str] = []
+
+    def call(self, method: str, **params):
+        self.next_id += 1
+        my_id = self.next_id
+        self.ws.send(json.dumps({"id": my_id, "method": method, "params": params}))
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == my_id:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error']}")
+                return msg.get("result", {})
+            self._event(msg)
+
+    def _event(self, msg: dict):
+        method = msg.get("method")
+        if method == "Runtime.exceptionThrown":
+            details = msg["params"]["exceptionDetails"]
+            self.errors.append(
+                "exception: " + json.dumps(details.get("exception", {}).get("description") or details.get("text"))
+            )
+        elif method == "Runtime.consoleAPICalled" and msg["params"]["type"] == "error":
+            self.errors.append(
+                "console.error: " + " ".join(str(a.get("value", a.get("description"))) for a in msg["params"]["args"])
+            )
+        elif method == "Log.entryAdded" and msg["params"]["entry"]["level"] == "error":
+            entry = msg["params"]["entry"]
+            if "favicon" not in entry.get("url", ""):
+                self.errors.append(f"log: {entry['text']} {entry.get('url', '')}")
+
+    def pump(self, seconds: float):
+        end = time.time() + seconds
+        self.ws.sock.settimeout(0.1)
+        try:
+            while time.time() < end:
+                try:
+                    self._event(json.loads(self.ws.recv()))
+                except (socket.timeout, TimeoutError):
+                    continue
+        finally:
+            self.ws.sock.settimeout(None)
+
+    def drag(self, x0, y0, x1, y1, touch: bool):
+        steps = 12
+        if touch:
+            point = lambda x, y: [{"x": x, "y": y, "id": 1}]  # noqa: E731
+            self.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=point(x0, y0))
+            for i in range(1, steps + 1):
+                self.call("Input.dispatchTouchEvent", type="touchMove",
+                          touchPoints=point(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps))  # fmt: skip
+                time.sleep(0.02)
+            self.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+        else:
+            self.call("Input.dispatchMouseEvent", type="mousePressed", x=x0, y=y0, button="left", clickCount=1)
+            for i in range(1, steps + 1):
+                self.call("Input.dispatchMouseEvent", type="mouseMoved", x=x0 + (x1 - x0) * i / steps,
+                          y=y0 + (y1 - y0) * i / steps, button="left")  # fmt: skip
+                time.sleep(0.02)
+            self.call("Input.dispatchMouseEvent", type="mouseReleased", x=x1, y=y1, button="left", clickCount=1)
+
+
+def main(steps: list) -> int:
+    port = 9333
+    profile = tempfile.mkdtemp(prefix="expmgr-chrome-")
+    chrome = subprocess.Popen(
+        [CHROME, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+         "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--hide-scrollbars", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        for _ in range(100):
+            try:
+                targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
+                page_target = next(t for t in targets if t["type"] == "page")
+                break
+            except (OSError, StopIteration):
+                time.sleep(0.1)
+        page = Page(WebSocket(page_target["webSocketDebuggerUrl"]))
+        for domain in ("Page", "Runtime", "Log"):
+            page.call(f"{domain}.enable")
+        for step in steps:
+            if "device" in step:
+                device = DEVICES[step["device"]]
+                page.call("Emulation.setDeviceMetricsOverride", **device)
+                page.call("Emulation.setTouchEmulationEnabled", enabled=device["mobile"], maxTouchPoints=5)
+            elif "goto" in step:
+                page.call("Page.navigate", url=step["goto"])
+                page.pump(step.get("settle", 2.5))
+            elif "wait" in step:
+                page.pump(step["wait"])
+            elif "eval" in step:
+                result = page.call("Runtime.evaluate", expression=step["eval"], awaitPromise=True, returnByValue=True)
+                print("eval:", json.dumps(result.get("result", {}).get("value"))[:2000])
+                if "exceptionDetails" in result:
+                    page.errors.append(
+                        "eval: " + json.dumps(result["exceptionDetails"].get("exception", {}).get("description"))
+                    )
+                page.pump(step.get("settle", 0.5))
+            elif "shot" in step:
+                data = page.call("Page.captureScreenshot", format="png")["data"]
+                with open(step["shot"], "wb") as fp:
+                    fp.write(base64.b64decode(data))
+                print("shot:", step["shot"])
+            elif "touch_drag" in step or "mouse_drag" in step:
+                touch = "touch_drag" in step
+                page.drag(*step["touch_drag" if touch else "mouse_drag"], touch=touch)
+                page.pump(step.get("settle", 1.0))
+            elif "click" in step:
+                x, y = step["click"]
+                for kind in ("mousePressed", "mouseReleased"):
+                    page.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+                page.pump(step.get("settle", 1.0))
+        for error in page.errors:
+            print("ERROR", error)
+        return 1 if page.errors else 0
+    finally:
+        chrome.terminate()
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1], encoding="utf-8") as f:
+        sys.exit(main(json.load(f)))

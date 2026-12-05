@@ -1,0 +1,200 @@
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+from expmgr.pointcloud import decode_points, encode_boxes, encode_points  # noqa: E402
+from expmgr.store import MetricsStore  # noqa: E402
+from toy import write_config  # noqa: E402
+
+
+def rows(db: str, sql: str, *args):
+    with sqlite3.connect(db) as con:
+        return con.execute(sql, args).fetchall()
+
+
+def test_store_buffers_until_flush_and_keeps_order(tmp_path):
+    db = str(tmp_path / "m.db")
+    store = MetricsStore(db, flush_secs=1e9)
+    store.add_scalars({"a": 1.0, "b": float("nan")}, step=3)
+    assert rows(db, "SELECT COUNT(*) FROM scalars") == [(0,)]  # buffered
+    store.add_event("val_start", 3, 0)  # an event flushes the buffer first
+    assert rows(db, "SELECT COUNT(*) FROM scalars") == [(2,)]
+    assert rows(db, "SELECT value FROM scalars JOIN tags ON tags.id = tag_id WHERE name = 'b'") == [(None,)]
+    store.set_meta("schedule", {"max_epochs": 2})
+    assert json.loads(rows(db, "SELECT value FROM meta WHERE key = 'schedule'")[0][0]) == {"max_epochs": 2}
+    store.close()
+    # Reopening keeps the tag ids
+    store = MetricsStore(db)
+    store.add_scalars({"a": 2.0}, step=4)
+    store.close()
+    assert rows(db, "SELECT COUNT(DISTINCT tag_id) FROM scalars") == [(2,)]
+
+
+def test_pointcloud_roundtrip_and_subsampling():
+    rng = np.random.default_rng(0)
+    xyz = rng.uniform(-100, 100, size=(5000, 3)).astype(np.float32)
+    xyz[0] = [500, 0, 0]  # outside of the int16 range: dropped
+    intensity = rng.uniform(0, 255, size=5000)
+    blob, n = encode_points(xyz, intensity, max_points=100000)
+    assert n == 4999
+    decoded = decode_points(blob)
+    assert np.abs(decoded[:, :3] - xyz[1:]).max() <= 0.0051
+    blob, n = encode_points(xyz, None, max_points=1000)
+    assert n == 1000 and len(decode_points(blob)) == 1000
+    boxes = encode_boxes(np.zeros((2, 8, 3)) + 1.234, [3, 1], [0.91234, 0.5])
+    assert boxes[0] == {"c": 3, "k": [123] * 24, "s": 0.912}
+
+
+def launch(tmp_path, **kwargs):
+    run_dir = str(tmp_path / "run")
+    config = write_config(str(tmp_path / "experiment.yaml"), run_dir, **kwargs)
+    env = dict(
+        os.environ,
+        EXPMGR_RUN_DIR=run_dir,
+        EXPMGR_HEARTBEAT_SECS="0",
+        EXPMGR_FLUSH_SECS="0",
+        PYTHONPATH=os.pathsep.join([os.path.dirname(HERE), HERE]),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-P", "-m", "expmgr.launch", "fit", "--config", config],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    return proc, run_dir, os.path.join(run_dir, "metrics.db")
+
+
+def test_launch_end_to_end(tmp_path):
+    proc, run_dir, db = launch(tmp_path, max_epochs=2)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    meta = {k: json.loads(v) for k, v in rows(db, "SELECT key, value FROM meta")}
+    assert meta["status"] == "finished" and meta["exit_code"] == 0
+    assert meta["schedule"]["max_epochs"] == 2 and meta["schedule"]["num_training_batches"] == 8
+    assert "toy.ToyModel" in meta["config"]
+    kinds = [k for (k,) in rows(db, "SELECT kind FROM events ORDER BY rowid")]
+    assert kinds[0] == "fit_start" and kinds[-1] == "fit_end" and kinds.count("val_end") == 2
+    tags = {t for (t,) in rows(db, "SELECT name FROM tags")}
+    assert {"Loss/sum/train", "Loss/sum/val", "Metric/NDS/val", "epoch"} <= tags
+    assert rows(db, "SELECT MAX(step) FROM progress WHERE phase = 'train'")[0][0] == 16
+    # The TensorBoard logger was redirected into the run directory, next to the metrics store
+    assert os.path.isdir(os.path.join(run_dir, "lightning_logs", "version_0"))
+    assert not os.path.exists("/nonexistent")
+
+
+def test_launch_failure_is_recorded(tmp_path):
+    proc, _, db = launch(tmp_path, max_epochs=1, fail_at_step=3)
+    assert proc.returncode != 0
+    meta = {k: json.loads(v) for k, v in rows(db, "SELECT key, value FROM meta")}
+    assert meta["status"] == "failed" and meta["exit_code"] != 0
+    (data,) = rows(db, "SELECT data FROM events WHERE kind = 'exception'")[0]
+    assert "toy failure" in json.loads(data)["message"]
+
+
+def test_importer_merges_resumed_versions(tmp_path):
+    from torch.utils.tensorboard import SummaryWriter
+
+    logs = tmp_path / "training_logs"
+    for version, steps in [(0, range(0, 100, 10)), (1, range(50, 120, 10))]:
+        directory = logs / "runA" / "lightning_logs" / f"version_{version}"
+        writer = SummaryWriter(str(directory))
+        for step in steps:
+            writer.add_scalar("Loss/sum/train", version * 1000 + step, step)
+            writer.add_scalar("epoch", step // 40, step)
+        writer.close()
+        (directory / "config.yaml").write_text("trainer:\n  max_epochs: 3\n  log_every_n_steps: 10\n")
+    from expmgr.importer import main
+
+    assert main(["--logs", str(logs), "--out", str(tmp_path / "imported")]) == 0
+    db = str(tmp_path / "imported" / "runA" / "metrics.db")
+    values = rows(db, "SELECT step, value FROM scalars JOIN tags ON tags.id = tag_id WHERE name = 'Loss/sum/train' "
+                      "ORDER BY step")  # fmt: skip
+    assert [s for s, _ in values] == list(range(0, 120, 10))
+    assert all(v == (s if s < 50 else 1000 + s) for s, v in values)
+    assert rows(db, "SELECT COUNT(*) FROM progress")[0][0] == 12
+    meta = dict(rows(db, "SELECT key, value FROM meta"))
+    assert json.loads(meta["schedule"])["max_epochs"] == 3 and json.loads(meta["status"]) == "imported"
+    # --if-changed skips the unchanged run
+    assert main(["--logs", str(logs), "--out", str(tmp_path / "imported"), "--if-changed"]) == 0
+    # A re-import keeps the frames rendered from checkpoints (they exist only in the store)
+    from expmgr.store import MetricsStore
+
+    store = MetricsStore(db)
+    store.add_pointcloud(tag="val/1", step=5, epoch=0, source="checkpoint:last.ckpt", sample=None, n_points=1,
+                         meta={}, points=b"x" * 8, boxes={})  # fmt: skip
+    store.close()
+    assert main(["--logs", str(logs), "--out", str(tmp_path / "imported")]) == 0
+    assert rows(db, "SELECT tag, source FROM pointclouds") == [("val/1", "checkpoint:last.ckpt")]
+    assert rows(db, "PRAGMA journal_mode")[0][0] == "delete"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_configdocs_reads_docstrings_and_field_comments():
+    from expmgr.configdocs import describe
+
+    config = {
+        "seed_everything": 1,
+        "model": {
+            "class_path": "docs_fixture.Model",
+            "init_args": {
+                "lr": 0.1,
+                "encoder": {
+                    "class_path": "docs_fixture.Encoder",
+                    "init_args": {"width": 2, "window": {"lo": 0, "hi": 2}},
+                },
+                "parts": [{"lo": 1, "hi": 2}],
+                "undocumented": 3,
+            },
+        },
+        "trainer": {"max_epochs": 3},
+    }
+    d = describe(config)
+    assert d["model.init_args.lr"] == "Learning rate."
+    assert d["model.init_args.encoder"] == "The encoder module."
+    assert d["model.init_args.encoder"].startswith("The encoder")
+    assert d["model.init_args.encoder.init_args.width"] == "Number of channels"
+    assert d["model.init_args.encoder.init_args.window.lo"] == "Lower edge in degrees"
+    assert d["model.init_args.encoder.init_args.window.hi"] == "Upper edge in degrees"
+    assert d["model.init_args.parts[0].hi"] == "Upper edge in degrees"
+    assert "model.init_args.undocumented" not in d
+    assert "epoch" in d["trainer.max_epochs"].lower()
+    assert d["seed_everything"].startswith("Set to an int")
+
+
+def test_render_resolves_sample_tokens():
+    from types import SimpleNamespace
+
+    from expmgr.render import resolve_samples
+
+    tokens = [f"{i:032x}" for i in range(5)]
+    dataset = SimpleNamespace(dataset=SimpleNamespace(sample_tokens=tokens))  # wrapped like a Subset
+    dm = SimpleNamespace(streaming_data_root=None)
+    out = resolve_samples(["3", tokens[1]], dm, dataset, "val")
+    assert list(out) == [3, 1] and out.tokens == {1: tokens[1]}
+    with pytest.raises(RuntimeError, match="not in the val split"):
+        resolve_samples(["f" * 32], dm, dataset, "val")
+    with pytest.raises(RuntimeError, match="no sample token list"):
+        resolve_samples([tokens[0]], dm, SimpleNamespace(), "val")
+
+
+def test_render_random_samples():
+    from types import SimpleNamespace
+
+    from expmgr.render import resolve_samples
+
+    dataset = [None] * 3
+    out = resolve_samples(["random", "random", "1"], SimpleNamespace(streaming_data_root=None), dataset, "val")
+    assert len(out) == 3 and all(0 <= i < 3 for i in out) and len(set(out[:2])) == 2

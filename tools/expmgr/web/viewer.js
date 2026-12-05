@@ -1,0 +1,329 @@
+/* WebGL point cloud viewer. The frame's point records (8 bytes: x, y, z int16 in cm, intensity uint8, pad) are
+   uploaded to the GPU as they arrive (the browser inflates the HTTP deflate encoding), so a 60k point frame costs
+   ~480 kB of GPU memory and no per-point JavaScript. Boxes are drawn as lines. Rendering happens only on change
+   (camera, settings), not in a loop. Controls: drag = orbit, shift/right drag or two fingers = pan, wheel/pinch = zoom. */
+(function () {
+  "use strict";
+
+  const VS_POINTS = `
+    attribute vec3 aPos; attribute float aInt;
+    uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1; uniform float uI0; uniform float uI1;
+    varying vec3 vColor;
+    vec3 ramp(float t) {               // dark blue -> cyan -> yellow -> white (readable on the dark background)
+      t = clamp(t, 0.0, 1.0);
+      vec3 a = vec3(0.15, 0.25, 0.65), b = vec3(0.10, 0.75, 0.85), c = vec3(0.98, 0.85, 0.25), d = vec3(1.0);
+      return t < 0.4 ? mix(a, b, t / 0.4) : t < 0.8 ? mix(b, c, (t - 0.4) / 0.4) : mix(c, d, (t - 0.8) / 0.2);
+    }
+    void main() {
+      vec3 p = aPos * 0.01;
+      gl_Position = uMVP * vec4(p, 1.0);
+      gl_PointSize = uSize;
+      float t = uMode == 0 ? (p.z - uZ0) / (uZ1 - uZ0)
+              : uMode == 1 ? sqrt(clamp((aInt - uI0) / (uI1 - uI0), 0.0, 1.0))
+              : length(p.xy) / 60.0;
+      vColor = uMode == 3 ? vec3(0.78) : ramp(t);
+    }`;
+  const FS_POINTS = `
+    precision mediump float; varying vec3 vColor;
+    void main() { gl_FragColor = vec4(vColor, 1.0); }`;
+  const VS_LINES = `
+    attribute vec3 aPos; attribute vec4 aColor; uniform mat4 uMVP; varying vec4 vColor;
+    void main() { gl_Position = uMVP * vec4(aPos, 1.0); vColor = aColor; }`;
+  const FS_LINES = `
+    precision mediump float; varying vec4 vColor;
+    void main() { gl_FragColor = vColor; }`;
+
+  // pytorch3d corner order: 0-3 bottom (z=0), 4-7 top; x forward
+  const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7],
+    [1, 6], [2, 5]]; // the last two: a cross on the front face (x = 1) marks the heading
+
+  function compile(gl, vs, fs) {
+    const prog = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      gl.attachShader(prog, sh);
+    }
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    return prog;
+  }
+
+  function perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+  }
+
+  function lookAt(eye, target, up) {
+    const z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
+    return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1];
+  }
+
+  function mul(a, b) { // column-major 4x4
+    const o = new Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+    return o;
+  }
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+  function hexColor(hex, alpha) {
+    const n = parseInt(hex.replace("#", ""), 16);
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, alpha];
+  }
+
+  class Viewer {
+    constructor(container) {
+      this.container = container;
+      this.canvas = document.createElement("canvas");
+      container.prepend(this.canvas);
+      const gl = this.canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: false });
+      if (!gl) throw new Error("WebGL is not available");
+      this.gl = gl;
+      this.pts = compile(gl, VS_POINTS, FS_POINTS);
+      this.lines = compile(gl, VS_LINES, FS_LINES);
+      this.pointBuf = gl.createBuffer();
+      this.lineBuf = gl.createBuffer();
+      this.gridBuf = gl.createBuffer();
+      this.nPoints = 0;
+      this.nLineVerts = 0;
+      this.settings = { mode: 1, size: 2, gt: true, det: true, minScore: 0.3, classes: null };
+      this.cam = { yaw: Math.PI + 0.35, pitch: 0.6, dist: 55, target: [12, 0, 0] };
+      this.frame = null;
+      this.buildGrid();
+      this.bindControls();
+      this.ro = new ResizeObserver(() => this.request());
+      this.ro.observe(container);
+      this.pending = false;
+    }
+
+    destroy() {
+      this.ro.disconnect();
+      const ext = this.gl.getExtension("WEBGL_lose_context");
+      if (ext) ext.loseContext();
+      this.canvas.remove();
+    }
+
+    buildGrid() {
+      // Range rings every 10 m up to 80 m and the axes at the sensor: scale and orientation
+      const v = [];
+      const ring = [0.32, 0.34, 0.38, 0.55];
+      for (let r = 10; r <= 80; r += 10) {
+        const n = 96;
+        for (let i = 0; i < n; i++) {
+          const a0 = (i / n) * 2 * Math.PI, a1 = ((i + 1) / n) * 2 * Math.PI;
+          v.push(r * Math.cos(a0), r * Math.sin(a0), -1.8, ...ring, r * Math.cos(a1), r * Math.sin(a1), -1.8, ...ring);
+        }
+      }
+      v.push(0, 0, 0, 0.93, 0.33, 0.33, 1, 3, 0, 0, 0.93, 0.33, 0.33, 1); // x forward (red)
+      v.push(0, 0, 0, 0.33, 0.85, 0.4, 1, 0, 3, 0, 0.33, 0.85, 0.4, 1); // y left (green)
+      const gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.gridBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+      this.nGridVerts = v.length / 7;
+    }
+
+    /* frame: {points: ArrayBuffer of records, boxes: {gt: [...], det: [...]}, meta} */
+    setFrame(frame) {
+      const gl = this.gl;
+      this.frame = frame;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, frame.points, gl.STATIC_DRAW);
+      this.nPoints = frame.points.byteLength / 8;
+      // z range for the height coloring: robust percentiles of a sample
+      const view = new DataView(frame.points);
+      const zs = [];
+      const stride = Math.max(1, Math.floor(this.nPoints / 4000));
+      const is = [];
+      for (let i = 0; i < this.nPoints; i += stride) {
+        zs.push(view.getInt16(i * 8 + 4, true) / 100);
+        is.push(view.getUint8(i * 8 + 6) / 255);
+      }
+      zs.sort((a, b) => a - b);
+      is.sort((a, b) => a - b);
+      // intensity range for the intensity coloring (lidar intensities are heavily skewed towards low values)
+      this.i0 = is[Math.floor(is.length * 0.01)] ?? 0;
+      this.i1 = Math.max(is[Math.floor(is.length * 0.99)] ?? 1, this.i0 + 4 / 255);
+      this.z0 = zs[Math.floor(zs.length * 0.02)] ?? -2;
+      this.z1 = zs[Math.floor(zs.length * 0.98)] ?? 2;
+      if (this.z1 - this.z0 < 0.5) this.z1 = this.z0 + 0.5;
+      this.buildBoxes();
+      this.request();
+    }
+
+    update(settings) {
+      Object.assign(this.settings, settings);
+      this.buildBoxes();
+      this.request();
+    }
+
+    buildBoxes() {
+      if (!this.frame) return;
+      const s = this.settings, v = [];
+      const add = (box, color) => {
+        const k = box.k;
+        for (const [a, b] of EDGES) {
+          v.push(k[a * 3] / 100, k[a * 3 + 1] / 100, k[a * 3 + 2] / 100, ...color);
+          v.push(k[b * 3] / 100, k[b * 3 + 1] / 100, k[b * 3 + 2] / 100, ...color);
+        }
+      };
+      const keep = (b) => !s.classes || s.classes.has(b.c);
+      if (s.gt) for (const b of this.frame.boxes.gt || []) if (keep(b)) add(b, hexColor("#2fd65a", 1));
+      if (s.det) {
+        for (const b of this.frame.boxes.det || []) {
+          if (b.s < s.minScore || !keep(b)) continue;
+          add(b, hexColor("#ff8a3d", 0.35 + 0.65 * Math.min(1, b.s)));
+        }
+      }
+      const gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
+      this.nLineVerts = v.length / 7;
+    }
+
+    counts() {
+      if (!this.frame) return { gt: 0, det: 0 };
+      const s = this.settings, keep = (b) => !s.classes || s.classes.has(b.c);
+      return {
+        gt: (this.frame.boxes.gt || []).filter(keep).length,
+        det: (this.frame.boxes.det || []).filter((b) => b.s >= s.minScore && keep(b)).length,
+      };
+    }
+
+    setView(name) {
+      if (name === "bev") Object.assign(this.cam, { pitch: Math.PI / 2 - 0.001, yaw: Math.PI, dist: 110, target: [0, 0, 0] });
+      else Object.assign(this.cam, { yaw: Math.PI + 0.35, pitch: 0.6, dist: 55, target: [12, 0, 0] });
+      this.request();
+    }
+
+    request() {
+      if (this.pending) return;
+      this.pending = true;
+      requestAnimationFrame(() => { this.pending = false; this.render(); });
+    }
+
+    render() {
+      const gl = this.gl, dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = this.container.clientWidth, H = this.container.clientHeight;
+      if (!W || !H) return;
+      if (this.canvas.width !== Math.round(W * dpr) || this.canvas.height !== Math.round(H * dpr)) {
+        this.canvas.width = Math.round(W * dpr);
+        this.canvas.height = Math.round(H * dpr);
+      }
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.clearColor(0.05, 0.06, 0.07, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      const c = this.cam;
+      const eye = [
+        c.target[0] + c.dist * Math.cos(c.pitch) * Math.cos(c.yaw),
+        c.target[1] + c.dist * Math.cos(c.pitch) * Math.sin(c.yaw),
+        c.target[2] + c.dist * Math.sin(c.pitch),
+      ];
+      // The eye sits at the angle yaw around the target (yaw = pi: behind the sensor, looking along +x); seen from
+      // straight above, the screen's up is the viewing direction
+      const up = c.pitch > Math.PI / 2 - 0.01 ? [Math.cos(c.yaw + Math.PI), Math.sin(c.yaw + Math.PI), 0] : [0, 0, 1];
+      const mvp = mul(perspective(0.9, W / H, 0.5, 2000), lookAt(eye, c.target, up));
+
+      // points
+      if (this.nPoints) {
+        gl.useProgram(this.pts);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
+        const aPos = gl.getAttribLocation(this.pts, "aPos"), aInt = gl.getAttribLocation(this.pts, "aInt");
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 3, gl.SHORT, false, 8, 0);
+        gl.enableVertexAttribArray(aInt);
+        gl.vertexAttribPointer(aInt, 1, gl.UNSIGNED_BYTE, true, 8, 6);
+        gl.uniformMatrix4fv(gl.getUniformLocation(this.pts, "uMVP"), false, mvp);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uSize"), this.settings.size * dpr);
+        gl.uniform1i(gl.getUniformLocation(this.pts, "uMode"), this.settings.mode);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uZ0"), this.z0);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uZ1"), this.z1);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uI0"), this.i0);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uI1"), this.i1);
+        gl.drawArrays(gl.POINTS, 0, this.nPoints);
+        gl.disableVertexAttribArray(aInt);
+      }
+      // grid and boxes
+      gl.useProgram(this.lines);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.lines, "uMVP"), false, mvp);
+      const lPos = gl.getAttribLocation(this.lines, "aPos"), lCol = gl.getAttribLocation(this.lines, "aColor");
+      for (const [buf, n] of [[this.gridBuf, this.nGridVerts], [this.lineBuf, this.nLineVerts]]) {
+        if (!n) continue;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.enableVertexAttribArray(lPos);
+        gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 28, 0);
+        gl.enableVertexAttribArray(lCol);
+        gl.vertexAttribPointer(lCol, 4, gl.FLOAT, false, 28, 12);
+        gl.drawArrays(gl.LINES, 0, n);
+      }
+      gl.disable(gl.BLEND);
+    }
+
+    bindControls() {
+      const el = this.container, pointers = new Map();
+      let last = null, pinch = null;
+      const pan = (dx, dy) => {
+        const c = this.cam, s = c.dist / 600;
+        // In the ground plane: forward f (from the eye towards the target) and screen right r = f x z
+        const fx = -Math.cos(c.yaw), fy = -Math.sin(c.yaw), rx = fy, ry = -fx;
+        // The scene follows the finger: dragging right moves the target left, dragging down moves it forward
+        c.target[0] += -rx * dx * s + fx * dy * s;
+        c.target[1] += -ry * dx * s + fy * dy * s;
+        this.request();
+      };
+      el.addEventListener("contextmenu", (e) => e.preventDefault());
+      el.addEventListener("pointerdown", (e) => {
+        el.setPointerCapture(e.pointerId);
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        last = { x: e.clientX, y: e.clientY, button: e.button, shift: e.shiftKey };
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, dist: this.cam.dist };
+        }
+      });
+      el.addEventListener("pointermove", (e) => {
+        if (!pointers.has(e.pointerId)) return;
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2 && pinch) {
+          const [a, b] = [...pointers.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y), cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+          this.cam.dist = Math.max(3, Math.min(600, pinch.dist * (pinch.d / Math.max(1, d))));
+          pan(cx - pinch.cx, cy - pinch.cy);
+          pinch.cx = cx; pinch.cy = cy;
+          return;
+        }
+        if (!last) return;
+        const dx = e.clientX - last.x, dy = e.clientY - last.y;
+        last.x = e.clientX; last.y = e.clientY;
+        if (last.button === 2 || last.shift) pan(dx, dy);
+        else {
+          this.cam.yaw -= dx * 0.008;
+          this.cam.pitch = Math.max(0.02, Math.min(Math.PI / 2 - 0.001, this.cam.pitch + dy * 0.008));
+          this.request();
+        }
+      });
+      const up = (e) => {
+        pointers.delete(e.pointerId);
+        if (pointers.size < 2) pinch = null;
+        if (pointers.size === 0) last = null;
+        else { const p = [...pointers.values()][0]; last = { x: p.x, y: p.y, button: 0 }; }
+      };
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+      el.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        this.cam.dist = Math.max(3, Math.min(600, this.cam.dist * Math.exp(e.deltaY * 0.0012)));
+        this.request();
+      }, { passive: false });
+    }
+  }
+
+  window.PointViewer = Viewer;
+})();

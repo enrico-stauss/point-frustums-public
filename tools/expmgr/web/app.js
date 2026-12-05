@@ -1,0 +1,1560 @@
+/* expmgr web UI: hash routes #/, #/exp/<name>/<tab>, #/compare?names=..., #/system */
+(function () {
+  "use strict";
+
+  // --- utilities ------------------------------------------------------------------------------------------------------
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const enc = encodeURIComponent;
+  // Experiment ids are <group>/<name>: in URL paths each part is encoded
+  const ep = (id) => String(id).split("/").map(enc).join("/");
+  const groupOf = (id) => String(id).split("/")[0];
+  const shortOf = (id) => String(id).split("/").slice(1).join("/");
+  const SERIES = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"];
+  const color = (i) => getComputedStyle(document.documentElement).getPropertyValue(SERIES[i % SERIES.length]).trim();
+
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || "GET", headers: {} };
+    if (opts.json !== undefined) { init.body = JSON.stringify(opts.json); init.headers["Content-Type"] = "application/json"; }
+    if (opts.text !== undefined) { init.body = opts.text; init.headers["Content-Type"] = "text/plain"; }
+    const res = await fetch("/api" + path, init);
+    if (res.status === 401) { location.href = "/login"; throw new Error("unauthorized"); }
+    if (opts.raw) { if (!res.ok) throw new Error(res.status + ""); return res; }
+    const type = res.headers.get("content-type") || "";
+    const body = type.includes("json") ? await res.json() : await res.text();
+    if (!res.ok) throw new Error(body && body.error ? body.error : res.status + " " + body);
+    return body;
+  }
+
+  function toast(msg, ms = 3500) {
+    const t = document.createElement("div");
+    t.className = "toast";
+    t.textContent = msg;
+    document.body.append(t);
+    setTimeout(() => t.remove(), ms);
+  }
+
+  async function waitJob(id, onTick) {
+    for (;;) {
+      const job = await api("/jobs/" + id);
+      if (job.status !== "running") return job;
+      if (onTick) onTick(job);
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+
+  const now = () => Date.now() / 1000;
+  function dur(s) {
+    if (s === null || s === undefined || !isFinite(s)) return "–";
+    s = Math.max(0, s);
+    if (s < 60) return Math.round(s) + "s";
+    const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d > 0) return `${d}d ${h % 24}h`;
+    if (h > 0) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+    return `${m}m`;
+  }
+  function clock(t) {
+    if (!t) return "–";
+    const d = new Date(t * 1000), today = new Date();
+    const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (d.toDateString() === today.toDateString()) return time;
+    return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + " " + time;
+  }
+  const ago = (t) => (t ? dur(now() - t) + " ago" : "–");
+  const num = (v, d = 4) => (v === null || v === undefined || !isFinite(v) ? "–" : Number(v).toFixed(d));
+
+  function phaseOf(e) {
+    if (e.kind === "imported") return (e.progress && e.progress.phase) || "imported";
+    if (e.status === "running" && e.progress) return e.progress.phase === "starting" ? "running" : e.progress.phase;
+    return e.status;
+  }
+  const badge = (state) => `<span class="badge ${esc(state)}">${esc(state)}</span>`;
+
+  /* Update the content of `target` to `html` in place (periodic refreshes): unchanged nodes stay, so nothing flashes and
+     scroll position, focus, open <details> and typed text survive. Handlers must be set as properties (onclick = …),
+     not with addEventListener, because the elements are reused. */
+  function morph(target, html) {
+    const next = document.createElement(target.tagName);
+    next.innerHTML = html;
+    morphChildren(target, next);
+  }
+  function morphChildren(a, b) {
+    const want = [...b.childNodes];
+    want.forEach((y, i) => {
+      const x = a.childNodes[i];
+      if (!x) { a.appendChild(y); return; }
+      const same = x.nodeType === y.nodeType && x.nodeName === y.nodeName &&
+        (x.nodeType !== 1 || (x.id === y.id && x.getAttribute("data-name") === y.getAttribute("data-name")));
+      if (!same) { a.replaceChild(y, x); return; }
+      if (x.nodeType !== 1) { if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; return; }
+      for (const { name, value } of [...y.attributes]) {
+        if (x.tagName === "DETAILS" && name === "open") continue;
+        if (x.getAttribute(name) !== value) x.setAttribute(name, value);
+      }
+      for (const { name } of [...x.attributes]) {
+        if (x.tagName === "DETAILS" && name === "open") continue;
+        if (!y.hasAttribute(name)) x.removeAttribute(name);
+      }
+      if (x === document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(x.tagName)) return;
+      if (x.tagName === "INPUT") {
+        if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
+        else if (x.value !== (y.getAttribute("value") ?? "")) x.value = y.getAttribute("value") ?? "";
+      }
+      morphChildren(x, y);
+      if (x.tagName === "TEXTAREA" && x.value !== x.defaultValue) x.value = x.defaultValue;
+    });
+    while (a.childNodes.length > want.length) a.removeChild(a.lastChild);
+  }
+
+  // --- routing ----------------------------------------------------------------------------------------------------------
+  let cleanups = [];
+  let dirtyCheck = null;
+  const onCleanup = (f) => cleanups.push(f);
+  function every(ms, f) {
+    const id = setInterval(() => { if (document.visibilityState === "visible") f(); }, ms);
+    onCleanup(() => clearInterval(id));
+  }
+
+  function parseHash() {
+    const h = location.hash.replace(/^#/, "") || "/";
+    const [path, query] = h.split("?");
+    return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), query: new URLSearchParams(query || "") };
+  }
+
+  let lastHash = location.hash;
+  async function route() {
+    if (dirtyCheck && dirtyCheck() && !confirm("Discard unsaved changes to the config?")) {
+      history.replaceState(null, "", lastHash || "#/");
+      return;
+    }
+    lastHash = location.hash;
+    dirtyCheck = null;
+    cleanups.forEach((f) => { try { f(); } catch (e) { /* ignore */ } });
+    cleanups = [];
+    const { parts, query } = parseHash();
+    const main = $("#main");
+    document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
+      a.dataset.nav === (parts[0] === "compare" ? "compare" : parts[0] === "system" ? "system" : "experiments")));
+    try {
+      if (parts[0] === "exp" && parts[1] && parts[2]) await experimentPage(main, `${parts[1]}/${parts[2]}`, parts[3] || "overview");
+      else if (parts[0] === "compare") await comparePage(main, query);
+      else if (parts[0] === "system") await systemPage(main);
+      else await experimentsPage(main);
+    } catch (e) {
+      main.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+  window.addEventListener("hashchange", route);
+  window.addEventListener("beforeunload", (e) => { if (dirtyCheck && dirtyCheck()) { e.preventDefault(); e.returnValue = ""; } });
+
+  // --- header: scheduler state ------------------------------------------------------------------------------------------
+  async function refreshSched() {
+    try {
+      const s = await api("/system");
+      const el = $("#sched");
+      if (s.active.length) morph(el, `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      else if (s.blocked_by_external) morph(el, `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      else morph(el, `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`);
+      if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
+    } catch (e) { /* offline */ }
+  }
+  setInterval(() => { if (document.visibilityState === "visible") refreshSched(); }, 10000);
+
+  // --- experiments overview ---------------------------------------------------------------------------------------------
+  async function experimentsPage(main) {
+    main.innerHTML = `<div class="empty">Loading…</div>`;
+    const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
+    const draw = async () => {
+      const [list, sys, groups] = await Promise.all([api("/experiments"), api("/system"), api("/groups")]);
+      const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
+      const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
+      const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
+      const history = list.filter((e) => !running.includes(e) && !queue.includes(e) && !drafts.includes(e));
+      const focused = document.activeElement && document.activeElement.id === "hist-filter";
+      morph(main, `
+        <div class="row section"><h1 class="grow">Experiments</h1>
+          <button class="primary" id="new-exp">＋ New experiment</button></div>
+        <div class="section"><div class="section-head"><h2>Running</h2></div>
+          <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
+        <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint">${queueHint(sys, queue)}</span></div>
+          <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Start a draft to queue it.</div>`}</ol></div>
+        <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
+          <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
+        <div class="section"><div class="section-head row"><h2>History</h2>
+          <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
+          <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
+          <button id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
+          ${historyGroups(history, list, groups, state)}</div>`);
+      if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+      $("#new-exp").onclick = () => newExperimentDialog({});
+      bindQueue($("#queue"), queue.map((e) => e.name), draw);
+      main.querySelectorAll("[data-act]").forEach((b) => (b.onclick = (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
+      $("#hist-filter").oninput = (ev) => { state.filter = ev.target.value; draw(); };
+      $("#hist-group").onchange = (ev) => { state.group = ev.target.value; draw(); };
+      main.querySelectorAll("details[data-hgroup]").forEach((d) => (d.ontoggle = () => {
+        d.open ? state.closed.delete(d.dataset.hgroup) : state.closed.add(d.dataset.hgroup);
+      }));
+      main.querySelectorAll("th[data-sort]").forEach((th) => th.onclick = () => {
+        state.dir = state.sort === th.dataset.sort ? -state.dir : -1; state.sort = th.dataset.sort; draw();
+      });
+      main.querySelectorAll("input[data-sel]").forEach((cb) => cb.onchange = () => {
+        cb.checked ? state.selected.add(cb.dataset.sel) : state.selected.delete(cb.dataset.sel); draw();
+      });
+      $("#cmp-btn").onclick = () => { location.hash = "#/compare?names=" + [...state.selected].map(enc).join(","); };
+    };
+    await draw();
+    refreshSched();
+    every(5000, () => { if (!document.querySelector(".queue li.dragging") && !document.querySelector("dialog[open]")) draw(); });
+  }
+
+  function queueHint(sys, queue) {
+    if (!queue.length) return "";
+    if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
+    if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
+    return "Starting… Drag to reorder.";
+  }
+
+  function progressBlock(e) {
+    const p = e.progress || {};
+    const frac = p.fraction ?? 0;
+    const epoch = p.epoch !== null && p.epoch !== undefined ? `${p.epoch + 1}/${p.max_epochs ?? "?"}` : "–";
+    const etaLeft = p.eta ? p.eta - now() : null;
+    return `
+      <div class="progress ${phaseOf(e) === "finished" ? "done" : ""}"><div style="width:${(frac * 100).toFixed(1)}%"></div></div>
+      <div class="stats">
+        <div class="stat"><div class="v">${(frac * 100).toFixed(1)}%</div><div class="l">done</div></div>
+        <div class="stat"><div class="v">${epoch}</div><div class="l">epoch</div></div>
+        <div class="stat"><div class="v">${p.step ?? "–"}<span class="faint small">/${p.total_steps ?? "?"}</span></div><div class="l">step</div></div>
+        <div class="stat"><div class="v">${p.s_per_step ? p.s_per_step.toFixed(2) : "–"}</div><div class="l">s / step</div></div>
+        <div class="stat"><div class="v">${etaLeft !== null ? dur(etaLeft) : "–"}</div><div class="l">left${p.eta ? " · " + clock(p.eta) : ""}</div></div>
+        ${p.val_duration ? `<div class="stat"><div class="v">${dur(p.val_duration)}</div><div class="l">validation</div></div>` : ""}
+      </div>`;
+  }
+
+  function metricLine(e) {
+    const s = e.summary || {};
+    const parts = [];
+    if (s.nds) parts.push(`NDS <b class="num">${num(s.nds.last)}</b>`);
+    if (s.map) parts.push(`mAP <b class="num">${num(s.map.last)}</b>`);
+    if (s.val_loss) parts.push(`val loss <b class="num">${num(s.val_loss.last, 3)}</b>`);
+    return parts.length ? `<div class="small muted">${parts.join(" · ")}</div>` : "";
+  }
+
+  function runningCard(e) {
+    const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
+    return `<div class="card exp-card">
+      <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
+      ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+      ${progressBlock(e)}${metricLine(e)}</div>`;
+  }
+
+  function queueItem(e, i) {
+    return `<li data-name="${esc(e.name)}">
+      <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
+      <span class="pos">${i + 1}</span>
+      <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
+      <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
+      <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
+      <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
+      <button class="icon" data-act="unqueue" data-name="${esc(e.name)}" title="Back to drafts">Unqueue</button></li>`;
+  }
+
+  function draftCard(e) {
+    const err = e.status === "error" ? `<div class="msg err small">${esc((e.error || "").slice(0, 400))}</div>` : "";
+    const busy = e.status === "creating" || e.busy;
+    return `<div class="card exp-card">
+      <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a></div>
+      ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+      <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}</div>${err}
+      <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
+        <button class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Start</button>
+        <span class="grow"></span>
+        <button class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
+  }
+
+  /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
+  function historyGroups(history, all, groups, state) {
+    const f = state.filter.toLowerCase();
+    const rows = history.filter((e) => (!state.group || e.group === state.group) && (!f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f)));
+    if (!rows.length) return `<div class="card empty">No runs.</div>`;
+    const byGroup = new Map();
+    for (const e of rows) { if (!byGroup.has(e.group)) byGroup.set(e.group, []); byGroup.get(e.group).push(e); }
+    const last = (e) => e.ended || (e.progress && e.progress.last_beat) || e.created;
+    const order = [...byGroup.keys()].sort((a, b) => Math.max(...byGroup.get(b).map(last)) - Math.max(...byGroup.get(a).map(last)));
+    return order.map((g) => {
+      const info = groups.find((x) => x.name === g) || {};
+      const baseline = all.find((e) => e.name === info.baseline);
+      return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
+        <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
+          ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
+          ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}</summary>
+        ${historyTable(byGroup.get(g), state, baseline)}</details>`;
+    }).join("");
+  }
+
+  /* A delta against the baseline in text ink with a sign glyph (never color alone) */
+  function delta(v, b, higherIsBetter, digits) {
+    if (v === null || v === undefined || b === null || b === undefined || !isFinite(v) || !isFinite(b)) return "";
+    const d = v - b;
+    if (Math.abs(d) < Math.pow(10, -digits) / 2) return `<span class="delta">±0</span>`;
+    const better = higherIsBetter ? d > 0 : d < 0;
+    return `<span class="delta ${better ? "better" : "worse"}">${d > 0 ? "▲" : "▼"}${Math.abs(d).toFixed(digits)}</span>`;
+  }
+
+  function historyTable(list, state, baseline) {
+    const rows = list.slice();
+    const key = {
+      name: (e) => e.name,
+      ended: (e) => e.ended || (e.progress && e.progress.last_beat) || e.created,
+      nds: (e) => e.summary?.nds?.last ?? -1,
+      map: (e) => e.summary?.map?.last ?? -1,
+      loss: (e) => e.summary?.val_loss?.last ?? 1e9,
+      epochs: (e) => e.progress?.epoch ?? -1,
+    }[state.sort];
+    rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
+    if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
+    const b = baseline ? baseline.summary || {} : {};
+    const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
+    return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
+      ${th("nds", "NDS", "n")}${th("map", "mAP", "n")}${th("loss", "Val loss", "n")}</tr></thead><tbody>
+      ${rows.map((e) => {
+        const s = e.summary || {}, p = e.progress || {};
+        const isBase = baseline && e.name === baseline.name;
+        const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
+        return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
+          <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
+          <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
+          <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
+          <td class="n">${num(s.nds?.last)} ${d(s.nds?.last, b.nds?.last, true, 4)}</td>
+          <td class="n">${num(s.map?.last)} ${d(s.map?.last, b.map?.last, true, 4)}</td>
+          <td class="n">${num(s.val_loss?.last, 3)} ${d(s.val_loss?.last, b.val_loss?.last, false, 3)}</td></tr>`;
+      }).join("")}</tbody></table></div>`;
+  }
+
+  async function action(act, name, after) {
+    try {
+      if (act === "start") {
+        const r = await api(`/experiments/${ep(name)}/start`, { method: "POST" });
+        toast(`Validating the config of ${name}…`);
+        if (after) after();
+        const job = await waitJob(r.job);
+        if (job.status === "done") toast(`${name} is queued`);
+        else showError(`The config of ${name} is invalid — not started`, job.log);
+      } else if (act === "stop") {
+        if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
+        const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
+        toast(`${name}: ${r.result}`);
+      } else if (act === "unqueue") {
+        await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
+        toast(`${name} is a draft again`);
+      } else if (act === "delete") {
+        const choice = await deleteDialog(name);
+        if (!choice) return;
+        await api(`/experiments/${ep(name)}${choice.withRun ? "?run=1" : ""}`, { method: "DELETE" });
+        toast(`${name} deleted`);
+        if (location.hash.startsWith("#/exp/")) location.hash = "#/";
+      } else if (act === "up" || act === "down") {
+        const items = [...document.querySelectorAll("#queue li")].map((li) => li.dataset.name);
+        const i = items.indexOf(name), j = act === "up" ? i - 1 : i + 1;
+        if (j < 0 || j >= items.length) return;
+        [items[i], items[j]] = [items[j], items[i]];
+        await api("/queue", { method: "PUT", json: { order: items } });
+      }
+      if (after) await after();
+      refreshSched();
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  function deleteDialog(name) {
+    return new Promise((resolve) => {
+      const d = document.createElement("dialog");
+      d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
+        <div class="dlg-body"><p style="margin:0">This removes its worktree, <b>including uncommitted code changes</b>. The branch <code>exp/${esc(name)}</code> is kept.</p>
+          <label class="check"><input type="checkbox" id="del-run"> Also delete the run directory (logs, checkpoints, metrics)</label></div>
+        <div class="dlg-foot"><button id="del-no">Cancel</button><button class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+      document.body.append(d);
+      let result = null;
+      d.querySelector("#del-no").onclick = () => d.close();
+      d.querySelector("#del-yes").onclick = () => { result = { withRun: d.querySelector("#del-run").checked }; d.close(); };
+      d.addEventListener("close", () => { d.remove(); resolve(result); });
+      d.showModal();
+    });
+  }
+
+  function showError(title, detail) {
+    const d = document.createElement("dialog");
+    d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? `<pre class="log" style="max-height:50vh">${esc(detail)}</pre>` : ""}</div>
+      <div class="dlg-foot"><button class="primary">Close</button></div>`;
+    document.body.append(d);
+    d.querySelector("button").onclick = () => d.close();
+    d.addEventListener("close", () => d.remove());
+    d.showModal();
+  }
+
+  /* Drag to reorder with pointer events (works with touch, unlike HTML5 drag and drop on iOS) */
+  function bindQueue(ol, names, after) {
+    if (!ol) return;
+    ol.querySelectorAll(".handle").forEach((handle) => {
+      handle.onpointerdown = (ev) => {
+        ev.preventDefault();
+        const li = handle.closest("li");
+        const items = [...ol.children];
+        const rects = items.map((x) => x.getBoundingClientRect());
+        const startY = ev.clientY;
+        const from = items.indexOf(li);
+        let to = from;
+        li.classList.add("dragging");
+        handle.setPointerCapture(ev.pointerId);
+        const move = (e) => {
+          const dy = e.clientY - startY;
+          li.style.transform = `translateY(${dy}px)`;
+          const center = rects[from].top + rects[from].height / 2 + dy;
+          to = rects.findIndex((r) => center < r.top + r.height / 2);
+          if (to < 0) to = items.length - 1;
+          const h = rects[from].height + 6;
+          items.forEach((x, k) => {
+            if (x === li) return;
+            let shift = 0;
+            if (from < to && k > from && k <= to) shift = -h;
+            if (from > to && k >= to && k < from) shift = h;
+            x.style.transform = shift ? `translateY(${shift}px)` : "";
+            x.style.transition = "transform .12s";
+          });
+        };
+        const up = async () => {
+          handle.removeEventListener("pointermove", move);
+          handle.removeEventListener("pointerup", up);
+          handle.removeEventListener("pointercancel", up);
+          items.forEach((x) => { x.style.transform = ""; x.style.transition = ""; });
+          li.classList.remove("dragging");
+          if (to === from) return;
+          const order = names.slice();
+          const [moved] = order.splice(from, 1);
+          order.splice(to, 0, moved);
+          try {
+            await api("/queue", { method: "PUT", json: { order } });
+            toast(`Queue: ${order.join(" → ")}`);
+          } catch (e) { showError(e.message); }
+          after();
+        };
+        handle.addEventListener("pointermove", move);
+        handle.addEventListener("pointerup", up);
+        handle.addEventListener("pointercancel", up);
+      };
+    });
+  }
+
+  // --- new experiment dialog ----------------------------------------------------------------------------------------------
+  /* <option>s of all experiments, grouped (<optgroup> per group) */
+  function experimentOptions(list, selected, exclude) {
+    const groups = [...new Set(list.map((e) => e.group))].sort();
+    return groups.map((g) => `<optgroup label="${esc(g)}">${list.filter((e) => e.group === g && e.name !== exclude)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((e) => `<option value="${esc(e.name)}" ${e.name === selected ? "selected" : ""}>${esc(shortOf(e.name))}${e.kind === "imported" ? " (TensorBoard: config only)" : ""}</option>`).join("")}</optgroup>`).join("");
+  }
+
+  async function newExperimentDialog({ parent, group }) {
+    const [list, files, refs, groups] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs"), api("/groups")]);
+    const defaultGroup = group || (parent ? groupOf(parent) : "");
+    const d = document.createElement("dialog");
+    const mode = { v: parent ? "fork" : "fork" };
+    d.innerHTML = `
+      <div class="dlg-head"><b>New experiment</b></div>
+      <form class="dlg-body" id="nf" autocomplete="off">
+        <div class="row" style="align-items:flex-start">
+          <label class="field" style="flex:1">Group <input name="group" list="groups" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. cmp" value="${esc(defaultGroup)}">
+            <datalist id="groups">${groups.map((g) => `<option value="${esc(g.name)}">${esc(g.description || "")}</option>`).join("")}</datalist></label>
+          <label class="field" style="flex:2">Name <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. max-ub4-lb2" autofocus></label></div>
+        <span class="faint small" id="nf-paths"></span>
+        <div class="field">Start from
+          <div class="seg" id="mode"><button type="button" data-m="fork">Fork an experiment</button><button type="button" data-m="files">Config files</button><button type="button" data-m="base">Base config</button></div></div>
+        <div data-show="fork"><label class="field">Experiment (its config; its code if it is managed)
+          <select name="parent">${experimentOptions(list, parent)}</select></label></div>
+        <div data-show="files"><div class="field">Overlays on <code>configs/point_frustums.yaml</code> (in this order)
+          <input id="file-filter" placeholder="Filter…"><div class="multi" id="files">${files.map((f) => `<label class="check"><input type="checkbox" value="${esc(f)}"> <span class="mono">${esc(f)}</span></label>`).join("")}</div></div></div>
+        <label class="field">Code: branch or commit to start from
+          <input name="base" list="refs" placeholder="default: the parent's code, else main"><datalist id="refs">${refs.map((r) => `<option value="${esc(r.name)}">${esc(r.commit)} ${esc(r.subject)}</option>`).join("")}</datalist></label>
+        <label class="field">Description <textarea name="description" rows="2" placeholder="What does this experiment test?"></textarea></label>
+        <details><summary class="small muted">Point cloud logging</summary>
+          <div class="row" style="margin-top:8px">
+            <label class="field">Validation samples <input name="val" placeholder="0,1000,2000"></label>
+            <label class="field">Train frame every n steps <input name="train" placeholder="2000" inputmode="numeric"></label>
+            <label class="field">Max points <input name="maxp" placeholder="60000" inputmode="numeric"></label></div></details>
+        <div id="nf-msg"></div>
+      </form>
+      <div class="dlg-foot"><button type="button" id="nf-cancel">Cancel</button><button class="primary" type="submit" form="nf" id="nf-ok">Create</button></div>`;
+    document.body.append(d);
+    const setMode = (m) => {
+      mode.v = m;
+      d.querySelectorAll("#mode button").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
+      d.querySelectorAll("[data-show]").forEach((x) => (x.hidden = x.dataset.show !== m));
+    };
+    setMode(parent || list.length ? "fork" : "base");
+    d.querySelectorAll("#mode button").forEach((b) => (b.onclick = () => setMode(b.dataset.m)));
+    $("#file-filter", d).oninput = (e) => d.querySelectorAll("#files label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(e.target.value.toLowerCase())));
+    $("#nf-cancel", d).onclick = () => d.close();
+    d.addEventListener("close", () => d.remove());
+    const form = $("#nf", d);
+    let groupTouched = !!group;
+    const paths = () => {
+      const id = `${form.group.value.trim() || "<group>"}/${form.name.value.trim() || "<name>"}`;
+      $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config <code>experiments/${esc(id)}/config.yaml</code>, worktree and run in <code>training_logs/experiments/${esc(id)}/</code>.`;
+    };
+    form.group.addEventListener("input", () => { groupTouched = true; paths(); });
+    form.name.addEventListener("input", paths);
+    form.parent.addEventListener("change", () => { if (!groupTouched) { form.group.value = groupOf(form.parent.value); paths(); } });
+    if (!form.group.value && mode.v === "fork" && form.parent.value) form.group.value = groupOf(form.parent.value);
+    paths();
+    $("#nf", d).onsubmit = async (ev) => {
+      ev.preventDefault();
+      const f = ev.target, msg = $("#nf-msg", d), ok = $("#nf-ok", d);
+      const options = {};
+      if (f.val.value.trim()) options.EXPMGR_VAL_SAMPLES = f.val.value.trim();
+      if (f.train.value.trim()) options.EXPMGR_TRAIN_PC_EVERY = f.train.value.trim();
+      if (f.maxp.value.trim()) options.EXPMGR_MAX_POINTS = f.maxp.value.trim();
+      const body = { group: f.group.value.trim(), name: f.name.value.trim(), description: f.description.value.trim(), options };
+      const id = `${body.group}/${body.name}`;
+      if (f.base.value.trim()) body.base_ref = f.base.value.trim();
+      if (mode.v === "fork") body.parent = f.parent.value;
+      if (mode.v === "files") body.config_files = [...d.querySelectorAll("#files input:checked")].map((x) => x.value);
+      ok.disabled = true;
+      msg.innerHTML = `<div class="msg info">Creating the worktree and resolving the config…</div>`;
+      try {
+        const r = await api("/experiments", { method: "POST", json: body });
+        const job = await waitJob(r.job);
+        if (job.status === "done") {
+          d.close();
+          toast(`${id} created — edit its config and code, then start`);
+          location.hash = `#/exp/${ep(id)}/config`;
+        } else {
+          msg.innerHTML = `<div class="msg err">Creation failed<pre>${esc(job.log)}</pre></div>`;
+          ok.disabled = false;
+        }
+      } catch (e) {
+        msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+        ok.disabled = false;
+      }
+    };
+    d.showModal();
+  }
+
+  // --- experiment page ----------------------------------------------------------------------------------------------------
+  const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
+
+  async function experimentPage(main, name, tab) {
+    const [e, groups] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups")]);
+    const managed = e.kind === "managed";
+    const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
+    const group = groups.find((g) => g.name === e.group) || {};
+    const isBaseline = group.baseline === e.name;
+    main.innerHTML = `
+      <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}
+        ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
+        <div class="actions" id="actions"></div></div>
+      ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
+      <nav class="tabs">${tabs.map(([t, l]) => `<a href="#/exp/${ep(name)}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</nav>
+      <div id="tab"></div>`;
+    const actions = $("#actions");
+    const btns = [];
+    if (managed && ["draft"].includes(e.status)) btns.push(`<button class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Start</button>`);
+    if (e.status === "queued") btns.push(`<button data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
+    if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
+    btns.push(`<button id="fork">Fork…</button>`);
+    btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
+    if (!managed) btns.push(`<button id="move">Move to group…</button>`);
+    if (!["running", "preparing", "stopping", "creating"].includes(e.status)) {
+      btns.push(`<button id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
+      if (managed) btns.push(`<button class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
+    }
+    actions.innerHTML = btns.join("");
+    actions.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => action(b.dataset.act, name, () => route())));
+    $("#fork").onclick = () => newExperimentDialog({ parent: name });
+    $("#baseline").onclick = async () => {
+      try {
+        await api(`/groups/${enc(e.group)}`, { method: "PATCH", json: { baseline: isBaseline ? "" : name } });
+        toast(isBaseline ? `${e.group} has no baseline now` : `${shortOf(name)} is the baseline of ${e.group}`);
+        route();
+      } catch (err) { showError(err.message); }
+    };
+    const mv = $("#move");
+    if (mv) mv.onclick = async () => {
+      const g = prompt(`Move ${name} to which group?`, e.group);
+      if (!g || g === e.group) return;
+      try {
+        const r = await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { group: g.trim() } });
+        location.hash = `#/exp/${ep(r.id)}`;
+      } catch (err) { showError(err.message); }
+    };
+    const arch = $("#archive");
+    if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
+    const el = $("#tab");
+    const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
+    await (pages[tab] || overviewTab)(el, e);
+  }
+
+  // Overview
+  async function overviewTab(el, e) {
+    const draw = (e) => {
+      const p = e.progress;
+      const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
+      const opts = e.options || {};
+      const editable = e.kind === "managed" && !["running", "preparing", "stopping"].includes(e.status);
+      morph(el, `
+        ${failed}
+        ${p ? `<div class="card section">${progressBlock(e)}${metricLine(e) ? `<div style="margin-top:8px">${metricLine(e)}</div>` : ""}</div>` : ""}
+        <div class="grid2 section">
+          <div class="card"><h3>Details</h3><dl class="kv">
+            <dt>Kind</dt><dd>${esc(e.kind)}</dd>
+            ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${ep(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
+            ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span></dd>` : ""}
+            ${e.snapshot_commit ? `<dt>Ran commit</dt><dd class="mono">${esc(e.snapshot_commit.slice(0, 10))}</dd>` : ""}
+            ${e.worktree ? `<dt>Worktree</dt><dd class="mono small">${esc(e.worktree)}</dd>` : ""}
+            ${e.run_dir ? `<dt>Run dir</dt><dd class="mono small">${esc(e.run_dir)}</dd>` : ""}
+            <dt>Created</dt><dd>${clock(e.created)}</dd>
+            ${e.started ? `<dt>Started</dt><dd>${clock(e.started)}</dd>` : ""}
+            ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)} (${dur(e.ended - e.started)})</dd>` : ""}
+            ${e.pid ? `<dt>PID</dt><dd class="mono">${e.pid}${e.alive ? "" : " (gone)"}</dd>` : ""}
+          </dl></div>
+          <div class="card"><h3>Notes</h3>
+            <textarea id="desc" rows="4" style="width:100%" placeholder="Hypothesis, changes, results…">${esc(e.description)}</textarea>
+            <div class="row" style="margin-top:6px"><button id="save-desc">Save notes</button></div>
+            ${e.kind === "managed" ? `<h3 style="margin-top:14px">Options</h3>
+            <div class="row">
+              <label class="field">Val samples <input id="o-val" value="${esc(opts.EXPMGR_VAL_SAMPLES ?? "")}" placeholder="0,1000,2000" ${editable ? "" : "disabled"}></label>
+              <label class="field">Train every n steps <input id="o-train" value="${esc(opts.EXPMGR_TRAIN_PC_EVERY ?? "")}" placeholder="2000" ${editable ? "" : "disabled"}></label>
+              <label class="field">Max points <input id="o-max" value="${esc(opts.EXPMGR_MAX_POINTS ?? "")}" placeholder="60000" ${editable ? "" : "disabled"}></label></div>
+            <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
+            ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save options</button></div>` : ""}` : ""}
+          </div></div>
+        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`);
+      $("#save-desc").onclick = async () => {
+        await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
+        toast("Notes saved");
+      };
+      const so = $("#save-opts");
+      if (so) so.onclick = async () => {
+        const o = {};
+        for (const [id, k] of [["o-val", "EXPMGR_VAL_SAMPLES"], ["o-train", "EXPMGR_TRAIN_PC_EVERY"], ["o-max", "EXPMGR_MAX_POINTS"]]) if ($("#" + id).value.trim()) o[k] = $("#" + id).value.trim();
+        if ($("#o-ignore").checked) o.ignore_external = true;
+        try { await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { options: o } }); toast("Saved"); } catch (err) { showError(err.message); }
+      };
+    };
+    draw(e);
+    if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive) {
+      every(5000, async () => {
+        if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
+        const fresh = await api(`/experiments/${ep(e.name)}`);
+        if (fresh.status !== e.status) route(); else draw(fresh);
+      });
+    }
+  }
+
+  // Config: a foldable tree compared with the group's baseline (or any experiment), and the editor
+  async function configTab(el, e) {
+    const [text, groups, all] = await Promise.all([api(`/experiments/${ep(e.name)}/config`), api("/groups"), api("/experiments")]);
+    const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const st = {
+      view: "tree", text, saved: text, docs: null, onlyDiff: false, toggled: new Map(),
+      against: baseline && baseline !== e.name ? baseline : e.parent || "",
+    };
+    const againstOptions = () => {
+      const special = [];
+      if (baseline && baseline !== e.name) special.push(`<option value="${esc(baseline)}">★ baseline · ${esc(baseline)}</option>`);
+      if (e.parent && e.parent !== baseline) special.push(`<option value="${esc(e.parent)}">parent · ${esc(e.parent)}</option>`);
+      return `<option value="">nothing</option>${special.join("")}${experimentOptions(all, null, e.name)}`;
+    };
+    el.innerHTML = `
+      <div class="row section cfg-bar">
+        <div class="seg" id="cfg-view"><button data-v="tree" class="on">Tree</button><button data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
+        <label class="check small">Compare with <select id="cfg-against" style="max-width:280px">${againstOptions()}</select></label>
+        <span class="grow"></span>
+        <span id="dirty" class="badge stalled" hidden>unsaved</span>
+        ${editable ? `<select id="cfg-load" style="max-width:220px" aria-label="Load config from"><option value="">Load config from…</option>
+            <optgroup label="Experiments">${all.filter((x) => x.name !== e.name).sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="exp:${esc(x.name)}">${esc(x.name)}</option>`).join("")}</optgroup>
+            <optgroup label="Config files (overlays on the base config)" id="cfg-files"></optgroup></select>
+          <button class="primary" id="save">Save</button><button id="validate">Validate</button>
+          ${e.status === "draft" ? `<button id="save-start">Save &amp; start</button>` : ""}<button id="revert">Revert</button>` : ""}
+      </div>
+      ${editable ? "" : `<div class="muted small section">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</div>`}
+      <div id="cfg-msg"></div>
+      <div id="tree-view">
+        <div class="row small section"><span id="tree-summary" class="muted"></span><span class="grow"></span>
+          <label class="check"><input type="checkbox" id="only-diff"> Only differences</label>
+          <button class="icon" id="expand">Expand all</button><button class="icon" id="collapse">Collapse all</button></div>
+        <div class="card ctree" id="tree"></div></div>
+      <div id="edit-view" hidden><div class="editor"><div class="gutter" id="gutter"></div><textarea id="cfg" spellcheck="false" autocapitalize="off" autocomplete="off" ${editable ? "" : "readonly"}></textarea></div></div>`;
+    $("#cfg-against").value = st.against;
+    const ta = $("#cfg"), gutter = $("#gutter"), dirty = $("#dirty");
+    ta.value = text;
+    const lines = () => { gutter.textContent = Array.from({ length: ta.value.split("\n").length }, (_, i) => i + 1).join("\n"); };
+    lines();
+    const setDirty = () => { dirty.hidden = st.text === st.saved; };
+    ta.addEventListener("scroll", () => (gutter.scrollTop = ta.scrollTop));
+    ta.addEventListener("input", () => { st.text = ta.value; lines(); setDirty(); });
+    ta.addEventListener("keydown", (ev) => {
+      if (ev.key === "Tab" && !ta.readOnly) { ev.preventDefault(); ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end"); ta.dispatchEvent(new Event("input")); }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "s") { ev.preventDefault(); save(); }
+    });
+    dirtyCheck = () => st.text !== st.saved;
+    const msg = (cls, html) => ($("#cfg-msg").innerHTML = html ? `<div class="msg ${cls}">${html}</div>` : "");
+
+    // --- tree ---
+    const fmtVal = (v) => {
+      if (v === undefined) return "";
+      if (v === null) return `<span class="faint">null</span>`;
+      if (typeof v === "string") return esc(v === "" ? "''" : v);
+      return esc(JSON.stringify(v));
+    };
+    const glyph = { changed: "~", added: "+", removed: "−" };
+    const nodeHtml = (n, depth) => {
+      if (st.onlyDiff && st.against && n.n === 0) return "";
+      const doc = st.docs ? st.docs[n.p] : null;
+      const key = `<span class="ck" ${doc ? `title="${esc(doc)}"` : ""}>${esc(n.k)}</span>${doc ? `<button class="ci" data-doc="${esc(n.p)}" aria-label="Description" title="${esc(doc)}">i</button>` : ""}`;
+      const mark = n.s !== "same" ? `<span class="cm" title="${n.s}">${glyph[n.s]}</span>` : "";
+      if (n.c && n.c.length) {
+        // Open: every node with differences below it (at any depth); without a comparison the top level
+        const dflt = st.against ? n.n > 0 : depth === 0;
+        const open = st.toggled.has(n.p) ? st.toggled.get(n.p) : dflt;
+        const count = n.n ? `<span class="cnt" title="${n.n} difference${n.n > 1 ? "s" : ""} below">${n.n}</span>` : "";
+        return `<details class="cn s-${n.s} ${n.n ? "has" : ""}" data-p="${esc(n.p)}" ${open ? "open" : ""}><summary>${mark}${key}${count}${n.t === "seq" ? `<span class="faint small">[${n.c.length}]</span>` : ""}</summary>
+          <div class="cc">${n.c.map((c) => nodeHtml(c, depth + 1)).join("")}</div></details>`;
+      }
+      let value;
+      if (n.s === "changed") value = `<span class="cv new">${fmtVal(n.v)}</span><span class="cv old" title="${esc(st.against)}">${fmtVal(n.o)}</span>`;
+      else if (n.s === "removed") value = `<span class="cv old">${fmtVal(n.o)}</span>`;
+      else value = `<span class="cv">${n.t === "map" ? "{}" : n.t === "seq" ? "[]" : fmtVal(n.v)}</span>`;
+      return `<div class="cn leaf s-${n.s}" data-p="${esc(n.p)}">${mark}${key}<span class="sep">:</span>${value}</div>`;
+    };
+    let treeSeq = 0;
+    const renderTree = async () => {
+      if (!document.body.contains(el) || !$("#tree")) return; // the tab was left (e.g. the descriptions arrived late)
+      const seq = ++treeSeq;
+      let r;
+      try {
+        r = await api("/config-tree", { method: "POST", json: { text: st.text, against: st.against || null } });
+      } catch (err) { $("#tree").innerHTML = `<div class="msg err">${esc(err.message)}</div>`; return; }
+      if (seq !== treeSeq || !$("#tree")) return;
+      st.tree = r.tree;
+      $("#tree-summary").innerHTML = st.against
+        ? `<b class="num">${r.tree.n}</b> difference${r.tree.n === 1 ? "" : "s"} against <a href="#/exp/${ep(st.against)}/config">${esc(st.against)}</a>${st.text !== st.saved ? " (unsaved edits included)" : ""}`
+        : "No comparison";
+      $("#tree").innerHTML = r.tree.c.map((c) => nodeHtml(c, 0)).join("") || `<div class="empty">Empty config.</div>`;
+    };
+    $("#tree").addEventListener("toggle", (ev) => { const d = ev.target; if (d.dataset && d.dataset.p !== undefined) st.toggled.set(d.dataset.p, d.open); }, true);
+    $("#tree").addEventListener("click", (ev) => {
+      const b = ev.target.closest(".ci");
+      if (!b) return;
+      ev.preventDefault();
+      const row = b.closest(".leaf") || b.closest("summary");
+      const next = row.nextElementSibling;
+      if (next && next.classList.contains("cdoc")) next.remove();
+      else row.insertAdjacentHTML("afterend", `<div class="cdoc">${esc(st.docs[b.dataset.doc])}</div>`);
+    });
+    const setAll = (open) => { const walk = (n) => { if (n.c && n.c.length) { st.toggled.set(n.p, open); n.c.forEach(walk); } }; (st.tree?.c || []).forEach(walk); renderTree(); };
+    $("#expand").onclick = () => setAll(true);
+    $("#collapse").onclick = () => setAll(false);
+    $("#only-diff").onchange = (ev) => { st.onlyDiff = ev.target.checked; renderTree(); };
+    $("#cfg-against").onchange = (ev) => { st.against = ev.target.value; st.toggled.clear(); renderTree(); };
+    el.querySelectorAll("#cfg-view button").forEach((b) => (b.onclick = () => {
+      st.view = b.dataset.v;
+      el.querySelectorAll("#cfg-view button").forEach((x) => x.classList.toggle("on", x === b));
+      $("#tree-view").hidden = st.view !== "tree";
+      $("#edit-view").hidden = st.view !== "edit";
+      if (st.view === "tree") renderTree();
+    }));
+    await renderTree();
+    // Parameter descriptions, derived from the experiment's code (slow the first time: imports the model)
+    api(`/experiments/${ep(e.name)}/config-docs`).then((docs) => { st.docs = docs; if (st.view === "tree") renderTree(); }).catch(() => {});
+
+    // --- editing ---
+    const save = async () => {
+      try {
+        await api(`/experiments/${ep(e.name)}/config`, { method: "PUT", text: st.text });
+        st.saved = st.text; setDirty(); msg("ok", "Saved."); return true;
+      } catch (err) { msg("err", esc(err.message)); return false; }
+    };
+    if (!editable) return;
+    api("/config-files").then((files) => { $("#cfg-files").innerHTML = files.map((f) => `<option value="file:${esc(f)}">${esc(f)}</option>`).join(""); }).catch(() => {});
+    $("#cfg-load").onchange = async (ev) => {
+      const v = ev.target.value;
+      ev.target.value = "";
+      if (!v) return;
+      if (st.text !== st.saved && !confirm("Replace the unsaved edits?")) return;
+      const [kind, source] = [v.slice(0, v.indexOf(":")), v.slice(v.indexOf(":") + 1)];
+      msg("info", `Loading the config of ${esc(source)}…`);
+      try {
+        const q = kind === "exp" ? `source=${enc(source)}` : `file=${enc(source)}`;
+        const r = await api(`/experiments/${ep(e.name)}/config-from?${q}`);
+        st.text = r.text; ta.value = r.text; lines(); setDirty();
+        msg("info", `Loaded from <b>${esc(source)}</b> (not saved yet): review the differences, refine, then Save.`);
+        renderTree();
+      } catch (err) { msg("err", esc(err.message)); }
+    };
+    $("#save").onclick = async () => { if (await save()) renderTree(); };
+    $("#revert").onclick = () => { st.text = st.saved; ta.value = st.saved; lines(); setDirty(); renderTree(); };
+    $("#validate").onclick = async () => {
+      if (!(await save())) return;
+      msg("info", "Validating with LightningCLI (--print_config)…");
+      try {
+        const r = await api(`/experiments/${ep(e.name)}/validate`, { method: "POST" });
+        const job = await waitJob(r.job);
+        job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config<pre>${esc(job.log)}</pre>`);
+      } catch (err) { msg("err", esc(err.message)); }
+    };
+    const ss = $("#save-start");
+    if (ss) ss.onclick = async () => {
+      if (!(await save())) return;
+      msg("info", "Validating, then queueing…");
+      try {
+        const r = await api(`/experiments/${ep(e.name)}/start`, { method: "POST" });
+        const job = await waitJob(r.job);
+        if (job.status === "done") { toast(`${e.name} is queued`); dirtyCheck = null; location.hash = "#/"; }
+        else msg("err", `Invalid config — not started<pre>${esc(job.log)}</pre>`);
+      } catch (err) { msg("err", esc(err.message)); }
+    };
+  }
+
+  function diffHtml(text) {
+    return text.split("\n").map((l) => {
+      const cls = l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") ? "file" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : "";
+      return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l);
+    }).join("\n");
+  }
+
+  function showDiff(title, text) {
+    const d = document.createElement("dialog");
+    d.style.width = "min(1100px, 96vw)";
+    d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body"><pre class="diff">${diffHtml(text)}</pre></div><div class="dlg-foot"><button class="primary">Close</button></div>`;
+    document.body.append(d);
+    d.querySelector(".dlg-foot button").onclick = () => d.close();
+    d.addEventListener("close", () => d.remove());
+    d.showModal();
+  }
+
+  // Metrics
+  function groupTags(tags) {
+    const names = tags.map((t) => t.name);
+    const set = new Set(names);
+    const charts = new Map(); // key -> {title, tags: [{tag, split}]}
+    const add = (key, title, kind, tag, split) => {
+      if (!charts.has(key)) charts.set(key, { key, title, kind, tags: [] });
+      charts.get(key).tags.push({ tag, split });
+    };
+    for (const n of names) {
+      if (n === "epoch") continue;
+      let m;
+      if (n.startsWith("lr-")) {
+        // LearningRateMonitor: lr-<optimizer>[/pg<i>] (the optimizers differ between runs)
+        add("lr", "Learning rate", "line", n, n.slice(3));
+      } else if ((m = n.match(/^TargetAssignments\/Level (\d+)$/))) {
+        // Cumulative positives per featuremap level: their share, all levels in one chart
+        add("TargetAssignments/Level", "TargetAssignments/Positives per level (share)", "levels", n, `level ${m[1]}`);
+      } else if ((m = n.match(/^(.*)\/class_share\/([^/]+)$/))) {
+        // Share of the targets per class: stacked to 100 %
+        add(`${m[1]}/class_share`, `${m[1]}/Targets per class (share)`, "stack", n, m[2]);
+      } else if ((m = n.match(/^(.*)\/(train|val)$/))) {
+        add(m[1], m[1], "line", n, m[2]);
+      } else if ((m = n.match(/^(.*)_(step|epoch)$/)) && set.has(`${m[1]}_${m[2] === "step" ? "epoch" : "step"}`)) {
+        // Lightning's on_step/on_epoch pair of the same value
+        add(m[1], m[1], "line", n, m[2]);
+      } else {
+        add(n, n, "line", n, null);
+      }
+    }
+    for (const c of charts.values()) if (c.kind === "levels") c.tags.sort((a, b) => parseInt(a.split.slice(6)) - parseInt(b.split.slice(6)));
+    const key = [];
+    for (const k of ["Metric/NDS", "Metric/mAP", "Loss/sum"]) if (charts.has(k)) key.push(charts.get(k));
+    if (charts.has("lr")) key.push(charts.get("lr"));
+    const used = new Set(key.map((c) => c.key));
+    const groups = new Map();
+    const perClass = /^Metric\/(AP|ATE|ASE|AOE|AVE|AAE)\/[^/]+$/;
+    for (const c of charts.values()) {
+      if (used.has(c.key) || perClass.test(c.key)) continue;
+      const g = c.key.includes("/") ? c.key.split("/")[0] : "Other";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(c);
+    }
+    const classes = [...new Set(names.filter((n) => perClass.test(n)).map((n) => n.split("/")[2]))].sort();
+    return { key, groups, classes, has: (t) => set.has(t) };
+  }
+
+  /* The share of the positives per featuremap level from the cumulative counters (a counter restarts at 0 when a
+     run is resumed): per logged interval, the increment of each level over the sum of the increments */
+  function levelShares(c, d, x) {
+    const levels = c.tags.map(({ tag, split }) => ({ split, pts: d.series[tag] || [] }));
+    const steps = [...new Set(levels.flatMap((l) => l.pts.map((p) => p[0])))].sort((a, b) => a - b);
+    const incr = levels.map((l) => {
+      const out = new Map();
+      let prev = null;
+      for (const [step, , v] of l.pts) {
+        if (v === null || !isFinite(v)) continue;
+        out.set(step, prev !== null && v >= prev ? v - prev : v);
+        prev = v;
+      }
+      return out;
+    });
+    const total = steps.map((s) => incr.reduce((a, m) => a + (m.get(s) || 0), 0));
+    return levels.map((l, k) => ({
+      split: l.split,
+      points: steps.map((s, i) => [x(s), total[i] > 0 && incr[k].has(s) ? incr[k].get(s) / total[i] : null]).filter((p, i) => i > 0 || total.length === 1),
+    }));
+  }
+
+  /* Per-class shares stacked to 100 %: the 7 classes with the largest mean share get a color each, the rest is
+     folded into "other" (itemized in the tooltip) */
+  function stackSeries(c, d, x) {
+    const classes = c.tags.map(({ tag, split }) => ({ label: split.replace(/_/g, " "), pts: d.series[tag] || [] })).filter((k) => k.pts.length);
+    if (!classes.length) return [];
+    const steps = [...new Set(classes.flatMap((k) => k.pts.map((p) => p[0])))].sort((a, b) => a - b);
+    const aligned = classes.map((k) => {
+      const m = new Map(k.pts.map((p) => [p[0], p[2]]));
+      return { label: k.label, points: steps.map((s) => [x(s), m.get(s) ?? null]) };
+    });
+    const mean = (k) => { const v = k.points.map((p) => p[1]).filter((v) => v !== null); return v.reduce((a, b) => a + b, 0) / (v.length || 1); };
+    aligned.sort((a, b) => mean(b) - mean(a));
+    const head = aligned.length > 8 ? aligned.slice(0, 7) : aligned;
+    const series = head.map((k, i) => ({ label: k.label, color: color(i), points: k.points }));
+    if (aligned.length > 8) {
+      const rest = aligned.slice(7);
+      series.push({
+        label: "other", color: getComputedStyle(document.documentElement).getPropertyValue("--ink-3").trim(), members: rest,
+        points: steps.map((s, i) => [x(s), rest.reduce((a, k) => a + (k.points[i][1] || 0), 0)]),
+      });
+    }
+    return series;
+  }
+
+  const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
+
+  /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
+     added to `instances` (destroyed by the caller). st: {x: epoch|step, smooth, robust} */
+  async function fillCharts(container, charts, names, st, instances) {
+    const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
+    const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
+    // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
+    //   position; charts that are gone are removed at the end
+    const oldCards = new Map([...container.querySelectorAll(".chart-card")].map((card) => [card.dataset.title, card]));
+    const made = [];
+    // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
+    const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
+    const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
+    // Cards are moved only if they are out of order: moving a node (e.g. under the pointer or with focus) can make the
+    //   browser lose its scroll anchor and jump
+    let pos = 0;
+    const place = (card) => {
+      const at = container.children[pos++] || null;
+      if (at !== card) container.insertBefore(card, at);
+      return card;
+    };
+    const newCard = (title) => {
+      const old = oldCards.get(title);
+      if (old) {
+        oldCards.delete(title);
+        return place(old);
+      }
+      const card = document.createElement("div");
+      card.className = "card chart-card";
+      card.dataset.title = title;
+      card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
+      return place(card);
+    };
+    const chartIn = (card, opts) => {
+      if (card._chart) card._chart.set(opts);
+      else {
+        card._chart = new Charts.LineChart(card.querySelector(".chart-title").nextElementSibling, opts);
+        instances.push(card._chart);
+      }
+      made.push(card._chart);
+      return card._chart;
+    };
+    const pct = (v) => (v === null || v === undefined || !isFinite(v) ? "–" : `${+(100 * v).toFixed(1)} %`);
+    for (const c of charts) {
+      if (c.kind === "stack") {
+        // One stacked chart per run (stacks of several runs cannot overlay)
+        names.forEach((n) => {
+          const d = data[n];
+          if (!d) return;
+          const series = stackSeries(c, d, xOf(d));
+          if (!series.length) return;
+          const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
+          chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`) });
+        });
+        continue;
+      }
+      if (c.kind === "levels") {
+        const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
+        const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
+        const show = (card, series) => {
+          chartIn(card, { ...opts, series, stateKey: key(`${c.key}|${card.dataset.title}`) });
+        };
+        if (names.length === 1) {
+          // All levels of this run in one chart
+          show(newCard(c.title), shares[0].map(({ split, points }, k) => ({
+            label: split, color: color(k), points: Charts.smooth(points, st.smooth), noMarkers: true,
+          })));
+        } else {
+          // Compared runs: a chart per level, the runs in their colors as in the other charts
+          c.tags.forEach(({ split }, k) => {
+            const series = [];
+            names.forEach((n, ni) => {
+              const level = shares[ni].find((l) => l.split === split);
+              if (level) series.push({ label: n, tip: `${n} · ${split}`, color: color(ni), points: Charts.smooth(level.points, st.smooth), noMarkers: true });
+            });
+            if (series.length) show(newCard(`${c.title.replace(" (share)", "")}: ${split} (share)`), series);
+          });
+        }
+        continue;
+      }
+      const card = newCard(c.title);
+      const series = [];
+      names.forEach((n, ni) => {
+        const d = data[n];
+        if (!d) return;
+        const spe = d.steps_per_epoch;
+        for (const { tag, split } of c.tags) {
+          const raw = d.series[tag];
+          if (!raw || !raw.length) continue;
+          let pts = raw.map(([s, , v]) => [st.x === "epoch" && spe ? s / spe : s, v]);
+          // train / step: the noisy per-step curve; val / epoch: the evaluation or epoch aggregate
+          const thin = split === "train" || split === "step";
+          if (thin) pts = Charts.smooth(pts, st.smooth);
+          const single = names.length === 1;
+          series.push({
+            label: single ? (split || tag) : n,
+            tip: single ? (split || tag) : `${n}${split ? " · " + split : ""}`,
+            color: single ? color(PAIR_SPLITS.includes(split) ? (thin ? 1 : 0) : c.tags.findIndex((t) => t.tag === tag)) : color(ni),
+            dash: !single && thin,
+            width: thin ? 1.5 : 2,
+            alpha: thin && !single ? 0.75 : 1,
+            noMarkers: thin,
+            points: pts,
+          });
+        }
+      });
+      const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
+      card.querySelector(".chart-title .sub")?.remove();
+      if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
+      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key) });
+    }
+    for (const card of oldCards.values()) {
+      const i = instances.indexOf(card._chart);
+      if (i >= 0) instances.splice(i, 1);
+      card._chart?.destroy();
+      card.remove();
+    }
+    return made;
+  }
+
+  /* The runs compared with an experiment, shared by its Metrics and Images tabs (kept for the browser session): the
+     same "Compare with…" control (and baseline checkbox) in both tabs, at most 7 runs */
+  const compareState = new Map();
+  function comparedWith(name) {
+    if (!compareState.has(name)) {
+      let v = [];
+      try { v = JSON.parse(sessionStorage.getItem(`expmgr-compare:${name}`) || "[]"); } catch (err) { /* no storage */ }
+      compareState.set(name, Array.isArray(v) ? v : []);
+    }
+    return compareState.get(name);
+  }
+  function setComparedWith(name, list) {
+    compareState.set(name, list);
+    try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(list)); } catch (err) { /* no storage */ }
+  }
+  function compareControlsHtml(all, baseline, selected) {
+    const base = baseline && all.some((x) => x.name === baseline) ? baseline : null;
+    return `${base ? `<label class="check small"><input type="checkbox" id="cmp-base" ${selected.includes(base) ? "checked" : ""}> ★ baseline ${esc(shortOf(base))}</label>` : ""}
+        <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint">${selected.length ? `(${selected.length})` : ""}</span></summary>
+          <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
+            <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
+            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}> ${esc(x.name)} <span class="faint small">${x.summary?.nds ? "NDS " + num(x.summary.nds.last) : ""}</span></label>`).join("")}</div></div></details>`;
+  }
+  function bindCompareControls(root, name, baseline, onChange) {
+    const boxes = () => [...root.querySelectorAll("#cmp-list input")];
+    root.querySelector("#cmp-filter").oninput = (ev) => root.querySelectorAll("#cmp-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
+    const sync = () => {
+      // In the order of selection: runs selected earlier keep their colour/position
+      const checked = boxes().filter((x) => x.checked).map((x) => x.value);
+      const prev = comparedWith(name).filter((n) => checked.includes(n));
+      const sel = [...prev, ...checked.filter((n) => !prev.includes(n))].slice(0, 7);
+      setComparedWith(name, sel);
+      root.querySelector("#cmp-n").textContent = sel.length ? `(${sel.length})` : "";
+      const cb = root.querySelector("#cmp-base");
+      if (cb) cb.checked = sel.includes(baseline);
+      onChange(sel);
+    };
+    boxes().forEach((cb) => (cb.onchange = sync));
+    const cbBase = root.querySelector("#cmp-base");
+    if (cbBase) cbBase.onchange = () => {
+      const box = boxes().find((x) => x.value === baseline);
+      if (box) { box.checked = cbBase.checked; sync(); }
+    };
+  }
+
+  async function metricsTab(el, e) {
+    let tags;
+    try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
+    if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
+    const g = groupTags(tags);
+    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const st = { x: "epoch", smooth: 0.6, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: true };
+    el.innerHTML = `
+      <div class="row section">
+        <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
+        <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
+        <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
+        <span class="grow"></span>
+        ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare)}
+      </div>
+      <div class="charts" id="key"></div>
+      ${g.classes.length ? `<details class="group" id="perclass"><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
+      ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
+    const instances = [];
+    onCleanup(() => instances.forEach((c) => c.destroy()));
+    const loaded = new Map(); // container -> charts
+
+    async function fill(container, charts) {
+      const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances);
+      loaded.set(container, { charts, made });
+    }
+
+    async function perClass() {
+      const body = $("#perclass-body");
+      if (!body) return;
+      const metrics = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"];
+      const tagsWanted = g.classes.flatMap((c) => metrics.map((m) => `Metric/${m}/${c}`)).filter(g.has);
+      const data = await api(`/experiments/${ep(e.name)}/scalars?tags=${tagsWanted.map(enc).join(",")}&max_points=0`);
+      const last = (t) => { const s = data[t]; return s && s.length ? s[s.length - 1][2] : null; };
+      body.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Class</th>${metrics.map((m) => `<th class="n">${m}</th>`).join("")}</tr></thead><tbody>
+        ${g.classes.map((c) => `<tr><td>${esc(c)}</td>${metrics.map((m) => `<td class="n">${num(last(`Metric/${m}/${c}`), 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    }
+
+    const keyEl = $("#key");
+    await fill(keyEl, g.key);
+    el.querySelectorAll("details[data-group]").forEach((det) => det.addEventListener("toggle", () => {
+      if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
+    }));
+    const pc = $("#perclass");
+    if (pc) pc.addEventListener("toggle", () => { if (pc.open) perClass(); });
+
+    const refill = async () => {
+      const containers = [...loaded.keys()];
+      loaded.clear();
+      for (const c of containers) {
+        const charts = c === keyEl ? g.key : g.groups.get(c.parentElement.dataset.group);
+        await fill(c, charts);
+      }
+    };
+    el.querySelectorAll("#xaxis button").forEach((b) => (b.onclick = () => {
+      st.x = b.dataset.x; el.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b)); refill();
+    }));
+    let t = null;
+    $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
+    $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
+    bindCompareControls(el, e.name, baseline, (names) => { st.compare = names; refill(); });
+    if (e.alive) every(30000, refill);
+  }
+
+  // Point clouds
+  const frameCache = new Map();
+  async function loadFrame(name, id) {
+    const key = name + "/" + id;
+    if (frameCache.has(key)) { const v = frameCache.get(key); frameCache.delete(key); frameCache.set(key, v); return v; }
+    const [res, boxes] = await Promise.all([
+      api(`/experiments/${ep(name)}/pointclouds/${id}/points`, { raw: true }),
+      api(`/experiments/${ep(name)}/pointclouds/${id}/boxes`),
+    ]);
+    const frame = { points: await res.arrayBuffer(), boxes: boxes.boxes || {}, meta: boxes.meta || {}, n: boxes.n_points };
+    frameCache.set(key, frame);
+    while (frameCache.size > 8) frameCache.delete(frameCache.keys().next().value);
+    return frame;
+  }
+
+  async function pointcloudsTab(el, e) {
+    const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
+    const byTag = new Map();
+    for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
+    const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const [ckpts, info] = await Promise.all([
+      api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
+      api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
+    ]);
+    ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
+    const canRender = ckpts.length > 0;
+    const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
+    // Imported runs: the worktree the run's code is in (guessed from the queue scripts; selectable)
+    const codeSel = e.kind === "managed" ? "" : `<label class="field" style="margin-top:6px">Code <select id="r-code">
+        ${info.code ? "" : `<option value="">unknown, choose the worktree</option>`}
+        ${info.worktrees.map((w) => `<option value="${esc(w)}" ${w === info.code ? "selected" : ""}>${esc(rel(w))}</option>`).join("")}</select></label>`;
+    el.innerHTML = `
+      <div class="viewer-wrap">
+        <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
+          <div class="hud"><button class="icon" id="v-3d">3D</button><button class="icon" id="v-bev">BEV</button></div>
+          ${list.length ? "" : `<div class="loading">No point clouds logged yet. Validation samples are logged at every validation, training frames every n steps (Overview → logging options); or render one from a checkpoint.</div>`}</div>
+        <div class="side">
+          <div class="card"><h3>Frame</h3>
+            <select id="pc-tag" style="width:100%">${tags.map((t) => `<option>${esc(t)}</option>`).join("")}</select>
+            <div style="margin-top:8px"><input type="range" id="pc-step" min="0" max="0" value="0"></div>
+            <div class="small muted num" id="pc-step-label"></div>
+            <div class="small faint" id="pc-info" style="margin-top:6px"></div></div>
+          <div class="card"><h3>Display</h3>
+            <label class="field">Color by <select id="pc-mode"><option value="1">Intensity</option><option value="0">Height</option><option value="2">Range</option><option value="3">Gray</option></select></label>
+            <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="2"></label>
+            <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" checked><span class="swatch" style="background:#2fd65a"></span>Targets</label>
+              <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label></div>
+            <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">0.30</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="0.3"></label>
+            <div id="pc-classes" class="row small" style="margin-top:6px"></div>
+            <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
+          ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
+            <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("")}</select></label>
+            ${codeSel}
+            <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
+              <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
+            <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
+            <div class="row" style="margin-top:8px"><button id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
+        </div></div>`;
+    if (!list.length && !canRender) return;
+    let viewer;
+    try { viewer = new PointViewer($("#viewer")); } catch (err) { $("#viewer").innerHTML = `<div class="loading">${esc(err.message)}</div>`; return; }
+    onCleanup(() => viewer.destroy());
+    $("#v-3d").onclick = () => viewer.setView("3d");
+    $("#v-bev").onclick = () => viewer.setView("bev");
+    const ov = $("#ov");
+    let classesShown = null, frame = null;
+    const counts = () => { const c = viewer.counts(); $("#pc-counts").textContent = `${c.gt} targets · ${c.det} detections shown`; };
+    const show = async () => {
+      const tag = $("#pc-tag").value;
+      const frames = byTag.get(tag) || [];
+      if (!frames.length) return;
+      const slider = $("#pc-step");
+      slider.max = frames.length - 1;
+      const f = frames[Math.min(+slider.value, frames.length - 1)];
+      $("#pc-step-label").textContent = `step ${f.step}${f.epoch !== null ? " · epoch " + (f.epoch + 1) : ""} · ${frames.indexOf(f) + 1}/${frames.length}`;
+      ov.textContent = "loading…";
+      frame = await loadFrame(e.name, f.id);
+      viewer.setFrame(frame);
+      const classes = frame.meta.classes || [];
+      if (!classesShown) classesShown = new Set(classes.map((_, i) => i));
+      $("#pc-classes").innerHTML = classes.map((c, i) => `<label class="check"><input type="checkbox" data-c="${i}" ${classesShown.has(i) ? "checked" : ""}>${esc(c)}</label>`).join("");
+      $("#pc-classes").querySelectorAll("input").forEach((cb) => (cb.onchange = () => {
+        cb.checked ? classesShown.add(+cb.dataset.c) : classesShown.delete(+cb.dataset.c);
+        viewer.update({ classes: classesShown }); counts();
+      }));
+      viewer.update({ classes: classes.length ? classesShown : null });
+      ov.textContent = `${f.n_points.toLocaleString()} points · ${(f.bytes / 1024).toFixed(0)} kB · ${f.source}`;
+      $("#pc-info").innerHTML = `${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}`;
+      counts();
+    };
+    $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
+    $("#pc-step").oninput = show;
+    $("#pc-mode").onchange = (ev) => viewer.update({ mode: +ev.target.value });
+    $("#pc-size").oninput = (ev) => viewer.update({ size: +ev.target.value });
+    $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); counts(); };
+    $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); counts(); };
+    $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); counts(); };
+    const go = $("#r-go");
+    if (go) go.onclick = async () => {
+      go.disabled = true;
+      $("#r-msg").textContent = "rendering on the CPU…";
+      try {
+        const body = { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value };
+        if ($("#r-code")) body.code = $("#r-code").value;
+        const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: body });
+        const job = await waitJob(r.job);
+        if (job.status === "done") { toast("Rendered"); route(); } else showError("Rendering failed", job.log);
+      } catch (err) { showError(err.message); }
+      go.disabled = false;
+      $("#r-msg").textContent = "";
+    };
+    if (tags.length) {
+      $("#pc-step").max = byTag.get(tags[0]).length - 1;
+      $("#pc-step").value = byTag.get(tags[0]).length - 1;
+      await show();
+    }
+  }
+
+  // Images
+  /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
+     slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
+     shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
+     epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
+     current one. */
+  async function imagesTab(el, e) {
+    const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
+    const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
+    const kindOf = (i) => i.tag.split(":")[0];
+    const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
+    let list = await load(e.name);
+    if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
+    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
+    const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+    const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
+    el.innerHTML = `<div class="gallery">
+      <div class="row section gallery-controls">
+        <select id="img-tag" aria-label="Kind"></select>
+        <button id="img-prev" aria-label="Previous image">‹</button>
+        <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
+        <button id="img-next" aria-label="Next image">›</button>
+      </div>
+      <div class="row section"><span class="grow"></span>${compareControlsHtml(all, baseline !== e.name ? baseline : null, selected)}</div>
+      <div class="gal-panels" id="gal-panels"></div></div>`;
+    const sel = $("#img-tag"), slider = $("#img-slider");
+    const panels = [{ name: e.name, list, spe: e.progress?.steps_per_epoch }];
+    let shown = [], pos = 0;
+    const panelHtml = (p, k) => `<div class="gal-panel"><div class="gal-head"><b>${esc(shortOf(p.name))}</b>${k ? ` <span class="faint small">${esc(p.group || "")}</span>` : ""}</div>
+      <div class="small muted gal-cap" id="gal-cap${k}"></div><a id="gal-link${k}" target="_blank" rel="noopener"><img id="gal-img${k}" alt=""></a></div>`;
+    const layout = () => {
+      $("#gal-panels").innerHTML = panels.map(panelHtml).join("");
+      $("#gal-panels").classList.toggle("two", panels.length === 2);
+      $("#gal-panels").classList.toggle("many", panels.length > 2);
+    };
+    const fill = () => {
+      const kinds = [...new Set(list.map(kindOf))].sort();
+      const cur = sel.value;
+      sel.innerHTML = (kinds.length > 1 ? `<option value="">All (${list.length})</option>` : "") +
+        kinds.map((x) => `<option value="${esc(x)}">${esc(x)} (${list.filter((i) => kindOf(i) === x).length})</option>`).join("");
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+    };
+    const ofKind = (l) => l.filter((i) => !sel.value || kindOf(i) === sel.value);
+    // Training progress of an image: epochs if every shown run knows its steps per epoch, else steps
+    const byEpoch = () => panels.every((p) => p.spe);
+    const progressOf = (p, i) => (byEpoch() ? i.step / p.spe : i.step);
+    const fmt = (p, i) => `step ${i.step.toLocaleString()}` + (p.spe ? ` · epoch ${(i.step / p.spe).toFixed(2)}` : "");
+    const put = (k, src, alt) => {
+      const img = $(`#gal-img${k}`);
+      if (!img) return;
+      img.dataset.want = src;
+      const pre = new Image();
+      pre.onload = () => { if (img.dataset.want === src) { img.src = src; img.alt = alt; $(`#gal-link${k}`).href = src; } };
+      pre.src = src;
+    };
+    const srcOf = (p, i) => `/api/experiments/${ep(p.name)}/images/${i.id}`;
+    const show = (k) => {
+      if (!shown.length) return;
+      pos = Math.max(0, Math.min(shown.length - 1, k));
+      slider.value = pos;
+      const lead = panels[0], it = shown[pos];
+      $("#gal-cap0").textContent = `${pos + 1} / ${shown.length} · ${fmt(lead, it)} · ${sampleOf(it)}`;
+      put(0, srcOf(lead, it), it.tag);
+      [pos - 1, pos + 1].filter((x) => x >= 0 && x < shown.length).forEach((x) => { new Image().src = srcOf(lead, shown[x]); });
+      panels.slice(1).forEach((p, n) => {
+        const k2 = n + 1, l = ofKind(p.list);
+        if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
+        const target = progressOf(lead, it);
+        const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+        const unit = byEpoch() ? "epochs" : "steps";
+        const off = progressOf(p, best) - target;
+        $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+          (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
+        put(k2, srcOf(p, best), best.tag);
+      });
+    };
+    const select = (keepPosition) => {
+      const atEnd = !shown.length || pos === shown.length - 1;
+      const current = shown[pos]?.id;
+      shown = ofKind(list);
+      slider.max = Math.max(0, shown.length - 1);
+      slider.disabled = shown.length < 2;
+      const k = keepPosition && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
+      show(k >= 0 ? k : shown.length - 1);
+    };
+    const compareWith = async (names) => {
+      const loaded = await Promise.all(names.map(async (name) => {
+        const x = all.find((o) => o.name === name);
+        let l = [];
+        try { l = await load(name); } catch (err) { /* no images */ }
+        return { name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch };
+      }));
+      panels.length = 1;
+      panels.push(...loaded);
+      layout();
+      select(true);
+    };
+    fill();
+    sel.onchange = () => select(false);
+    slider.oninput = () => show(+slider.value);
+    $("#img-prev").onclick = () => show(pos - 1);
+    $("#img-next").onclick = () => show(pos + 1);
+    bindCompareControls(el, e.name, baseline, (names) => compareWith(names));
+    const key = (ev) => {
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement !== slider) return;
+      if (ev.key === "ArrowLeft") { show(pos - 1); ev.preventDefault(); }
+      if (ev.key === "ArrowRight") { show(pos + 1); ev.preventDefault(); }
+    };
+    document.addEventListener("keydown", key);
+    onCleanup(() => document.removeEventListener("keydown", key));
+    if (selected.length) await compareWith(selected);
+    else { layout(); select(false); }
+    // Running experiments get new images (any panel); the slider follows them while it is at the newest image
+    every(60000, async () => {
+      if (!e.alive && !panels.slice(1).some((p) => all.find((o) => o.name === p.name)?.alive)) return;
+      const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
+      if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
+      fresh.forEach((l, k) => (panels[k].list = l));
+      list = panels[0].list;
+      fill();
+      select(true);
+    });
+  }
+
+  // Log
+  async function logTab(el, e) {
+    let bytes = 60000;
+    el.innerHTML = `<div class="row section"><button id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
+    const pre = $("#log");
+    const load = async () => {
+      const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
+      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+      pre.textContent = r.text || "(empty)";
+      $("#log-path").textContent = r.path || "";
+      if (atBottom || $("#follow").checked) pre.scrollTop = pre.scrollHeight;
+    };
+    $("#more").onclick = () => { bytes *= 4; load(); };
+    await load();
+    pre.scrollTop = pre.scrollHeight;
+    every(4000, () => { if ($("#follow").checked) load(); });
+  }
+
+  // Code
+  async function codeTab(el, e) {
+    const d = await api(`/experiments/${ep(e.name)}/diff`);
+    el.innerHTML = `
+      <p class="muted small">Changes against the base <span class="mono">${esc(e.base_ref || "")} ${esc((d.base_commit || "").slice(0, 10))}</span>, including uncommitted work in <span class="mono">${esc(e.worktree || "")}</span>. ${e.snapshot_commit ? "At start, everything was committed to the experiment branch." : "Everything is committed to the experiment branch when it starts."}</p>
+      <pre class="diff">${d.code ? diffHtml(d.code) : "(no code changes)"}</pre>
+      ${d.config ? `<h2 style="margin-top:18px">Config against ${esc(d.parent)}</h2><pre class="diff">${diffHtml(d.config)}</pre>` : ""}`;
+  }
+
+  // --- compare ------------------------------------------------------------------------------------------------------------
+  async function comparePage(main, query) {
+    const all = (await api("/experiments")).filter((x) => x.metrics_db);
+    let names = (query.get("names") || "").split(",").filter(Boolean);
+    const st = { x: "epoch", smooth: 0.6, robust: true };
+    main.innerHTML = `
+      <div class="row section"><h1 class="grow">Compare</h1></div>
+      <div class="grid2 section" style="grid-template-columns: minmax(260px, 340px) 1fr">
+        <div class="card"><h3>Experiments</h3><input id="c-filter" placeholder="Filter…" style="width:100%;margin-bottom:6px">
+          <div class="multi" id="c-list" style="max-height:340px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${names.includes(x.name) ? "checked" : ""}>${esc(x.name)}</label>`).join("")}</div></div>
+        <div class="card" style="padding:0" id="c-table"></div></div>
+      <div class="row section">
+        <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
+        <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
+        <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
+        <span class="grow"></span><span class="small faint">Drag over a chart to zoom, double-click to reset</span>
+      </div>
+      <div id="c-charts"></div>`;
+    const instances = [];
+    onCleanup(() => instances.forEach((c) => c.destroy()));
+    let loaded = new Map(); // container -> charts
+    let token = 0;
+    const draw = async () => {
+      const my = ++token;
+      instances.splice(0).forEach((c) => c.destroy());
+      loaded = new Map();
+      const box = $("#c-charts");
+      box.innerHTML = "";
+      const sel = names.map((n) => all.find((x) => x.name === n)).filter(Boolean);
+      $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th><th class="n">NDS</th><th class="n">best</th><th class="n">mAP</th><th class="n">Val loss</th></tr></thead><tbody>
+        ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
+          <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
+          <td class="n">${num(x.summary?.nds?.last)}</td><td class="n muted">${num(x.summary?.nds?.best)}</td><td class="n">${num(x.summary?.map?.last)}</td><td class="n">${num(x.summary?.val_loss?.last, 3)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
+      if (!sel.length) return;
+      // Every chart of any of the runs (the tags differ, e.g. the learning rate of other optimizers)
+      const tagLists = await Promise.all(sel.map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
+      if (my !== token) return;
+      const byName = new Map(tagLists.flat().map((t) => [t.name, t]));
+      const g = groupTags([...byName.values()]);
+      const ids = sel.map((x) => x.name);
+      box.innerHTML = `<div class="charts" id="c-key"></div>
+        ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
+      const fill = async (container, charts) => {
+        loaded.set(container, charts);
+        await fillCharts(container, charts, ids, st, instances);
+      };
+      box.querySelectorAll("details[data-group]").forEach((det) => det.addEventListener("toggle", () => {
+        if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
+      }));
+      await fill($("#c-key"), g.key);
+    };
+    const refill = async () => {
+      for (const [container, charts] of loaded) await fillCharts(container, charts, names.filter((n) => all.some((x) => x.name === n)), st, instances);
+    };
+    const sync = () => { history.replaceState(null, "", "#/compare?names=" + names.map(enc).join(",")); lastHash = location.hash; };
+    $("#c-filter").oninput = (ev) => main.querySelectorAll("#c-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
+    main.querySelectorAll("#c-list input").forEach((cb) => (cb.onchange = () => {
+      // In the order of selection (the first one is the primary run: its colors come first)
+      if (cb.checked) names = [...names.filter((n) => n !== cb.value), cb.value].slice(0, 8);
+      else names = names.filter((n) => n !== cb.value);
+      sync(); draw();
+    }));
+    main.querySelectorAll("#xaxis button").forEach((b) => (b.onclick = () => {
+      st.x = b.dataset.x; main.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b)); refill();
+    }));
+    let t = null;
+    $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
+    $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
+    await draw();
+  }
+
+  // --- system --------------------------------------------------------------------------------------------------------------
+  async function systemPage(main) {
+    const draw = async () => {
+      const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
+      if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
+      main.innerHTML = `
+        <div class="row section"><h1 class="grow">System</h1><button id="import">Re-import TensorBoard runs</button></div>
+        <div class="grid2 section">
+          <div class="card"><h3>Scheduler</h3><dl class="kv">
+            <dt>Running</dt><dd>${s.active.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ") || "–"}</dd>
+            <dt>Queue</dt><dd>${s.queue.map(esc).join(" → ") || "–"}</dd>
+            <dt>External</dt><dd>${s.block_on_external ? "a training not started by expmgr blocks the queue" : "ignored"}${s.blocked_by_external ? " — <b>blocking now</b>" : ""}</dd>
+            <dt>Disk free</dt><dd>${s.disk_free ? (s.disk_free / 1e9).toFixed(1) + " GB" : "–"}</dd>
+            <dt>Repository</dt><dd class="mono small">${esc(s.repo)}</dd>
+            <dt>Version</dt><dd>${esc(s.version)}</dd></dl></div>
+          <div class="card"><h3>Trainings and queue scripts outside of expmgr</h3>
+            ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
+            <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
+            ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
+        <div class="card section"><div class="row"><h3 class="grow">Devices</h3>${sess.can_pair ? `<button id="pair">Pair a device</button>` : ""}</div>
+          <div id="pairing"></div>
+          <div class="table-wrap"><table><thead><tr><th>Device</th><th>Paired</th><th>Last used</th><th>From</th><th></th></tr></thead><tbody>
+          ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td><td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
+            <td class="small mono">${esc(d.last_ip || (d.kind === "cli" ? "this machine" : "–"))}</td><td>${d.kind === "device" ? `<button class="icon" data-revoke="${esc(d.id)}">${d.current ? "Log out" : "Revoke"}</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
+          <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
+        <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
+          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
+            <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
+      $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
+      main.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
+      main.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
+        const d = sess.sessions.find((x) => x.id === b.dataset.revoke);
+        if (d.current) { location.href = "/logout"; return; }
+        if (!confirm(`End the session of ${d.label}? It has to be paired again.`)) return;
+        await api(`/sessions/${encodeURIComponent(d.id)}`, { method: "DELETE" }); toast("Revoked"); draw();
+      }));
+      if ($("#pair")) $("#pair").onclick = async () => {
+        let p;
+        try { p = await api("/pair", { method: "POST", json: {} }); } catch (e) { toast(e.message || String(e)); return; }
+        const box = $("#pairing");
+        box.innerHTML = `<div class="pairing">
+          <div class="qr">${p.qr_svg.replace(/^<\?xml[^>]*>/, "")}</div>
+          <div><div class="small muted">Scan with the phone's camera, or open the link, or enter the code on its login page. One device, valid for 10 minutes.</div>
+            <div class="mono" style="font-size:22px; letter-spacing:.08em; margin:8px 0">${esc(p.code)}</div>
+            ${p.urls.map((u) => `<div class="small"><span class="faint">${esc(u.kind)}:</span> <span class="mono" style="overflow-wrap:anywhere">${esc(u.url)}</span></div>`).join("")}
+            <button id="pair-done" style="margin-top:8px">Done</button></div></div>`;
+        $("#pair-done").onclick = () => { box.innerHTML = ""; draw(); };
+      };
+    };
+    await draw();
+    every(8000, draw);
+  }
+
+  // --- start -------------------------------------------------------------------------------------------------------------
+  refreshSched();
+  route();
+  window.expmgr = { api, route };
+})();
