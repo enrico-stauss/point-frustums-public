@@ -1,6 +1,11 @@
 import torch
 
-from point_frustums.models.backbones.frustum_encoder import symmetrize_max, symmetrize_mean, symmetrize_std
+from point_frustums.models.backbones.frustum_encoder import (
+    symmetrize_max,
+    symmetrize_mean,
+    symmetrize_skew,
+    symmetrize_std,
+)
 
 
 def _layout(n_points: int = 50, n_frustums: int = 12):
@@ -55,3 +60,31 @@ def test_max_per_frustum_keeps_negative_maxima():
         points = pc[i_frustum == frustum]
         expected = points.max(0).values if len(points) else torch.zeros(4, dtype=pc.dtype)
         torch.testing.assert_close(frustum_max[frustum], expected)
+
+
+def test_skew_per_frustum():
+    i_frustum, i_unique, i_inv, counts_padded = _layout()
+    n_frustums = counts_padded.shape[0]
+    pc = torch.randn(i_frustum.shape[0], 4, dtype=torch.float64, requires_grad=True)
+    skew, context = symmetrize_skew(pc, n_frustums, i_frustum, i_unique, i_inv, counts_padded, {})
+    assert {"mean", "std", "skew"} <= set(context)
+    for frustum in range(n_frustums):
+        points = pc[i_frustum == frustum]
+        if len(points) == 0:
+            torch.testing.assert_close(skew[frustum], torch.zeros(4, dtype=pc.dtype))
+            continue
+        centered = points - points.mean(0)
+        expected = centered.pow(3).mean(0) / (centered.pow(2).mean(0) + 1e-3).pow(1.5)
+        torch.testing.assert_close(skew[frustum], expected)
+
+    torch.autograd.gradcheck(
+        lambda x: symmetrize_skew(x, n_frustums, i_frustum, i_unique, i_inv, counts_padded, {})[0], (pc,)
+    )
+
+
+def test_skew_is_zero_for_one_or_two_points():
+    i_frustum = torch.tensor([0, 1, 1])
+    counts_padded = torch.tensor([1, 2])
+    pc = torch.randn(3, 3)
+    skew, _ = symmetrize_skew(pc, 2, i_frustum, torch.tensor([0, 1]), i_frustum, counts_padded, {})
+    torch.testing.assert_close(skew, torch.zeros_like(skew))

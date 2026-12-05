@@ -182,3 +182,101 @@ def test_qk_norm_makes_the_attention_invariant_to_the_query_and_key_scale(qk_nor
     block_scaled, out_scaled = outputs()
     assert torch.allclose(block, block_scaled, atol=1e-4) == qk_norm
     assert torch.allclose(out, out_scaled, atol=1e-4) == qk_norm
+
+
+@pytest.mark.parametrize("pooling", [["max"], ["mean", "std"], ["mean", "std", "skew"]])
+def test_symmetric_pooling_replaces_the_cross_attention(pooling):
+    torch.manual_seed(0)
+    tfe = TransformerFrustumEncoder(
+        n_splits_azi=N_AZI,
+        n_splits_pol=N_POL,
+        n_channels_in=6,
+        n_channels_embedding=8,
+        n_channels_projection=12,
+        n_heads=2,
+        n_encoders=2,
+        dropout=0.0,
+        pooling=pooling,
+    ).eval()
+    assert not hasattr(tfe, "decoder")
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    pc = torch.randn(int(counts.sum()), 6, requires_grad=True)
+    out = tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)
+    assert out.shape == (N_AZI * N_POL, 12 * len(pooling))
+    empty = torch.ones(N_AZI * N_POL, dtype=torch.bool)
+    empty[i_unique] = False
+    assert (out[empty] == 0).all()
+
+    # The pooled features are the reductions of the projected points of each frustum
+    x = tfe.fc_pre(pc)
+    for i in range(tfe.n_encoders):
+        x = tfe._encoder_block(x, torch.nn.functional.pad(counts.cumsum(0), (1, 0)), i_inv, i, 0.0)  # pylint: disable=protected-access
+    x = tfe.projection_pooling(tfe.norm_pooling(x))
+    reference = {
+        "max": lambda p: p.max(0).values,
+        "mean": lambda p: p.mean(0),
+        "std": lambda p: p.std(0, unbiased=False),
+    }
+    for i_frustum, frustum in enumerate(i_unique.tolist()):
+        points = x[i_inv == i_frustum]
+        for j, function in enumerate(pooling):
+            if function in reference:
+                torch.testing.assert_close(out[frustum, 12 * j : 12 * (j + 1)], reference[function](points))
+
+    # Invariant to the point order within the frustums
+    permutation = torch.sort(i_inv.float() + torch.rand(len(i_inv))).indices
+    torch.testing.assert_close(out, tfe(pc[permutation], i_unique=i_unique, i_inv=i_inv, counts=counts))
+    out.sum().backward()
+    assert torch.isfinite(pc.grad).all() and pc.grad.abs().sum() > 0
+
+
+def test_mean_pooling_equals_the_cross_attention_with_a_constant_query():
+    """
+    The cross attention reduces to mean pooling of the projected values when the row queries carry no information: a
+    zero query gives zero logits (also after the query LayerNorm), hence uniform weights over the points of each frustum.
+    With the value projection as the pooling projection and the final FFN at its (zero init) identity, both
+    implementations then agree exactly; learned row queries generalize the mean to a weighted mean per row.
+    """
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    pc = torch.randn(int(counts.sum()), 6)
+    kwargs = dict(
+        n_splits_azi=N_AZI,
+        n_splits_pol=N_POL,
+        n_channels_in=6,
+        n_channels_embedding=8,
+        n_channels_projection=12,
+        n_heads=2,
+        n_encoders=2,
+        dropout=0.0,
+        zero_init_residual=True,
+    )
+    torch.manual_seed(0)
+    cross = TransformerFrustumEncoder(**kwargs).eval()
+    pool = TransformerFrustumEncoder(**kwargs, pooling=["mean"]).eval()
+    # Shared input projection and self attention blocks
+    missing, _ = pool.load_state_dict(cross.state_dict(), strict=False)
+    assert set(missing) == {
+        "norm_pooling.weight",
+        "norm_pooling.bias",
+        "projection_pooling.weight",
+        "projection_pooling.bias",
+    }
+    with torch.no_grad():
+        # Random (non-identity) normalization and value projection, shared by both
+        cross.norm_cross_attention.weight.normal_()
+        cross.norm_cross_attention.bias.normal_()
+        pool.norm_pooling.load_state_dict(cross.norm_cross_attention.state_dict())
+        # The keys and values are [N, 2, 1, L]: the values are the second half of the projection
+        pool.projection_pooling.weight.copy_(cross.kv_cross_attention.weight[12:])
+        pool.projection_pooling.bias.copy_(cross.kv_cross_attention.bias[12:])
+        cross.decoder.zero_()
+    # The final FFN of the cross attention starts as the identity
+    assert (cross.ffn_cross_attention.network[-1].weight == 0).all()
+    out_cross = cross(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)
+    out_pool = pool(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)
+    torch.testing.assert_close(out_cross, out_pool)
+
+    # With learned row queries, the cross attention weights the points (and adds the query): no longer the mean
+    with torch.no_grad():
+        cross.decoder.normal_()
+    assert not torch.allclose(cross(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)[i_unique], out_pool[i_unique])
