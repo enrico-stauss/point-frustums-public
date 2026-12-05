@@ -73,11 +73,51 @@
         this.hoverX = e.clientX - r.left;
         this.draw();
       };
+      // Touch: pinch with two fingers to zoom (and move) the x range, double-tap to reset; one finger shows the tooltip
+      const touches = new Map();
+      const pinchStart = () => {
+        const [a, b] = [...touches.values()].sort((p, q) => p - q);
+        if (!this.plot || b - a < 10) return;
+        const { left, pw, dom } = this.plot;
+        const toX = (px) => dom.x0 + ((px - left) / pw) * (dom.x1 - dom.x0);
+        this.pinch = { da: toX(a), db: toX(b) };
+        this.hoverX = null;
+      };
+      const pinchMove = () => {
+        const [a, b] = [...touches.values()].sort((p, q) => p - q);
+        if (!this.pinch || !this.plot || b - a < 10) return;
+        const { left, pw } = this.plot;
+        const [f0, f1] = this.fullX;
+        const scale = Math.min((this.pinch.db - this.pinch.da) / (b - a), (f1 - f0) / pw); // data per px, not wider than all
+        let x0 = this.pinch.da - (a - left) * scale;
+        x0 = Math.min(Math.max(x0, f0), f1 - pw * scale);
+        const x1 = x0 + pw * scale;
+        this.state.view = x1 - x0 >= (f1 - f0) * 0.999 ? null : [x0, x1];
+        this.syncTools();
+        this.draw();
+      };
+      let lastTap = 0;
       el.addEventListener("pointermove", (e) => {
+        if (e.pointerType === "touch" && touches.has(e.pointerId)) {
+          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
+          if (touches.size === 2) { pinchMove(); return; }
+        }
         move(e);
         if (this.drag) { this.drag.x1 = this.hoverX; }
       });
+      const touchEnd = (e) => {
+        if (e.pointerType !== "touch" || !touches.delete(e.pointerId)) return;
+        if (touches.size < 2 && this.pinch) { this.pinch = null; this.hoverX = null; this.draw(); }
+      };
+      el.addEventListener("pointercancel", touchEnd);
       el.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "touch") {
+          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
+          if (touches.size === 2) { pinchStart(); return; }
+          const now = performance.now();
+          if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
+          lastTap = now;
+        }
         move(e);
         // Mouse: drag to zoom into an x range (touch keeps dragging for the tooltip)
         if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
@@ -86,7 +126,8 @@
           e.preventDefault();
         }
       });
-      el.addEventListener("pointerup", () => {
+      el.addEventListener("pointerup", (e) => {
+        touchEnd(e);
         const d = this.drag;
         this.drag = null;
         if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
@@ -98,7 +139,7 @@
         this.draw();
       });
       el.addEventListener("dblclick", () => this.reset());
-      el.addEventListener("pointerleave", () => { if (!this.drag) { this.hoverX = null; this.draw(); } });
+      el.addEventListener("pointerleave", (e) => { touchEnd(e); if (!this.drag) { this.hoverX = null; this.draw(); } });
     }
 
     /* Zoom and log scale survive re-creating the chart (periodic refresh) through opts.stateKey */
@@ -142,11 +183,11 @@
       const focused = this.legend.contains(document.activeElement) ? document.activeElement.dataset.a : null;
       if (focused) queueMicrotask(() => this.tools?.querySelector(`[data-a=${focused}]`)?.focus({ preventScroll: true }));
       this.legend.innerHTML = "";
-      // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart to zoom, double-click resets)
+      // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart or pinch to zoom, double-click/-tap resets)
       this.tools = document.createElement("span");
       this.tools.className = "chart-tools";
       this.tools.innerHTML = (this.opts.yRange ? "" : `<button type="button" data-a="log" title="Logarithmic y axis">log</button>`) +
-        `<button type="button" data-a="reset" title="Reset the zoom (or double-click the chart)" hidden>reset zoom</button>`;
+        `<button type="button" data-a="reset" title="Reset the zoom (or double-click / double-tap the chart)" hidden>reset zoom</button>`;
       this.tools.onclick = (e) => {
         const a = e.target.closest("button")?.dataset.a;
         if (a === "log") { this.state.logY = !this.logY; this.syncTools(); this.draw(); }
@@ -202,6 +243,7 @@
         const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
         if (xs.length) x0 = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
       }
+      this.fullX = [x0, x1];
       if (view) { x0 = view[0]; x1 = view[1]; }
       if (x1 === x0) x1 = x0 + 1;
       if (this.opts.yRange) return { x0, x1, y0: this.opts.yRange[0], y1: this.opts.yRange[1] };
