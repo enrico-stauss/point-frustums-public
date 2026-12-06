@@ -109,7 +109,9 @@
       const st = this.settings;
 
       if (st.points && this.xyz) {
-        const xyz = this.xyz, r = Math.max(1, 1.2 * dpr * (w / 640));
+        // ~1 CSS pixel (up to 1.6 on an enlarged image), semi-transparent so the image stays readable
+        const xyz = this.xyz, r = dpr * Math.min(1.6, Math.max(0.8, w / dpr / 700));
+        ctx.globalAlpha = 0.55;
         for (let i = 0; i < xyz.length; i += 3) {
           const [u, v, d] = proj(xyz[i], xyz[i + 1], xyz[i + 2]);
           if (d < NEAR) continue;
@@ -118,6 +120,7 @@
           ctx.fillStyle = depthColor(d);
           ctx.fillRect(px - r / 2, py - r / 2, r, r);
         }
+        ctx.globalAlpha = 1;
       }
 
       const keep = (b) => !st.classes || st.classes.has(b.c);
