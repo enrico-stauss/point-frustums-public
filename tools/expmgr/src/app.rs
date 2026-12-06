@@ -731,7 +731,8 @@ impl App {
                 "imported" => e.metrics_db.as_deref().and_then(|m| Path::new(m).parent()).map_or(0, |d| tree_size(d, &|_| true).0),
                 _ => 0,
             };
-            let worktree_bytes = e.worktree.as_deref().map_or(0, |w| tree_size(Path::new(w), &|p| !p.components().any(|c| c.as_os_str() == ".git")).0);
+            // Only an experiment's own worktree (imported runs name a shared legacy code directory)
+            let worktree_bytes = e.worktree.as_deref().filter(|_| e.kind == "managed").map_or(0, |w| tree_size(Path::new(w), &|p| !p.components().any(|c| c.as_os_str() == ".git")).0);
             rows.push(json!({
                 "name": e.name, "group": e.group, "kind": e.kind, "status": e.status.as_str(), "archived": e.archived,
                 "total": run_bytes + store_bytes + worktree_bytes, "run": run_bytes, "checkpoints": ckpt_bytes, "n_checkpoints": ckpts,
