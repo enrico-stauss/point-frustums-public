@@ -106,6 +106,9 @@ own points suffice), *void* without any points (the learned prior).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
    changes), so its config validates.
+5. **Delete** removes the worktree (with uncommitted changes). The run directory goes with "with run directory"
+   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a branch
+   with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
 
 ## Crash, reboot and resume
 

@@ -86,6 +86,13 @@ fn ended_unexpectedly(e: &Experiment) -> bool {
     recorded.get("exit_code").is_none() && matches!(status, "" | "running")
 }
 
+/// A directory tree without files (only empty directories)
+fn only_empty_dirs(dir: &Path) -> bool {
+    std::fs::read_dir(dir).map_or(false, |entries| {
+        entries.flatten().all(|e| e.file_type().is_ok_and(|t| t.is_dir()) && only_empty_dirs(&e.path()))
+    })
+}
+
 /// The newest checkpoint of a run directory (relative path, modification time)
 pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
     let mut best: Option<(PathBuf, f64)> = None;
@@ -225,8 +232,12 @@ impl App {
             if db.get(&id)?.is_some() {
                 bail!("an experiment {id} exists already");
             }
+            // Empty directories (left by a deleted draft) do not count; files do (the run of a deleted experiment)
+            if dir.exists() && !only_empty_dirs(&dir) {
+                bail!("{dir:?} exists already and holds files (the run of a deleted experiment?): choose another name, or delete it");
+            }
             if dir.exists() {
-                bail!("{dir:?} exists already");
+                std::fs::remove_dir_all(&dir)?;
             }
             if let Some(parent) = &req.parent {
                 db.must_get(parent)?;
@@ -631,14 +642,22 @@ impl App {
             if let Some(wt) = &e.worktree {
                 git::remove_worktree(&self.settings.repo, Path::new(wt)).await?;
             }
-            if delete_run {
-                let dir = self.settings.experiment_dir(name);
-                if dir.starts_with(&self.settings.experiments) && dir.exists() {
-                    std::fs::remove_dir_all(&dir)?;
-                    // The group's directory, once empty
-                    if let Some(group_dir) = dir.parent().filter(|p| *p != self.settings.experiments) {
-                        let _ = std::fs::remove_dir(group_dir);
-                    }
+            let dir = self.settings.experiment_dir(name);
+            // The run directory goes with `delete_run`, or when nothing was written to it (a draft that never ran)
+            if dir.starts_with(&self.settings.experiments) && dir.exists() && (delete_run || only_empty_dirs(&dir)) {
+                std::fs::remove_dir_all(&dir)?;
+                // The group's directory, once empty
+                if let Some(group_dir) = dir.parent().filter(|p| *p != self.settings.experiments) {
+                    let _ = std::fs::remove_dir(group_dir);
+                }
+            }
+            // The branch stays when it holds snapshots (the code the experiment ran); without commits of its own
+            // (a draft) it goes, so that the name can be used again
+            if let Some(branch) = &e.branch {
+                match git::delete_redundant_branch(&self.settings.repo, branch).await {
+                    Ok(true) => tracing::info!("{name}: deleted branch {branch} (no commits of its own)"),
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!("{name}: branch {branch}: {err:#}"),
                 }
             }
         }

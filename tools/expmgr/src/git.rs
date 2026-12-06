@@ -25,13 +25,39 @@ pub async fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
     Ok(git(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await?.ok)
 }
 
-/// Create `branch` at `commit` and check it out into a new worktree at `path`
+/// Whether the branch has no commits of its own: its tip is also on another branch (or tag), so deleting or moving it
+/// loses nothing (e.g. the branch of a deleted draft that never ran, still at its base commit)
+pub async fn branch_is_redundant(repo: &Path, branch: &str) -> Result<bool> {
+    let tip = resolve_commit(repo, &format!("refs/heads/{branch}")).await?;
+    let refs = git_ok(repo, &["for-each-ref", "--contains", &tip, "--format=%(refname)", "refs/heads/", "refs/tags/"]).await?;
+    Ok(refs.lines().any(|r| r.trim() != format!("refs/heads/{branch}")))
+}
+
+/// Create `branch` at `commit` and check it out into a new worktree at `path`. An existing branch without commits of
+/// its own (left by a deleted experiment) is moved to `commit`; one with commits of its own is kept and refused.
 pub async fn add_worktree(repo: &Path, path: &Path, branch: &str, commit: &str) -> Result<()> {
-    if branch_exists(repo, branch).await? {
-        bail!("branch {branch} exists already");
-    }
-    git_ok(repo, &["worktree", "add", "-b", branch, &path.to_string_lossy(), commit]).await?;
+    let flag = if branch_exists(repo, branch).await? {
+        if !branch_is_redundant(repo, branch).await? {
+            bail!(
+                "branch {branch} exists already with commits of its own (the snapshots of a deleted experiment): \
+                 choose another name, or delete the branch (git branch -D {branch})"
+            );
+        }
+        "-B"
+    } else {
+        "-b"
+    };
+    git_ok(repo, &["worktree", "add", flag, branch, &path.to_string_lossy(), commit]).await?;
     Ok(())
+}
+
+/// Delete a branch that has no commits of its own (see branch_is_redundant); returns whether it was deleted
+pub async fn delete_redundant_branch(repo: &Path, branch: &str) -> Result<bool> {
+    if !branch_exists(repo, branch).await? || !branch_is_redundant(repo, branch).await? {
+        return Ok(false);
+    }
+    git_ok(repo, &["branch", "-D", branch]).await?;
+    Ok(true)
 }
 
 /// Remove a worktree (with its uncommitted changes); the branch is kept

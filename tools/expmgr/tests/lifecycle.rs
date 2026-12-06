@@ -278,13 +278,33 @@ async fn experiment_lifecycle() {
     assert!(!expmgr::procs::alive(pid));
     assert_eq!(h.get("/api/experiments/g/d").await["status"], "draft");
 
-    // Delete (worktree and run dir; the branch stays)
-    let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b?run=1", None, true).await;
+    // Delete a draft that never ran (without ?run=1): worktree, empty directories and its branch (no commits of its
+    // own) go, so the name can be used again
+    let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!h.app.settings.experiment_dir("g/b").exists());
-    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/g/b"]).trim_start_matches(['*', ' ']), "exp/g/b");
+    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/g/b"]), "");
     let (status, _) = h.call(Method::GET, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    // A leftover branch without commits of its own (e.g. from an older version) is reused
+    let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b", None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    sh(repo.path(), &["git", "branch", "exp/g/b", "main"]);
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    assert_eq!(h.get("/api/experiments/g/b").await["base_commit"].as_str(), Some(snapshot.as_str()));
+
+    // Delete an experiment that ran, keeping its run: the run directory and the branch with its snapshot stay, and
+    // the name is refused (with the reason) instead of overwriting them
+    let (status, _) = h.call(Method::DELETE, "/api/experiments/g/c", None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(h.app.settings.experiment_dir("g/c").join("run").join("metrics.db").exists());
+    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/g/c"]).trim_start_matches(['*', ' ']), "exp/g/c");
+    let (status, body) = h.call(Method::POST, "/api/experiments", Some(json!({"group": "g", "name": "c", "parent": "g/a"})), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("holds files"), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
