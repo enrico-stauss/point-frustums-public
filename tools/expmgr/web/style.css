@@ -369,3 +369,21 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .dl-removed-key { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--critical); }
 .chart-info { font: italic 600 10px/1 Georgia, serif; min-height: 0; width: 16px; height: 16px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--ink-3); border: 1px solid var(--axis); background: transparent; vertical-align: middle; margin-left: 4px; cursor: help; }
 .chart-help { margin: 4px 0 8px; padding: 6px 10px; font-size: 12px; line-height: 1.45; color: var(--ink-2); background: var(--surface-2); border-radius: 6px; font-weight: normal; text-transform: none; letter-spacing: normal; }
+
+/* Disk use (System) */
+.disk-body { display: grid; grid-template-columns: minmax(240px, 380px) 1fr; gap: 24px; align-items: start; margin-top: 10px; }
+@media (max-width: 760px) { .disk-body { grid-template-columns: 1fr; } }
+.disk-pie { width: 100%; height: auto; }
+.disk-pie .slice { stroke: var(--surface); stroke-width: 2px; cursor: pointer; opacity: 0.9; }
+.disk-pie .slice.exp.archived { opacity: 0.45; }
+.disk-pie .slice:hover, .disk-pie .slice.on { opacity: 1; stroke: var(--ink); stroke-width: 1.5px; }
+.disk-pie .disk-total { text-anchor: middle; font: 600 20px/1 -apple-system, BlinkMacSystemFont, sans-serif; fill: var(--ink); }
+.disk-pie .disk-sub { text-anchor: middle; font: 12px/1 -apple-system, BlinkMacSystemFont, sans-serif; fill: var(--ink-3); }
+.disk-panel { min-width: 0; }
+.disk-panel table { width: 100%; margin-top: 6px; }
+.disk-panel td { padding: 3px 6px; }
+.disk-legend tr, .disk-panel tr.click { cursor: pointer; }
+.disk-big { font-size: 22px; font-weight: 600; margin: 6px 0; }
+.disk-path { margin-top: 8px; font-size: 12px; }
+.disk-path pre { margin: 2px 0 0; padding: 6px 60px 6px 8px; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+#sys .grid2, #storage { margin-top: 16px; }

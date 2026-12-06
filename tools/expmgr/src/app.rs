@@ -737,6 +737,9 @@ impl App {
                 "total": run_bytes + store_bytes + worktree_bytes, "run": run_bytes, "checkpoints": ckpt_bytes, "n_checkpoints": ckpts,
                 "ledgers": ledger_bytes, "n_ledgers": ledgers, "store": store_bytes, "worktree": worktree_bytes,
                 "deletable_files": e.kind == "managed" || self.legacy_run_dir(&e).is_some(),
+                // Where it lives on disk
+                "run_dir": e.run_dir, "worktree_dir": e.worktree,
+                "store_dir": if e.kind == "imported" { e.metrics_db.as_deref().and_then(|m| Path::new(m).parent()).map(|d| d.display().to_string()) } else { None },
             }));
         }
         rows.sort_by(|a, b| b["total"].as_u64().cmp(&a["total"].as_u64()));
