@@ -25,6 +25,7 @@ The ledger is a SQLite file:
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
 - objects(frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, det, score_ghost, score_solo, score_void)
 - dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj): obj = the claimed object's k, -1 for a false positive
+- cameras(frame, views): JSON, the camera images on disk and their projections (cameras.camera_views)
 """
 
 import argparse
@@ -41,6 +42,7 @@ import numpy as np
 import torch
 import yaml
 
+from .cameras import camera_views, coos_of
 from .lightning import class_names
 from .pointcloud import encode_points
 
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS frames (idx INTEGER PRIMARY KEY, sample TEXT, scene T
 CREATE TABLE IF NOT EXISTS objects (frame INTEGER NOT NULL, k INTEGER NOT NULL, cls INTEGER NOT NULL,
     x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, npts INTEGER, score REAL, dist REAL, det INTEGER,
     score_ghost REAL, score_solo REAL, score_void REAL, PRIMARY KEY (frame, k));
+CREATE TABLE IF NOT EXISTS cameras (frame INTEGER PRIMARY KEY, views TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dets (frame INTEGER NOT NULL, k INTEGER NOT NULL, cls INTEGER NOT NULL, score REAL,
     x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, obj INTEGER, PRIMARY KEY (frame, k));
 """
@@ -210,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         "margin": MARGIN,
         "created": time.time(),
     }
+    repo = os.environ.get("EXPMGR_REPO", os.getcwd())
     t0 = time.time()
     with torch.no_grad():
         for n, index in enumerate(indices):
@@ -253,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
                 "INSERT INTO frames VALUES (?, ?, ?, ?, ?)",
                 (index, metadata.get("sample_token"), metadata.get("scene_name"), n_points, blob),
             )
+            try:
+                views = camera_views(metadata.get("sample_token"), repo, coos_of(dm))
+            except Exception:  # pylint: disable=broad-except
+                views = []
+            if views:
+                db.execute("INSERT INTO cameras VALUES (?, ?)", (index, json.dumps(views)))
             o_yaw = yaw_of(t["orientation"]) if len(o_cls) else []
             db.executemany(
                 "INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

@@ -102,7 +102,42 @@ pub fn frame(path: &Path, idx: i64) -> Result<Value> {
     let mut out = row.with_context(|| format!("no frame {idx}"))?;
     out["dets"] = columns(&conn, &format!("SELECT k, cls, score, x, y, z, w, l, h, yaw, obj FROM dets WHERE frame = {idx} ORDER BY k"), 3)?;
     out["objects"] = columns(&conn, &format!("SELECT k, cls, x, y, z, w, l, h, yaw, npts, score FROM objects WHERE frame = {idx} ORDER BY k"), 3)?;
+    // The camera images of the frame (ledgers since the camera views; none if the images are not on disk)
+    let views: Option<String> = conn.query_row("SELECT views FROM cameras WHERE frame = ?", [idx], |r| r.get(0)).ok();
+    out["cameras"] = views.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(json!([]));
     Ok(out)
+}
+
+/// A camera image of the nuScenes data: `samples/CAM_*/<file>.jpg` or `sweeps/CAM_*/<file>.jpg` under one of the data
+/// roots of the repository's .data-root.yaml (NuScenes: {version: root})
+pub fn camera_file(repo: &Path, file: &str) -> Result<PathBuf> {
+    let parts: Vec<&str> = file.split('/').collect();
+    let ok = parts.len() == 3
+        && matches!(parts[0], "samples" | "sweeps")
+        && parts[1].starts_with("CAM_")
+        && parts[1].chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        && parts[2].ends_with(".jpg")
+        && !parts[2].starts_with('.')
+        && parts[2].chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c));
+    if !ok {
+        bail!("not a camera image path: {file}");
+    }
+    let text = std::fs::read_to_string(repo.join(".data-root.yaml")).context("no .data-root.yaml")?;
+    let roots: serde_yaml::Value = serde_yaml::from_str(&text)?;
+    let mut seen = vec![];
+    if let Some(map) = roots.get("NuScenes").and_then(|v| v.as_mapping()) {
+        for root in map.values().filter_map(|v| v.as_str()) {
+            if seen.contains(&root) {
+                continue;
+            }
+            seen.push(root);
+            let path = Path::new(root).join(file);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    bail!("{file} is not on disk")
 }
 
 /// The compressed point records of a frame (see python/expmgr/pointcloud.py)
@@ -153,6 +188,20 @@ mod tests {
         assert_eq!(f["dets"]["cls"], json!([1, 2]));
         assert!(frame(&path, 8).is_err());
         assert_eq!(points(&path, 7).unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn camera_files_stay_in_the_data_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("nuscenes");
+        std::fs::create_dir_all(root.join("samples/CAM_FRONT")).unwrap();
+        std::fs::write(root.join("samples/CAM_FRONT/a__CAM_FRONT__1.jpg"), b"jpg").unwrap();
+        std::fs::write(tmp.path().join(".data-root.yaml"), format!("NuScenes:\n  v1.0-mini: {}\n", root.display())).unwrap();
+        assert!(camera_file(tmp.path(), "samples/CAM_FRONT/a__CAM_FRONT__1.jpg").unwrap().is_file());
+        for bad in ["samples/CAM_FRONT/../../x.jpg", "samples/LIDAR_TOP/a.jpg", "samples/CAM_FRONT/a.png", "/etc/x.jpg",
+                    "samples/CAM_FRONT/missing.jpg", "a/CAM_FRONT/b.jpg"] {
+            assert!(camera_file(tmp.path(), bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

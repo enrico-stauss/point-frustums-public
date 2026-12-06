@@ -44,6 +44,7 @@ const APP_JS: &str = include_str!("../web/app.js");
 const CHARTS_JS: &str = include_str!("../web/charts.js");
 const VIEWER_JS: &str = include_str!("../web/viewer.js");
 const DUEL_JS: &str = include_str!("../web/duel.js");
+const CAMERAS_JS: &str = include_str!("../web/cameras.js");
 const STYLE: &str = include_str!("../web/style.css");
 const LOGIN: &str = include_str!("../web/login.html");
 const ICON: &str = include_str!("../web/icon.svg");
@@ -74,6 +75,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}", get(ledger_frame))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points", get(ledger_points))
         .route("/ledgers", get(ledgers_all))
+        .route("/camera-file", get(camera_file))
         .route("/experiments/{group}/{name}/config-from", get(config_from))
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
@@ -99,6 +101,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
         .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
+        .route("/cameras.js", get(|| async { asset("cameras.js", CAMERAS_JS, "text/javascript") }))
         .route("/style.css", get(|| async { asset("style.css", STYLE, "text/css") }))
         .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)
@@ -778,6 +781,22 @@ async fn ledger_points(State(app): S, UrlPath((g, n, file, idx)): UrlPath<(Strin
         Body::from(data),
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+struct CameraFileQuery {
+    path: String,
+}
+
+/// A nuScenes camera image (frames list the images of their sample with the projections; the browser draws on them)
+async fn camera_file(State(app): S, Query(q): Query<CameraFileQuery>) -> ApiResult<Response> {
+    let repo = app.settings.repo.clone();
+    let data = blocking(move || {
+        let path = crate::ledger::camera_file(&repo, &q.path)?;
+        Ok(std::fs::read(path)?)
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400, immutable")], data).into_response())
 }
 
 #[derive(Deserialize)]

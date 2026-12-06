@@ -326,3 +326,12 @@ svg.battle .ego { fill: var(--ink); }
 .legend-row i { display: inline-block; width: 12px; height: 3px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
 .err-ink { color: var(--critical); }
 svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer-events: none; }
+
+/* --- camera views ----------------------------------------------------------------------------------------------------- */
+.camviews { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 10px; }
+.camtile { position: relative; cursor: zoom-in; background: #0d0f12; border-radius: 6px; overflow: hidden; aspect-ratio: 16 / 9; }
+.camtile canvas { display: block; width: 100%; height: auto; }
+.camtile.big { grid-column: 1 / -1; cursor: zoom-out; }
+.camtile.missing::after { content: "image not on disk"; position: absolute; inset: 0; display: grid; place-items: center; color: #8a8a8a; font-size: 12px; }
+.camlabel { position: absolute; left: 6px; top: 4px; color: #fff; font-size: 11px; font-weight: 600; text-shadow: 0 1px 2px #000; text-transform: capitalize; pointer-events: none; }
+@media (max-width: 700px) { .camviews { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

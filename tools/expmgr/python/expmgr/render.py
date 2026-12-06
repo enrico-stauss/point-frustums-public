@@ -23,6 +23,7 @@ import torch
 import yaml
 from pytorch_lightning.cli import LightningCLI
 
+from .cameras import camera_views, coos_of
 from .lightning import frame_from_batch
 from .store import MetricsStore
 
@@ -149,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             if frame is None:
                 continue
             frame["meta"]["checkpoint"] = os.path.abspath(args.ckpt)
+            frame["meta"]["cameras"] = camera_views(token, os.environ.get("EXPMGR_REPO", os.getcwd()), coos_of(dm))
             store.add_pointcloud(tag=f"{args.split}/{index}", step=step, epoch=epoch, source=source, **frame)
             done.append(index)
     store.close()

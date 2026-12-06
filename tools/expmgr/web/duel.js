@@ -31,9 +31,9 @@
     };
     let ledgers = [];
     let A = null, B = null, D = null; // the two ledgers and the joined duel
-    let viewer = null;
+    let viewer = null, cams = null;
     const charts = [];
-    onCleanup(() => { charts.forEach((c) => c.destroy()); if (viewer) viewer.destroy(); });
+    onCleanup(() => { charts.forEach((c) => c.destroy()); if (viewer) viewer.destroy(); if (cams) cams.destroy(); });
 
     const idOf = (l) => `${l.experiment}|${l.file}`;
     const labelOf = (l) => `${l.experiment} · ${l.meta.ckpt} (epoch ${l.meta.epoch + 1}) · ${l.meta.split} ${l.meta.frames}${l.meta.probes ? " · probes" : ""}`;
@@ -258,6 +258,8 @@
     // --- drawing --------------------------------------------------------------------------------------------------------
     function draw() {
       charts.splice(0).forEach((c) => c.destroy());
+      if (viewer) { viewer.destroy(); viewer = null; }
+      if (cams) { cams.destroy(); cams = null; }
       const body = $("#duel-body");
       const s = stats(D.rows);
       const classes = A.meta.classes;
@@ -313,6 +315,8 @@
           <div class="card">
             <div class="row"><h3 style="margin:0">Frame</h3><span class="grow"></span><span class="faint small" id="v-info">click a disputed object</span></div>
             <div class="viewer duel-viewer" id="d-viewer"><div class="overlay" id="d-ov"></div></div>
+            <div id="d-cams" hidden></div>
+            <label class="check small" style="margin-top:6px"><input type="checkbox" id="d-campts"> lidar points on the camera images</label>
             <div class="faint small legend-row"><span><i style="background:#2fd65a"></i>annotated</span><span><i style="background:#ffffff"></i>the object</span>
               <span><i style="background:${color(0)}"></i>A detections</span><span><i style="background:${color(1)}"></i>B detections</span><span>(at the operating thresholds)</span></div>
           </div>
@@ -548,7 +552,13 @@
           det.push({ c: d.cls[i], s: d.score[i], col, k: corners(d.x[i], d.y[i], d.z[i], d.w[i], d.l[i], d.h[i], d.yaw[i]) });
         }
       }
-      viewer.setFrame({ points: await res.arrayBuffer(), boxes: { gt, det }, meta: { classes: A.meta.classes } });
+      const points = await res.arrayBuffer();
+      viewer.setFrame({ points, boxes: { gt, det }, meta: { classes: A.meta.classes } });
+      if (!cams) {
+        cams = new CameraViews($("#d-cams"));
+        $("#d-campts").onchange = () => cams.update({ points: $("#d-campts").checked });
+      }
+      cams.set({ cameras: fa.cameras || [], boxes: { gt, det }, points }, { minScore: 0, points: $("#d-campts").checked });
       viewer.update({ minScore: 0, classes: null });
       viewer.focus(r.x, r.y, Math.max(14, Math.min(40, 6 + r.range * 0.4)));
       $("#d-ov").textContent = "";
