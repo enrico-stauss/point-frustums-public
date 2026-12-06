@@ -51,6 +51,11 @@ def split_tokens(dm, dataset, split: str) -> list[str] | None:
     return None
 
 
+# `random` picks from OS entropy: the experiment's `seed_everything` reseeds the global generator, which would pick
+# the same sample on every render
+_RANDOM = random.SystemRandom()
+
+
 def resolve_samples(samples: list[str], dm, dataset, split: str) -> Indices:
     out = Indices()
     out.tokens = {}
@@ -58,7 +63,7 @@ def resolve_samples(samples: list[str], dm, dataset, split: str) -> Indices:
     for sample in samples:
         if sample == "random":
             choices = [i for i in range(len(dataset)) if i not in out]
-            out.append(random.choice(choices))
+            out.append(_RANDOM.choice(choices))
             continue
         if sample.isdigit() and len(sample) != 32:  # a token is 32 hex digits
             out.append(int(sample))
