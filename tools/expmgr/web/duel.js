@@ -316,7 +316,6 @@
             <div class="row"><h3 style="margin:0">Frame</h3><span class="grow"></span><span class="faint small" id="v-info">click a disputed object</span></div>
             <div class="viewer duel-viewer" id="d-viewer"><div class="overlay" id="d-ov"></div></div>
             <div id="d-cams" hidden></div>
-            <label class="check small" style="margin-top:6px"><input type="checkbox" id="d-campts"> lidar points on the camera images</label>
             <div class="faint small legend-row"><span><i style="background:#2fd65a"></i>annotated</span><span><i style="background:#ffffff;outline:1px solid var(--ink-3)"></i>the object</span>
               <span><i style="background:${color(0)}"></i>A detections</span><span><i style="background:${color(1)}"></i>B detections</span><span>(at the operating thresholds)</span></div>
           </div>
@@ -556,9 +555,8 @@
       viewer.setFrame({ points, boxes: { gt, det }, meta: { classes: A.meta.classes } });
       if (!cams) {
         cams = new CameraViews($("#d-cams"));
-        $("#d-campts").onchange = () => cams.update({ points: $("#d-campts").checked });
       }
-      cams.set({ cameras: fa.cameras || [], boxes: { gt, det }, points }, { minScore: 0, points: $("#d-campts").checked });
+      cams.set({ cameras: fa.cameras || [], boxes: { gt, det }, points }, { minScore: 0 });
       viewer.update({ minScore: 0, classes: null });
       viewer.focus(r.x, r.y, Math.max(14, Math.min(40, 6 + r.range * 0.4)));
       $("#d-ov").textContent = "";

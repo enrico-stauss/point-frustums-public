@@ -1212,7 +1212,6 @@
             <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" checked><span class="swatch" style="background:#2fd65a"></span>Targets</label>
               <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label></div>
             <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">0.30</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="0.3"></label>
-            <label class="check" style="margin-top:6px"><input type="checkbox" id="pc-campts"> Lidar points on the camera images</label>
             <div id="pc-classes" class="row small" style="margin-top:6px"></div>
             <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
           ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
@@ -1232,8 +1231,7 @@
     const cams = new CameraViews($("#pc-cams"));
     onCleanup(() => cams.destroy());
     const viewerUpdate = viewer.update.bind(viewer);
-    viewer.update = (settings) => { viewerUpdate(settings); cams.update({ ...viewer.settings, points: $("#pc-campts").checked }); };
-    $("#pc-campts").onchange = () => viewer.update({});
+    viewer.update = (settings) => { viewerUpdate(settings); cams.update({ ...viewer.settings }); };
     $("#v-3d").onclick = () => viewer.setView("3d");
     $("#v-bev").onclick = () => viewer.setView("bev");
     const ov = $("#ov");
@@ -1250,7 +1248,7 @@
       ov.textContent = "loading…";
       frame = await loadFrame(e.name, f.id);
       viewer.setFrame(frame);
-      cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points }, { ...viewer.settings, points: $("#pc-campts").checked });
+      cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points }, { ...viewer.settings });
       const classes = frame.meta.classes || [];
       if (!classesShown) classesShown = new Set(classes.map((_, i) => i));
       $("#pc-classes").innerHTML = classes.map((c, i) => `<label class="check"><input type="checkbox" data-c="${i}" ${classesShown.has(i) ? "checked" : ""}>${esc(c)}</label>`).join("");

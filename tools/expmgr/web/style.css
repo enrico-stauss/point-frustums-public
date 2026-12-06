@@ -329,6 +329,7 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 
 /* --- camera views ----------------------------------------------------------------------------------------------------- */
 .camviews { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 10px; }
+.camtools { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; padding: 2px 2px 4px; }
 .camtile { position: relative; cursor: zoom-in; background: #0d0f12; border-radius: 6px; overflow: hidden; aspect-ratio: 16 / 9; }
 .camtile canvas { display: block; width: 100%; height: auto; }
 .camtile.big { grid-column: 1 / -1; cursor: zoom-out; }
