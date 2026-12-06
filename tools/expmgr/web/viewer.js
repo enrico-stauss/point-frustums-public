@@ -5,6 +5,47 @@
 (function () {
   "use strict";
 
+  /* The point colors of the viewer, shared with the camera views (the shader below implements the same): the ramp,
+     the robust value ranges of a frame and the ramp position of a point per mode (0 height, 1 intensity, 2 range,
+     3 gray) */
+  const PointColors = {
+    ramp(t) { // dark blue -> cyan -> yellow -> white
+      t = Math.max(0, Math.min(1, t));
+      const a = [0.15, 0.25, 0.65], b = [0.10, 0.75, 0.85], c = [0.98, 0.85, 0.25], d = [1, 1, 1];
+      const mix = (p, q, f) => p.map((v, k) => v + (q[k] - v) * f);
+      return t < 0.4 ? mix(a, b, t / 0.4) : t < 0.8 ? mix(b, c, (t - 0.4) / 0.4) : mix(c, d, (t - 0.8) / 0.2);
+    },
+    // z range for the height coloring and intensity range (lidar intensities are heavily skewed towards low values):
+    // robust percentiles of a sample of the records
+    ranges(buffer) {
+      const view = new DataView(buffer), n = buffer.byteLength / 8;
+      const zs = [], is = [];
+      const stride = Math.max(1, Math.floor(n / 4000));
+      for (let i = 0; i < n; i += stride) {
+        zs.push(view.getInt16(i * 8 + 4, true) / 100);
+        is.push(view.getUint8(i * 8 + 6) / 255);
+      }
+      zs.sort((a, b) => a - b);
+      is.sort((a, b) => a - b);
+      const i0 = is[Math.floor(is.length * 0.01)] ?? 0;
+      const i1 = Math.max(is[Math.floor(is.length * 0.99)] ?? 1, i0 + 4 / 255);
+      const z0 = zs[Math.floor(zs.length * 0.02)] ?? -2;
+      let z1 = zs[Math.floor(zs.length * 0.98)] ?? 2;
+      if (z1 - z0 < 0.5) z1 = z0 + 0.5;
+      return { z0, z1, i0, i1 };
+    },
+    // CSS color of a point (x, y, z in m, intensity in [0, 1])
+    css(mode, r, x, y, z, intensity) {
+      if (mode === 3) return "rgb(199,199,199)";
+      const t = mode === 0 ? (z - r.z0) / (r.z1 - r.z0)
+        : mode === 1 ? Math.sqrt(Math.max(0, Math.min(1, (intensity - r.i0) / (r.i1 - r.i0))))
+        : Math.hypot(x, y) / 60;
+      const [cr, cg, cb] = PointColors.ramp(t);
+      return `rgb(${Math.round(cr * 255)},${Math.round(cg * 255)},${Math.round(cb * 255)})`;
+    },
+  };
+  window.PointColors = PointColors;
+
   const VS_POINTS = `
     attribute vec3 aPos; attribute float aInt;
     uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1; uniform float uI0; uniform float uI1;
@@ -143,23 +184,7 @@
       gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
       gl.bufferData(gl.ARRAY_BUFFER, frame.points, gl.STATIC_DRAW);
       this.nPoints = frame.points.byteLength / 8;
-      // z range for the height coloring: robust percentiles of a sample
-      const view = new DataView(frame.points);
-      const zs = [];
-      const stride = Math.max(1, Math.floor(this.nPoints / 4000));
-      const is = [];
-      for (let i = 0; i < this.nPoints; i += stride) {
-        zs.push(view.getInt16(i * 8 + 4, true) / 100);
-        is.push(view.getUint8(i * 8 + 6) / 255);
-      }
-      zs.sort((a, b) => a - b);
-      is.sort((a, b) => a - b);
-      // intensity range for the intensity coloring (lidar intensities are heavily skewed towards low values)
-      this.i0 = is[Math.floor(is.length * 0.01)] ?? 0;
-      this.i1 = Math.max(is[Math.floor(is.length * 0.99)] ?? 1, this.i0 + 4 / 255);
-      this.z0 = zs[Math.floor(zs.length * 0.02)] ?? -2;
-      this.z1 = zs[Math.floor(zs.length * 0.98)] ?? 2;
-      if (this.z1 - this.z0 < 0.5) this.z1 = this.z0 + 0.5;
+      Object.assign(this, PointColors.ranges(frame.points));
       this.buildBoxes();
       this.request();
     }

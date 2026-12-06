@@ -24,12 +24,6 @@
     return images.get(file);
   }
 
-  function depthColor(d) {
-    // near red -> yellow -> green -> cyan -> far blue
-    const t = Math.max(0, Math.min(1, d / 50));
-    const hue = 0 + t * 220;
-    return `hsl(${hue}, 95%, 55%)`;
-  }
 
   class CameraViews {
     constructor(container) {
@@ -38,7 +32,7 @@
       this.views = [];
       this.frame = null;
       // Lidar points on the images: toggled above the images, remembered across pages
-      this.settings = { gt: true, det: true, minScore: 0.3, classes: null, points: localStorage.getItem("camPoints") !== "0", focus: null };
+      this.settings = { gt: true, det: true, minScore: 0.3, classes: null, mode: 1, points: localStorage.getItem("camPoints") !== "0", focus: null };
       this.tiles = [];
       this.token = 0;
       this.ro = new ResizeObserver(() => this.redraw());
@@ -58,7 +52,7 @@
       const token = ++this.token;
       this.el.hidden = !this.views.length;
       if (!this.views.length) { this.el.innerHTML = ""; return; }
-      this.el.innerHTML = `<div class="camtools"><label class="check"><input type="checkbox" class="campts" ${this.settings.points ? "checked" : ""}> Lidar points (colored by depth)</label><span class="faint">click an image to enlarge</span></div>` + this.views.map((v, i) => `<div class="camtile" data-i="${i}"><canvas></canvas><span class="camlabel">${v.sensor.replace("CAM_", "").replace(/_/g, " ").toLowerCase()}</span></div>`).join("");
+      this.el.innerHTML = `<div class="camtools"><label class="check"><input type="checkbox" class="campts" ${this.settings.points ? "checked" : ""}> Lidar points</label><span class="faint">click an image to enlarge</span></div>` + this.views.map((v, i) => `<div class="camtile" data-i="${i}"><canvas></canvas><span class="camlabel">${v.sensor.replace("CAM_", "").replace(/_/g, " ").toLowerCase()}</span></div>`).join("");
       this.el.querySelector(".campts").onchange = (ev) => {
         localStorage.setItem("camPoints", ev.target.checked ? "1" : "0");
         this.update({ points: ev.target.checked });
@@ -82,13 +76,16 @@
       const buf = this.frame && this.frame.points;
       if (!buf) return;
       const view = new DataView(buf), n = buf.byteLength / 8;
-      const xyz = new Float32Array(n * 3);
+      const xyz = new Float32Array(n * 3), intensity = new Float32Array(n);
       for (let i = 0; i < n; i++) {
         xyz[i * 3] = view.getInt16(i * 8, true) / 100;
         xyz[i * 3 + 1] = view.getInt16(i * 8 + 2, true) / 100;
         xyz[i * 3 + 2] = view.getInt16(i * 8 + 4, true) / 100;
+        intensity[i] = view.getUint8(i * 8 + 6) / 255;
       }
       this.xyz = xyz;
+      this.intensity = intensity;
+      this.ranges = PointColors.ranges(buf);
     }
 
     redraw() {
@@ -111,13 +108,13 @@
       if (st.points && this.xyz) {
         // ~1 CSS pixel (up to 1.6 on an enlarged image), semi-transparent so the image stays readable
         const xyz = this.xyz, r = dpr * Math.min(1.6, Math.max(0.8, w / dpr / 700));
-        ctx.globalAlpha = 0.55;
+        ctx.globalAlpha = 0.7;
         for (let i = 0; i < xyz.length; i += 3) {
           const [u, v, d] = proj(xyz[i], xyz[i + 1], xyz[i + 2]);
           if (d < NEAR) continue;
           const px = (u / d) * s, py = (v / d) * s;
           if (px < 0 || py < 0 || px >= w || py >= h) continue;
-          ctx.fillStyle = depthColor(d);
+          ctx.fillStyle = PointColors.css(st.mode, this.ranges, xyz[i], xyz[i + 1], xyz[i + 2], this.intensity[i / 3]);
           ctx.fillRect(px - r / 2, py - r / 2, r, r);
         }
         ctx.globalAlpha = 1;
