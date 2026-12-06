@@ -516,6 +516,10 @@
         tr.classList.add("sel");
         show(rows[+tr.dataset.i]);
       }));
+      // Show the most convincing object right away (an empty viewer reads as "no data")
+      const first = list.querySelector("tr[data-i]");
+      if (first) first.click();
+      else $("#v-info").textContent = "no disputed objects in this selection";
     }
 
     // --- viewer -----------------------------------------------------------------------------------------------------------

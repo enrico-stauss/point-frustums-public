@@ -70,6 +70,53 @@ fn null() -> rusqlite::types::Value {
     rusqlite::types::Value::Null
 }
 
+/// The scheduler state key of the queue hold (see Db::state)
+pub const QUEUE_HOLD: &str = "queue_hold";
+
+/// The run's own record says it is still running: its process ended without the launcher recording an exit (killed,
+/// machine crash or reboot)
+fn ended_unexpectedly(e: &Experiment) -> bool {
+    let recorded = e
+        .metrics_db
+        .as_deref()
+        .and_then(|p| metrics::open(Path::new(p)).ok())
+        .and_then(|c| metrics::meta(&c).ok())
+        .unwrap_or_default();
+    let status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
+    recorded.get("exit_code").is_none() && matches!(status, "" | "running")
+}
+
+/// The newest checkpoint of a run directory (relative path, modification time)
+pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
+    let mut best: Option<(PathBuf, f64)> = None;
+    let mut stack = vec![run_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "ckpt") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0.0, |d| d.as_secs_f64());
+                // Ties (best and last of the same epoch): prefer last.ckpt
+                let last = path.file_name().is_some_and(|n| n == "last.ckpt");
+                let better = best.as_ref().is_none_or(|(p, t)| {
+                    mtime > *t + 1.0 || ((mtime - *t).abs() <= 1.0 && last && p.file_name().is_none_or(|n| n != "last.ckpt"))
+                });
+                if better {
+                    best = Some((path.strip_prefix(run_dir).unwrap_or(&path).to_path_buf(), mtime));
+                }
+            }
+        }
+    }
+    best
+}
+
 impl App {
     pub fn new(settings: Settings) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&settings.state)?;
@@ -77,14 +124,26 @@ impl App {
         let db = Db::open(&settings.db_path())?;
         db.fail_orphaned_jobs()?;
         // Creations/validations/preparations of a previous server process will not finish
+        let mut interrupted = vec![];
         for e in db.list(true)? {
             match e.status {
                 Status::Creating => {
                     db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
                 }
-                Status::Preparing if !e.pid.is_some_and(procs::alive) => db.set_status(&e.name, Status::Queued)?,
+                Status::Preparing if !procs::training_alive(e.pid, e.started) => db.set_status(&e.name, Status::Queued)?,
+                // Died while no server watched it (crash or reboot of the machine): finalized by the first tick
+                Status::Running | Status::Stopping
+                    if !e.stop_requested && !procs::training_alive(e.pid, e.started) && ended_unexpectedly(&e) =>
+                {
+                    interrupted.push(e.name.clone())
+                }
                 _ => {}
             }
+        }
+        // ... then the queue waits for the user: resume the interrupted trainings first, or continue without them
+        if !interrupted.is_empty() {
+            db.set_state(QUEUE_HOLD, Some(&json!({"reason": "interrupted", "experiments": interrupted, "since": now()})))?;
+            tracing::warn!("trainings interrupted while the server was down: {interrupted:?}; the queue is on hold");
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
@@ -223,19 +282,37 @@ impl App {
             Some(p) => Some(self.get(p)?),
             None => None,
         };
-        // The commit to branch from: an explicit ref, else the managed parent's snapshot or branch, else main
-        let base_ref = match (&req.base_ref, &parent) {
-            (Some(r), _) if !r.is_empty() => r.clone(),
-            (_, Some(p)) if p.kind == "managed" => {
+        // An imported parent ran with the code of a legacy worktree (training_logs/code-*): its config only validates
+        // against that code, so the fork starts from it (main may lack options the run used)
+        let legacy_code = parent.as_ref().filter(|p| p.kind == "imported").and_then(|p| self.legacy_code_dir(p));
+        let explicit = req.base_ref.as_deref().is_some_and(|r| !r.is_empty());
+        // The commit to branch from: an explicit ref, else the parent's code (managed: its snapshot or branch;
+        // imported: the HEAD of the worktree it ran in), else main
+        let base_ref = match (&req.base_ref, &parent, &legacy_code) {
+            (Some(r), _, _) if !r.is_empty() => r.clone(),
+            (_, Some(p), _) if p.kind == "managed" => {
                 p.snapshot_commit.clone().or_else(|| p.branch.clone()).context("parent has no branch")?
             }
+            (_, Some(_), Some(dir)) => git::resolve_commit(dir, "HEAD").await.with_context(|| format!("HEAD of {}", dir.display()))?,
             _ => "main".into(),
         };
         let base_commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
+        if let (false, Some(dir)) = (explicit, &legacy_code) {
+            log += &format!("code of the imported parent: {} ({base_commit})\n", dir.display());
+        }
         self.db().update(id, &[("base_commit", s(base_commit.clone()))])?;
         std::fs::create_dir_all(run_dir)?;
         git::add_worktree(repo, worktree, &format!("exp/{id}"), &base_commit).await?;
         log += &format!("worktree {} on exp/{id} at {base_ref} ({base_commit})\n", worktree.display());
+
+        // ... with the uncommitted changes of that legacy worktree
+        if let (false, Some(dir)) = (explicit, &legacy_code) {
+            let patch = git::uncommitted_patch(dir).await?;
+            if !patch.trim().is_empty() {
+                git::apply_patch(worktree, &patch).await?;
+                log += &format!("applied the uncommitted changes of {}\n", dir.display());
+            }
+        }
 
         // Uncommitted code changes of a parent that has not run yet are carried over
         if let Some(p) = parent.as_ref().filter(|p| p.kind == "managed" && p.snapshot_commit.is_none()) {
@@ -452,8 +529,12 @@ impl App {
         let e = self.get(name)?;
         match e.status {
             Status::Queued => {
-                self.db().update(name, &[("status", s("draft")), ("queue_pos", null())])?;
-                Ok("unqueued".into())
+                let mut options = e.options.clone();
+                // An unqueued resume is not resumed by a later Start
+                let resumed = options.as_object_mut().and_then(|o| o.remove("resume_from")).is_some();
+                let status = if resumed { "interrupted" } else { "draft" };
+                self.db().update(name, &[("status", s(status)), ("queue_pos", null()), ("options", options.to_string().into())])?;
+                Ok(if resumed { "resume cancelled".into() } else { "unqueued".into() })
             }
             Status::Preparing => {
                 self.db().update(name, &[("stop_requested", 1.into())])?;
@@ -481,6 +562,64 @@ impl App {
             }
             other => bail!("{name} is not queued or running ({})", other.as_str()),
         }
+    }
+
+    // --- resume / queue hold ---------------------------------------------------------------------------------------------
+    /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
+    /// continues in the same log directory (see expmgr.launch, EXPMGR_RESUME). Returns the checkpoint.
+    pub fn resume(&self, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
+            bail!("{name} cannot be resumed in status {}", e.status.as_str());
+        }
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
+        let (ckpt, _) = newest_checkpoint(&run_dir).with_context(|| format!("{name} has no checkpoint to resume from"))?;
+        let ckpt = ckpt.display().to_string();
+        let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        options["resume_from"] = json!(ckpt);
+        self.db().update(name, &[("options", options.to_string().into())])?;
+        self.db().enqueue_front(name)?;
+        self.wake.notify_one();
+        tracing::info!("{name}: resume from {ckpt} (queued first)");
+        Ok(ckpt)
+    }
+
+    /// The queue hold: set after a restart that found interrupted trainings (or by the user); nothing starts while it
+    /// is set
+    pub fn queue_hold(&self) -> Result<Option<Value>> {
+        self.db().state(QUEUE_HOLD)
+    }
+
+    pub fn hold_queue(&self) -> Result<()> {
+        self.db().set_state(QUEUE_HOLD, Some(&json!({"reason": "user", "experiments": [], "since": now()})))
+    }
+
+    /// Lift the hold; with `resume` the interrupted trainings of the hold are resumed first (in their order)
+    pub fn release_queue(&self, resume: bool) -> Result<Value> {
+        let hold = self.queue_hold()?;
+        let names: Vec<String> = hold
+            .as_ref()
+            .and_then(|h| h.get("experiments"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        let (mut resumed, mut errors) = (vec![], vec![]);
+        if resume {
+            // Each resume goes to the head of the queue: in reverse, so that the first ends up first
+            for name in names.iter().rev() {
+                match self.get(name) {
+                    Ok(e) if e.status == Status::Interrupted => match self.resume(name) {
+                        Ok(ckpt) => resumed.push(json!({"name": name, "checkpoint": ckpt})),
+                        Err(err) => errors.push(json!({"name": name, "error": format!("{err:#}")})),
+                    },
+                    _ => {}
+                }
+            }
+            resumed.reverse();
+        }
+        self.db().set_state(QUEUE_HOLD, None)?;
+        self.wake.notify_one();
+        Ok(json!({"resumed": resumed, "errors": errors}))
     }
 
     pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
@@ -603,12 +742,13 @@ impl App {
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
         for e in &active {
             let owned = self.owned.lock().unwrap().contains(&e.name);
-            if !owned && e.status != Status::Preparing && !e.pid.is_some_and(procs::alive) {
+            if !owned && e.status != Status::Preparing && !procs::training_alive(e.pid, e.started) {
                 self.finalize(&e.name, None)?;
             }
         }
         let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
-        if !active {
+        let held = self.db().state(QUEUE_HOLD)?.is_some();
+        if !active && !held {
             // Trainings (or queue scripts) outside of expmgr block the queue, except for experiments marked to ignore
             // them (e.g. a small CPU debug run next to a GPU training)
             let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
@@ -690,6 +830,8 @@ impl App {
         // is re-parented to launchd. It keeps the session's process group (signalled as a group by Stop) and is not
         // a descendant of the server: it survives the server, however the server is stopped.
         let log = run_dir.join("run.log");
+        // A resume: the checkpoint (relative to the run directory) for the launcher, used once
+        let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
         let python = self.settings.python.to_string_lossy().to_string();
         let config = self.config_path(&e)?.display().to_string();
         let mut argv: Vec<String> = vec![];
@@ -709,6 +851,9 @@ impl App {
             .env("EXPMGR_LOG", &log);
         for (k, v) in self.python_env(&worktree, Some(&run_dir)) {
             cmd.env(k, v);
+        }
+        if let Some(ckpt) = &resume {
+            cmd.env("EXPMGR_RESUME", ckpt);
         }
         if let Some(options) = e.options.as_object() {
             for (k, v) in options {
@@ -741,9 +886,16 @@ impl App {
                 ("stop_requested", 0.into()),
             ],
         )?;
+        if resume.is_some() {
+            let mut options = self.get(name)?.options;
+            if let Some(o) = options.as_object_mut() {
+                o.remove("resume_from");
+            }
+            self.db().update(name, &[("options", options.to_string().into())])?;
+        }
         self.owned.lock().unwrap().insert(name.to_string());
         self.busy.lock().unwrap().remove(name);
-        tracing::info!("started {name} (pid {pid}, commit {commit})");
+        tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
         // Not our child (no wait status): poll; the exit code is recorded by the launcher itself
         while procs::alive(pid) {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -769,10 +921,15 @@ impl App {
             Status::Stopped
         } else if run_status == "finished" && code.unwrap_or(0) == 0 {
             Status::Finished
+        } else if ended_unexpectedly(&e) && e.status != Status::Preparing {
+            Status::Interrupted
         } else {
             Status::Failed
         };
-        let error = (status == Status::Failed).then(|| {
+        let error = if status == Status::Interrupted {
+            Some("interrupted: the training ended without shutting down (machine crash, reboot or killed); resume it from its newest checkpoint".to_string())
+        } else {
+            (status == Status::Failed).then(|| {
             e.metrics_db
                 .as_deref()
                 .and_then(|p| metrics::open(Path::new(p)).ok())
@@ -786,7 +943,8 @@ impl App {
                     let last = last[last.len().saturating_sub(3)..].join("\n");
                     format!("exit code {code:?}: {}", procs::tail(&last, 600))
                 })
-        });
+            })
+        };
         self.db().update(
             name,
             &[
@@ -810,7 +968,7 @@ impl App {
                 let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
                 run.is_some_and(|r| legacy_running.contains(&r)).then_some(true)
             }
-            _ => Some(e.status.active() && e.pid.is_some_and(procs::alive)),
+            _ => Some(e.status.active() && procs::training_alive(e.pid, e.started)),
         }
     }
 

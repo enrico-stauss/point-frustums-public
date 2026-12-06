@@ -363,3 +363,86 @@ async fn devices_pair_and_networks_are_enforced() {
     app.auth.revoke(&device.id).unwrap();
     assert_eq!(call(Method::GET, "/api/groups", phone, Some(secret)).await.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// The machine crashes during a training: the server and the training die together. The next server finds the
+/// training interrupted, holds the queue, and on "resume" continues the training from its checkpoint (in the same log
+/// directory) before the experiment that waited behind it.
+#[test]
+fn crashed_training_is_resumed_before_the_queue() {
+    let repo = project();
+    let run = |rt: &tokio::runtime::Runtime| rt.block_on(harness(repo.path()));
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let h = run(&rt1);
+    let (pid, run_dir) = rt1.block_on(async {
+        for (name, epochs, sleep) in [("r", 3, "0.3"), ("q", 1, "0.0")] {
+            let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
+            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            let config = h.get(&format!("/api/experiments/g/{name}/config")).await.as_str().unwrap().to_string();
+            let config = config.replace("max_epochs: 1", &format!("max_epochs: {epochs}")).replace("sleep: 0.0", &format!("sleep: {sleep}"));
+            h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(config)).await;
+        }
+        h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+        let r = h.wait_status("g/r", &["running"], 60).await;
+        h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
+        // Until the checkpoint of the first epoch exists
+        for _ in 0..600 {
+            if !h.get("/api/experiments/g/r/checkpoints").await.as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(!h.get("/api/experiments/g/r/checkpoints").await.as_array().unwrap().is_empty(), "no checkpoint");
+        tokio::time::sleep(Duration::from_millis(1500)).await; // into the second epoch
+        (r["pid"].as_i64().unwrap(), PathBuf::from(r["run_dir"].as_str().unwrap()))
+    });
+    // The crash: server and training gone at once (nothing records an end)
+    drop(h);
+    rt1.shutdown_background();
+    expmgr::procs::signal_tree(pid, libc::SIGKILL);
+    for _ in 0..100 {
+        if !expmgr::procs::alive(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let h = run(&rt2);
+    rt2.block_on(async {
+        let r = h.wait_status("g/r", &["interrupted", "failed"], 30).await;
+        assert_eq!(r["status"], "interrupted", "{r}");
+        let sys = h.get("/api/system").await;
+        assert_eq!(sys["queue_hold"]["reason"], "interrupted", "{sys}");
+        assert_eq!(sys["queue_hold"]["experiments"], json!(["g/r"]));
+        assert_eq!(sys["interrupted"][0]["name"], "g/r");
+        assert!(sys["interrupted"][0]["checkpoint"].as_str().unwrap().ends_with(".ckpt"), "{sys}");
+        // On hold: the queued experiment does not start
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+
+        let released = h.send(Method::DELETE, "/api/queue/hold?resume=1", json!({})).await;
+        assert_eq!(released["resumed"][0]["name"], "g/r", "{released}");
+        assert_eq!(h.get("/api/system").await["queue_hold"], Value::Null);
+        let r = h.wait_status("g/r", &["finished", "failed", "interrupted"], 240).await;
+        assert_eq!(r["status"], "finished", "{r}");
+        // q waited for the resumed training
+        let q = h.get("/api/experiments/g/q").await;
+        assert!(q["started"].is_null() || q["started"].as_f64() >= r["ended"].as_f64(), "{q}");
+        let q = h.wait_status("g/q", &["finished", "failed"], 120).await;
+        assert_eq!(q["status"], "finished", "{q}");
+        // Continued in the same log directory, from the checkpoint, every step logged once
+        let versions: Vec<_> = std::fs::read_dir(run_dir.join("lightning_logs")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(versions, vec![std::ffi::OsString::from("version_0")]);
+        let events = h.get("/api/experiments/g/r/events").await;
+        assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "resume"), "{events}");
+        let scalars = h.get("/api/experiments/g/r/scalars?tags=Loss/sum/train").await;
+        let steps: Vec<i64> = scalars["Loss/sum/train"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
+        let mut unique = steps.clone();
+        unique.dedup();
+        assert_eq!(steps, unique, "steps logged twice");
+        assert_eq!(*steps.last().unwrap(), 23, "3 epochs x 8 steps, logged every second step");
+        assert!(r["options"].get("resume_from").is_none(), "the resume is used once");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}

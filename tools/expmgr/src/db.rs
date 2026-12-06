@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS groups (
     description TEXT NOT NULL DEFAULT '',
     created REAL NOT NULL
 );
+-- Scheduler state that survives restarts (queue_hold: JSON {reason, since} while the queue waits for the user)
+CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY,
     experiment TEXT,
@@ -69,6 +71,8 @@ pub enum Status {
     Finished,
     Failed,
     Stopped,
+    /// The process vanished without shutting down (machine crash, reboot, killed): can be resumed from a checkpoint
+    Interrupted,
     /// Creation failed
     Error,
     /// A TensorBoard run imported read-only
@@ -87,6 +91,7 @@ impl Status {
             Status::Finished => "finished",
             Status::Failed => "failed",
             Status::Stopped => "stopped",
+            Status::Interrupted => "interrupted",
             Status::Error => "error",
             Status::Imported => "imported",
         }
@@ -103,6 +108,7 @@ impl Status {
             "finished" => Status::Finished,
             "failed" => Status::Failed,
             "stopped" => Status::Stopped,
+            "interrupted" => Status::Interrupted,
             "error" => Status::Error,
             "imported" => Status::Imported,
             _ => bail!("unknown status {s}"),
@@ -442,6 +448,34 @@ impl Db {
             "UPDATE experiments SET status = 'queued', queue_pos = ?, queued_at = ?, error = NULL WHERE name = ?",
             params![max.unwrap_or(0.0) + 1.0, now(), name],
         )?;
+        Ok(())
+    }
+
+    /// Put at the head of the queue (a resumed training continues before the experiments that waited for it)
+    pub fn enqueue_front(&self, name: &str) -> Result<()> {
+        let min: Option<f64> =
+            self.conn.query_row("SELECT MIN(queue_pos) FROM experiments WHERE status = 'queued'", [], |r| r.get(0))?;
+        self.conn.execute(
+            "UPDATE experiments SET status = 'queued', queue_pos = ?, queued_at = ?, error = NULL WHERE name = ?",
+            params![min.unwrap_or(1.0) - 1.0, now(), name],
+        )?;
+        Ok(())
+    }
+
+    // --- scheduler state ---------------------------------------------------------------------------------------------
+    pub fn state(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let v: Option<String> = self.conn.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    pub fn set_state(&self, key: &str, value: Option<&serde_json::Value>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v.to_string()],
+            )?,
+            None => self.conn.execute("DELETE FROM state WHERE key = ?", [key])?,
+        };
         Ok(())
     }
 

@@ -10,9 +10,16 @@ Entry point of an expmgr experiment: the LightningCLI of point-frustums (`python
 Environment: EXPMGR_RUN_DIR (required), EXPMGR_DB (default <run dir>/metrics.db), EXPMGR_VAL_SAMPLES (comma separated
 validation sample indices, default 0,1000,2000), EXPMGR_TRAIN_PC_EVERY (global steps, default 2000, 0 disables),
 EXPMGR_MAX_POINTS (default 60000), EXPMGR_HEARTBEAT_SECS (default 5).
+
+Resume (EXPMGR_RESUME=<checkpoint>, set by the server's Resume): the newest checkpoint of the given one's directory that
+loads (a crash can leave the last one written half) is passed as `ckpt_path`; the loggers continue in the version
+directory of the checkpoint (so checkpoints keep replacing each other there and TensorBoard drops the events after it)
+and what the metrics store holds after the checkpoint's step is deleted, since those steps run again.
 """
 
+import glob
 import os
+import re
 import sys
 import time
 
@@ -46,10 +53,51 @@ def redirect_outputs(config, directory: str) -> None:
             init_args.save_dir = directory
 
 
+def resume_checkpoint(path: str) -> dict:
+    """The newest loadable checkpoint among `path` and the other checkpoints of its directory:
+    {path, step, epoch, version (of lightning_logs/version_N, or None)}"""
+    import torch  # pylint: disable=import-outside-toplevel
+
+    others = sorted(glob.glob(os.path.join(os.path.dirname(path), "*.ckpt")), key=os.path.getmtime, reverse=True)
+    errors = []
+    for candidate in [path, *[c for c in others if os.path.abspath(c) != os.path.abspath(path)]]:
+        try:
+            state = torch.load(candidate, map_location="cpu", weights_only=False)
+            step, epoch = int(state["global_step"]), int(state.get("epoch", -1))
+        except Exception as error:  # pylint: disable=broad-except
+            errors.append(f"{candidate}: {error!r}")
+            continue
+        match = re.search(r"version_(\d+)", os.path.relpath(candidate, run_dir()))
+        if errors:
+            print("expmgr: unusable checkpoints skipped:\n  " + "\n  ".join(errors), file=sys.stderr)
+        return {"path": candidate, "step": step, "epoch": epoch, "version": int(match.group(1)) if match else None}
+    raise SystemExit("expmgr: no loadable checkpoint to resume from:\n  " + "\n  ".join(errors))
+
+
+def continue_in(config, resume: dict) -> None:
+    """Resume from the checkpoint, logging into its version directory"""
+    config.ckpt_path = resume["path"]
+    loggers = config.trainer.logger
+    if loggers is None or isinstance(loggers, bool) or resume["version"] is None:
+        return
+    for logger in loggers if isinstance(loggers, list) else [loggers]:
+        init_args = getattr(logger, "init_args", None)
+        if init_args is None or "version" not in init_args:
+            continue
+        init_args.version = resume["version"]
+        if str(getattr(logger, "class_path", "")).endswith("TensorBoardLogger"):
+            # Events after the checkpoint are logged again (the checkpoint's own step keeps its validation)
+            init_args.purge_step = resume["step"] + 1
+
+
 class ExpmgrCLI(LightningCLI):
+    resume: dict | None = None
+
     def before_instantiate_classes(self) -> None:
         config = self.config[self.subcommand] if self.subcommand else self.config
         redirect_outputs(config, run_dir())
+        if self.resume is not None:
+            continue_in(config, self.resume)
 
     def instantiate_trainer(self, **kwargs):
         trainer = super().instantiate_trainer(**kwargs)
@@ -80,10 +128,22 @@ def main(args: list[str] | None = None) -> int:
                     store.set_meta("config", fp.read())
             except OSError:
                 pass
+    # The record of an earlier launch of this run (a resume) must not describe this one
+    store.delete_meta("exit_code")
+    store.delete_meta("status")
+    kwargs = {}
+    if os.environ.get("EXPMGR_RESUME"):
+        ExpmgrCLI.resume = resume_checkpoint(os.environ["EXPMGR_RESUME"])
+        deleted = store.truncate_after(ExpmgrCLI.resume["step"])
+        store.add_event("resume", ExpmgrCLI.resume["step"], ExpmgrCLI.resume["epoch"],
+                        {"checkpoint": os.path.relpath(ExpmgrCLI.resume["path"], directory), "deleted": deleted})  # fmt: skip
+        print(f"expmgr: resuming from {ExpmgrCLI.resume['path']} (step {ExpmgrCLI.resume['step']})", file=sys.stderr)
+        # The config.yaml of the version directory exists already
+        kwargs["save_config_kwargs"] = {"overwrite": True}
     store.close()
     code = 0
     try:
-        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args)
+        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args, **kwargs)
     except SystemExit as exit_:
         code = exit_.code if isinstance(exit_.code, int) else (0 if exit_.code is None else 1)
         raise

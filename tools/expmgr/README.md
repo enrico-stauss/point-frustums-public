@@ -103,7 +103,24 @@ own points suffice), *void* without any points (the learned prior).
    the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
 3. **Start** (validates, then queues). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
-4. A failed/finished experiment is read-only: **Fork** it to change and run it again.
+4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
+   from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
+   changes), so its config validates.
+
+## Crash, reboot and resume
+
+Trainings run detached from the server. When the machine crashes or reboots, start the server again:
+
+- A training whose process ended without shutting down (no exit recorded by the launcher) is **interrupted**. A
+  process id recorded before the last boot never counts as alive, even if the number was reused.
+- If the server finds such trainings at startup, the **queue is on hold**: the Experiments page shows them with their
+  newest checkpoint and offers **Resume and continue the queue** (the interrupted trainings go first) or **Continue
+  the queue without resuming**. The queue can also be held by hand (Hold / Continue).
+- **Resume** (any interrupted, failed or stopped managed experiment) queues it first with `EXPMGR_RESUME`: the
+  launcher takes the newest checkpoint of the run that loads (a crash can leave the last one half written), passes it
+  as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
+  the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
+  repeated.
 
 ## CLI (JSON output; for scripts and agents)
 
@@ -151,6 +168,8 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments[?archived=1]` | list with progress and key metrics |
 | POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
 | GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options?, group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
+| POST/DELETE | `/queue/hold[?resume=1]` | hold the queue / continue it (with `resume=1`: resume the interrupted trainings of the hold first) |
 | GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET | `/experiments/{group}/{name}/config-from?source=ID` or `?file=PATH` | a config to start from (output paths rewritten; not saved) |
 | GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |

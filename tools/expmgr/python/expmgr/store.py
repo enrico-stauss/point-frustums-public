@@ -83,6 +83,22 @@ class MetricsStore:
         return default if row is None else json.loads(row[0])
 
     # --- scalars and heartbeats (buffered) ------------------------------------------------------------------------
+    def delete_meta(self, key: str):
+        with self._lock:
+            self._db.execute("DELETE FROM meta WHERE key = ?", (key,))
+            self._db.commit()
+
+    def truncate_after(self, step: int) -> dict[str, int]:
+        """Delete what was logged after `step` (a training resumed from the checkpoint of that step logs it again);
+        events stay. Returns the deleted rows per table."""
+        self.flush()
+        deleted = {}
+        with self._lock:
+            for table in ("scalars", "progress", "images", "pointclouds"):
+                deleted[table] = self._db.execute(f"DELETE FROM {table} WHERE step > ?", (step,)).rowcount
+            self._db.commit()
+        return deleted
+
     def _tag_id(self, name: str) -> int:
         tag_id = self._tags.get(name)
         if tag_id is None:

@@ -82,6 +82,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/groups", get(groups).post(create_group))
         .route("/groups/{group}", axum::routing::patch(patch_group))
         .route("/queue", put(reorder))
+        .route("/queue/hold", post(queue_hold).delete(queue_release))
+        .route("/experiments/{group}/{name}/resume", post(resume))
         .route("/jobs", get(jobs))
         .route("/jobs/{id}", get(job))
         .route("/import", post(import))
@@ -484,6 +486,26 @@ async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(
     Ok(Json(json!({"job": app.validate_job(&name, true)?})))
 }
 
+async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    Ok(Json(json!({"checkpoint": app.resume(&name)?})))
+}
+
+async fn queue_hold(State(app): S) -> ApiResult<Json<Value>> {
+    app.hold_queue()?;
+    Ok(Json(json!({"held": true})))
+}
+
+#[derive(Deserialize)]
+struct ReleaseQuery {
+    /// 1: resume the interrupted trainings of the hold first
+    resume: Option<u8>,
+}
+
+async fn queue_release(State(app): S, Query(q): Query<ReleaseQuery>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.release_queue(q.resume == Some(1))?))
+}
+
 async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     Ok(Json(json!({"result": app.stop(&name)?})))
@@ -853,6 +875,12 @@ async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "block_on_external": app.settings.block_on_external,
         "queue": queue,
         "active": active,
+        "queue_hold": app.queue_hold()?,
+        // Interrupted trainings (resumable) with their newest checkpoint
+        "interrupted": app.db().with_status(Status::Interrupted)?.into_iter().filter(|e| !e.archived).map(|e| {
+            let ckpt = e.run_dir.as_deref().and_then(|d| crate::app::newest_checkpoint(Path::new(d)));
+            json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.0.display().to_string()), "checkpoint_time": ckpt.map(|c| c.1)})
+        }).collect::<Vec<_>>(),
         "disk_free": procs::disk_free_bytes(&app.settings.experiments),
         "repo": app.settings.repo,
         "version": env!("CARGO_PKG_VERSION"),

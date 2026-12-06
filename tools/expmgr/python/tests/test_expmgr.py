@@ -54,11 +54,12 @@ def test_pointcloud_roundtrip_and_subsampling():
     assert boxes[0] == {"c": 3, "k": [123] * 24, "s": 0.912}
 
 
-def launch(tmp_path, **kwargs):
+def launch(tmp_path, env: dict | None = None, **kwargs):
     run_dir = str(tmp_path / "run")
     config = write_config(str(tmp_path / "experiment.yaml"), run_dir, **kwargs)
     env = dict(
         os.environ,
+        **(env or {}),
         EXPMGR_RUN_DIR=run_dir,
         EXPMGR_HEARTBEAT_SECS="0",
         EXPMGR_FLUSH_SECS="0",
@@ -99,6 +100,38 @@ def test_launch_failure_is_recorded(tmp_path):
     assert meta["status"] == "failed" and meta["exit_code"] != 0
     (data,) = rows(db, "SELECT data FROM events WHERE kind = 'exception'")[0]
     assert "toy failure" in json.loads(data)["message"]
+
+
+def test_resume_continues_in_the_version_directory(tmp_path):
+    # A training that dies in its second epoch, after the checkpoint of the first
+    proc, run_dir, db = launch(tmp_path, max_epochs=2, fail_at_step=12)
+    assert proc.returncode != 0
+    version = os.path.join(run_dir, "lightning_logs", "version_0")
+    (ckpt,) = [os.path.join(version, "checkpoints", f) for f in os.listdir(os.path.join(version, "checkpoints"))]
+    assert rows(db, "SELECT MAX(step) FROM progress")[0][0] > 8
+    # The newest checkpoint was cut off by the crash: the launcher falls back to the newest one that loads
+    broken = os.path.join(version, "checkpoints", "last.ckpt")
+    with open(broken, "wb") as fp:
+        fp.write(b"PK\x03\x04 truncated")
+    os.utime(broken, (os.path.getmtime(ckpt) + 10, os.path.getmtime(ckpt) + 10))
+
+    proc, _, db = launch(tmp_path, max_epochs=2, env={"EXPMGR_RESUME": broken})
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert "unusable checkpoints skipped" in proc.stderr
+    meta = {k: json.loads(v) for k, v in rows(db, "SELECT key, value FROM meta")}
+    assert meta["status"] == "finished" and meta["exit_code"] == 0
+    (data,) = rows(db, "SELECT data FROM events WHERE kind = 'resume'")[0]
+    assert json.loads(data)["checkpoint"] == os.path.relpath(ckpt, run_dir)
+    # Same version directory (no version_1), and every training step logged once
+    assert sorted(os.listdir(os.path.join(run_dir, "lightning_logs"))) == ["version_0"]
+    steps = [
+        s
+        for (s,) in rows(
+            db, "SELECT step FROM scalars JOIN tags ON tags.id = tag_id WHERE name = 'Loss/sum/train' ORDER BY step"
+        )
+    ]
+    assert steps == sorted(set(steps)) and steps[-1] == 15  # logged every second step
+    assert rows(db, "SELECT COUNT(*) FROM progress WHERE phase = 'train' AND step = 12")[0][0] == 1
 
 
 def test_importer_merges_resumed_versions(tmp_path):

@@ -91,9 +91,9 @@ input[type=checkbox], input[type=radio] { min-height: 0; margin: 0; width: 16px;
 .badge.running, .badge.training, .badge.validating, .badge.preparing { color: var(--accent); }
 .badge.finished { color: var(--good-ink); }
 .badge.failed, .badge.error { color: var(--critical); }
-.badge.stalled, .badge.stopping { color: var(--serious); }
+.badge.stalled, .badge.stopping, .badge.interrupted { color: var(--serious); }
 .badge.queued, .badge.creating { color: var(--s7); }
-.badge.draft, .badge.stopped, .badge.imported, .badge.unknown, .badge.interrupted { color: var(--ink-2); }
+.badge.draft, .badge.stopped, .badge.imported, .badge.unknown { color: var(--ink-2); }
 .tag { display: inline-block; font-size: 11.5px; padding: 1px 6px; border-radius: 4px; background: var(--surface-2); color: var(--ink-2); }
 
 /* progress */
@@ -336,3 +336,9 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .camtile.missing::after { content: "image not on disk"; position: absolute; inset: 0; display: grid; place-items: center; color: #8a8a8a; font-size: 12px; }
 .camlabel { position: absolute; left: 6px; top: 4px; color: #fff; font-size: 11px; font-weight: 600; text-shadow: 0 1px 2px #000; text-transform: capitalize; pointer-events: none; }
 @media (max-width: 700px) { .camviews { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.recovery { border-left: 3px solid var(--serious); }
+.recovery ul { margin: 8px 0; padding-left: 18px; }
+.recovery li { margin: 4px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.copyable { position: relative; }
+.copyable > .copy { position: absolute; top: 4px; right: 4px; z-index: 1; font-size: 12px; padding: 2px 8px; background: var(--surface); }

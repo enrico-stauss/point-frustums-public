@@ -153,7 +153,8 @@
     try {
       const s = await api("/system");
       const el = $("#sched");
-      if (s.active.length) morph(el, `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      if (s.queue_hold && !s.active.length) morph(el, `<span class="badge stalled">on hold</span>${s.queue.length ? ` · ${s.queue.length} queued` : ""}${s.interrupted.length ? ` · <a href="#/">${s.interrupted.length} interrupted</a>` : ""}`);
+      else if (s.active.length) morph(el, `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
       else if (s.blocked_by_external) morph(el, `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
       else morph(el, `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`);
       if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
@@ -175,9 +176,11 @@
       morph(main, `
         <div class="row section"><h1 class="grow">Experiments</h1>
           <button class="primary" id="new-exp">＋ New experiment</button></div>
+        ${recoveryBanner(sys, queue)}
         <div class="section"><div class="section-head"><h2>Running</h2></div>
           <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
-        <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint">${queueHint(sys, queue)}</span></div>
+        <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}</span>
+          ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
           <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Start a draft to queue it.</div>`}</ol></div>
         <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
           <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
@@ -210,9 +213,28 @@
 
   function queueHint(sys, queue) {
     if (!queue.length) return "";
+    if (sys.queue_hold) return "On hold: nothing new starts until you continue. Drag to reorder.";
     if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
     if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
     return "Starting… Drag to reorder.";
+  }
+
+  /* Trainings that ended without shutting down (crash, reboot, killed): resume them from their newest checkpoint. After
+     a restart that found such trainings, the queue waits for this decision. */
+  function recoveryBanner(sys, queue) {
+    const items = sys.interrupted || [];
+    const held = sys.queue_hold && sys.queue_hold.reason === "interrupted";
+    if (!items.length && !held) return "";
+    const list = items.map((i) => `<li><a href="#/exp/${ep(i.name)}">${esc(i.name)}</a>
+        <span class="faint small">${i.checkpoint ? `from <span class="mono">${esc(i.checkpoint)}</span> (saved ${ago(i.checkpoint_time)})` : "no checkpoint: start a fork instead"}</span>
+        ${i.checkpoint && !held ? `<button class="icon" data-act="resume" data-name="${esc(i.name)}">⟳ Resume</button>` : ""}</li>`).join("");
+    const waiting = queue.length ? `The queue (${queue.length}) waits.` : "";
+    return `<div class="card section recovery">
+      <h3>${held ? "Interrupted by a crash or reboot" : "Interrupted trainings"}</h3>
+      <div class="small muted">${held ? `These trainings ended without shutting down while expmgr was not running. ${waiting}` : "These trainings ended without shutting down (crash, reboot or killed)."}</div>
+      <ul>${list}</ul>
+      ${held ? `<div class="row"><button class="primary" data-act="release-resume" data-name="">⟳ Resume and continue the queue</button>
+        <button data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
   }
 
   function progressBlock(e) {
@@ -345,9 +367,22 @@
         if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
         const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
         toast(`${name}: ${r.result}`);
+      } else if (act === "resume") {
+        const r = await api(`/experiments/${ep(name)}/resume`, { method: "POST" });
+        toast(`${name} resumes from ${r.checkpoint} (first in the queue)`);
+      } else if (act === "release-resume") {
+        const r = await api("/queue/hold?resume=1", { method: "DELETE" });
+        for (const e of r.errors) showError(`${e.name} cannot be resumed`, e.error);
+        toast(r.resumed.length ? `Resuming ${r.resumed.map((x) => x.name).join(", ")}; the queue continues after` : "The queue continues");
+      } else if (act === "release") {
+        await api("/queue/hold", { method: "DELETE" });
+        toast("The queue continues");
+      } else if (act === "hold") {
+        await api("/queue/hold", { method: "POST" });
+        toast("The queue is on hold");
       } else if (act === "unqueue") {
-        await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
-        toast(`${name} is a draft again`);
+        const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
+        toast(r.result === "resume cancelled" ? `${name}: resume cancelled` : `${name} is a draft again`);
       } else if (act === "delete") {
         const choice = await deleteDialog(name);
         if (!choice) return;
@@ -384,12 +419,43 @@
     });
   }
 
+  /* Text with a Copy button (error messages, job logs). Over plain http (phone in the LAN) the Clipboard API is not
+     available: then a selected textarea is copied with execCommand. */
+  const copyBlock = (text, cls = "", style = "") =>
+    `<div class="copyable"><button class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return; } catch (err) { /* denied: the fallback below */ }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
+    (document.querySelector("dialog[open]") || document.body).append(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) throw new Error("copy failed");
+  }
+  document.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("[data-copy]");
+    if (!b) return;
+    ev.preventDefault();
+    const pre = b.parentElement.querySelector("pre");
+    try { await copyText(pre.textContent); b.textContent = "Copied"; }
+    catch (err) { b.textContent = "Copy failed"; }
+    setTimeout(() => (b.textContent = "Copy"), 1500);
+  });
+
   function showError(title, detail) {
+    // A long message without details: copyable as the detail
+    if (!detail && String(title).length > 80) [title, detail] = ["Error", title];
     const d = document.createElement("dialog");
-    d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? `<pre class="log" style="max-height:50vh">${esc(detail)}</pre>` : ""}</div>
+    d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", "max-height:50vh") : ""}</div>
       <div class="dlg-foot"><button class="primary">Close</button></div>`;
     document.body.append(d);
-    d.querySelector("button").onclick = () => d.close();
+    d.querySelector(".dlg-foot button").onclick = () => d.close();
     d.addEventListener("close", () => d.remove());
     d.showModal();
   }
@@ -561,6 +627,7 @@
     const btns = [];
     if (managed && ["draft"].includes(e.status)) btns.push(`<button class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Start</button>`);
     if (e.status === "queued") btns.push(`<button data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
+    if (managed && ["interrupted", "failed", "stopped"].includes(e.status)) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
     if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
     btns.push(`<button id="fork">Fork…</button>`);
     btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
@@ -629,7 +696,7 @@
             <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
             ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
-        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary><pre class="log" style="margin-top:6px">${esc(j.log)}</pre></details>`).join("")}</div>` : ""}`);
+        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
       $("#save-desc").onclick = async () => {
         await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
         toast("Notes saved");
@@ -802,7 +869,7 @@
       try {
         const r = await api(`/experiments/${ep(e.name)}/validate`, { method: "POST" });
         const job = await waitJob(r.job);
-        job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config<pre>${esc(job.log)}</pre>`);
+        job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config${copyBlock(job.log)}`);
       } catch (err) { msg("err", esc(err.message)); }
     };
     const ss = $("#save-start");
@@ -813,7 +880,7 @@
         const r = await api(`/experiments/${ep(e.name)}/start`, { method: "POST" });
         const job = await waitJob(r.job);
         if (job.status === "done") { toast(`${e.name} is queued`); dirtyCheck = null; location.hash = "#/"; }
-        else msg("err", `Invalid config — not started<pre>${esc(job.log)}</pre>`);
+        else msg("err", `Invalid config — not started${copyBlock(job.log)}`);
       } catch (err) { msg("err", esc(err.message)); }
     };
   }
@@ -981,13 +1048,13 @@
           const series = stackSeries(c, d, xOf(d));
           if (!series.length) return;
           const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
-          chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`) });
+          chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${st.x}`) });
         });
         continue;
       }
       if (c.kind === "levels") {
         const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
-        const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false };
+        const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false, sync: key(`zoom|${st.x}`) };
         const show = (card, series) => {
           chartIn(card, { ...opts, series, stateKey: key(`${c.key}|${card.dataset.title}`) });
         };
@@ -1038,7 +1105,7 @@
       const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
       card.querySelector(".chart-title .sub")?.remove();
       if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key) });
+      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
     }
     for (const card of oldCards.values()) {
       const i = instances.indexOf(card._chart);

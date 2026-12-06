@@ -69,6 +69,34 @@ pub fn alive(pid: i64) -> bool {
     }
 }
 
+/// When the machine booted (seconds since the epoch; macOS `kern.boottime`, Linux `btime` of /proc/stat)
+pub fn boot_time() -> Option<f64> {
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+        return stat.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse().ok());
+    }
+    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]).output().ok()?;
+    parse_boottime(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `{ sec = 1796000000, usec = 123 } Sun Dec  6 ...` -> seconds
+fn parse_boottime(text: &str) -> Option<f64> {
+    let sec: f64 = text.split("sec =").nth(1)?.split(',').next()?.trim().parse().ok()?;
+    let usec: f64 = text.split("usec =").nth(1).and_then(|r| r.split('}').next()).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    Some(sec + usec / 1e6)
+}
+
+/// Whether the training started at `started` (seconds since the epoch) with this pid still runs. A pid recorded
+/// before the last boot belongs to a process of that earlier boot, even if the number has been reused since.
+pub fn training_alive(pid: Option<i64>, started: Option<f64>) -> bool {
+    let Some(pid) = pid else { return false };
+    if let (Some(started), Some(boot)) = (started, boot_time()) {
+        if started < boot {
+            return false;
+        }
+    }
+    alive(pid)
+}
+
 /// Send a signal to the process group led by `pid` (training processes are started with setsid)
 pub fn signal_group(pid: i64, signal: i32) -> bool {
     if pid <= 0 {
@@ -168,6 +196,17 @@ pub fn disk_free_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_time_is_parsed() {
+        assert_eq!(parse_boottime("{ sec = 1796000000, usec = 500000 } Sun Dec  6 08:00:00 2026"), Some(1796000000.5));
+        assert_eq!(parse_boottime("garbage"), None);
+        let boot = boot_time().expect("boot time");
+        assert!(boot > 1.0e9 && boot <= crate::db::now());
+        // A pid recorded before the boot is not alive, whatever runs under that number now
+        assert!(!training_alive(Some(std::process::id() as i64), Some(boot - 10.0)));
+        assert!(training_alive(Some(std::process::id() as i64), Some(crate::db::now())));
+    }
 
     #[test]
     fn trainings_and_queue_scripts() {

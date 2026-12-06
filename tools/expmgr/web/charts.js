@@ -92,9 +92,7 @@
         let x0 = this.pinch.da - (a - left) * scale;
         x0 = Math.min(Math.max(x0, f0), f1 - pw * scale);
         const x1 = x0 + pw * scale;
-        this.state.view = x1 - x0 >= (f1 - f0) * 0.999 ? null : [x0, x1];
-        this.syncTools();
-        this.draw();
+        this.setView(x1 - x0 >= (f1 - f0) * 0.999 ? null : [x0, x1]);
       };
       let lastTap = 0;
       el.addEventListener("pointermove", (e) => {
@@ -133,8 +131,7 @@
         if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
           const { left, pw, dom } = this.plot;
           const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
-          this.state.view = [toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))];
-          this.syncTools();
+          this.setView([toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))], false);
         }
         this.draw();
       });
@@ -151,9 +148,20 @@
     }
 
     reset() {
-      this.state.view = null;
-      this.syncTools();
-      this.draw();
+      this.setView(null);
+    }
+
+    /* The x range shown (null: all). Charts with the same opts.sync (e.g. all charts of a metrics tab over steps)
+       zoom together: the range goes to every live chart of the group and to charts created later. */
+    setView(view, draw = true) {
+      const group = this.opts.sync;
+      const charts = group ? [...(SYNC.get(group)?.charts || [])].filter((c) => c.el.isConnected) : [];
+      if (group) SYNC.get(group).view = view;
+      for (const c of new Set([this, ...charts])) {
+        c.state.view = view;
+        c.syncTools();
+        if (draw || c !== this) c.draw();
+      }
     }
 
     syncTools() {
@@ -168,7 +176,15 @@
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null }, opts);
+      if (this.opts.sync) {
+        if (!SYNC.has(this.opts.sync)) SYNC.set(this.opts.sync, { charts: new Set(), view: undefined });
+        const group = SYNC.get(this.opts.sync);
+        for (const c of group.charts) if (!c.el.isConnected) group.charts.delete(c);
+        group.charts.add(this);
+        // Join the group's current zoom (a chart created after the zoom, e.g. in a group opened later)
+        if (group.view !== undefined) this.state.view = group.view;
+      }
       this.renderLegend();
       this.draw();
     }
@@ -466,6 +482,8 @@
   }
 
   const CHART_STATE = new Map();
+  // Zoom sync groups: name -> {charts: Set<LineChart>, view: [x0, x1] | null | undefined (not zoomed yet)}
+  const SYNC = new Map();
 
   function esc(s) {
     return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
