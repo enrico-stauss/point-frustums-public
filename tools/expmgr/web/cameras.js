@@ -32,7 +32,7 @@
       this.views = [];
       this.frame = null;
       // Lidar points on the images: toggled above the images, remembered across pages
-      this.settings = { gt: true, det: true, minScore: 0.3, classes: null, mode: 1, points: localStorage.getItem("camPoints") !== "0", focus: null };
+      this.settings = { gt: true, det: true, minScore: 0.3, classes: null, mode: 1, size: 2, points: localStorage.getItem("camPoints") !== "0", focus: null };
       this.tiles = [];
       this.token = 0;
       this.ro = new ResizeObserver(() => this.redraw());
@@ -107,7 +107,7 @@
 
       if (st.points && this.xyz) {
         // ~1 CSS pixel (up to 1.6 on an enlarged image), semi-transparent so the image stays readable
-        const xyz = this.xyz, r = dpr * Math.min(1.6, Math.max(0.8, w / dpr / 700));
+        const xyz = this.xyz, r = dpr * Math.min(1.6, Math.max(0.8, w / dpr / 700)) * ((st.size || 2) / 2); // scaled by the viewer's point size
         ctx.globalAlpha = 0.7;
         for (let i = 0; i < xyz.length; i += 3) {
           const [u, v, d] = proj(xyz[i], xyz[i + 1], xyz[i + 2]);
