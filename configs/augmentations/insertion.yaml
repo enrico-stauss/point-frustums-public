@@ -1,0 +1,40 @@
+# Synthetic object insertion before the train augmentations of the default config (the list replaces the default's).
+# Classes, rates and distance weights from the ledger of cmp-max-muon (last-val-600):
+#   python -m point_frustums.augmentations.insertion.ledger_config --ledger <run>/ledgers/last-val-600-1796451478.db
+data:
+  init_args:
+    augmentations:
+      train:
+        - class_path: point_frustums.augmentations.InsertSyntheticObjects
+          init_args:
+            root: data/insertion
+            version: v1.0-trainval
+            probability: 0.6
+            max_objects: 10
+            distance_bins: [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+            classes:
+              bicycle: {rate: 0.81, weights: [0.117, 0.107, 0.134, 0.149, 0.227, 0.265]}
+              motorcycle: {rate: 0.96, weights: [0.203, 0.1, 0.106, 0.158, 0.23, 0.201]}
+              trailer: {rate: 1.27, weights: [0.23, 0.091, 0.144, 0.205, 0.21, 0.119]}
+              construction_vehicle: {rate: 0.95, weights: [0.269, 0.128, 0.164, 0.177, 0.152, 0.111]}
+        - class_path: point_frustums.augmentations.SubsampleData
+          init_args:
+            drop_ratio: 0.4
+            apply_to: [lidar]
+        - class_path: point_frustums.augmentations.RandomFlipHorizontal
+          init_args:
+            dimension_mapping_lidar: {y: 1, azimuthal: 7}
+            probability: 0.5
+            apply_to: [lidar, targets]
+        - class_path: point_frustums.augmentations.RandomRotate
+          init_args:
+            dimension_mapping_lidar: {x: 0, y: 1, z: 2, azimuthal: 7}
+            probability: 0.8
+            apply_to: [lidar, targets]
+        - class_path: point_frustums.augmentations.Normalize
+          init_args:
+            lidar:
+              channels: [2, 3, 4, 5]
+              mean: [-0.6121, 18.2659, 0.2472, 13.51]
+              std: [2.1382, 20.4559, 0.1445, 12.9925]
+            apply_to: [lidar]

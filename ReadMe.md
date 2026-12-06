@@ -79,6 +79,30 @@ An augmentation framework is provided that enables easily implementing physicall
 Augmentations are implemented as objects with methods `lidar`, `camera`, `radar` and `targets` that are then applied to the respective modality.
 To implement RandomFlip for example, it convenient to flip the data and targets jointly.
 
+##### Synthetic object insertion
+`InsertSyntheticObjects` (`point_frustums/augmentations/insertion`) inserts simple parametric 3D models of chosen
+classes at chosen distances into training samples, consistently with what the lidar can see:
+- each model is ray-cast with the sensor's real beam grid (32 fixed elevations, ~1085 firing columns) from the sensor
+  position of every sweep it appears in; one return per beam/column cell: the scene points behind the model are
+  removed, the model's points behind scene points are dropped;
+- objects are placed with the nuScenes map expansion (lanes with their direction, kerbs, walkways, crossings, car
+  parks), stand on the ground estimated from the scene, avoid other objects and the ego, and move: state (moving,
+  stopped, parked, with/without rider, ...) from the train attribute mix, speed resampled from the class's real moving
+  speeds, direction from the lane; per sweep the model is placed back along its lane by its speed times the sweep's
+  age, and the target carries the velocity and attribute;
+- existing targets that lose all their points behind an inserted object are dropped.
+
+It needs files built once from the dataset metadata and the map expansion (download
+`nuScenes-map-expansion-v1.3.zip` and unpack its `expansion/` into `<data root>/maps/expansion/`):
+```shell
+python -m point_frustums.augmentations.insertion.build --data-root data/nuscenes --version v1.0-trainval \
+    --output data/insertion --stream litdata/nuscenes-trainval-lidar/train
+```
+The classes, their rate (expected objects per sample) and distance weights can be derived from an object ledger of a
+trained model (expmgr Duel): `python -m point_frustums.augmentations.insertion.ledger_config --ledger <file>.db`.
+Place the augmentation first in the train augmentations (see `configs/augmentations/insertion.yaml`); it costs
+~0.1 s per sample on one CPU core. Point clouds and targets must be in the `LIDAR_TOP` frame (or set `coos: EGO`).
+
 ### The Point Frustums Model
 The detection module consists of several components:
 - The `torch.model` that provides raw, encoded output,
