@@ -126,10 +126,6 @@ th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--ink); }
 td { padding: 7px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-/* Job lists: the experiment name wraps so a row fits a phone */
-table.jobs td { padding: 7px 6px; }
-table.jobs td.wrap { white-space: normal; overflow-wrap: break-word; }
-table.jobs td.act { width: 1%; text-align: right; padding-right: 0; }
 tr:hover td { background: var(--surface-2); }
 td.best { font-weight: 700; }
 

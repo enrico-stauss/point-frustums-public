@@ -250,9 +250,9 @@
       const el = $("#b-jobs");
       if (!el) return;
       const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === "ledger").slice(0, 6);
-      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="jobs"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td class="wrap">${esc(j.experiment || "").replaceAll("/", "/<wbr>")}</td>
-        <td class="wrap">${j.status === "running" ? "running / waiting" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
-        <td class="act">${j.status === "running" ? `<button class="icon" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
+      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
+        <td>${j.status === "running" ? "running / waiting" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
+        <td>${j.status === "running" ? `<button class="icon" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
       el.querySelectorAll("[data-cancel]").forEach((b) => {
         b.onclick = async () => {
           b.disabled = true;
