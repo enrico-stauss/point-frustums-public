@@ -544,3 +544,60 @@ async fn housekeeping() {
     h.send(Method::DELETE, &format!("/api/experiments/{old_name}?run=1"), json!({})).await;
     assert!(!legacy.exists());
 }
+
+static TEST_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_are_cancelled() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let marker = repo.path().join("child.pid");
+    let partial = repo.path().join("out.partial");
+    std::fs::write(&partial, "half a ledger").unwrap();
+    // A helper with a worker process of its own (like a DataLoader worker), both sleeping
+    let script = format!(
+        "import os, subprocess, sys, time\np = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n\
+         open({:?}, 'w').write(str(p.pid))\ntime.sleep(120)\n",
+        marker.display().to_string()
+    );
+    let worktree = repo.path().to_path_buf();
+    let running = h
+        .app
+        .spawn_python_job(None, "ledger", worktree.clone(), &["-c", &script], Some(&TEST_SLOT), Some(partial.clone()), None)
+        .unwrap();
+    // A second one waits for the slot
+    let waiting = h.app.spawn_python_job(None, "ledger", worktree, &["-c", "print('ran')"], Some(&TEST_SLOT), None, None).unwrap();
+    for _ in 0..100 {
+        if marker.exists() && !std::fs::read_to_string(&marker).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let child: i64 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+
+    // Cancelling the waiting one ends it at once, without running it
+    assert_eq!(h.send(Method::POST, &format!("/api/jobs/{waiting}/cancel"), json!({})).await["status"], "cancelled");
+    assert_eq!(h.get(&format!("/api/jobs/{waiting}")).await["status"], "cancelled");
+    // The running one is stopped with its worker, its partial file removed
+    let t0 = std::time::Instant::now();
+    assert_eq!(h.send(Method::POST, &format!("/api/jobs/{running}/cancel"), json!({})).await["status"], "stopping");
+    let job = h.wait_job(running).await;
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    for _ in 0..50 {
+        if !expmgr::procs::alive(child) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!expmgr::procs::alive(child), "the worker survived");
+    assert!(!partial.exists());
+    // The waiting job never ran, even though the slot is free now
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let job = h.get(&format!("/api/jobs/{waiting}")).await;
+    assert_eq!(job["status"], "cancelled");
+    assert!(!job["log"].as_str().unwrap_or("").contains("ran"), "{job}");
+    // A finished job cannot be cancelled
+    let (status, _) = h.call(Method::POST, &format!("/api/jobs/{running}/cancel"), None, true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

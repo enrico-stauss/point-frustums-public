@@ -199,6 +199,7 @@ All under `/api`, JSON unless noted:
 | GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
 | PUT | `/queue` | `{order: [all queued names]}` |
 | GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import |
+| POST | `/jobs/{id}/cancel` | cancel a render or ledger job: a waiting one never starts, a running one is stopped with its process group (SIGTERM, SIGKILL after 5 s), a ledger's partial file is removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
 

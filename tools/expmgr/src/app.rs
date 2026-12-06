@@ -33,6 +33,10 @@ pub struct App {
     import_lock: tokio::sync::Mutex<()>,
     /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
+    /// Cancellable jobs (render, ledger) in flight: the pid of their process group once it runs
+    job_procs: Mutex<HashMap<i64, Option<i64>>>,
+    /// Jobs cancelled while in flight
+    cancelled_jobs: Mutex<HashSet<i64>>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -188,6 +192,8 @@ impl App {
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
+            job_procs: Mutex::new(HashMap::new()),
+            cancelled_jobs: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -229,6 +235,96 @@ impl App {
         let mut all = vec!["-P"];
         all.extend_from_slice(args);
         procs::run(&python, &all, worktree, &env).await
+    }
+
+    // --- cancellable jobs ----------------------------------------------------------------------------------------------
+    /// Run a Python helper (`python -P <args>` in the worktree) as a cancellable job in the background, after waiting
+    /// for a slot if given; `on_cancel` is a file to remove if the job is cancelled, `result` what a finished job
+    /// records. Returns the job id.
+    pub fn spawn_python_job(
+        self: &Arc<Self>,
+        experiment: Option<&str>,
+        kind: &str,
+        worktree: PathBuf,
+        args: &[&str],
+        slot: Option<&'static tokio::sync::Semaphore>,
+        on_cancel: Option<PathBuf>,
+        result: Option<Value>,
+    ) -> Result<i64> {
+        let job = self.db().job_start(experiment, kind)?;
+        self.job_procs.lock().unwrap().insert(job, None);
+        let app = self.clone();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tokio::spawn(async move {
+            let _slot = match slot {
+                Some(s) => Some(s.acquire().await),
+                None => None,
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok, log) = match app.python_job(job, &worktree, &args).await {
+                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
+                Err(e) => (false, format!("{e:#}")),
+            };
+            if let Some(path) = on_cancel.filter(|_| app.job_is_cancelled(job)) {
+                let _ = std::fs::remove_file(path);
+            }
+            app.job_finish(job, ok, &log, result.as_ref());
+        });
+        Ok(job)
+    }
+
+    fn job_is_cancelled(&self, job: i64) -> bool {
+        self.cancelled_jobs.lock().unwrap().contains(&job)
+    }
+
+    /// Run a job's Python helper in its own process group, unless the job was cancelled before it got to run
+    async fn python_job(&self, job: i64, worktree: &Path, args: &[&str]) -> Result<procs::Output> {
+        if self.job_is_cancelled(job) {
+            bail!("cancelled before it started");
+        }
+        let env = self.python_env(worktree, None);
+        let python = self.settings.python.to_string_lossy().to_string();
+        let mut all = vec!["-P"];
+        all.extend_from_slice(args);
+        let out = procs::run_in_group(&python, &all, worktree, &env, |pid| {
+            self.job_procs.lock().unwrap().insert(job, Some(pid));
+        })
+        .await;
+        self.job_procs.lock().unwrap().remove(&job);
+        out
+    }
+
+    /// End a job: done/failed, or cancelled if it was
+    fn job_finish(&self, job: i64, ok: bool, log: &str, result: Option<&serde_json::Value>) {
+        self.job_procs.lock().unwrap().remove(&job);
+        let cancelled = self.cancelled_jobs.lock().unwrap().remove(&job);
+        let _ = if cancelled {
+            self.db().job_cancelled(job, Some(&format!("cancelled\n{}", procs::tail(log, 6000))))
+        } else {
+            self.db().job_end(job, ok, &procs::tail(log, 6000), result)
+        };
+    }
+
+    /// Cancel a render or ledger job: one still waiting for its turn ends now, a running one gets SIGTERM (its whole
+    /// process group), SIGKILL 5 s later if it is still there
+    pub fn cancel_job(self: &Arc<Self>, job: i64) -> Result<String> {
+        let pid = match self.job_procs.lock().unwrap().get(&job) {
+            None => bail!("job {job} is not a running render or ledger job"),
+            Some(pid) => *pid,
+        };
+        self.cancelled_jobs.lock().unwrap().insert(job);
+        let Some(pid) = pid else {
+            self.db().job_cancelled(job, Some("cancelled before it started"))?;
+            return Ok("cancelled".into());
+        };
+        procs::signal_group(pid, libc::SIGTERM);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if procs::alive(pid) {
+                procs::signal_group(pid, libc::SIGKILL);
+            }
+        });
+        Ok("stopping".into())
     }
 
     // --- create --------------------------------------------------------------------------------------------------------
@@ -1303,22 +1399,12 @@ impl App {
         };
         let config = config.display().to_string();
         let db_path = e.metrics_db.clone().context("no metrics store")?;
-        let job = self.db().job_start(Some(name), "render")?;
-        let app = self.clone();
-        let (ckpt, samples, split) = (ckpt_path.display().to_string(), items.join(","), split.to_string());
-        tokio::spawn(async move {
-            let args = [
-                "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &samples,
-                "--split", &split,
-            ];
-            let out = app.python(&worktree, &args).await;
-            let (ok, log) = match out {
-                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
-                Err(e) => (false, format!("{e:#}")),
-            };
-            let _ = app.db().job_end(job, ok, &procs::tail(&log, 6000), None);
-        });
-        Ok(job)
+        let (ckpt, samples) = (ckpt_path.display().to_string(), items.join(","));
+        let args = [
+            "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &samples,
+            "--split", split,
+        ];
+        self.spawn_python_job(Some(name), "render", worktree, &args, None, None, None)
     }
 }
 
@@ -1366,27 +1452,19 @@ impl App {
         std::fs::create_dir_all(&dir)?;
         let out = dir.join(format!("{stem}-{split}-{frames}-{mtime}.db"));
         let split = split_static(split);
-        let job = self.db().job_start(Some(name), "ledger")?;
-        let app = self.clone();
-        let (config, ckpt, out, name) = (config.display().to_string(), ckpt_path.display().to_string(), out.display().to_string(), name.to_string());
-        tokio::spawn(async move {
-            let _slot = LEDGER_SLOT.acquire().await;
-            let frames = frames.to_string();
-            let mut args = vec![
-                "-m", "expmgr.ledger", "--config", &config, "--ckpt", &ckpt, "--out", &out, "--split", split,
-                "--frames", &frames, "--experiment", &name,
-            ];
-            if !probes {
-                args.push("--no-probes");
-            }
-            let res = app.python(&worktree, &args).await;
-            let (ok, log) = match res {
-                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
-                Err(e) => (false, format!("{e:#}")),
-            };
-            let _ = app.db().job_end(job, ok, &procs::tail(&log, 6000), Some(&json!({"ledger": out})));
-        });
-        Ok(job)
+        let (config, ckpt, out) = (config.display().to_string(), ckpt_path.display().to_string(), out.display().to_string());
+        let frames = frames.to_string();
+        let mut args = vec![
+            "-m", "expmgr.ledger", "--config", &config, "--ckpt", &ckpt, "--out", &out, "--split", split,
+            "--frames", &frames, "--experiment", name,
+        ];
+        if !probes {
+            args.push("--no-probes");
+        }
+        // A cancelled ledger leaves no partial file behind
+        let partial = PathBuf::from(format!("{out}.partial"));
+        let result = json!({"ledger": out});
+        self.spawn_python_job(Some(name), "ledger", worktree, &args, Some(&LEDGER_SLOT), Some(partial), Some(result))
     }
 }
 

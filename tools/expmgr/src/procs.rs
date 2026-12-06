@@ -53,6 +53,39 @@ pub async fn run(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)
     })
 }
 
+/// Run a command to completion in its own process group (so it can be cancelled with its workers, see signal_group);
+/// `on_spawn` gets its pid
+pub async fn run_in_group(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, String)],
+    on_spawn: impl FnOnce(i64),
+) -> Result<Output> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().with_context(|| format!("spawn {program} {args:?}"))?;
+    if let Some(pid) = child.id() {
+        on_spawn(pid as i64);
+    }
+    let out = child.wait_with_output().await?;
+    Ok(Output {
+        ok: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
 /// Whether a process exists (and is not a zombie)
 pub fn alive(pid: i64) -> bool {
     if pid <= 0 {

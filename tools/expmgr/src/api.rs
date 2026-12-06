@@ -92,6 +92,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/resume", post(resume))
         .route("/jobs", get(jobs))
         .route("/jobs/{id}", get(job))
+        .route("/jobs/{id}/cancel", post(job_cancel))
         .route("/import", post(import))
         .route("/system", get(system))
         .route("/refs", get(refs))
@@ -900,6 +901,11 @@ async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>>
     let jobs = app.db().jobs(None, 500)?;
     let job = jobs.into_iter().find(|j| j.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
     Ok(Json(serde_json::to_value(job).unwrap()))
+}
+
+async fn job_cancel(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
+    let status = app.cancel_job(id).map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "status": status })))
 }
 
 #[derive(Deserialize, Default)]

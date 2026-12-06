@@ -237,7 +237,10 @@
           const { job } = await api(`/experiments/${ep(exp.value)}/ledgers`, { method: "POST", json: body });
           toast(`Ledger job ${job} started`);
           showJobs();
-          waitJob(job).then((j) => { const ok = j.status !== "failed"; toast(ok ? "Ledger ready" : "Ledger failed: see the job log"); showJobs(); if (ok) render(); }).catch(() => {});
+          waitJob(job).then((j) => {
+            const msg = { done: "Ledger ready", cancelled: "Ledger cancelled" }[j.status] || "Ledger failed: see the job log";
+            toast(msg); showJobs(); if (j.status === "done") render();
+          }).catch(() => {});
         } catch (err) { toast(err.message); }
       };
       showJobs();
@@ -248,7 +251,18 @@
       if (!el) return;
       const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === "ledger").slice(0, 6);
       el.innerHTML = jobs.length ? `<table><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
-        <td>${j.status === "running" ? "running / waiting" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td></tr>`).join("")}</tbody></table>` : "";
+        <td>${j.status === "running" ? "running / waiting" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
+        <td>${j.status === "running" ? `<button class="small" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table>` : "";
+      el.querySelectorAll("[data-cancel]").forEach((b) => {
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" });
+            toast(`Cancelling ledger job ${b.dataset.cancel}`);
+            setTimeout(showJobs, 1500);
+          } catch (err) { toast(err.message); b.disabled = false; }
+        };
+      });
     }
 
     async function loadDuel() {

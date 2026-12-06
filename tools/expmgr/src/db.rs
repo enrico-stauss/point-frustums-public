@@ -528,6 +528,15 @@ impl Db {
         Ok(())
     }
 
+    /// Mark a job as cancelled (keeps the log it has, if any)
+    pub fn job_cancelled(&self, id: i64, log: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = 'cancelled', ended = ?, log = COALESCE(?, log) WHERE id = ?",
+            params![now(), log, id],
+        )?;
+        Ok(())
+    }
+
     pub fn jobs(&self, experiment: Option<&str>, limit: usize) -> Result<Vec<Job>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, experiment, kind, status, created, ended, log, result FROM jobs \
