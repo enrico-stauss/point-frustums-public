@@ -287,3 +287,42 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 
 .pairing { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin: 8px 0 12px; }
 .pairing .qr svg { width: 200px; height: 200px; background: #fff; border-radius: 6px; display: block; }
+
+/* --- object duel ---------------------------------------------------------------------------------------------------- */
+.duel .duel-head { align-items: baseline; }
+.duel-pick { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; margin-bottom: 12px; }
+.duel-pick .field select { max-width: min(560px, 86vw); }
+.duel-build { margin-bottom: 12px; }
+.duel-build summary { cursor: pointer; font-weight: 600; }
+.duel-meta { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 10px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
+.tile .t { font-size: 12px; color: var(--ink-2); }
+.tile .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.insights { margin-bottom: 12px; }
+.insights ul { margin: 0; padding-left: 18px; }
+.insights li { margin: 3px 0; }
+.duel-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; }
+@media (max-width: 900px) { .duel-grid { grid-template-columns: minmax(0, 1fr); } }
+.duel-charts { margin-bottom: 12px; }
+svg.battle { width: 100%; max-width: 560px; display: block; margin: 0 auto; }
+svg.battle .cell { stroke: var(--surface); stroke-width: 1.5; cursor: pointer; }
+svg.battle .cell:hover { stroke: var(--ink-2); }
+svg.battle .cell.sel { stroke: var(--ink); stroke-width: 2.5; }
+svg.battle .ring { fill: none; stroke: var(--axis); stroke-width: 0.6; stroke-dasharray: 2 3; pointer-events: none; }
+svg.battle .rl { font-size: 10px; fill: var(--ink-3); pointer-events: none; }
+svg.battle .dot { stroke: var(--surface); stroke-width: 0.5; pointer-events: none; }
+svg.battle .ego { fill: var(--ink); }
+.map-legend { display: flex; justify-content: space-between; max-width: 560px; margin: 4px auto 0; }
+.duel table tr[data-c], .duel table tr.click { cursor: pointer; }
+.duel table tr.sel td { background: var(--surface-2); }
+.dbar { position: relative; display: inline-block; width: 70px; height: 8px; background: var(--surface-2); border-radius: 4px; vertical-align: middle; margin-right: 6px; overflow: hidden; }
+.dbar span { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+.dbar::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--axis); }
+.disputed { max-height: 460px; overflow: auto; }
+.duel-viewer { height: 460px; position: relative; border-radius: var(--radius); overflow: hidden; background: #0d0f12; }
+.legend-row { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; }
+.legend-row i { display: inline-block; width: 12px; height: 3px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
+.err-ink { color: var(--critical); }
+svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer-events: none; }

@@ -101,6 +101,15 @@
       this.pending = false;
     }
 
+    /* Look at a point of the ground plane from a distance (m) */
+    focus(x, y, dist = 18) {
+      this.cam.target = [x, y, 0];
+      this.cam.dist = dist;
+      this.cam.yaw = Math.atan2(y, x) + Math.PI; // from the sensor's side, looking outwards
+      this.cam.pitch = 0.75;
+      this.request();
+    }
+
     destroy() {
       this.ro.disconnect();
       const ext = this.gl.getExtension("WEBGL_lose_context");
@@ -172,11 +181,12 @@
         }
       };
       const keep = (b) => !s.classes || s.classes.has(b.c);
-      if (s.gt) for (const b of this.frame.boxes.gt || []) if (keep(b)) add(b, hexColor("#2fd65a", 1));
+      // A box may bring its own color (`col`, hex; `a`: alpha of a target box), e.g. two runs in one frame
+      if (s.gt) for (const b of this.frame.boxes.gt || []) if (keep(b)) add(b, hexColor(b.col || "#2fd65a", b.a ?? 1));
       if (s.det) {
         for (const b of this.frame.boxes.det || []) {
           if (b.s < s.minScore || !keep(b)) continue;
-          add(b, hexColor("#ff8a3d", 0.35 + 0.65 * Math.min(1, b.s)));
+          add(b, hexColor(b.col || "#ff8a3d", 0.35 + 0.65 * Math.min(1, b.s)));
         }
       }
       const gl = this.gl;

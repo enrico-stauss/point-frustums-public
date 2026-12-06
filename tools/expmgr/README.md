@@ -75,6 +75,25 @@ training), also of imported runs: they render with the config saved next to the 
 the queue scripts ran them with (`<run>:code-<x>` or the only `training_logs/code-<x>` in a script that names the run;
 else chosen in the UI, and remembered). Rendered frames are kept when a run is re-imported.
 
+## Object duel
+
+`Duel` compares two runs object by object instead of by aggregate metrics. Each run first gets an *object ledger* of a
+checkpoint (built in the Duel tab or `POST .../ledgers`; `python -m expmgr.ledger`, CPU, one at a time, ~1–2 s per
+frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
+detection that claims it (nuScenes matching, 2 m), and every detection. Ledgers with the same split and frame count
+cover the same samples; the duel joins the objects by sample, class and centre.
+
+An object is *found* by a run if its score reaches the run's operating threshold for the class: by default the
+threshold of the best F1 of the class for each run (models with differently calibrated scores meet at their own best
+trade-off), or a fixed score. The page shows who finds what (both / only A / only B / neither), a battle map (bird's
+eye view: per range ring and direction the net share of objects only one run finds), recall by range, points in the
+box and size, a per-class table, generated observations and the disputed objects, each opening in the 3D viewer with
+both runs' detections.
+
+Context probes (on by default) run each frame three more times: *ghost* without the points inside the (enlarged)
+annotated boxes (an object found anyway is detected from its surroundings), *solo* with only those points (the object's
+own points suffice), *void* without any points (the learned prior).
+
 ## Workflow
 
 1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
@@ -143,10 +162,13 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
 | GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
+| GET/POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/ledgers/{file}`, `/frames/{idx}`, `/frames/{idx}/points` | objects and detections as columns / one frame's boxes / its points (deflate) |
+| GET | `/ledgers` | the ledgers of all experiments |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
 | PUT | `/queue` | `{order: [all queued names]}` |
-| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, import |
+| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import |
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
 
@@ -158,7 +180,7 @@ tools/expmgr/
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
-              configdocs.py (parameter descriptions)
+              ledger.py (object ledgers), configdocs.py (parameter descriptions)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)

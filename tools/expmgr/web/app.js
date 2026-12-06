@@ -134,11 +134,12 @@
     const { parts, query } = parseHash();
     const main = $("#main");
     document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
-      a.dataset.nav === (parts[0] === "compare" ? "compare" : parts[0] === "system" ? "system" : "experiments")));
+      a.dataset.nav === (["compare", "system", "duel"].includes(parts[0]) ? parts[0] : "experiments")));
     try {
       if (parts[0] === "exp" && parts[1] && parts[2]) await experimentPage(main, `${parts[1]}/${parts[2]}`, parts[3] || "overview");
       else if (parts[0] === "compare") await comparePage(main, query);
       else if (parts[0] === "system") await systemPage(main);
+      else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $ });
       else await experimentsPage(main);
     } catch (e) {
       main.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;

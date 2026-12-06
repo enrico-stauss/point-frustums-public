@@ -7,6 +7,7 @@ pub mod cli;
 pub mod configtree;
 pub mod db;
 pub mod git;
+pub mod ledger;
 pub mod metrics;
 pub mod procs;
 pub mod settings;

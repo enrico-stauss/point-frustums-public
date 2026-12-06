@@ -1019,6 +1019,78 @@ impl App {
     }
 }
 
+/// One ledger at a time (each uses a few CPU threads next to a training); later requests wait in line
+static LEDGER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+impl App {
+    /// Build the object ledger of a checkpoint (`python -m expmgr.ledger`) into `<run dir>/ledgers/`
+    pub async fn ledger_job(self: &Arc<Self>, name: &str, ckpt: &str, split: &str, frames: u32, probes: bool, code: Option<&str>) -> Result<i64> {
+        let e = self.get(name)?;
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let ckpt_path = run_dir.join(ckpt).canonicalize().with_context(|| format!("checkpoint {ckpt}"))?;
+        if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
+            bail!("the checkpoint must be a .ckpt file inside the run directory");
+        }
+        if !matches!(split, "val" | "train") {
+            bail!("split must be val or train");
+        }
+        if !(10..=6100).contains(&frames) {
+            bail!("frames: 10 to 6100");
+        }
+        let (worktree, config) = match e.kind.as_str() {
+            "managed" => (PathBuf::from(e.worktree.as_deref().context("no worktree")?), self.config_path(&e)?),
+            _ => {
+                let config = ckpt_path.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file());
+                let config = config.context("no config.yaml next to the checkpoint")?;
+                // The code: given (a worktree of the repository; not remembered) or the guess of the run's worktree
+                let worktree = match code.filter(|c| !c.is_empty()) {
+                    Some(c) => {
+                        let c = PathBuf::from(c);
+                        if !self.worktrees().await.contains(&c) {
+                            bail!("{} is not a worktree of the repository", c.display());
+                        }
+                        c
+                    }
+                    None => self.legacy_code_dir(&e).context("unknown code of this run: choose its worktree")?,
+                };
+                (worktree, config)
+            }
+        };
+        let stem = ckpt_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let mtime = std::fs::metadata(&ckpt_path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let dir = crate::ledger::dir(&run_dir);
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join(format!("{stem}-{split}-{frames}-{mtime}.db"));
+        let split = split_static(split);
+        let job = self.db().job_start(Some(name), "ledger")?;
+        let app = self.clone();
+        let (config, ckpt, out, name) = (config.display().to_string(), ckpt_path.display().to_string(), out.display().to_string(), name.to_string());
+        tokio::spawn(async move {
+            let _slot = LEDGER_SLOT.acquire().await;
+            let frames = frames.to_string();
+            let mut args = vec![
+                "-m", "expmgr.ledger", "--config", &config, "--ckpt", &ckpt, "--out", &out, "--split", split,
+                "--frames", &frames, "--experiment", &name,
+            ];
+            if !probes {
+                args.push("--no-probes");
+            }
+            let res = app.python(&worktree, &args).await;
+            let (ok, log) = match res {
+                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
+                Err(e) => (false, format!("{e:#}")),
+            };
+            let _ = app.db().job_end(job, ok, &procs::tail(&log, 6000), Some(&json!({"ledger": out})));
+        });
+        Ok(job)
+    }
+}
+
+fn split_static(split: &str) -> &'static str {
+    if split == "train" { "train" } else { "val" }
+}
+
 struct BusyGuard<'a> {
     app: &'a App,
     name: String,

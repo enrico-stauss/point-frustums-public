@@ -43,6 +43,7 @@ const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const CHARTS_JS: &str = include_str!("../web/charts.js");
 const VIEWER_JS: &str = include_str!("../web/viewer.js");
+const DUEL_JS: &str = include_str!("../web/duel.js");
 const STYLE: &str = include_str!("../web/style.css");
 const LOGIN: &str = include_str!("../web/login.html");
 const ICON: &str = include_str!("../web/icon.svg");
@@ -68,6 +69,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
         .route("/experiments/{group}/{name}/render", post(render))
         .route("/experiments/{group}/{name}/render-info", get(render_info))
+        .route("/experiments/{group}/{name}/ledgers", get(ledgers_of).post(ledger_create))
+        .route("/experiments/{group}/{name}/ledgers/{file}", get(ledger_load))
+        .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}", get(ledger_frame))
+        .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points", get(ledger_points))
+        .route("/ledgers", get(ledgers_all))
         .route("/experiments/{group}/{name}/config-from", get(config_from))
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
@@ -92,6 +98,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.js", get(|| async { asset("app.js", APP_JS, "text/javascript") }))
         .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
+        .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
         .route("/style.css", get(|| async { asset("style.css", STYLE, "text/css") }))
         .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)
@@ -688,6 +695,89 @@ async fn render_info(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) 
     }
     let worktrees = app.worktrees().await;
     Ok(Json(json!({"code": app.legacy_code_dir(&e), "worktrees": worktrees})))
+}
+
+// --- Object ledgers -----------------------------------------------------------------------------------------------------
+
+fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {
+    crate::ledger::check_name(file)?;
+    let e = app.get(name)?;
+    let run = e.run_dir.ok_or_else(|| anyhow::anyhow!("no run dir"))?;
+    let path = crate::ledger::dir(Path::new(&run)).join(file);
+    if !path.is_file() {
+        anyhow::bail!("no ledger {file}");
+    }
+    Ok(path)
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> ApiResult<T> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??)
+}
+
+async fn ledgers_of(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let e = app.get(&format!("{g}/{n}"))?;
+    let Some(run) = e.run_dir else { return Ok(Json(json!([]))) };
+    Ok(Json(blocking(move || Ok(Value::Array(crate::ledger::list(Path::new(&run))))).await?))
+}
+
+/// The ledgers of all experiments: [{experiment, file, bytes, meta}]
+async fn ledgers_all(State(app): S) -> ApiResult<Json<Value>> {
+    let app2 = app.clone();
+    Ok(Json(
+        blocking(move || {
+            let mut out = vec![];
+            for e in app2.db().list(true)? {
+                let Some(run) = e.run_dir.as_deref() else { continue };
+                for mut l in crate::ledger::list(Path::new(run)) {
+                    l["experiment"] = json!(e.name);
+                    out.push(l);
+                }
+            }
+            Ok(Value::Array(out))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct LedgerBody {
+    ckpt: String,
+    split: Option<String>,
+    frames: Option<u32>,
+    probes: Option<bool>,
+    code: Option<String>,
+}
+
+async fn ledger_create(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<LedgerBody>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    let job = app
+        .ledger_job(&name, &b.ckpt, b.split.as_deref().unwrap_or("val"), b.frames.unwrap_or(600), b.probes.unwrap_or(true), b.code.as_deref())
+        .await?;
+    Ok(Json(json!({"job": job})))
+}
+
+async fn ledger_load(State(app): S, UrlPath((g, n, file)): UrlPath<(String, String, String)>) -> ApiResult<Json<Value>> {
+    let path = ledger_path(&app, &format!("{g}/{n}"), &file)?;
+    Ok(Json(blocking(move || crate::ledger::load(&path)).await?))
+}
+
+async fn ledger_frame(State(app): S, UrlPath((g, n, file, idx)): UrlPath<(String, String, String, i64)>) -> ApiResult<Json<Value>> {
+    let path = ledger_path(&app, &format!("{g}/{n}"), &file)?;
+    Ok(Json(blocking(move || crate::ledger::frame(&path, idx)).await?))
+}
+
+async fn ledger_points(State(app): S, UrlPath((g, n, file, idx)): UrlPath<(String, String, String, i64)>) -> ApiResult<Response> {
+    let path = ledger_path(&app, &format!("{g}/{n}"), &file)?;
+    let data = blocking(move || crate::ledger::points(&path, idx)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_ENCODING, "deflate"),
+            (header::CACHE_CONTROL, "private, max-age=86400, immutable"),
+        ],
+        Body::from(data),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
