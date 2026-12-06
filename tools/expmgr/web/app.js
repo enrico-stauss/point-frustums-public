@@ -242,8 +242,21 @@
     const frac = p.fraction ?? 0;
     const epoch = p.epoch !== null && p.epoch !== undefined ? `${p.epoch + 1}/${p.max_epochs ?? "?"}` : "–";
     const etaLeft = p.eta ? p.eta - now() : null;
+    // Two bars as in the old dashboard: the current epoch (or validation) and the whole run
+    const live = ["training", "validating", "stalled"].includes(p.phase);
+    const bars = [];
+    if (live && p.phase === "validating" && p.batches) {
+      bars.push(["Validation", "", p.batch / p.batches, `${p.batch ?? 0}/${p.batches} batches`]);
+    } else if (live && p.steps_per_epoch && p.step !== null && p.step !== undefined && p.epoch !== null && p.epoch !== undefined) {
+      const inEpoch = Math.min(1, Math.max(0, (p.step - p.epoch * p.steps_per_epoch) / p.steps_per_epoch));
+      const ends = p.s_per_step ? ` · ends ${clock(now() + (1 - inEpoch) * p.steps_per_epoch * p.s_per_step)}` : "";
+      bars.push([`Epoch ${p.epoch + 1}`, "", inEpoch, `${Math.floor(100 * inEpoch)} %${ends}`]);
+    }
+    bars.push(["Run", phaseOf(e) === "finished" ? "done" : "", frac, `${Math.floor(100 * frac)} %${live && p.eta ? " · ends " + clock(p.eta) : ""}`]);
     return `
-      <div class="progress ${phaseOf(e) === "finished" ? "done" : ""}"><div style="width:${(frac * 100).toFixed(1)}%"></div></div>
+      <div class="pbars">${bars.map(([label, cls, f, info]) => `<div class="pbar">
+        <div class="head"><span class="l">${esc(label)}</span><span class="i">${info}</span></div>
+        <div class="progress ${cls}"><div style="width:${(100 * Math.min(1, f)).toFixed(1)}%"></div></div></div>`).join("")}</div>
       <div class="stats">
         <div class="stat"><div class="v">${(frac * 100).toFixed(1)}%</div><div class="l">done</div></div>
         <div class="stat"><div class="v">${epoch}</div><div class="l">epoch</div></div>
