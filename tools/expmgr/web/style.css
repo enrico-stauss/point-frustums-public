@@ -342,3 +342,9 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .recovery li { margin: 4px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .copyable { position: relative; }
 .copyable > .copy { position: absolute; top: 4px; right: 4px; z-index: 1; font-size: 12px; padding: 2px 8px; background: var(--surface); }
+.multi.grouped { gap: 0; }
+.multi.grouped details { margin: 2px 0; }
+.multi.grouped summary { cursor: pointer; padding: 3px 0; position: sticky; top: -6px; background: var(--surface); }
+.multi.grouped label { padding-left: 16px; }
+.hgroup-head .grow { flex: 1; }
+.nowrap { white-space: nowrap; }

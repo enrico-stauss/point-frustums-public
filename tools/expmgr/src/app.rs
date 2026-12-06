@@ -72,6 +72,8 @@ fn null() -> rusqlite::types::Value {
 
 /// The scheduler state key of the queue hold (see Db::state)
 pub const QUEUE_HOLD: &str = "queue_hold";
+/// The scheduler state key of the legacy runs removed from expmgr (JSON list of run names)
+pub const IGNORED_RUNS: &str = "ignored_runs";
 
 /// The run's own record says it is still running: its process ended without the launcher recording an exit (killed,
 /// machine crash or reboot)
@@ -84,6 +86,25 @@ fn ended_unexpectedly(e: &Experiment) -> bool {
         .unwrap_or_default();
     let status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
     recorded.get("exit_code").is_none() && matches!(status, "" | "running")
+}
+
+/// Bytes and files of a directory tree; `filter` selects the files counted (by path)
+pub fn tree_size(dir: &Path, filter: &dyn Fn(&Path) -> bool) -> (u64, u64) {
+    let (mut bytes, mut files) = (0, 0);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let Ok(t) = entry.file_type() else { continue };
+            if t.is_dir() {
+                stack.push(entry.path());
+            } else if t.is_file() && filter(&entry.path()) {
+                bytes += entry.metadata().map_or(0, |m| m.len());
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
 }
 
 /// A directory tree without files (only empty directories)
@@ -633,8 +654,100 @@ impl App {
         Ok(json!({"resumed": resumed, "errors": errors}))
     }
 
+    /// Legacy runs removed from expmgr (their files kept): not imported again
+    pub fn ignored_runs(&self) -> Vec<String> {
+        self.db()
+            .state(IGNORED_RUNS)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()))
+            .unwrap_or_default()
+    }
+
+    fn set_ignored_runs(&self, runs: &[String]) -> Result<()> {
+        let value = json!(runs);
+        self.db().set_state(IGNORED_RUNS, if runs.is_empty() { None } else { Some(&value) })
+    }
+
+    /// Import a removed legacy run again
+    pub async fn restore_run(&self, run: &str) -> Result<Value> {
+        let mut runs = self.ignored_runs();
+        if !runs.iter().any(|r| r == run) {
+            bail!("{run} was not removed");
+        }
+        runs.retain(|r| r != run);
+        self.set_ignored_runs(&runs)?;
+        self.import(Some(vec![run.to_string()]), false).await
+    }
+
+    /// The legacy run directory of an imported experiment, if it is one that may be deleted: directly under the
+    /// legacy logs, a TensorBoard run (lightning_logs inside), not a code/config/state directory
+    fn legacy_run_dir(&self, e: &Experiment) -> Option<PathBuf> {
+        let dir = PathBuf::from(e.run_dir.as_deref()?);
+        let name = dir.file_name()?.to_string_lossy().to_string();
+        let ok = dir.parent() == Some(self.settings.legacy_logs.as_path())
+            && !["code-", "configs-", "expmgr", "experiments", "dashboard"].iter().any(|p| name.starts_with(p))
+            && dir.join("lightning_logs").is_dir();
+        ok.then_some(dir)
+    }
+
+    /// Remove an imported run: its import (metrics store) and its entry; it is not imported again. With
+    /// `delete_files` its legacy run directory (TensorBoard logs, checkpoints, ledgers) is deleted as well.
+    async fn delete_imported(&self, e: &Experiment, delete_files: bool) -> Result<()> {
+        let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
+        let run = run.context("imported run without a run directory")?;
+        if self.running_legacy_runs().contains(&run) {
+            bail!("{} is still training", e.name);
+        }
+        let store = self.settings.imported_dir().join(&run);
+        if store.starts_with(self.settings.imported_dir()) && store.is_dir() {
+            std::fs::remove_dir_all(&store)?;
+        }
+        if delete_files {
+            let dir = self.legacy_run_dir(e).with_context(|| format!("{}: not a legacy run directory that can be deleted", e.name))?;
+            std::fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
+            tracing::info!("{}: deleted {}", e.name, dir.display());
+        }
+        let mut runs = self.ignored_runs();
+        if !runs.contains(&run) {
+            runs.push(run);
+            self.set_ignored_runs(&runs)?;
+        }
+        self.db().delete(&e.name)?;
+        Ok(())
+    }
+
+    /// Disk use per experiment (archived ones included), largest first
+    pub fn storage(&self) -> Result<Value> {
+        let mut rows = vec![];
+        for e in self.db().list(true)? {
+            let run = e.run_dir.as_deref().map(PathBuf::from);
+            let size = |f: &dyn Fn(&Path) -> bool| run.as_ref().map_or((0, 0), |r| tree_size(r, f));
+            let (run_bytes, _) = size(&|_| true);
+            let (ckpt_bytes, ckpts) = size(&|p| p.extension().is_some_and(|x| x == "ckpt"));
+            let (ledger_bytes, ledgers) = size(&|p| p.extension().is_some_and(|x| x == "db") && p.parent().is_some_and(|d| d.ends_with("ledgers")));
+            // The metrics store (imported runs: in the state directory; managed: inside the run directory)
+            let store_bytes = match e.kind.as_str() {
+                "imported" => e.metrics_db.as_deref().and_then(|m| Path::new(m).parent()).map_or(0, |d| tree_size(d, &|_| true).0),
+                _ => 0,
+            };
+            let worktree_bytes = e.worktree.as_deref().map_or(0, |w| tree_size(Path::new(w), &|p| !p.components().any(|c| c.as_os_str() == ".git")).0);
+            rows.push(json!({
+                "name": e.name, "group": e.group, "kind": e.kind, "status": e.status.as_str(), "archived": e.archived,
+                "total": run_bytes + store_bytes + worktree_bytes, "run": run_bytes, "checkpoints": ckpt_bytes, "n_checkpoints": ckpts,
+                "ledgers": ledger_bytes, "n_ledgers": ledgers, "store": store_bytes, "worktree": worktree_bytes,
+                "deletable_files": e.kind == "managed" || self.legacy_run_dir(&e).is_some(),
+            }));
+        }
+        rows.sort_by(|a, b| b["total"].as_u64().cmp(&a["total"].as_u64()));
+        Ok(json!({"experiments": rows, "ignored_runs": self.ignored_runs(), "disk_free": procs::disk_free_bytes(&self.settings.experiments)}))
+    }
+
     pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
         let e = self.get(name)?;
+        if e.kind == "imported" {
+            return self.delete_imported(&e, delete_run).await;
+        }
         if e.status.active() || e.status == Status::Creating || self.is_busy(name) {
             bail!("{name} is {}; stop it first", e.status.as_str());
         }
@@ -1035,6 +1148,10 @@ impl App {
         for r in &runs {
             args.extend(["--run", r.as_str()]);
         }
+        let ignored = self.ignored_runs();
+        for r in &ignored {
+            args.extend(["--skip", r.as_str()]);
+        }
         let repo = self.settings.repo.clone();
         let result = self.python(&repo, &args).await;
         let (ok, log, value) = match result {
@@ -1052,6 +1169,9 @@ impl App {
                     continue;
                 }
                 if let Some(run) = item.get("run").and_then(Value::as_str) {
+                    if ignored.iter().any(|r| r == run) {
+                        continue;
+                    }
                     let db_path = out_dir.join(run).join("metrics.db");
                     if db_path.exists() {
                         let source = self.settings.legacy_logs.join(run);

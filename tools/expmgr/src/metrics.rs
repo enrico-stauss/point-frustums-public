@@ -352,6 +352,15 @@ pub fn pointclouds(conn: &Connection) -> Result<Vec<PointcloudInfo>> {
 }
 
 /// The compressed (zlib) point records of a frame
+/// Delete logged/rendered point clouds: one frame (`id`) or all frames of a tag. Returns the number deleted.
+pub fn delete_pointclouds(conn: &Connection, id: Option<i64>, tag: Option<&str>) -> Result<usize> {
+    Ok(match (id, tag) {
+        (Some(id), _) => conn.execute("DELETE FROM pointclouds WHERE id = ?", [id])?,
+        (None, Some(tag)) => conn.execute("DELETE FROM pointclouds WHERE tag = ?", [tag])?,
+        (None, None) => 0,
+    })
+}
+
 pub fn pointcloud_points(conn: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
     Ok(conn.query_row("SELECT points FROM pointclouds WHERE id = ?", [id], |r| r.get(0)).optional()?)
 }

@@ -110,6 +110,14 @@ own points suffice), *void* without any points (the learned prior).
    (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a branch
    with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
 
+## Housekeeping
+
+- **Storage** (System page, measured on demand): disk use per experiment, largest first (checkpoints, ledgers, code),
+  with Archive and Delete. Deleting an imported TensorBoard run removes it from expmgr (not imported again; "Import
+  again" restores it) and, if ticked, its files (`training_logs/<run>`: logs, checkpoints, ledgers).
+- **Groups**: "Archive group" in the history hides all finished runs of a group; an empty group can be deleted.
+- **Point clouds**: delete a frame, or all frames of a tag. **Ledgers**: delete them in the duel's build panel.
+
 ## Crash, reboot and resume
 
 Trainings run detached from the server. When the machine crashes or reboots, start the server again:

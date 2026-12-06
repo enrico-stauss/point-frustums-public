@@ -167,10 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=None, help="Root for relative data paths (default: parent of --logs)")
     parser.add_argument("--run", action="append", default=None)
     parser.add_argument("--if-changed", action="store_true", help="Skip runs whose import is newer than their events")
+    parser.add_argument("--skip", action="append", default=[], help="Runs not to import (removed from expmgr)")
     args = parser.parse_args(argv)
     repo = args.repo or os.path.dirname(os.path.abspath(args.logs))
     runs = find_runs(args.logs)
-    selected = args.run or list(runs)
+    selected = [r for r in (args.run or list(runs)) if r not in set(args.skip)]
     results = []
     for name in selected:
         if name not in runs:

@@ -294,6 +294,18 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Delete a group that no experiment (archived ones included) belongs to
+    pub fn delete_group(&self, name: &str) -> Result<()> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM experiments WHERE grp = ?", [name], |r| r.get(0))?;
+        if n > 0 {
+            bail!("group {name} still has {n} experiment(s) (archived ones included): delete or move them first");
+        }
+        if self.conn.execute("DELETE FROM groups WHERE name = ?", [name])? == 0 {
+            bail!("no group {name}");
+        }
+        Ok(())
+    }
+
     pub fn group(&self, name: &str) -> Result<Option<Group>> {
         Ok(self.groups()?.into_iter().find(|g| g.name == name))
     }

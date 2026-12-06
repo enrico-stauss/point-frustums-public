@@ -190,10 +190,24 @@
               <button class="btn primary" id="b-go">Build</button>
             </div>
             <div id="b-jobs" class="small"></div>
+            ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
+              ${ledgers.map((l) => `<tr><td>${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
+                <td><button class="icon danger" data-del-ledger="${esc(idOf(l))}">Delete</button></td></tr>`).join("")}</tbody></table></div>` : ""}
           </details>
           <div id="duel-body">${st.a && st.b ? `<div class="empty">Loading the ledgers…</div>` : `<div class="empty">Build two ledgers of the same frames to start a duel.</div>`}</div>
         </div>`;
       bindBuild(exps);
+      main.querySelectorAll("[data-del-ledger]").forEach((b) => (b.onclick = async () => {
+        const l = ledgers.find((x) => idOf(x) === b.dataset.delLedger);
+        if (!l || !confirm(`Delete the ledger ${labelOf(l)}? Building it again takes ~20 min.`)) return;
+        try {
+          await api(`/experiments/${ep(l.experiment)}/ledgers/${encodeURIComponent(l.file)}`, { method: "DELETE" });
+          toast("Ledger deleted");
+          if (st.a === idOf(l)) st.a = "";
+          if (st.b === idOf(l)) st.b = "";
+          render();
+        } catch (err) { toast(err.message); }
+      }));
       $("#d-a").onchange = (e) => { st.a = e.target.value; loadDuel(); };
       $("#d-b").onchange = (e) => { st.b = e.target.value; loadDuel(); };
       $("#d-op").onchange = (e) => { st.op = e.target.value; $("#d-fixed-wrap").hidden = st.op !== "fixed"; recompute(); };

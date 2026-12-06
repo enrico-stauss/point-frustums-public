@@ -466,3 +466,81 @@ fn crashed_training_is_resumed_before_the_queue() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// Housekeeping: delete point cloud frames, ledgers and empty groups; storage per experiment; remove an imported
+/// TensorBoard run (not imported again, restorable) and delete one with its files
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn housekeeping() {
+    let repo = project();
+    // A legacy TensorBoard run next to the experiments (training_logs/<run>/lightning_logs/version_0)
+    let python = std::env::var("EXPMGR_TEST_PYTHON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| settings::main_checkout(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap().join(".venv/bin/python"));
+    let legacy = repo.path().join("training_logs/old-run");
+    let script = format!(
+        "from torch.utils.tensorboard import SummaryWriter\nw = SummaryWriter({:?})\nfor s in range(3): w.add_scalar('Loss/sum/train', 1.0 / (s + 1), s)\nw.close()\n",
+        legacy.join("lightning_logs/version_0").display().to_string()
+    );
+    sh(repo.path(), &[python.to_str().unwrap(), "-c", &script]);
+    std::fs::write(legacy.join("lightning_logs/version_0/last.ckpt"), vec![0u8; 1000]).unwrap();
+    let h = harness(repo.path()).await;
+    h.app.import(None, false).await.unwrap();
+    let runs = h.get("/api/experiments").await;
+    let old = runs.as_array().unwrap().iter().find(|e| e["run_dir"].as_str().is_some_and(|d| d.ends_with("old-run"))).cloned().expect("imported");
+    let old_name = old["name"].as_str().unwrap().to_string();
+
+    // A finished experiment with a point cloud and a ledger
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "hk", "name": "a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/hk/a/start?validate=0", json!({})).await;
+    let a = h.wait_status("hk/a", &["finished", "failed"], 120).await;
+    assert_eq!(a["status"], "finished", "{a}");
+    let run = PathBuf::from(a["run_dir"].as_str().unwrap());
+    let store = rusqlite::Connection::open(run.join("metrics.db")).unwrap();
+    for (tag, step) in [("val/0", 8), ("val/0", 16), ("val/1", 16)] {
+        store.execute("INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) VALUES (?, ?, 0, 0, 'val', NULL, 0, '{}', x'', '{}')", rusqlite::params![tag, step]).unwrap();
+    }
+    let frames = h.get("/api/experiments/hk/a/pointclouds").await;
+    let id = frames.as_array().unwrap().iter().find(|f| f["tag"] == "val/1").unwrap()["id"].as_i64().unwrap();
+    assert_eq!(h.send(Method::DELETE, &format!("/api/experiments/hk/a/pointclouds/{id}"), json!({})).await["deleted"], 1);
+    assert_eq!(h.send(Method::DELETE, "/api/experiments/hk/a/pointclouds?tag=val/0", json!({})).await["deleted"], 2);
+    assert!(h.get("/api/experiments/hk/a/pointclouds").await.as_array().unwrap().is_empty());
+    std::fs::create_dir_all(run.join("ledgers")).unwrap();
+    let ledger = rusqlite::Connection::open(run.join("ledgers/last-val-10-1.db")).unwrap();
+    ledger.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('created', '1');").unwrap();
+    drop(ledger);
+    assert_eq!(h.get("/api/ledgers").await.as_array().unwrap().len(), 1);
+    let (status, _) = h.call(Method::DELETE, "/api/experiments/hk/a/ledgers/..%2Fmetrics.db", None, true).await;
+    assert!(status.is_client_error());
+    h.send(Method::DELETE, "/api/experiments/hk/a/ledgers/last-val-10-1.db", json!({})).await;
+    assert!(h.get("/api/ledgers").await.as_array().unwrap().is_empty());
+    assert!(run.join("metrics.db").exists());
+
+    // Storage: sizes per experiment, largest first
+    let st = h.get("/api/storage").await;
+    let rows = st["experiments"].as_array().unwrap();
+    let a_row = rows.iter().find(|r| r["name"] == "hk/a").unwrap();
+    assert!(a_row["run"].as_u64().unwrap() > 0 && a_row["n_checkpoints"].as_u64().unwrap() >= 1, "{a_row}");
+    let old_row = rows.iter().find(|r| r["name"] == old_name.as_str()).unwrap();
+    assert_eq!((old_row["checkpoints"].as_u64(), old_row["deletable_files"].as_bool()), (Some(1000), Some(true)), "{old_row}");
+    assert!(rows.windows(2).all(|w| w[0]["total"].as_u64() >= w[1]["total"].as_u64()));
+
+    // Groups: deleted only when empty
+    h.send(Method::POST, "/api/groups", json!({"name": "empty"})).await;
+    let (status, _) = h.call(Method::DELETE, "/api/groups/hk", None, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    h.send(Method::DELETE, "/api/groups/empty", json!({})).await;
+    assert!(!h.get("/api/groups").await.as_array().unwrap().iter().any(|g| g["name"] == "empty"));
+
+    // An imported run removed without its files: not imported again; restorable
+    h.send(Method::DELETE, &format!("/api/experiments/{old_name}"), json!({})).await;
+    assert!(legacy.join("lightning_logs").is_dir(), "files kept");
+    h.app.import(None, false).await.unwrap();
+    assert!(!h.get("/api/experiments").await.as_array().unwrap().iter().any(|e| e["name"] == old_name.as_str()));
+    assert_eq!(h.get("/api/storage").await["ignored_runs"], json!(["old-run"]));
+    h.send(Method::DELETE, "/api/ignored-runs/old-run", json!({})).await;
+    assert!(h.get("/api/experiments").await.as_array().unwrap().iter().any(|e| e["name"] == old_name.as_str()));
+    // ... and deleted with its files
+    h.send(Method::DELETE, &format!("/api/experiments/{old_name}?run=1"), json!({})).await;
+    assert!(!legacy.exists());
+}

@@ -310,7 +310,8 @@
       return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
         <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
           ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
-          ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}</summary>
+          ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}
+          <span class="grow"></span><button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
         ${historyTable(byGroup.get(g), state, baseline)}</details>`;
     }).join("");
   }
@@ -367,6 +368,12 @@
         if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
         const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
         toast(`${name}: ${r.result}`);
+      } else if (act === "archive-group") {
+        const list = (await api("/experiments")).filter((e) => e.group === name && !e.archived && !["running", "preparing", "stopping", "queued", "creating"].includes(e.status) && !e.alive);
+        if (!list.length) return toast("Nothing to archive");
+        if (!confirm(`Archive the ${list.length} runs of ${name}? They are hidden from the lists and kept (unarchive them on the System page).`)) return;
+        for (const e of list) await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { archived: true } });
+        toast(`${list.length} runs of ${name} archived`);
       } else if (act === "resume") {
         const r = await api(`/experiments/${ep(name)}/resume`, { method: "POST" });
         toast(`${name} resumes from ${r.checkpoint} (first in the queue)`);
@@ -403,12 +410,17 @@
     }
   }
 
-  function deleteDialog(name) {
+  async function deleteDialog(name) {
+    const e = await api(`/experiments/${ep(name)}`);
+    const body = e.kind === "imported"
+      ? `<p style="margin:0">This removes the TensorBoard run from expmgr; it is not imported again (restore it on the System page). Its files stay unless you tick:</p>
+          <label class="check"><input type="checkbox" id="del-run"> Also delete the run's files: <span class="mono small">${esc(e.run_dir || "")}</span> (TensorBoard logs, checkpoints, ledgers)</label>`
+      : `<p style="margin:0">This removes its worktree, <b>including uncommitted code changes</b>. The branch <code>${esc(e.branch || "")}</code> is kept if it holds snapshots of code that ran; an empty run directory goes.</p>
+          <label class="check"><input type="checkbox" id="del-run"> Also delete the run directory (logs, checkpoints, metrics)</label>`;
     return new Promise((resolve) => {
       const d = document.createElement("dialog");
       d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
-        <div class="dlg-body"><p style="margin:0">This removes its worktree, <b>including uncommitted code changes</b>. The branch <code>exp/${esc(name)}</code> is kept.</p>
-          <label class="check"><input type="checkbox" id="del-run"> Also delete the run directory (logs, checkpoints, metrics)</label></div>
+        <div class="dlg-body">${body}</div>
         <div class="dlg-foot"><button id="del-no">Cancel</button><button class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
       document.body.append(d);
       let result = null;
@@ -634,7 +646,7 @@
     if (!managed) btns.push(`<button id="move">Move to group…</button>`);
     if (!["running", "preparing", "stopping", "creating"].includes(e.status)) {
       btns.push(`<button id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
-      if (managed) btns.push(`<button class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
+      if (managed || !e.alive) btns.push(`<button class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
     }
     actions.innerHTML = btns.join("");
     actions.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => action(b.dataset.act, name, () => route())));
@@ -1272,7 +1284,8 @@
             <select id="pc-tag" style="width:100%">${tags.map((t) => `<option>${esc(t)}</option>`).join("")}</select>
             <div style="margin-top:8px"><input type="range" id="pc-step" min="0" max="0" value="0"></div>
             <div class="small muted num" id="pc-step-label"></div>
-            <div class="small faint" id="pc-info" style="margin-top:6px"></div></div>
+            <div class="small faint" id="pc-info" style="margin-top:6px"></div>
+            ${list.length ? `<div class="row" style="margin-top:8px"><button class="icon" id="pc-del" title="Delete this frame">Delete frame</button><button class="icon" id="pc-del-tag" title="Delete every frame of this tag">Delete all of this tag</button></div>` : ""}</div>
           <div class="card"><h3>Display</h3>
             <label class="field">Color by <select id="pc-mode"><option value="1">Intensity</option><option value="0">Height</option><option value="2">Range</option><option value="3">Gray</option></select></label>
             <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="2"></label>
@@ -1331,6 +1344,19 @@
     $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
     $("#pc-step").oninput = show;
     $("#pc-mode").onchange = (ev) => viewer.update({ mode: +ev.target.value });
+    const current = () => { const frames = byTag.get($("#pc-tag").value) || []; return frames[Math.min(+$("#pc-step").value, frames.length - 1)]; };
+    if ($("#pc-del")) $("#pc-del").onclick = async () => {
+      const f = current();
+      if (!f || !confirm(`Delete the frame ${f.tag} (step ${f.step})?`)) return;
+      await api(`/experiments/${ep(e.name)}/pointclouds/${f.id}`, { method: "DELETE" });
+      toast("Frame deleted"); route();
+    };
+    if ($("#pc-del-tag")) $("#pc-del-tag").onclick = async () => {
+      const tag = $("#pc-tag").value, n = (byTag.get(tag) || []).length;
+      if (!confirm(`Delete all ${n} frames of ${tag}?`)) return;
+      await api(`/experiments/${ep(e.name)}/pointclouds?tag=${enc(tag)}`, { method: "DELETE" });
+      toast(`${n} frames deleted`); route();
+    };
     $("#pc-size").oninput = (ev) => viewer.update({ size: +ev.target.value });
     $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); counts(); };
     $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); counts(); };
@@ -1509,6 +1535,21 @@
   }
 
   // --- compare ------------------------------------------------------------------------------------------------------------
+  const CMP_CLOSED = () => new Set(JSON.parse(localStorage.getItem("cmpClosed") || "[]"));
+
+  /* The runs to compare, per group (groups in the order of their latest run), collapsible; a group with a selected run
+     starts open */
+  function compareList(all, names) {
+    const groups = new Map();
+    for (const x of all) { if (!groups.has(x.group)) groups.set(x.group, []); groups.get(x.group).push(x); }
+    const closed = CMP_CLOSED();
+    return [...groups.entries()].map(([g, xs]) => {
+      const selected = xs.filter((x) => names.includes(x.name)).length;
+      return `<details data-group="${esc(g)}" ${closed.has(g) && !selected ? "" : "open"}>
+        <summary><b>${esc(g)}</b> <span class="faint small">${xs.length}${selected ? ` · ${selected} selected` : ""}</span></summary>
+        ${xs.map((x) => `<label class="check" data-name="${esc(x.name)}"><input type="checkbox" value="${esc(x.name)}" ${names.includes(x.name) ? "checked" : ""}>${esc(shortOf(x.name))}${x.archived ? ` <span class="faint small">archived</span>` : ""}</label>`).join("")}</details>`;
+    }).join("");
+  }
   async function comparePage(main, query) {
     const all = (await api("/experiments")).filter((x) => x.metrics_db);
     let names = (query.get("names") || "").split(",").filter(Boolean);
@@ -1517,7 +1558,7 @@
       <div class="row section"><h1 class="grow">Compare</h1></div>
       <div class="grid2 section" style="grid-template-columns: minmax(260px, 340px) 1fr">
         <div class="card"><h3>Experiments</h3><input id="c-filter" placeholder="Filter…" style="width:100%;margin-bottom:6px">
-          <div class="multi" id="c-list" style="max-height:340px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${names.includes(x.name) ? "checked" : ""}>${esc(x.name)}</label>`).join("")}</div></div>
+          <div class="multi grouped" id="c-list" style="max-height:340px">${compareList(all, names)}</div></div>
         <div class="card" style="padding:0" id="c-table"></div></div>
       <div class="row section">
         <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
@@ -1563,7 +1604,22 @@
       for (const [container, charts] of loaded) await fillCharts(container, charts, names.filter((n) => all.some((x) => x.name === n)), st, instances);
     };
     const sync = () => { history.replaceState(null, "", "#/compare?names=" + names.map(enc).join(",")); lastHash = location.hash; };
-    $("#c-filter").oninput = (ev) => main.querySelectorAll("#c-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
+    // Filter: matching runs only, their groups opened (the collapsed state returns when the filter is cleared)
+    $("#c-filter").oninput = (ev) => {
+      const f = ev.target.value.toLowerCase();
+      main.querySelectorAll("#c-list details").forEach((d) => {
+        let any = false;
+        d.querySelectorAll("label").forEach((l) => { l.hidden = !!f && !l.dataset.name.toLowerCase().includes(f); any ||= !l.hidden; });
+        d.hidden = !any;
+        d.open = f ? true : !CMP_CLOSED().has(d.dataset.group);
+      });
+    };
+    main.querySelectorAll("#c-list details").forEach((d) => (d.ontoggle = () => {
+      if ($("#c-filter").value) return;
+      const closed = CMP_CLOSED();
+      d.open ? closed.delete(d.dataset.group) : closed.add(d.dataset.group);
+      localStorage.setItem("cmpClosed", JSON.stringify([...closed]));
+    }));
     main.querySelectorAll("#c-list input").forEach((cb) => (cb.onchange = () => {
       // In the order of selection (the first one is the primary run: its colors come first)
       if (cb.checked) names = [...names.filter((n) => n !== cb.value), cb.value].slice(0, 8);
@@ -1584,7 +1640,8 @@
     const draw = async () => {
       const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
       if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
-      main.innerHTML = `
+      const root = $("#sys");
+      root.innerHTML = `
         <div class="row section"><h1 class="grow">System</h1><button id="import">Re-import TensorBoard runs</button></div>
         <div class="grid2 section">
           <div class="card"><h3>Scheduler</h3><dl class="kv">
@@ -1608,8 +1665,8 @@
           ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
             <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
       $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
-      main.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
-      main.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
+      root.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
+      root.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
         const d = sess.sessions.find((x) => x.id === b.dataset.revoke);
         if (d.current) { location.href = "/logout"; return; }
         if (!confirm(`End the session of ${d.label}? It has to be paired again.`)) return;
@@ -1628,8 +1685,58 @@
         $("#pair-done").onclick = () => { box.innerHTML = ""; draw(); };
       };
     };
+    main.innerHTML = `<div id="sys"></div><div id="storage" class="section"></div>`;
     await draw();
     every(8000, draw);
+    storageCard($("#storage"));
+  }
+
+  const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(0) + " MB" : b ? (b / 1e3).toFixed(0) + " kB" : "–");
+
+  /* Disk use per experiment (largest first) with delete/archive, the groups, and the runs removed from expmgr.
+     Measured on demand (walks the run directories), not with the periodic refresh. */
+  async function storageCard(el) {
+    el.innerHTML = `<div class="card"><h3>Storage</h3><div class="empty">Measuring…</div></div>`;
+    const [st, all, groups] = await Promise.all([api("/storage"), api("/experiments?archived=1"), api("/groups")]);
+    const total = st.experiments.reduce((a, r) => a + r.total, 0);
+    const counts = new Map();
+    for (const e of all) counts.set(e.group, (counts.get(e.group) || 0) + 1);
+    const busy = (r) => ["running", "preparing", "stopping", "creating"].includes(r.status);
+    el.innerHTML = `
+      <div class="card" style="padding:0">
+        <div class="row" style="padding:14px 16px 6px"><h3 class="grow" style="margin:0">Storage</h3>
+          <span class="small faint">${gb(total)} in ${st.experiments.length} experiments · ${gb(st.disk_free)} free</span>
+          <button class="icon" id="st-refresh">Measure again</button></div>
+        <div class="table-wrap" style="max-height:480px"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Total</th><th class="n">Checkpoints</th><th class="n">Ledgers</th><th class="n">Code</th><th></th></tr></thead><tbody>
+        ${st.experiments.map((r) => `<tr class="${r.archived ? "faint" : ""}"><td><a href="#/exp/${ep(r.name)}">${esc(r.name)}</a>${r.kind === "imported" ? ` <span class="tag">import</span>` : ""}${r.archived ? ` <span class="small">archived</span>` : ""}</td>
+          <td>${badge(r.status)}</td><td class="n num">${gb(r.total)}</td><td class="n num">${gb(r.checkpoints)}${r.n_checkpoints ? ` <span class="faint small">(${r.n_checkpoints})</span>` : ""}</td>
+          <td class="n num">${gb(r.ledgers)}${r.n_ledgers ? ` <span class="faint small">(${r.n_ledgers})</span>` : ""}</td><td class="n num">${gb(r.worktree)}</td>
+          <td class="nowrap">${busy(r) ? "" : `<button class="icon" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}">${r.archived ? "Unarchive" : "Archive"}</button>
+            <button class="icon danger" data-del="${esc(r.name)}">Delete…</button>`}</td></tr>`).join("")}</tbody></table></div></div>
+      <div class="grid2 section">
+        <div class="card"><h3>Groups</h3>
+          ${groups.map((g) => `<div class="row small" style="margin:4px 0"><b class="grow">${esc(g.name)}</b><span class="faint">${counts.get(g.name) || 0} experiments</span>
+            ${counts.get(g.name) ? "" : `<button class="icon danger" data-delgroup="${esc(g.name)}">Delete</button>`}</div>`).join("") || `<div class="empty">No groups.</div>`}
+          <div class="small faint" style="margin-top:6px">A group can be deleted once it has no experiments (archived ones included). "Archive group" in the history hides all of its runs.</div></div>
+        <div class="card"><h3>Removed from expmgr</h3>
+          ${st.ignored_runs.map((r) => `<div class="row small" style="margin:4px 0"><span class="mono grow">${esc(r)}</span><button class="icon" data-restore="${esc(r)}">Import again</button></div>`).join("") || `<div class="empty">None.</div>`}
+          <div class="small faint" style="margin-top:6px">TensorBoard runs deleted without their files: not imported again until restored.</div></div></div>`;
+    $("#st-refresh").onclick = () => storageCard(el);
+    el.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => action("delete", b.dataset.del, () => storageCard(el))));
+    el.querySelectorAll("[data-arch]").forEach((b) => (b.onclick = async () => {
+      await api(`/experiments/${ep(b.dataset.arch)}`, { method: "PATCH", json: { archived: b.dataset.to === "1" } });
+      storageCard(el);
+    }));
+    el.querySelectorAll("[data-delgroup]").forEach((b) => (b.onclick = async () => {
+      try { await api(`/groups/${enc(b.dataset.delgroup)}`, { method: "DELETE" }); toast(`Group ${b.dataset.delgroup} deleted`); storageCard(el); }
+      catch (err) { showError(err.message); }
+    }));
+    el.querySelectorAll("[data-restore]").forEach((b) => (b.onclick = async () => {
+      b.disabled = true; b.textContent = "importing…";
+      try { await api(`/ignored-runs/${enc(b.dataset.restore)}`, { method: "DELETE" }); toast(`${b.dataset.restore} imported again`); }
+      catch (err) { showError(err.message); }
+      storageCard(el);
+    }));
   }
 
   // --- start -------------------------------------------------------------------------------------------------------------

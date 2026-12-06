@@ -62,8 +62,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/tags", get(tags))
         .route("/experiments/{group}/{name}/scalars", get(scalars))
         .route("/experiments/{group}/{name}/events", get(events))
-        .route("/experiments/{group}/{name}/pointclouds", get(pointclouds))
+        .route("/experiments/{group}/{name}/pointclouds", get(pointclouds).delete(pointclouds_delete))
         .route("/experiments/{group}/{name}/pointclouds/{id}/points", get(pointcloud_points))
+        .route("/experiments/{group}/{name}/pointclouds/{id}", axum::routing::delete(pointcloud_delete))
         .route("/experiments/{group}/{name}/pointclouds/{id}/boxes", get(pointcloud_boxes))
         .route("/experiments/{group}/{name}/images", get(images))
         .route("/experiments/{group}/{name}/images/{id}", get(image))
@@ -71,7 +72,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/render", post(render))
         .route("/experiments/{group}/{name}/render-info", get(render_info))
         .route("/experiments/{group}/{name}/ledgers", get(ledgers_of).post(ledger_create))
-        .route("/experiments/{group}/{name}/ledgers/{file}", get(ledger_load))
+        .route("/experiments/{group}/{name}/ledgers/{file}", get(ledger_load).delete(ledger_delete))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}", get(ledger_frame))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points", get(ledger_points))
         .route("/ledgers", get(ledgers_all))
@@ -80,7 +81,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
         .route("/groups", get(groups).post(create_group))
-        .route("/groups/{group}", axum::routing::patch(patch_group))
+        .route("/groups/{group}", axum::routing::patch(patch_group).delete(delete_group))
+        .route("/storage", get(storage))
+        .route("/ignored-runs/{run}", axum::routing::delete(restore_run))
         .route("/queue", put(reorder))
         .route("/queue/hold", post(queue_hold).delete(queue_release))
         .route("/experiments/{group}/{name}/resume", post(resume))
@@ -737,6 +740,53 @@ fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> ApiResult<T> {
     Ok(tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??)
+}
+
+async fn ledger_delete(State(app): S, UrlPath((g, n, file)): UrlPath<(String, String, String)>) -> ApiResult<Json<Value>> {
+    crate::ledger::check_name(&file)?;
+    let e = app.get(&format!("{g}/{n}"))?;
+    let run = e.run_dir.ok_or_else(|| anyhow::anyhow!("no run directory"))?;
+    let path = crate::ledger::dir(Path::new(&run)).join(&file);
+    if !path.is_file() {
+        return Err(anyhow::anyhow!("no ledger {file}").into());
+    }
+    std::fs::remove_file(&path).map_err(anyhow::Error::from)?;
+    Ok(Json(json!({"deleted": file})))
+}
+
+#[derive(Deserialize)]
+struct PointcloudsDelete {
+    tag: String,
+}
+
+/// The metrics store of an experiment, writable
+fn metrics_rw(app: &App, g: &str, n: &str) -> anyhow::Result<rusqlite::Connection> {
+    let e = app.get(&format!("{g}/{n}"))?;
+    metrics::open(Path::new(e.metrics_db.as_deref().ok_or_else(|| anyhow::anyhow!("no metrics store"))?))
+}
+
+async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
+    let conn = metrics_rw(&app, &g, &n)?;
+    Ok(Json(json!({"deleted": metrics::delete_pointclouds(&conn, Some(id), None)?})))
+}
+
+async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
+    let conn = metrics_rw(&app, &g, &n)?;
+    Ok(Json(json!({"deleted": metrics::delete_pointclouds(&conn, None, Some(&q.tag))?})))
+}
+
+async fn delete_group(State(app): S, UrlPath(group): UrlPath<String>) -> ApiResult<Json<Value>> {
+    app.db().delete_group(&group)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn storage(State(app): S) -> ApiResult<Json<Value>> {
+    let app2 = app.clone();
+    Ok(Json(blocking(move || app2.storage()).await?))
+}
+
+async fn restore_run(State(app): S, UrlPath(run): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.restore_run(&run).await?))
 }
 
 async fn ledgers_of(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
