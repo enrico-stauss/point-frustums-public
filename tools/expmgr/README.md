@@ -101,7 +101,7 @@ own points suffice), *void* without any points (the learned prior).
    `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
 2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
    the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
-3. **Start** (validates, then queues). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
+3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted

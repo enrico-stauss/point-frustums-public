@@ -187,12 +187,12 @@
               <label class="field">Split <select id="b-split"><option>val</option><option>train</option></select></label>
               <label class="field">Frames <input id="b-frames" type="number" value="600" min="10" max="6100" step="50" style="width:90px"></label>
               <label class="check"><input type="checkbox" id="b-probes" checked> context probes</label>
-              <button class="btn primary" id="b-go">Build</button>
+              <button title="Run the checkpoint on the frames and record every object, detection and probe (a CPU job, ~20 min for 600 frames)" class="btn primary" id="b-go">Build</button>
             </div>
             <div id="b-jobs" class="small"></div>
             ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
               ${ledgers.map((l) => `<tr><td>${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
-                <td><button class="icon danger" data-del-ledger="${esc(idOf(l))}">Delete</button></td></tr>`).join("")}</tbody></table></div>` : ""}
+                <td><button title="Delete this ledger file (it can be built again)" class="icon danger" data-del-ledger="${esc(idOf(l))}">Delete</button></td></tr>`).join("")}</tbody></table></div>` : ""}
           </details>
           <div id="duel-body">${st.a && st.b ? `<div class="empty">Loading the ledgers…</div>` : `<div class="empty">Build two ledgers of the same frames to start a duel.</div>`}</div>
         </div>`;
@@ -297,37 +297,37 @@
           <div class="tile"><div class="t">Recall</div><div class="v"><span style="color:${color(0)}">■</span> ${pct(s.rA)} <span style="color:${color(1)}">■</span> ${pct(s.rB)}</div>
             <div class="faint small">B − A ${signed(s.rB - s.rA)} pts</div></div>
         </div>
-        <div class="card insights"><h3>What stands out</h3><ul id="d-insights">${insights().map((t) => `<li>${t}</li>`).join("")}</ul></div>
+        <div class="card insights"><h3>What stands out <button class="ci chart-info" data-help="The largest differences between the two runs, picked automatically: overall recall, the range, point and size bins and the classes where one run clearly leads, and the context probes." title="The largest differences between the two runs, picked automatically: overall recall, the range, point and size bins and the classes where one run clearly leads, and the context probes." aria-label="What this shows">i</button></h3><ul id="d-insights">${insights().map((t) => `<li>${t}</li>`).join("")}</ul></div>
         <div class="duel-grid">
           <div class="card">
-            <div class="row"><h3 style="margin:0">Battle map</h3><span class="grow"></span>
+            <div class="row"><h3 style="margin:0">Battle map <button class="ci chart-info" data-help="Bird's-eye view around the sensor (driving direction up): rings of 10 m range, 16 direction sectors. A cell's colour shows which run finds more of its objects that the other run misses (blue: A, orange: B, grey: balanced); its dots are such disputed objects. Click a cell to filter the class table, the charts and the disputed list to it." title="Bird's-eye view around the sensor (driving direction up): rings of 10 m range, 16 direction sectors. A cell's colour shows which run finds more of its objects that the other run misses (blue: A, orange: B, grey: balanced); its dots are such disputed objects. Click a cell to filter the class table, the charts and the disputed list to it." aria-label="What this shows">i</button></h3><span class="grow"></span>
               <label class="check small"><input type="checkbox" id="d-dots" ${st.dots ? "checked" : ""}> disputed objects</label></div>
             <p class="faint small">Bird's eye view, sensor in the centre, driving direction up. Colour: share of the objects of a cell that only
               <span style="color:${color(0)}">A</span> or only <span style="color:${color(1)}">B</span> finds (net). Click a cell to filter everything below.</p>
             <div id="d-map"></div>
           </div>
           <div class="card">
-            <h3>Per class</h3>
+            <h3>Per class <button class="ci chart-info" data-help="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." title="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." aria-label="What this shows">i</button></h3>
             <div class="table-wrap"><table id="d-classes"><thead><tr><th>Class</th><th class="n">n</th><th class="n">A</th><th class="n">B</th><th>B − A</th>
               <th class="n">only A</th><th class="n">only B</th>${hasProbes ? `<th class="n" title="Found although the points in the boxes were removed">ghost A/B</th><th class="n" title="Found from the points in the boxes alone">solo A/B</th>` : ""}<th class="n" title="Operating thresholds">thr A/B</th></tr></thead>
               <tbody>${classRows(classes, hasProbes)}</tbody></table></div>
           </div>
         </div>
-        <div class="row section"><h2 style="margin:0">Recall by …</h2><span class="grow"></span><span class="faint small" id="d-filter"></span></div>
+        <div class="row section"><h2 style="margin:0">Recall by …</h2><span class="faint small" style="margin-left:8px">the share of the annotated objects each run finds (at its operating threshold)</span><span class="grow"></span><span class="faint small" id="d-filter"></span></div>
         <div class="charts duel-charts">
-          <div class="card chart-card"><div class="chart-title">Range <span class="sub">m</span></div><div class="chart-host" id="c-range"></div></div>
-          <div class="card chart-card"><div class="chart-title">Lidar points in the box <span class="sub">log scale</span></div><div class="chart-host" id="c-pts"></div></div>
-          <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span></div><div class="chart-host" id="c-size"></div></div>
-          ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
+          <div class="card chart-card"><div class="chart-title">Range <span class="sub">m</span> <button class="ci chart-info" data-help="Recall by distance from the sensor (10 m bins): the share of the annotated objects in each bin that the run finds. Higher is better; far objects have few points and are hard." title="Recall by distance from the sensor (10 m bins): the share of the annotated objects in each bin that the run finds. Higher is better; far objects have few points and are hard." aria-label="What this shows">i</button></div><div class="chart-host" id="c-range"></div></div>
+          <div class="card chart-card"><div class="chart-title">Lidar points in the box <span class="sub">log scale</span> <button class="ci chart-info" data-help="Recall by the number of lidar points inside the object's box (bins that double: 0, 1, 2–3, 4–7, …). Left: nearly invisible objects, right: well covered ones. A run that leads on the left uses more than the object's own points." title="Recall by the number of lidar points inside the object's box (bins that double: 0, 1, 2–3, 4–7, …). Left: nearly invisible objects, right: well covered ones. A run that leads on the left uses more than the object's own points." aria-label="What this shows">i</button></div><div class="chart-host" id="c-pts"></div></div>
+          <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span> <button class="ci chart-info" data-help="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." title="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." aria-label="What this shows">i</button></div><div class="chart-host" id="c-size"></div></div>
+          ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span> <button class="ci chart-info" data-help="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." title="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." aria-label="What this shows">i</button></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
         </div>
         <div class="duel-grid">
           <div class="card">
-            <div class="row wrap"><h3 style="margin:0">Disputed objects</h3><span class="grow"></span>
-              <div class="seg" id="d-who"><button data-w="A" class="${st.who === "A" ? "on" : ""}">only A</button><button data-w="B" class="${st.who === "B" ? "on" : ""}">only B</button></div></div>
+            <div class="row wrap"><h3 style="margin:0">Disputed objects <button class="ci chart-info" data-help="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." title="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." aria-label="What this shows">i</button></h3><span class="grow"></span>
+              <div class="seg" id="d-who"><button title="Objects only run A finds" data-w="A" class="${st.who === "A" ? "on" : ""}">only A</button><button title="Objects only run B finds" data-w="B" class="${st.who === "B" ? "on" : ""}">only B</button></div></div>
             <div class="table-wrap disputed"><table><thead><tr><th>Class</th><th class="n">range</th><th class="n">points</th><th class="n">A</th><th class="n">B</th><th>scene</th></tr></thead><tbody id="d-list"></tbody></table></div>
           </div>
           <div class="card">
-            <div class="row"><h3 style="margin:0">Frame</h3><span class="grow"></span><span class="faint small" id="v-info">click a disputed object</span></div>
+            <div class="row"><h3 style="margin:0">Frame <button class="ci chart-info" data-help="The frame of the selected object: the object in white, the other annotations in green, the detections of A (blue) and B (orange) above their operating thresholds. Below: the camera images where they are on disk." title="The frame of the selected object: the object in white, the other annotations in green, the detections of A (blue) and B (orange) above their operating thresholds. Below: the camera images where they are on disk." aria-label="What this shows">i</button></h3><span class="grow"></span><span class="faint small" id="v-info">click a disputed object</span></div>
             <div class="viewer duel-viewer" id="d-viewer"><div class="overlay" id="d-ov"></div></div>
             <div id="d-cams" hidden></div>
             <div class="faint small legend-row"><span><i style="background:#2fd65a"></i>annotated</span><span><i style="background:#ffffff;outline:1px solid var(--ink-3)"></i>the object</span>

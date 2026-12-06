@@ -175,19 +175,19 @@
       const focused = document.activeElement && document.activeElement.id === "hist-filter";
       morph(main, `
         <div class="row section"><h1 class="grow">Experiments</h1>
-          <button class="primary" id="new-exp">＋ New experiment</button></div>
+          <button title="Create an experiment: fork one, or start from config files or the base config" class="primary" id="new-exp">＋ New experiment</button></div>
         ${recoveryBanner(sys, queue)}
         <div class="section"><div class="section-head"><h2>Running</h2></div>
           <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
         <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}</span>
           ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
-          <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Start a draft to queue it.</div>`}</ol></div>
+          <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
         <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
           <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
         <div class="section"><div class="section-head row"><h2>History</h2>
           <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
           <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
-          <button id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
+          <button title="Compare the selected runs (metrics overlaid)" id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
           ${historyGroups(history, list, groups, state)}</div>`);
       if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
       $("#new-exp").onclick = () => newExperimentDialog({});
@@ -227,14 +227,14 @@
     if (!items.length && !held) return "";
     const list = items.map((i) => `<li><a href="#/exp/${ep(i.name)}">${esc(i.name)}</a>
         <span class="faint small">${i.checkpoint ? `from <span class="mono">${esc(i.checkpoint)}</span> (saved ${ago(i.checkpoint_time)})` : "no checkpoint: start a fork instead"}</span>
-        ${i.checkpoint && !held ? `<button class="icon" data-act="resume" data-name="${esc(i.name)}">⟳ Resume</button>` : ""}</li>`).join("");
+        ${i.checkpoint && !held ? `<button title="Continue this training from its newest checkpoint, first in the queue" class="icon" data-act="resume" data-name="${esc(i.name)}">⟳ Resume</button>` : ""}</li>`).join("");
     const waiting = queue.length ? `The queue (${queue.length}) waits.` : "";
     return `<div class="card section recovery">
       <h3>${held ? "Interrupted by a crash or reboot" : "Interrupted trainings"}</h3>
       <div class="small muted">${held ? `These trainings ended without shutting down while expmgr was not running. ${waiting}` : "These trainings ended without shutting down (crash, reboot or killed)."}</div>
       <ul>${list}</ul>
-      ${held ? `<div class="row"><button class="primary" data-act="release-resume" data-name="">⟳ Resume and continue the queue</button>
-        <button data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
+      ${held ? `<div class="row"><button title="Resume the interrupted trainings first, then start the queue again" class="primary" data-act="release-resume" data-name="">⟳ Resume and continue the queue</button>
+        <button title="Start the queue again; the interrupted trainings stay interrupted (resume them later)" data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
   }
 
   function progressBlock(e) {
@@ -290,9 +290,9 @@
       ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
       <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}</div>${err}
       <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
-        <button class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Start</button>
+        <button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Queue</button>
         <span class="grow"></span>
-        <button class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
+        <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
   }
 
   /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
@@ -359,7 +359,7 @@
     try {
       if (act === "start") {
         const r = await api(`/experiments/${ep(name)}/start`, { method: "POST" });
-        toast(`Validating the config of ${name}…`);
+        toast(`Validating the config of ${name}, then queueing it…`);
         if (after) after();
         const job = await waitJob(r.job);
         if (job.status === "done") toast(`${name} is queued`);
@@ -421,7 +421,7 @@
       const d = document.createElement("dialog");
       d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
         <div class="dlg-body">${body}</div>
-        <div class="dlg-foot"><button id="del-no">Cancel</button><button class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+        <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
       document.body.append(d);
       let result = null;
       d.querySelector("#del-no").onclick = () => d.close();
@@ -450,6 +450,16 @@
     ta.remove();
     if (!ok) throw new Error("copy failed");
   }
+  // (i) buttons of charts and panels: the explanation, toggled below the heading (tooltips do not work on touch)
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-help]");
+    if (!b) return;
+    ev.preventDefault();
+    const head = b.closest(".chart-title, h3, h2") || b.parentElement;
+    const next = head.nextElementSibling;
+    if (next && next.classList.contains("chart-help")) { next.remove(); return; }
+    head.insertAdjacentHTML("afterend", `<div class="chart-help">${esc(b.dataset.help)}</div>`);
+  });
   document.addEventListener("click", async (ev) => {
     const b = ev.target.closest("[data-copy]");
     if (!b) return;
@@ -548,7 +558,7 @@
           <label class="field" style="flex:2">Name <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. max-ub4-lb2" autofocus></label></div>
         <span class="faint small" id="nf-paths"></span>
         <div class="field">Start from
-          <div class="seg" id="mode"><button type="button" data-m="fork">Fork an experiment</button><button type="button" data-m="files">Config files</button><button type="button" data-m="base">Base config</button></div></div>
+          <div class="seg" id="mode"><button title="Copy the code and config of an existing experiment" type="button" data-m="fork">Fork an experiment</button><button title="Resolve overlay config files onto the base config" type="button" data-m="files">Config files</button><button title="Start from configs/point_frustums.yaml" type="button" data-m="base">Base config</button></div></div>
         <div data-show="fork"><label class="field">Experiment (its config; its code if it is managed)
           <select name="parent">${experimentOptions(list, parent)}</select></label></div>
         <div data-show="files"><div class="field">Overlays on <code>configs/point_frustums.yaml</code> (in this order)
@@ -563,7 +573,7 @@
             <label class="field">Max points <input name="maxp" placeholder="60000" inputmode="numeric"></label></div></details>
         <div id="nf-msg"></div>
       </form>
-      <div class="dlg-foot"><button type="button" id="nf-cancel">Cancel</button><button class="primary" type="submit" form="nf" id="nf-ok">Create</button></div>`;
+      <div class="dlg-foot"><button title="Close without creating" type="button" id="nf-cancel">Cancel</button><button title="Create the worktree, branch and config (a draft: edit, then queue it)" class="primary" type="submit" form="nf" id="nf-ok">Create</button></div>`;
     document.body.append(d);
     const setMode = (m) => {
       mode.v = m;
@@ -637,16 +647,16 @@
       <div id="tab"></div>`;
     const actions = $("#actions");
     const btns = [];
-    if (managed && ["draft"].includes(e.status)) btns.push(`<button class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Start</button>`);
-    if (e.status === "queued") btns.push(`<button data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
+    if (managed && ["draft"].includes(e.status)) btns.push(`<button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Queue</button>`);
+    if (e.status === "queued") btns.push(`<button title="Take it out of the queue (back to a draft)" data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
     if (managed && ["interrupted", "failed", "stopped"].includes(e.status)) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
-    if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
-    btns.push(`<button id="fork">Fork…</button>`);
+    if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
+    btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
     btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
-    if (!managed) btns.push(`<button id="move">Move to group…</button>`);
+    if (!managed) btns.push(`<button title="Move this imported run into another group" id="move">Move to group…</button>`);
     if (!["running", "preparing", "stopping", "creating"].includes(e.status)) {
-      btns.push(`<button id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
-      if (managed || !e.alive) btns.push(`<button class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
+      btns.push(`<button title="Hide it from the lists (nothing is deleted; unarchive any time)" id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
+      if (managed || !e.alive) btns.push(`<button title="Delete it (asks what to remove)" class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
     }
     actions.innerHTML = btns.join("");
     actions.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => action(b.dataset.act, name, () => route())));
@@ -699,14 +709,14 @@
           </dl></div>
           <div class="card"><h3>Notes</h3>
             <textarea id="desc" rows="4" style="width:100%" placeholder="Hypothesis, changes, results…">${esc(e.description)}</textarea>
-            <div class="row" style="margin-top:6px"><button id="save-desc">Save notes</button></div>
+            <div class="row" style="margin-top:6px"><button title="Save the notes" id="save-desc">Save notes</button></div>
             ${e.kind === "managed" ? `<h3 style="margin-top:14px">Options</h3>
             <div class="row">
               <label class="field">Val samples <input id="o-val" value="${esc(opts.EXPMGR_VAL_SAMPLES ?? "")}" placeholder="0,1000,2000" ${editable ? "" : "disabled"}></label>
               <label class="field">Train every n steps <input id="o-train" value="${esc(opts.EXPMGR_TRAIN_PC_EVERY ?? "")}" placeholder="2000" ${editable ? "" : "disabled"}></label>
               <label class="field">Max points <input id="o-max" value="${esc(opts.EXPMGR_MAX_POINTS ?? "")}" placeholder="60000" ${editable ? "" : "disabled"}></label></div>
             <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
-            ${editable ? `<div class="row" style="margin-top:6px"><button id="save-opts">Save options</button></div>` : ""}` : ""}
+            ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
         ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
       $("#save-desc").onclick = async () => {
@@ -748,36 +758,164 @@
     };
     el.innerHTML = `
       <div class="row section cfg-bar">
-        <div class="seg" id="cfg-view"><button data-v="tree" class="on">Tree</button><button data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
+        <div class="seg" id="cfg-view"><button title="The config as a foldable tree, compared with another config" data-v="tree" class="on">Tree</button><button title="The YAML: foldable, with the differences colored" data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
         <label class="check small">Compare with <select id="cfg-against" style="max-width:280px">${againstOptions()}</select></label>
         <span class="grow"></span>
         <span id="dirty" class="badge stalled" hidden>unsaved</span>
         ${editable ? `<select id="cfg-load" style="max-width:220px" aria-label="Load config from"><option value="">Load config from…</option>
             <optgroup label="Experiments">${all.filter((x) => x.name !== e.name).sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="exp:${esc(x.name)}">${esc(x.name)}</option>`).join("")}</optgroup>
             <optgroup label="Config files (overlays on the base config)" id="cfg-files"></optgroup></select>
-          <button class="primary" id="save">Save</button><button id="validate">Validate</button>
-          ${e.status === "draft" ? `<button id="save-start">Save &amp; start</button>` : ""}<button id="revert">Revert</button>` : ""}
+          <button title="Save the config (Cmd/Ctrl+S)" class="primary" id="save">Save</button><button title="Save, then check the config with LightningCLI" id="validate">Validate</button>
+          ${e.status === "draft" ? `<button title="Save, validate and add to the queue" id="save-start">Save &amp; queue</button>` : ""}<button title="Discard the unsaved edits" id="revert">Revert</button>` : ""}
       </div>
       ${editable ? "" : `<div class="muted small section">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</div>`}
       <div id="cfg-msg"></div>
       <div id="tree-view">
         <div class="row small section"><span id="tree-summary" class="muted"></span><span class="grow"></span>
           <label class="check"><input type="checkbox" id="only-diff"> Only differences</label>
-          <button class="icon" id="expand">Expand all</button><button class="icon" id="collapse">Collapse all</button></div>
+          <button title="Open every node" class="icon" id="expand">Expand all</button><button title="Close every node" class="icon" id="collapse">Collapse all</button></div>
         <div class="card ctree" id="tree"></div></div>
-      <div id="edit-view" hidden><div class="editor"><div class="gutter" id="gutter"></div><textarea id="cfg" spellcheck="false" autocapitalize="off" autocomplete="off" ${editable ? "" : "readonly"}></textarea></div></div>`;
+      <div id="edit-view" hidden>
+        <div class="row small section"><span class="muted" id="edit-legend"></span><span class="grow"></span>
+          <button class="icon" id="fold-changes" title="Fold everything except the parts that differ from the compared config">Fold to changes</button>
+          <button class="icon" id="unfold-all" title="Unfold every section">Unfold all</button>
+          <button class="icon" id="fold-all" title="Fold every section">Fold all</button></div>
+        <div class="card cfg-editor" id="cfg-cm"></div></div>`;
     $("#cfg-against").value = st.against;
-    const ta = $("#cfg"), gutter = $("#gutter"), dirty = $("#dirty");
-    ta.value = text;
-    const lines = () => { gutter.textContent = Array.from({ length: ta.value.split("\n").length }, (_, i) => i + 1).join("\n"); };
-    lines();
+    const dirty = $("#dirty");
     const setDirty = () => { dirty.hidden = st.text === st.saved; };
-    ta.addEventListener("scroll", () => (gutter.scrollTop = ta.scrollTop));
-    ta.addEventListener("input", () => { st.text = ta.value; lines(); setDirty(); });
-    ta.addEventListener("keydown", (ev) => {
-      if (ev.key === "Tab" && !ta.readOnly) { ev.preventDefault(); ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end"); ta.dispatchEvent(new Event("input")); }
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "s") { ev.preventDefault(); save(); }
-    });
+    // The editor (CodeMirror 5, see web/vendor): created when the edit view is first shown (it measures its box)
+    let cm = null;
+    const setText = (t) => { st.text = t; if (cm && cm.getValue() !== t) cm.setValue(t); };
+    let decorateTimer = null;
+    const ensureEditor = () => {
+      if (cm) { cm.refresh(); return; }
+      cm = CodeMirror($("#cfg-cm"), {
+        value: st.text, mode: "yaml", lineNumbers: true, readOnly: !editable, indentUnit: 2, tabSize: 2, lineWrapping: false,
+        viewportMargin: 50, foldGutter: { rangeFinder: yamlFold }, foldOptions: { rangeFinder: yamlFold, widget: "⋯" },
+        gutters: ["CodeMirror-linenumbers", "CodeMirror-foldgutter"],
+        extraKeys: { Tab: (c) => c.replaceSelection("  "), "Cmd-S": () => save(), "Ctrl-S": () => save() },
+      });
+      cm.on("change", () => {
+        st.text = cm.getValue(); setDirty();
+        clearTimeout(decorateTimer);
+        decorateTimer = setTimeout(async () => { await renderTree(); decorate(); }, 600);
+      });
+      decorate();
+    };
+    // The YAML path of every line (`a.b[1].c`, as the config tree names nodes); null for blank/comment lines
+    const linePaths = (lines) => {
+      const out = new Array(lines.length).fill(null), stack = [], counters = new Map();
+      lines.forEach((line, n) => {
+        const m = /^(\s*)(- )?(.*)$/.exec(line);
+        const rest = m[3];
+        if (!rest.trim() || (!m[2] && rest.trimStart().startsWith("#"))) return;
+        const ind = m[1].length;
+        const keyOf = (t) => { const k = /^("[^"]*"|'[^']*'|[^\s:#][^:#]*?)\s*:(\s|$)/.exec(t); return k ? k[1].replace(/^["']|["']$/g, "") : null; };
+        if (m[2]) {
+          while (stack.length && (stack[stack.length - 1].ind > ind || (stack[stack.length - 1].ind === ind && stack[stack.length - 1].item))) stack.pop();
+          const parent = stack.length ? stack[stack.length - 1].path : "";
+          const i = counters.get(parent) || 0;
+          counters.set(parent, i + 1);
+          const item = `${parent}[${i}]`;
+          stack.push({ ind, path: item, item: true });
+          const k = keyOf(rest);
+          if (k !== null) { stack.push({ ind: ind + 2, path: `${item}.${k}` }); out[n] = { path: `${item}.${k}`, item, ind }; }
+          else out[n] = { path: item, item, ind };
+        } else {
+          const k = keyOf(rest);
+          if (k === null) return; // a continuation (multi-line value)
+          while (stack.length && stack[stack.length - 1].ind >= ind) stack.pop();
+          const path = stack.length ? `${stack[stack.length - 1].path}.${k}` : k;
+          stack.push({ ind, path });
+          out[n] = { path, ind };
+        }
+      });
+      return out;
+    };
+    let decorations = { lines: [], widgets: [] };
+    const fmtPlain = (v) => (v === null || v === undefined ? "null" : typeof v === "string" ? (v === "" ? "''" : v) : JSON.stringify(v));
+    // Diff colors: orange = a change at or below the line, green = inserted, red = deleted (shown, not editable)
+    const decorate = () => {
+      if (!cm) return;
+      const nodes = new Map();
+      const walk = (n) => { nodes.set(n.p, n); (n.c || []).forEach(walk); };
+      if (st.tree && st.against) walk(st.tree);
+      const text = cm.getValue().split("\n");
+      const paths = linePaths(text);
+      cm.operation(() => {
+        decorations.lines.forEach((h) => { cm.removeLineClass(h, "background", "dl-changed"); cm.removeLineClass(h, "background", "dl-added"); });
+        decorations.widgets.forEach((w) => w.clear());
+        decorations = { lines: [], widgets: [] };
+        if (!nodes.size) { $("#edit-legend").textContent = st.against ? "" : "Choose a config to compare with to see the differences."; return; }
+        paths.forEach((info, n) => {
+          if (!info) return;
+          const node = nodes.get(info.path) || nodes.get(info.item);
+          const itemNode = info.item ? nodes.get(info.item) : null;
+          const cls = (node && node.s === "added") || (itemNode && itemNode.s === "added") ? "dl-added" : node && (node.s === "changed" || node.n > 0) ? "dl-changed" : null;
+          if (cls) decorations.lines.push(cm.addLineClass(n, "background", cls));
+        });
+        // Deleted entries: below the last line of their parent's block
+        const removed = [];
+        const collect = (n) => { if (n.s === "removed") { removed.push(n); return; } (n.c || []).forEach(collect); };
+        collect(st.tree);
+        for (const r of removed) {
+          const parent = r.p.replace(/(\.[^.[\]]+|\[[^\]]*\])$/, "");
+          let at = -1, ind = 0;
+          paths.forEach((info, n) => {
+            if (!info) return;
+            if (info.path === parent || info.item === parent) { at = Math.max(at, n); ind = info.ind + 2; }
+            else if (parent && (info.path.startsWith(parent + ".") || info.path.startsWith(parent + "["))) at = Math.max(at, n);
+          });
+          if (at < 0) at = text.length - 1;
+          const label = r.k.startsWith("[") ? `- ${r.k.replace(/^\[[^\]]*\]\s*/, "") || "(entry)"}` : `${r.k}:`;
+          const value = r.t === "val" ? ` ${fmtPlain(r.o)}` : ` … (${r.n} value${r.n === 1 ? "" : "s"})`;
+          const div = document.createElement("div");
+          div.className = "dl-removed";
+          div.textContent = `${label}${value}`;
+          div.style.paddingLeft = `calc(4px + ${ind}ch)`;
+          div.title = `Only in ${st.against}`;
+          decorations.widgets.push(cm.addLineWidget(at, div));
+        }
+        $("#edit-legend").innerHTML = `Against <b>${esc(st.against)}</b>: <span class="dl-key dl-changed">changed (or below)</span> <span class="dl-key dl-added">inserted</span> <span class="dl-key dl-removed-key">deleted</span>`;
+      });
+    };
+    // Folding: a key folds its block (list items at the key's own indent included), a list item folds its entry
+    function yamlFold(c, start) {
+      const line = c.getLine(start.line);
+      if (!line.trim() || line.trim().startsWith("#")) return;
+      const ind = line.search(/\S/), item = /^\s*- /.test(line);
+      if (!item && !/:\s*(#.*)?$/.test(line)) return;
+      let end = start.line;
+      for (let i = start.line + 1; i < c.lineCount(); i++) {
+        const l = c.getLine(i);
+        if (!l.trim()) continue;
+        const li = l.search(/\S/);
+        if (li > ind || (!item && li === ind && /^\s*- /.test(l))) end = i;
+        else break;
+      }
+      if (end === start.line) return;
+      return { from: CodeMirror.Pos(start.line, line.length), to: CodeMirror.Pos(end, c.getLine(end).length) };
+    }
+    const foldEach = (mode) => cm && cm.operation(() => { for (let i = cm.lineCount() - 1; i >= 0; i--) cm.foldCode(CodeMirror.Pos(i, 0), null, mode); });
+    $("#fold-all").onclick = () => foldEach("fold");
+    $("#unfold-all").onclick = () => foldEach("unfold");
+    $("#fold-changes").onclick = () => {
+      if (!cm) return;
+      const nodes = new Map();
+      const walk = (n) => { nodes.set(n.p, n); (n.c || []).forEach(walk); };
+      if (st.tree) walk(st.tree);
+      const paths = linePaths(cm.getValue().split("\n"));
+      cm.operation(() => {
+        foldEach("unfold");
+        for (let i = paths.length - 1; i >= 0; i--) {
+          const info = paths[i];
+          if (!info) continue;
+          const node = nodes.get(info.path) || nodes.get(info.item);
+          if (!node || !(node.n > 0 || node.s !== "same")) cm.foldCode(CodeMirror.Pos(i, 0), null, "fold");
+        }
+      });
+    };
     dirtyCheck = () => st.text !== st.saved;
     const msg = (cls, html) => ($("#cfg-msg").innerHTML = html ? `<div class="msg ${cls}">${html}</div>` : "");
 
@@ -837,13 +975,14 @@
     $("#expand").onclick = () => setAll(true);
     $("#collapse").onclick = () => setAll(false);
     $("#only-diff").onchange = (ev) => { st.onlyDiff = ev.target.checked; renderTree(); };
-    $("#cfg-against").onchange = (ev) => { st.against = ev.target.value; st.toggled.clear(); renderTree(); };
+    $("#cfg-against").onchange = (ev) => { st.against = ev.target.value; st.toggled.clear(); renderTree().then(decorate); };
     el.querySelectorAll("#cfg-view button").forEach((b) => (b.onclick = () => {
       st.view = b.dataset.v;
       el.querySelectorAll("#cfg-view button").forEach((x) => x.classList.toggle("on", x === b));
       $("#tree-view").hidden = st.view !== "tree";
       $("#edit-view").hidden = st.view !== "edit";
       if (st.view === "tree") renderTree();
+      else renderTree().then(() => { ensureEditor(); decorate(); });
     }));
     await renderTree();
     // Parameter descriptions, derived from the experiment's code (slow the first time: imports the model)
@@ -868,13 +1007,13 @@
       try {
         const q = kind === "exp" ? `source=${enc(source)}` : `file=${enc(source)}`;
         const r = await api(`/experiments/${ep(e.name)}/config-from?${q}`);
-        st.text = r.text; ta.value = r.text; lines(); setDirty();
+        setText(r.text); setDirty();
         msg("info", `Loaded from <b>${esc(source)}</b> (not saved yet): review the differences, refine, then Save.`);
         renderTree();
       } catch (err) { msg("err", esc(err.message)); }
     };
     $("#save").onclick = async () => { if (await save()) renderTree(); };
-    $("#revert").onclick = () => { st.text = st.saved; ta.value = st.saved; lines(); setDirty(); renderTree(); };
+    $("#revert").onclick = () => { setText(st.saved); setDirty(); renderTree().then(decorate); };
     $("#validate").onclick = async () => {
       if (!(await save())) return;
       msg("info", "Validating with LightningCLI (--print_config)…");
@@ -915,6 +1054,37 @@
   }
 
   // Metrics
+  /* What a metrics chart shows (by its title), for the (i) next to the title */
+  const ERR = { ATE: "translation error: centre distance in the ground plane (m)", ASE: "scale error: 1 − IoU of the aligned boxes",
+    AOE: "orientation error: yaw difference (rad)", AVE: "velocity error: L2 of the velocity difference (m/s)", AAE: "attribute error: 1 − attribute accuracy" };
+  function chartHelp(title) {
+    let m;
+    if (title === "Metric/NDS") return "nuScenes detection score, the main metric (higher is better): ½·mAP + ½·mean over the five true-positive errors of (1 − min(1, error)). Train: on the training batches (augmented), val: on the validation set.";
+    if (title === "Metric/mAP") return "Mean average precision over the 10 classes (higher is better). A detection matches an annotation by the distance of their centres in the ground plane (averaged over 0.5, 1, 2 and 4 m), not by IoU.";
+    if ((m = title.match(/^Metric\/m(ATE|ASE|AOE|AVE|AAE)$/))) return `Mean ${ERR[m[1]]} over the classes, measured on the matched detections (lower is better; part of the NDS).`;
+    if ((m = title.match(/^Metric\/(ATE|ASE|AOE|AVE|AAE)$/))) return `Per class: ${ERR[m[1]]} (lower is better), on the validation set.`;
+    if (title === "Metric/AP") return "Average precision per class on the validation set (higher is better; centre-distance matching as in mAP).";
+    if (title === "Loss/sum") return "The weighted sum of all loss terms that is optimized (lower is better). Train: smoothed over the steps; val: the mean over the validation set. A val loss rising while train falls means overfitting.";
+    if ((m = title.match(/^Loss\/(.+)$/))) return ({
+      class: "Classification loss of the class scores.", vfl: "Varifocal loss: the class score trained towards the IoU of the box (quality-aware score).",
+      attribute: "Attribute classification loss (moving, parked, with rider, …).", center_radial: "Box centre error along the ray (distance from the sensor).",
+      center_polar: "Box centre error in the polar (vertical) angle.", center_azimuthal: "Box centre error in the azimuth (horizontal) angle.",
+      wlh: "Box size error (width, length, height).", orientation: "Yaw error of the box.", velocity: "Velocity error (m/s).",
+    }[m[1]] || "A loss term (lower is better)") + " Train and validation are overlaid.";
+    if (title === "Learning rate") return "The learning rate per optimizer parameter group, as the scheduler sets it.";
+    if (title === "TargetAssignments/Positives per level (share)") return "Of all positive anchors assigned so far, the share on each feature-pyramid level (level 0 is the finest).";
+    if ((m = title.match(/^TargetAssignments\/(.+)$/))) return ({
+      "Dynamic k": "Mean number of anchors assigned to a target (dynamic k of the optimal transport assignment).",
+      "IoU of Positives": "Mean IoU between the boxes predicted at the positive anchors and their targets.",
+      "Positives per Target": "Mean number of positive anchors per target.",
+      "Missed Targets": "Targets that received no positive anchor.",
+      "Number of Outflows": "Outflows counted by the optimal transport assignment (see its implementation).",
+    }[m[1]] || "A statistic of the target assignment.");
+    if (title === "Sampling/Targets per class (share)") return "The class mix of the targets in the training batches, stacked to 100 %.";
+    if (title === "Sampling/targets_per_frame") return "Mean number of annotated targets per training frame.";
+    return "";
+  }
+
   function groupTags(tags) {
     const names = tags.map((t) => t.name);
     const set = new Set(names);
@@ -1038,7 +1208,8 @@
       const card = document.createElement("div");
       card.className = "card chart-card";
       card.dataset.title = title;
-      card.innerHTML = `<div class="chart-title">${esc(title)}</div><div></div>`;
+      const help = chartHelp(title);
+      card.innerHTML = `<div class="chart-title">${esc(title)}${help ? ` <button class="ci chart-info" data-help="${esc(help)}" title="${esc(help)}" aria-label="What this shows">i</button>` : ""}</div><div></div>`;
       return place(card);
     };
     const chartIn = (card, opts) => {
@@ -1277,7 +1448,7 @@
     el.innerHTML = `
       <div class="viewer-wrap">
         <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
-          <div class="hud"><button class="icon" id="v-3d">3D</button><button class="icon" id="v-bev">BEV</button></div>
+          <div class="hud"><button title="Perspective view (drag to orbit)" class="icon" id="v-3d">3D</button><button title="Bird's-eye view from above" class="icon" id="v-bev">BEV</button></div>
           ${list.length ? "" : `<div class="loading">No point clouds logged yet. Validation samples are logged at every validation, training frames every n steps (Overview → logging options); or render one from a checkpoint.</div>`}</div>
         <div class="side">
           <div class="card"><h3>Frame</h3>
@@ -1300,7 +1471,7 @@
             <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
               <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
             <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
-            <div class="row" style="margin-top:8px"><button id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
+            <div class="row" style="margin-top:8px"><button title="Run the checkpoint on these samples (CPU) and add the frames here" id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
         </div></div>
       <div id="pc-cams" hidden></div>`;
     if (!list.length && !canRender) return;
@@ -1510,7 +1681,7 @@
   // Log
   async function logTab(el, e) {
     let bytes = 60000;
-    el.innerHTML = `<div class="row section"><button id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
+    el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
     const pre = $("#log");
     const load = async () => {
       const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
@@ -1642,7 +1813,7 @@
       if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
       const root = $("#sys");
       root.innerHTML = `
-        <div class="row section"><h1 class="grow">System</h1><button id="import">Re-import TensorBoard runs</button></div>
+        <div class="row section"><h1 class="grow">System</h1><button title="Import new and changed TensorBoard runs from training_logs" id="import">Re-import TensorBoard runs</button></div>
         <div class="grid2 section">
           <div class="card"><h3>Scheduler</h3><dl class="kv">
             <dt>Running</dt><dd>${s.active.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ") || "–"}</dd>
@@ -1655,7 +1826,7 @@
             ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
             <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
             ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
-        <div class="card section"><div class="row"><h3 class="grow">Devices</h3>${sess.can_pair ? `<button id="pair">Pair a device</button>` : ""}</div>
+        <div class="card section"><div class="row"><h3 class="grow">Devices</h3>${sess.can_pair ? `<button title="Show a one-time code to log in another device" id="pair">Pair a device</button>` : ""}</div>
           <div id="pairing"></div>
           <div class="table-wrap"><table><thead><tr><th>Device</th><th>Paired</th><th>Last used</th><th>From</th><th></th></tr></thead><tbody>
           ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td><td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
@@ -1663,7 +1834,7 @@
           <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
           ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
-            <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
+            <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button title="Show the output of this job" class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
       $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
       root.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
       root.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
@@ -1681,7 +1852,7 @@
           <div><div class="small muted">Scan with the phone's camera, or open the link, or enter the code on its login page. One device, valid for 10 minutes.</div>
             <div class="mono" style="font-size:22px; letter-spacing:.08em; margin:8px 0">${esc(p.code)}</div>
             ${p.urls.map((u) => `<div class="small"><span class="faint">${esc(u.kind)}:</span> <span class="mono" style="overflow-wrap:anywhere">${esc(u.url)}</span></div>`).join("")}
-            <button id="pair-done" style="margin-top:8px">Done</button></div></div>`;
+            <button title="Hide the code" id="pair-done" style="margin-top:8px">Done</button></div></div>`;
         $("#pair-done").onclick = () => { box.innerHTML = ""; draw(); };
       };
     };
@@ -1706,20 +1877,20 @@
       <div class="card" style="padding:0">
         <div class="row" style="padding:14px 16px 6px"><h3 class="grow" style="margin:0">Storage</h3>
           <span class="small faint">${gb(total)} in ${st.experiments.length} experiments · ${gb(st.disk_free)} free</span>
-          <button class="icon" id="st-refresh">Measure again</button></div>
+          <button title="Measure the disk use again" class="icon" id="st-refresh">Measure again</button></div>
         <div class="table-wrap" style="max-height:480px"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Total</th><th class="n">Checkpoints</th><th class="n">Ledgers</th><th class="n">Code</th><th></th></tr></thead><tbody>
         ${st.experiments.map((r) => `<tr class="${r.archived ? "faint" : ""}"><td><a href="#/exp/${ep(r.name)}">${esc(r.name)}</a>${r.kind === "imported" ? ` <span class="tag">import</span>` : ""}${r.archived ? ` <span class="small">archived</span>` : ""}</td>
           <td>${badge(r.status)}</td><td class="n num">${gb(r.total)}</td><td class="n num">${gb(r.checkpoints)}${r.n_checkpoints ? ` <span class="faint small">(${r.n_checkpoints})</span>` : ""}</td>
           <td class="n num">${gb(r.ledgers)}${r.n_ledgers ? ` <span class="faint small">(${r.n_ledgers})</span>` : ""}</td><td class="n num">${gb(r.worktree)}</td>
-          <td class="nowrap">${busy(r) ? "" : `<button class="icon" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}">${r.archived ? "Unarchive" : "Archive"}</button>
-            <button class="icon danger" data-del="${esc(r.name)}">Delete…</button>`}</td></tr>`).join("")}</tbody></table></div></div>
+          <td class="nowrap">${busy(r) ? "" : `<button title="Hide it from the lists (nothing is deleted) / show it again" class="icon" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}">${r.archived ? "Unarchive" : "Archive"}</button>
+            <button title="Delete it (asks what to remove)" class="icon danger" data-del="${esc(r.name)}">Delete…</button>`}</td></tr>`).join("")}</tbody></table></div></div>
       <div class="grid2 section">
         <div class="card"><h3>Groups</h3>
           ${groups.map((g) => `<div class="row small" style="margin:4px 0"><b class="grow">${esc(g.name)}</b><span class="faint">${counts.get(g.name) || 0} experiments</span>
-            ${counts.get(g.name) ? "" : `<button class="icon danger" data-delgroup="${esc(g.name)}">Delete</button>`}</div>`).join("") || `<div class="empty">No groups.</div>`}
+            ${counts.get(g.name) ? "" : `<button title="Delete the empty group" class="icon danger" data-delgroup="${esc(g.name)}">Delete</button>`}</div>`).join("") || `<div class="empty">No groups.</div>`}
           <div class="small faint" style="margin-top:6px">A group can be deleted once it has no experiments (archived ones included). "Archive group" in the history hides all of its runs.</div></div>
         <div class="card"><h3>Removed from expmgr</h3>
-          ${st.ignored_runs.map((r) => `<div class="row small" style="margin:4px 0"><span class="mono grow">${esc(r)}</span><button class="icon" data-restore="${esc(r)}">Import again</button></div>`).join("") || `<div class="empty">None.</div>`}
+          ${st.ignored_runs.map((r) => `<div class="row small" style="margin:4px 0"><span class="mono grow">${esc(r)}</span><button title="Import this TensorBoard run again" class="icon" data-restore="${esc(r)}">Import again</button></div>`).join("") || `<div class="empty">None.</div>`}
           <div class="small faint" style="margin-top:6px">TensorBoard runs deleted without their files: not imported again until restored.</div></div></div>`;
     $("#st-refresh").onclick = () => storageCard(el);
     el.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => action("delete", b.dataset.del, () => storageCard(el))));

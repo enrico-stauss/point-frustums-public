@@ -45,6 +45,9 @@ const CHARTS_JS: &str = include_str!("../web/charts.js");
 const VIEWER_JS: &str = include_str!("../web/viewer.js");
 const DUEL_JS: &str = include_str!("../web/duel.js");
 const CAMERAS_JS: &str = include_str!("../web/cameras.js");
+/// CodeMirror 5 (MIT; the config editor), see web/vendor
+const CODEMIRROR_JS: &str = include_str!("../web/vendor/codemirror.js");
+const CODEMIRROR_CSS: &str = include_str!("../web/vendor/codemirror.css");
 const STYLE: &str = include_str!("../web/style.css");
 const LOGIN: &str = include_str!("../web/login.html");
 const ICON: &str = include_str!("../web/icon.svg");
@@ -107,6 +110,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
         .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
         .route("/cameras.js", get(|| async { asset("cameras.js", CAMERAS_JS, "text/javascript") }))
+        .route("/vendor/codemirror.js", get(|| async { asset("vendor/codemirror.js", CODEMIRROR_JS, "text/javascript") }))
+        .route("/vendor/codemirror.css", get(|| async { asset("vendor/codemirror.css", CODEMIRROR_CSS, "text/css") }))
         .route("/style.css", get(|| async { asset("style.css", STYLE, "text/css") }))
         .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)

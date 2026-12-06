@@ -348,3 +348,24 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .multi.grouped label { padding-left: 16px; }
 .hgroup-head .grow { flex: 1; }
 .nowrap { white-space: nowrap; }
+
+/* Config editor (CodeMirror): the page's colors, light and dark */
+.cfg-editor { padding: 0; overflow: hidden; }
+.cfg-editor .CodeMirror { height: 72vh; font: 13px/1.5 var(--mono); background: var(--surface); color: var(--ink); }
+.cfg-editor .CodeMirror-gutters { background: var(--surface-2); border-right: 1px solid var(--border); }
+.cfg-editor .CodeMirror-linenumber { color: var(--ink-3); }
+.cfg-editor .CodeMirror-cursor { border-left-color: var(--ink); }
+.cfg-editor .CodeMirror-selected, .cfg-editor .CodeMirror-focused .CodeMirror-selected { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.cfg-editor .cm-atom, .cfg-editor .cm-keyword { color: var(--accent); }
+.cfg-editor .cm-number { color: var(--s7, var(--accent)); }
+.cfg-editor .cm-string { color: var(--good-ink); }
+.cfg-editor .cm-comment, .cfg-editor .cm-meta, .cfg-editor .cm-def { color: var(--ink-3); }
+.cfg-editor .CodeMirror-foldmarker { color: var(--ink-2); background: var(--surface-2); border-radius: 4px; padding: 0 4px; text-shadow: none; font-family: inherit; }
+.cfg-editor .CodeMirror-foldgutter-open:after, .cfg-editor .CodeMirror-foldgutter-folded:after { color: var(--ink-3); }
+.dl-changed { background: color-mix(in srgb, var(--serious) 16%, transparent); }
+.dl-added { background: color-mix(in srgb, var(--good) 18%, transparent); }
+.dl-removed { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--critical); font: 13px/1.5 var(--mono); white-space: pre; text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--critical) 50%, transparent); }
+.dl-key { padding: 1px 6px; border-radius: 4px; margin-left: 6px; }
+.dl-removed-key { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--critical); }
+.chart-info { font: italic 600 10px/1 Georgia, serif; min-height: 0; width: 16px; height: 16px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--ink-3); border: 1px solid var(--axis); background: transparent; vertical-align: middle; margin-left: 4px; cursor: help; }
+.chart-help { margin: 4px 0 8px; padding: 6px 10px; font-size: 12px; line-height: 1.45; color: var(--ink-2); background: var(--surface-2); border-radius: 6px; font-weight: normal; text-transform: none; letter-spacing: normal; }
