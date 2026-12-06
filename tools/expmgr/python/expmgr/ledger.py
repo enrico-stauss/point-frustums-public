@@ -156,9 +156,9 @@ def denormalize(points: torch.Tensor, metadata: dict) -> torch.Tensor:
     normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
     if normalization is not None:
         channels = list(normalization["channels"])
-        points[:, channels] = points[:, channels] * torch.as_tensor(normalization["std"]) + torch.as_tensor(
-            normalization["mean"]
-        )
+        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)
+        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
+        points[:, channels] = points[:, channels] * std + mean
     return points
 
 

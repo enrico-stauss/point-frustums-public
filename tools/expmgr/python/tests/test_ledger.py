@@ -50,3 +50,24 @@ def test_match_is_greedy_by_score_per_class():
     assert det_of.tolist() == [1, 2, -1]
     assert obj_of.tolist() == [-1, 0, 1, -1, -1]
     assert np.isclose(dist[0], 0.5) and np.isnan(dist[2])
+
+
+def test_frames_of_batches_on_the_accelerator():
+    """Lightning moves the Normalize tensors of the metadata with the batch; the frame must still be denormalized"""
+    import pytest
+    import torch
+
+    from expmgr.lightning import frame_from_batch
+    from expmgr.ledger import denormalize
+
+    if not torch.backends.mps.is_available() and not torch.cuda.is_available():
+        pytest.skip("needs an accelerator")
+    device = "mps" if torch.backends.mps.is_available() else "cuda"
+    points = torch.tensor([[0.5, -1.0, 0.0, 0.2]], device=device)
+    normalization = {"channels": [0, 1], "mean": torch.tensor([10.0, 0.0], device=device),
+                     "std": torch.tensor([2.0, 4.0], device=device)}  # fmt: skip
+    metadata = {"augmentations": {"Normalize": {"lidar": normalization}}, "sample_token": "tok"}
+    batch = {"lidar": {"LIDAR_TOP": [points]}, "metadata": [metadata], "targets": None}
+    frame = frame_from_batch(None, batch, 0, None, max_points=10)
+    assert frame["n_points"] == 1
+    assert denormalize(points[0:1], metadata)[0, :2].tolist() == [11.0, -4.0]

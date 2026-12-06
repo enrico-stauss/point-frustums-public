@@ -260,8 +260,8 @@ def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, ma
     normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
     if normalization is not None:
         channels = list(normalization["channels"])
-        mean = torch.as_tensor(normalization["mean"], dtype=points.dtype)
-        std = torch.as_tensor(normalization["std"], dtype=points.dtype)
+        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
+        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)  # metadata tensors follow the batch device
         points[:, channels] = points[:, channels] * std + mean
     blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
                                    max_points)  # fmt: skip
