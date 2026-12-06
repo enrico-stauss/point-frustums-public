@@ -317,7 +317,7 @@
             <div class="viewer duel-viewer" id="d-viewer"><div class="overlay" id="d-ov"></div></div>
             <div id="d-cams" hidden></div>
             <label class="check small" style="margin-top:6px"><input type="checkbox" id="d-campts"> lidar points on the camera images</label>
-            <div class="faint small legend-row"><span><i style="background:#2fd65a"></i>annotated</span><span><i style="background:#ffffff"></i>the object</span>
+            <div class="faint small legend-row"><span><i style="background:#2fd65a"></i>annotated</span><span><i style="background:#ffffff;outline:1px solid var(--ink-3)"></i>the object</span>
               <span><i style="background:${color(0)}"></i>A detections</span><span><i style="background:${color(1)}"></i>B detections</span><span>(at the operating thresholds)</span></div>
           </div>
         </div>`;
