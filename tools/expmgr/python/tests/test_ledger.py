@@ -71,3 +71,18 @@ def test_frames_of_batches_on_the_accelerator():
     frame = frame_from_batch(None, batch, 0, None, max_points=10)
     assert frame["n_points"] == 1
     assert denormalize(points[0:1], metadata)[0, :2].tolist() == [11.0, -4.0]
+
+
+def test_failing_probe_warns_once_and_the_ledger_continues(capsys):
+    from expmgr.ledger import run_probe
+
+    def fails():
+        raise RuntimeError("cannot reshape tensor of 0 elements")
+
+    failures: dict[str, int] = {}
+    assert run_probe("void", fails, failures) is None
+    assert run_probe("void", fails, failures) is None
+    assert run_probe("solo", lambda: np.ones(2), failures).tolist() == [1.0, 1.0]
+    assert failures == {"void": 2}
+    err = capsys.readouterr().err
+    assert err.count("WARNING: context probe 'void' failed") == 1 and "cannot reshape" in err

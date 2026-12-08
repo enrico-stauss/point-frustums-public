@@ -18,7 +18,9 @@ Context probes (--probes, default on): two more forward passes per frame
 - solo: only the points inside the enlarged boxes kept. Measures whether the object's own points suffice.
 - void: no points at all (a single point far outside the range, so that the model runs). What the model "expects"
   at a location without any evidence: the learned prior. A context-only detection counts if it beats this baseline.
-Their matched scores are `score_ghost`, `score_solo` and `score_void`.
+Their matched scores are `score_ghost`, `score_solo` and `score_void`. A probe that fails (e.g. a model that cannot run
+without points) logs a warning and leaves its scores empty (NULL); the ledger continues, meta `probe_failures` counts
+the frames per probe.
 
 The ledger is a SQLite file:
 - meta(key, value): JSON (model, checkpoint, epoch, step, split, frames, classes, probes, created)
@@ -97,6 +99,20 @@ def match(det_cls, det_score, det_xy, obj_cls, obj_xy):
             o = same[j]
             det_of[o], obj_of[i], score[o], dist[o] = i, o, det_score[i], d[j]
     return score, dist, det_of, obj_of
+
+
+def run_probe(name: str, probe, failures: dict[str, int]):
+    """The matched scores of a context probe, None if it fails: the ledger continues without them (a warning at the
+    first failure of each probe, the number of failures per probe in `failures`)."""
+    try:
+        return probe()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        failures[name] = failures.get(name, 0) + 1
+        if failures[name] == 1:
+            message = str(e).strip().splitlines()[-1] if str(e).strip() else ""
+            print(f"WARNING: context probe '{name}' failed ({type(e).__name__}: {message}); the ledger continues "
+                  "without its scores", file=sys.stderr, flush=True)  # fmt: skip
+        return None
 
 
 def detect(model, batch, lidar=None):
@@ -214,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         "created": time.time(),
     }
     repo = os.environ.get("EXPMGR_REPO", os.getcwd())
+    probe_failures: dict[str, int] = {}
     t0 = time.time()
     with torch.no_grad():
         for n, index in enumerate(indices):
@@ -248,8 +265,14 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     else:
                         lidar = {**batch["lidar"], "LIDAR_TOP": [raw[keep]]}
-                    p = detect(model, batch, lidar)
-                    probes[name] = match(p["class"].astype(int), p["score"], p["center"][:, :2], o_cls, o_xy)[0]
+
+                    def probe(lidar=lidar):
+                        p = detect(model, batch, lidar)
+                        return match(p["class"].astype(int), p["score"], p["center"][:, :2], o_cls, o_xy)[0]
+
+                    scores = run_probe(name, probe, probe_failures)
+                    if scores is not None:
+                        probes[name] = scores
 
             blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
                                            args.max_points)  # fmt: skip
@@ -307,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
                 rate = (time.time() - t0) / (n + 1)
                 print(f"{n + 1}/{len(indices)} frames, {rate:.2f} s/frame", flush=True)
     meta["seconds"] = round(time.time() - t0, 1)
+    if probe_failures:
+        meta["probe_failures"] = probe_failures
+        counts = ", ".join(f"{name} {count}/{len(indices)} frames" for name, count in probe_failures.items())
+        print(f"WARNING: context probes failed ({counts}); their scores are empty there", file=sys.stderr, flush=True)
     db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [(k, json.dumps(v)) for k, v in meta.items()])
     db.commit()
     db.close()
