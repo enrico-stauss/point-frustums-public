@@ -140,6 +140,9 @@ fn client_key(settings: &settings::Settings) -> Result<String> {
 }
 
 async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result<()> {
+    if settings.caffeinate {
+        keep_awake();
+    }
     let app = app::App::new(settings)?;
     let seeded = app.seed_ext_cache().await.unwrap_or(0);
     tracing::info!("extension cache: {seeded} new entries from existing worktrees");
@@ -160,6 +163,17 @@ async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result
     let service = api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, service).with_graceful_shutdown(shutdown()).await?;
     Ok(())
+}
+
+/// Keep the machine awake (also with the lid closed, on AC) for as long as the server runs: the trainings hold their
+/// own assertion, but between two of them, after a stop or with an empty queue the machine would sleep and take the
+/// server (and the queue) with it. caffeinate exits by itself when the server process does (-w).
+fn keep_awake() {
+    let pid = std::process::id().to_string();
+    match std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-s", "-w", &pid]).spawn() {
+        Ok(child) => tracing::info!("keeping the machine awake while the server runs (caffeinate pid {})", child.id()),
+        Err(e) => tracing::warn!("caffeinate: {e}: the machine may sleep while no training runs"),
+    }
 }
 
 async fn shutdown() {

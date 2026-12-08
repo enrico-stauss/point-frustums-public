@@ -35,6 +35,10 @@ cd tools/expmgr && cargo build --release
 ./target/release/expmgr open                       # log in the browser of this machine (a fresh code, opened directly)
 ```
 
+On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w <server pid>`, also with the lid
+closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
+dashboard becomes unreachable.
+
 ### Access and devices
 
 - **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
