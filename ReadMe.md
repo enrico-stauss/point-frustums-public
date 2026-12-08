@@ -90,6 +90,11 @@ classes at chosen distances into training samples, consistently with what the li
   stopped, parked, with/without rider, ...) from the train attribute mix, speed resampled from the class's real moving
   speeds, direction from the lane; per sweep the model is placed back along its lane by its speed times the sweep's
   age, and the target carries the velocity and attribute;
+- what the lidar gets back from a model follows a return model fitted per class to the data (`returns.py`): each object
+  draws a reflectivity, each face has a material (paint, tyres, glass, retroreflectors such as number plates, lamps and
+  the collar of a cone); the intensity depends on the reflectivity, material and angle of incidence but not on the
+  range (nuScenes intensities are range compensated), while a return needs an intensity above a threshold that rises
+  with the range, so far objects lose their dark parts as real ones do;
 - existing targets that lose all their points behind an inserted object are dropped.
 
 It needs files built once from the dataset metadata and the map expansion (download
@@ -98,6 +103,8 @@ It needs files built once from the dataset metadata and the map expansion (downl
 python -m point_frustums.augmentations.insertion.build --data-root data/nuscenes --version v1.0-trainval \
     --output data/insertion --stream litdata/nuscenes-trainval-lidar/train
 ```
+With `--stream`, the return model is fitted from 1000 train samples (`--return-samples`); `--only-returns` refits it
+into an existing stats file (the collected data are cached next to it).
 The classes, their rate (expected objects per sample) and distance weights can be derived from an object ledger of a
 trained model (expmgr Duel): `python -m point_frustums.augmentations.insertion.ledger_config --ledger <file>.db`.
 Place the augmentation first in the train augmentations (see `configs/augmentations/insertion.yaml`); it costs

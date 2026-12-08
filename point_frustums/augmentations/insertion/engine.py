@@ -8,6 +8,8 @@ pose (the ego moved), so occlusion is decided per sweep, from that sweep's senso
     point in its cell is dropped.
 The firing phase of the columns is not recoverable from the merged data (per-beam azimuth offsets), so each sweep gets
 a random phase; the cell of a scene point is that of the nearest synthetic ray.
+Whether a hit returns and its intensity follow the return model (returns.py) from the material and incidence angle of
+the face hit and the range; a hit that does not return still blocks the beam.
 
 PointStore keeps the points indexed (per sweep sorted by azimuth in that sweep's sensor frame, and by x) so an
 insertion only touches the points in its angular window; removed points are masked, new points appended.
@@ -18,7 +20,8 @@ from typing import NamedTuple
 import numpy as np
 
 from .meshes import Mesh
-from .raycast import BEAM_ELEVATIONS_DEG, BEAM_SPACING_DEG, COLUMN_SPACING_DEG, beam_directions, intersect
+from .raycast import BEAM_ELEVATIONS_DEG, BEAM_SPACING_DEG, COLUMN_SPACING_DEG, beam_directions, face_normals, intersect
+from .returns import ReturnModel
 
 CELL_MARGIN = 0.1  # m: a return counts as in front of another in its cell if it is closer by this much
 
@@ -140,6 +143,7 @@ class Insertion(NamedTuple):
     remove: np.ndarray  # ids of the scene points to remove
     points: np.ndarray  # [M, 3] new points (reference frame)
     sweeps: np.ndarray  # [M] their sweep
+    intensity: np.ndarray  # [M] from the return model, NaN without one
 
 
 def insert(  # pylint: disable=too-many-arguments,too-many-locals
@@ -149,6 +153,7 @@ def insert(  # pylint: disable=too-many-arguments,too-many-locals
     range_noise: float = 0.02,
     dropout: float = 0.0,
     phases: np.ndarray | None = None,
+    returns: tuple[ReturnModel, float] | None = None,
 ) -> Insertion:
     """
     The effect of inserting an object (the store is not modified).
@@ -156,14 +161,15 @@ def insert(  # pylint: disable=too-many-arguments,too-many-locals
     :param meshes: per sweep, the mesh at its pose at that sweep's time (reference frame)
     :param rng:
     :param range_noise: std of the range noise of new points (m)
-    :param dropout: the probability that a ray hitting the mesh returns nothing
+    :param dropout: the probability that a ray hitting the mesh returns nothing (on top of the return model)
     :param phases: the firing column phase per sweep (deg); random by default
+    :param returns: the return model and the object's reflectivity; without it every hit returns (but for dropout)
     """
     geometry = store.geometry
     n_sweeps = len(meshes)
     if phases is None:
         phases = rng.uniform(0, COLUMN_SPACING_DEG, n_sweeps)
-    removed, new_points, new_sweeps = [], [], []
+    removed, new_points, new_sweeps, new_intensity = [], [], [], []
     half_beam = BEAM_SPACING_DEG / 2
     for k in range(n_sweeps):
         mesh, rotation, origin = meshes[k], geometry.rotations[k], geometry.origins[k]
@@ -181,10 +187,10 @@ def insert(  # pylint: disable=too-many-arguments,too-many-locals
         if not (len(beams) and len(columns)):
             continue
         directions = beam_directions(phases[k] + columns * COLUMN_SPACING_DEG, beams) @ rotation.T
-        t_hit = intersect(origin, directions, mesh)
+        t_hit, face = intersect(origin, directions, mesh, faces=True)
         hit = np.isfinite(t_hit)
         ray_beam, ray_column = np.repeat(beams, len(columns))[hit], np.tile(columns, len(beams))[hit]
-        directions, t_hit = directions[hit], t_hit[hit]
+        directions, t_hit, face = directions[hit], t_hit[hit], face[hit]
         hit_keys = _key(ray_beam, ray_column - c0 + 1)
 
         # The scene points of this sweep in the cells of the rays (half a cell of margin)
@@ -206,11 +212,20 @@ def insert(  # pylint: disable=too-many-arguments,too-many-locals
         visible = _lookup(hit_keys, scene_keys, scene_ranges) >= t_hit - CELL_MARGIN
         if dropout > 0:
             visible &= rng.random(len(visible)) >= dropout
+        intensity = np.full(len(visible), np.nan)
+        if returns is not None:
+            model, reflectivity = returns
+            cos = np.abs((face_normals(mesh, face) * directions).sum(1))
+            returned, intensity = model.respond(reflectivity, mesh.face_materials[face], cos, t_hit, rng)
+            visible &= returned
         t_out = t_hit[visible] + rng.normal(0, range_noise, visible.sum())
 
         removed.append(ids[remove])
         new_points.append(origin + directions[visible] * t_out[:, None])
         new_sweeps.append(np.full(visible.sum(), k))
+        new_intensity.append(intensity[visible])
     if not removed:
-        return Insertion(np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0, np.int64))
-    return Insertion(np.concatenate(removed), np.concatenate(new_points), np.concatenate(new_sweeps))
+        return Insertion(np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0, np.int64), np.zeros(0))
+    return Insertion(
+        np.concatenate(removed), np.concatenate(new_points), np.concatenate(new_sweeps), np.concatenate(new_intensity)
+    )

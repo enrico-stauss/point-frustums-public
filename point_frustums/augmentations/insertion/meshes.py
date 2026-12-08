@@ -8,6 +8,9 @@ simple; what matters for the lidar is the silhouette and the surfaces the beams 
 axis, within [0.8, 1.25], so shapes stay plausible) and the box is the requested size where the mesh is smaller (a
 standing pedestrian is thinner than the slack boxes annotators draw), else the mesh's extent. The mesh never sticks out
 of its box, is centred in it horizontally and stands on its floor.
+
+Each face has a material (see returns.py for how the lidar sees it): PAINT (the class's own surface), DARK (tyres),
+GLASS (windows) and RETRO (retroreflectors: number plates, lamps, the collar of a cone).
 """
 
 from collections.abc import Callable
@@ -15,12 +18,21 @@ from typing import NamedTuple
 
 import numpy as np
 
+PAINT, DARK, GLASS, RETRO = 0, 1, 2, 3
+
 
 class Mesh(NamedTuple):
     vertices: np.ndarray  # [V, 3] float64
     faces: np.ndarray  # [F, 3] int64, counter-clockwise seen from outside
     # [P, 4] the primitives the mesh is made of: (first face, end face, first vertex, end vertex), for culling
     parts: np.ndarray | None = None
+    materials: np.ndarray | None = None  # [F] int8, PAINT where None
+
+    @property
+    def face_materials(self) -> np.ndarray:
+        if self.materials is None:
+            return np.full(len(self.faces), PAINT, np.int8)
+        return self.materials
 
     @property
     def part_ranges(self) -> np.ndarray:
@@ -34,18 +46,25 @@ class Mesh(NamedTuple):
         return self.vertices[self.faces]
 
     def transformed(self, rotation: np.ndarray, translation: np.ndarray) -> Mesh:
-        return Mesh(self.vertices @ rotation.T + translation, self.faces, self.parts)
+        return self._replace(vertices=self.vertices @ rotation.T + translation)
+
+    def with_material(self, material: int, faces=None) -> Mesh:
+        """The mesh with the material on the given faces (all by default)."""
+        materials = self.face_materials.copy()
+        materials[slice(None) if faces is None else faces] = material
+        return self._replace(materials=materials)
 
 
 def merge(meshes: list[Mesh]) -> Mesh:
-    vertices, faces, parts, v_offset, f_offset = [], [], [], 0, 0
+    vertices, faces, parts, materials, v_offset, f_offset = [], [], [], [], 0, 0
     for m in meshes:
         vertices.append(m.vertices)
         faces.append(m.faces + v_offset)
         parts.append(m.part_ranges + [f_offset, f_offset, v_offset, v_offset])
+        materials.append(m.face_materials)
         v_offset += len(m.vertices)
         f_offset += len(m.faces)
-    return Mesh(np.concatenate(vertices), np.concatenate(faces), np.concatenate(parts))
+    return Mesh(np.concatenate(vertices), np.concatenate(faces), np.concatenate(parts), np.concatenate(materials))
 
 
 # The 12 triangles of a hexahedron with the vertices 0-3 at the bottom and 4-7 at the top (both counter-clockwise from
@@ -60,6 +79,9 @@ _HEXA_FACES = np.array(
         [3, 0, 4], [3, 4, 7],
     ]
 )  # fmt: skip
+# The faces of a block (bottom corners (x0, y0), (x1, y0), (x1, y1), (x0, y1))
+HEXA_BOTTOM, HEXA_TOP, HEXA_RIGHT, HEXA_FRONT, HEXA_LEFT, HEXA_REAR = (slice(i, i + 2) for i in range(0, 12, 2))
+HEXA_SIDES = slice(4, 12)
 
 
 def hexa(bottom: np.ndarray, top: np.ndarray) -> Mesh:
@@ -143,7 +165,22 @@ def sphere(center, radius, n_lat: int = 5, n_lon: int = 8) -> Mesh:
 
 
 def _wheels(xs, y_half: float, radius: float, half_width: float, z: float) -> list[Mesh]:
-    return [cylinder((x, side * y_half, z), radius, half_width) for x in xs for side in (-1, 1)]
+    return [cylinder((x, side * y_half, z), radius, half_width).with_material(DARK) for x in xs for side in (-1, 1)]
+
+
+def _patch(x: float, y: tuple, z: tuple, facing: int, depth: float = 0.03) -> Mesh:
+    """A thin retroreflective patch on a face at x (facing +1: front, -1: rear), standing out of it by 1 cm."""
+    x0, x1 = (x - depth, x + 0.01) if facing > 0 else (x - 0.01, x + depth)
+    return block((x0, x1), y, z).with_material(RETRO)
+
+
+def _plate_and_lamps(x: float, w: float, z_plate: float, z_lamps: float, facing: int, lamp_width: float = 0.2):
+    """A number plate in the middle and a lamp at each side of a front or rear face at x."""
+    lamps = [
+        _patch(x, (side * (w / 2 - 0.08) - lamp_width / 2, side * (w / 2 - 0.08) + lamp_width / 2), (z_lamps - 0.06, z_lamps + 0.06), facing)
+        for side in (-1, 1)
+    ]  # fmt: skip
+    return [_patch(x, (-0.26, 0.26), (z_plate - 0.06, z_plate + 0.06), facing), *lamps]
 
 
 def car(w, length, h, rng, attribute=None) -> Mesh:
@@ -164,8 +201,27 @@ def car(w, length, h, rng, attribute=None) -> Mesh:
         (rear, front), (-w / 2 + 0.05, w / 2 - 0.05), (belt, h / 2),
         taper_x=(rng.uniform(0.05, 0.2) * span, rng.uniform(0.25, 0.35) * span), taper_y=0.12,
     )  # fmt: skip
+    cabin = cabin.with_material(GLASS, HEXA_SIDES)
     axle = length / 2 - rng.uniform(0.17, 0.22) * length
-    return merge([body, cabin, *_wheels((-axle, axle), w / 2 - 0.12, r, 0.11, zb + r)])
+    # The body's ends lean in towards the belt: the face's x at a height
+    body_z0, taper_rear, taper_front = (
+        zb + clearance,
+        body.vertices[4, 0] + length / 2,
+        length / 2 - body.vertices[5, 0],
+    )
+
+    def end(z: float, facing: int) -> float:
+        lean = (z - body_z0) / (belt - body_z0)
+        return length / 2 - taper_front * lean if facing > 0 else -length / 2 + taper_rear * lean
+
+    z_plate, z_lamps = body_z0 + 0.12, belt - 0.1
+    patches = []
+    for facing in (1, -1):
+        patches += _plate_and_lamps(end(z_plate, facing), w, z_plate, z_lamps, facing)
+        patches[-2:] = [
+            p._replace(vertices=p.vertices + [end(z_lamps, facing) - end(z_plate, facing), 0, 0]) for p in patches[-2:]
+        ]
+    return merge([body, cabin, *_wheels((-axle, axle), w / 2 - 0.12, r, 0.11, zb + r), *patches])
 
 
 def truck(w, length, h, rng, attribute=None) -> Mesh:
@@ -184,16 +240,20 @@ def truck(w, length, h, rng, attribute=None) -> Mesh:
     axles = [length / 2 - cab_length / 2, -length / 2 + 0.2 * length] + (
         [-length / 2 + 0.2 * length + 2 * r + 0.1] if length > 7 else []
     )
-    return merge([cab, cargo, *_wheels(axles, w / 2 - 0.15, r, 0.15, zb + r)])
+    cab = cab.with_material(GLASS, HEXA_FRONT)
+    rear = _plate_and_lamps(-length / 2, w, zb + 0.75, zb + 0.95, -1)
+    return merge([cab, cargo, *_wheels(axles, w / 2 - 0.15, r, 0.15, zb + r), *rear])
 
 
 def bus(w, length, h, rng, attribute=None) -> Mesh:
     r = 0.5
     zb = -h / 2
     body = block((-length / 2, length / 2), (-w / 2, w / 2), (zb + 0.35, h / 2), taper_x=(0.1, 0.2), taper_y=0.12)
-    return merge(
-        [body, *_wheels((-length / 2 + 0.25 * length, length / 2 - 0.2 * length), w / 2 - 0.15, r, 0.15, zb + r)]
-    )
+    body = body.with_material(GLASS, HEXA_FRONT)  # the windscreen
+    rear = _plate_and_lamps(-length / 2, w, zb + 0.7, zb + 1.0, -1)
+    front = _plate_and_lamps(length / 2, w, zb + 0.55, zb + 0.75, 1)
+    wheels = _wheels((-length / 2 + 0.25 * length, length / 2 - 0.2 * length), w / 2 - 0.15, r, 0.15, zb + r)
+    return merge([body, *wheels, *rear, *front])
 
 
 def trailer(w, length, h, rng, attribute=None) -> Mesh:
@@ -210,7 +270,11 @@ def trailer(w, length, h, rng, attribute=None) -> Mesh:
         box = block((-length / 2, length / 2 - 0.8), (-w / 2, w / 2), (zb + base, h / 2))
     hitch = tube((length / 2 - 0.8, 0, zb + base), (length / 2, 0, zb + base - 0.2), 0.15)
     axles = [-length / 2 + 0.15 * length, -length / 2 + 0.15 * length + 2 * r + 0.1]
-    return merge([box, hitch, *_wheels(axles, w / 2 - 0.15, r, 0.15, zb + r)])
+    rear = _plate_and_lamps(-length / 2, w, zb + base - 0.1, zb + base - 0.1, -1)
+    strip = _patch(
+        -length / 2, (-w / 2 + 0.05, w / 2 - 0.05), (zb + base + 0.05, zb + base + 0.1), -1
+    )  # reflective tape
+    return merge([box, hitch, *_wheels(axles, w / 2 - 0.15, r, 0.15, zb + r), *rear, strip])
 
 
 def construction_vehicle(w, length, h, rng, attribute=None) -> Mesh:
@@ -221,7 +285,7 @@ def construction_vehicle(w, length, h, rng, attribute=None) -> Mesh:
     cab_x = rng.uniform(-0.35, 0.0) * length
     cab = block(
         (cab_x, cab_x + 0.3 * length), (-w / 2 + 0.1, w / 2 * 0.3), (deck + 0.5, zb + rng.uniform(0.75, 1.0) * h)
-    )
+    ).with_material(GLASS, HEXA_SIDES)
     # An arm (excavator, crane or loader) from the deck forward and up or down
     tip_z = zb + rng.uniform(0.2, 1.0) * h
     arm = tube((cab_x + 0.2 * length, w / 4, deck + 0.6), (length / 2 - 0.3, w / 4, tip_z), rng.uniform(0.25, 0.45))
@@ -253,7 +317,7 @@ def bicycle(w, length, h, rng, attribute=None) -> Mesh:
     zb = -h / 2
     r = float(np.clip(0.2 * length, 0.28, 0.36))
     x_rear, x_front = -length / 2 + r, length / 2 - r
-    wheels = [cylinder((x, 0, zb + r), r, 0.02) for x in (x_rear, x_front)]
+    wheels = [cylinder((x, 0, zb + r), r, 0.02).with_material(DARK) for x in (x_rear, x_front)]
     seat = (x_rear + 0.35 * (x_front - x_rear), 0.0, zb + 2 * r + 0.25)
     bar = (x_front - 0.08, 0.0, zb + 2 * r + 0.35)
     crank = (seat[0] + 0.05, 0.0, zb + r)
@@ -262,7 +326,8 @@ def bicycle(w, length, h, rng, attribute=None) -> Mesh:
         tube(crank, bar, 0.045), tube((x_front, 0, zb + r), bar, 0.04), tube((x_rear, 0, zb + r), seat, 0.03),
         tube((bar[0], -0.28, bar[2]), (bar[0], 0.28, bar[2]), 0.04), block((seat[0] - 0.12, seat[0] + 0.1), (-0.08, 0.08), (seat[2], seat[2] + 0.05)),
     ]  # fmt: skip
-    parts = wheels + frame
+    reflector = _patch(x_rear - 0.05, (-0.04, 0.04), (zb + 2 * r + 0.1, zb + 2 * r + 0.16), -1, depth=0.02)
+    parts = wheels + frame + [reflector]
     if attribute == "with_rider":
         parts += _rider(seat[0], seat[2] + 0.05, bar[0], bar[2], h / 2, zb + r - 0.1, rng)
     return merge(parts)
@@ -272,7 +337,7 @@ def motorcycle(w, length, h, rng, attribute=None) -> Mesh:
     zb = -h / 2
     r = 0.3
     x_rear, x_front = -length / 2 + r, length / 2 - r
-    wheels = [cylinder((x, 0, zb + r), r, 0.07) for x in (x_rear, x_front)]
+    wheels = [cylinder((x, 0, zb + r), r, 0.07).with_material(DARK) for x in (x_rear, x_front)]
     body = block(
         (x_rear + 0.1, x_front - 0.15), (-0.2, 0.2), (zb + r, zb + 2 * r + 0.2), taper_x=(0.1, 0.25), taper_y=0.05
     )
@@ -281,7 +346,11 @@ def motorcycle(w, length, h, rng, attribute=None) -> Mesh:
     bar = (x_front - 0.15, 0.0, zb + 2 * r + 0.45)
     fork = tube((x_front, 0, zb + r), bar, 0.07)
     handle = tube((bar[0], -0.35, bar[2]), (bar[0], 0.35, bar[2]), 0.04)
-    parts = wheels + [body, seat, fork, handle]
+    lamps = [
+        _patch(x_rear, (-0.1, 0.1), (zb + 2 * r + 0.0, zb + 2 * r + 0.08), -1),  # tail lamp and plate
+        _patch(x_front - 0.05, (-0.08, 0.08), (bar[2] - 0.2, bar[2] - 0.08), 1),  # headlamp
+    ]
+    parts = wheels + [body, seat, fork, handle, *lamps]
     if attribute == "with_rider":
         parts += _rider(x_rear + 0.3, seat_z, bar[0], bar[2], h / 2, zb + r, rng)
     return merge(parts)
@@ -313,8 +382,16 @@ def traffic_cone(w, length, h, rng, attribute=None) -> Mesh:
     zb = -h / 2
     base = block((-length / 2, length / 2), (-w / 2, w / 2), (zb, zb + 0.04))
     radius = 0.35 * min(w, length)
-    cone = cylinder((0, 0, (zb + 0.04 + h / 2) / 2), radius, (h / 2 - zb - 0.04) / 2, axis=2, radius_top=0.025, n=10)
-    return merge([base, cone])
+    z0, z1 = zb + 0.04, h / 2
+    cone = cylinder((0, 0, (z0 + z1) / 2), radius, (z1 - z0) / 2, axis=2, radius_top=0.025, n=10)
+
+    def radius_at(z: float) -> float:
+        return radius + (0.025 - radius) * (z - z0) / (z1 - z0) + 0.005
+
+    # The retroreflective collar
+    lo, hi = z0 + 0.5 * (z1 - z0), z0 + 0.7 * (z1 - z0)
+    collar = cylinder((0, 0, (lo + hi) / 2), radius_at(lo), (hi - lo) / 2, axis=2, radius_top=radius_at(hi), n=10)
+    return merge([base, cone, collar.with_material(RETRO)])
 
 
 def barrier(w, length, h, rng, attribute=None) -> Mesh:
@@ -362,4 +439,4 @@ def build(cls: str, wlh, rng: np.random.Generator, attribute: str | None = None)
     size = size * scale
     box = np.maximum(size, target)
     vertices[:, 2] += (size[2] - box[2]) / 2  # on the floor of the box
-    return Mesh(vertices, mesh.faces, mesh.parts), np.array([box[1], box[0], box[2]])
+    return mesh._replace(vertices=vertices), np.array([box[1], box[0], box[2]])

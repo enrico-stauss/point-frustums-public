@@ -14,11 +14,10 @@ python -m point_frustums.augmentations.insertion.ledger_config --ledger <run>/le
 """
 
 import argparse
+import json
 import sqlite3
 
 import numpy as np
-
-from .augmentation import CLASS_NAMES
 
 
 def best_f1_thresholds(obj_cls, obj_score, det_cls, det_score, det_obj, n_classes) -> np.ndarray:
@@ -34,6 +33,14 @@ def best_f1_thresholds(obj_cls, obj_score, det_cls, det_score, det_obj, n_classe
         f1 = 2 * tp / (2 * tp + fp + (n_obj - tp))
         thresholds[c] = found[int(np.argmax(f1))]
     return thresholds
+
+
+def ledger_classes(path: str) -> list[str]:
+    """The class names of a ledger, in the order of its labels (recorded from the model's dataset config)."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    (value,) = con.execute("SELECT value FROM meta WHERE key = 'classes'").fetchone()
+    con.close()
+    return json.loads(value)
 
 
 def recall_table(path: str, bins: np.ndarray, class_names: list[str]):
@@ -81,20 +88,21 @@ def main(argv=None):
     parser.add_argument("--max-rarity", type=float, default=3.0)
     args = parser.parse_args(argv)
     bins = np.asarray(args.bins)
-    counts, found, thresholds = recall_table(args.ledger, bins, CLASS_NAMES)
+    class_names = ledger_classes(args.ledger)
+    counts, found, thresholds = recall_table(args.ledger, bins, class_names)
     recall = np.divide(found, counts, out=np.zeros_like(counts), where=counts > 0)
-    selected = [CLASS_NAMES.index(c) for c in args.classes]
+    selected = [class_names.index(c) for c in args.classes]
     block = derive(counts, found, selected, args.total_rate, args.max_rate, args.floor, args.prior, args.max_rarity)
     print(f"# from {args.ledger}")
     print("# class: objects per bin / recall per bin (best-F1 threshold)")
     for c in selected:
         print(
-            f"#   {CLASS_NAMES[c]}: {counts[c].astype(int).tolist()} / {np.round(recall[c], 2).tolist()} ({thresholds[c]:.2f})"
+            f"#   {class_names[c]}: {counts[c].astype(int).tolist()} / {np.round(recall[c], 2).tolist()} ({thresholds[c]:.2f})"
         )
     print(f"distance_bins: {[float(x) for x in bins]}")
     print("classes:")
     for c, cfg in block.items():
-        print(f"  {CLASS_NAMES[c]}: {{rate: {cfg['rate']}, weights: {cfg['weights']}}}")
+        print(f"  {class_names[c]}: {{rate: {cfg['rate']}, weights: {cfg['weights']}}}")
 
 
 if __name__ == "__main__":

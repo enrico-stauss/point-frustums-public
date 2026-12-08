@@ -9,40 +9,32 @@ Build the files the synthetic object insertion reads, once per dataset version:
 
 python -m point_frustums.augmentations.insertion.build --data-root data/nuscenes --version v1.0-trainval \
     --output data/insertion [--stream litdata/nuscenes-trainval-lidar/train] [--skip-maps]
+
+The classes, their nuScenes categories and their kind (vehicle, cycle, ...) come from the dataset config
+(--dataset-config: its init_args.dataset.annotations).
 """
 
 import argparse
 import json
+import pickle
 from pathlib import Path
 
 import numpy as np
+import yaml
 from loguru import logger
+
+from point_frustums.config_dataclasses.dataset import Annotations
 
 from .maps import LOCATIONS, build_location
 
-ALIAS_TO_CLASS = {
-    "pedestrian": "human.pedestrian",
-    "car": "vehicle.car",
-    "bus": "vehicle.bus",
-    "bicycle": "vehicle.bicycle",
-    "truck": "vehicle.truck",
-    "trailer": "vehicle.trailer",
-    "construction_vehicle": "vehicle.construction",
-    "traffic_cone": "movable_object.trafficcone",
-    "barrier": "movable_object.barrier",
-    "motorcycle": "vehicle.motorcycle",
-}
-VEHICLES = ("car", "bus", "truck", "trailer", "construction_vehicle")
-CYCLES = ("bicycle", "motorcycle")
 MOVING_SPEED = 0.5  # m/s: a cycle with a rider above it is moving, else stopped
 MAX_SAMPLES = 4000  # per class and kind of statistic
 
 
-def class_of(category: str) -> str | None:
-    for alias, prefix in ALIAS_TO_CLASS.items():
-        if category.startswith(prefix):
-            return alias
-    return None
+def load_annotations(path: str | Path) -> Annotations:
+    """The annotation config (classes, categories, attributes) of a dataset config file."""
+    config = yaml.safe_load(Path(path).read_text())
+    return Annotations(**config["init_args"]["dataset"]["annotations"])
 
 
 def _matrix(translation, rotation) -> np.ndarray:
@@ -98,17 +90,21 @@ def build_sweeps(db, n_sweeps: int = 10, sensor: str = "LIDAR_TOP") -> dict[str,
     }
 
 
-def build_stats(db, scenes: set[str], rng: np.random.Generator) -> dict:
+def build_stats(db, scenes: set[str], annotations: Annotations, rng: np.random.Generator) -> dict:
     """Box sizes, the state mix and the moving speeds per class in the given scenes."""
-    per_class: dict[str, dict] = {c: {"wlh": [], "attribute": [], "states": {}, "speeds": []} for c in ALIAS_TO_CLASS}
+    per_class: dict[str, dict] = {
+        c: {"wlh": [], "attribute": [], "states": {}, "speeds": []} for c in annotations.class_aliases
+    }
     scene_tokens = {s["token"] for s in db.scene if s["name"] in scenes}
     sample_tokens = {s["token"] for s in db.sample if s["scene_token"] in scene_tokens}
     annotations = [a for a in db.sample_annotation if a["sample_token"] in sample_tokens]
     rng.shuffle(annotations)
     for ann in annotations:
-        cls = class_of(ann["category_name"])
-        if cls is None:
+        label = annotations.retrieve_class(ann["category_name"])
+        if label is None:
             continue
+        cls = label.name
+        category = annotations.alias_to_category[cls]
         stats = per_class[cls]
         attribute = (
             db.get("attribute", ann["attribute_tokens"][0])["name"].split(".")[-1]
@@ -121,7 +117,7 @@ def build_stats(db, scenes: set[str], rng: np.random.Generator) -> dict:
             v = db.box_velocity(ann["token"])
             if np.isfinite(v[:2]).all():
                 speed = float(np.linalg.norm(v[:2]))
-        if cls in CYCLES:
+        if category == "cycle":
             if attribute == "with_rider":
                 if speed is None:
                     state = None  # unknown speed: count it as neither
@@ -129,9 +125,9 @@ def build_stats(db, scenes: set[str], rng: np.random.Generator) -> dict:
                     state = "moving" if speed > MOVING_SPEED else "stopped"
             else:
                 state = "parked"
-        elif cls in VEHICLES:
+        elif category == "vehicle":
             state = attribute if attribute in ("moving", "stopped", "parked") else None
-        elif cls == "pedestrian":
+        elif category == "pedestrian":
             state = attribute if attribute in ("moving", "standing", "sitting_lying_down") else None
         else:
             state = "static"
@@ -145,13 +141,14 @@ def build_stats(db, scenes: set[str], rng: np.random.Generator) -> dict:
     return per_class
 
 
-def intensity_histograms(stream: str, n_samples: int, rng: np.random.Generator) -> dict[str, list[int]]:
+def intensity_histograms(
+    stream: str, class_names: list[str], n_samples: int, rng: np.random.Generator
+) -> dict[str, list[int]]:
     """The lidar intensity (0-255) of the points inside the boxes of each class, from samples of the streamed data."""
     import torch  # pylint: disable=import-outside-toplevel
     from litdata import StreamingDataset  # pylint: disable=import-outside-toplevel
 
-    classes = list(ALIAS_TO_CLASS)
-    hist = np.zeros((len(classes), 256), np.int64)
+    hist = np.zeros((len(class_names), 256), np.int64)
     ds = StreamingDataset(stream)
     for i in rng.choice(len(ds), size=min(n_samples, len(ds)), replace=False):
         d = ds[int(i)]
@@ -164,16 +161,64 @@ def intensity_histograms(stream: str, n_samples: int, rng: np.random.Generator) 
             inside = (np.abs(local) <= half).all(1)
             hist[int(c)] += np.bincount(intensity[inside], minlength=256)
     del torch
-    return {c: hist[i].tolist() for i, c in enumerate(classes)}
+    return {c: hist[i].tolist() for i, c in enumerate(class_names)}
+
+
+def fit_returns(
+    stats: dict,
+    annotations: Annotations,
+    stream: str,
+    n_samples: int,
+    rng: np.random.Generator,
+    cache: Path | None = None,
+):
+    """Fit the lidar return model per class (returns.py) into the stats; a class without enough objects gets the model
+    of the car (a vehicle) or of the pedestrian (any other class)."""
+    from .returns import collect, fit  # pylint: disable=import-outside-toplevel
+
+    if cache is not None and cache.exists():
+        with open(cache, "rb") as fp:
+            observed = pickle.load(fp)
+        logger.info(f"The return model data from {cache} (delete it to collect it again)")
+    elif not stream:
+        raise ValueError("the return model needs the streamed train split (--stream)")
+    else:
+        observed = collect(stream, list(annotations.class_aliases), n_samples, rng)
+        if cache is not None:
+            with open(cache, "wb") as fp:
+                pickle.dump(observed, fp)
+    for cls, obs in observed.items():
+        result = fit(obs, rng)
+        if result is None:
+            logger.info(f"{cls}: {len(obs.range)} objects, too few to fit the return model")
+            continue
+        model, report = result
+        stats["classes"][cls]["returns"] = model._asdict()
+        stats["classes"][cls]["returns_report"] = report
+        logger.info(f"{cls}: return model {model} ({len(obs.range)} objects, loss {report['loss']:.3f})")
+        for b in report["bins"]:
+            logger.info(f"    {b}")
+    for cls, s in stats["classes"].items():
+        if "returns" not in s:
+            fallback = "car" if annotations.alias_to_category.get(cls) == "vehicle" else "pedestrian"
+            s["returns"] = stats["classes"].get(fallback, {}).get("returns")
+            s["returns_fallback"] = fallback
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--version", default="v1.0-trainval")
+    parser.add_argument(
+        "--dataset-config", default="configs/datasets/nuscenes.yaml", help="For the classes and their categories"
+    )
     parser.add_argument("--output", required=True)
     parser.add_argument("--stream", help="The streamed train split, for the intensity histograms")
     parser.add_argument("--intensity-samples", type=int, default=400)
+    parser.add_argument("--return-samples", type=int, default=1000, help="Samples to fit the lidar return model on")
+    parser.add_argument(
+        "--only-returns", action="store_true", help="Only (re)fit the return model into the existing stats file"
+    )
     parser.add_argument("--n-sweeps", type=int, default=10)
     parser.add_argument("--skip-maps", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
@@ -181,6 +226,16 @@ def main(argv=None):
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
+    stats_path = output / f"stats-{args.version}.json"
+    annotations = load_annotations(args.dataset_config)
+
+    if args.only_returns:
+        stats = json.loads(stats_path.read_text())
+        fit_returns(
+            stats, annotations, args.stream, args.return_samples, rng, output / f"returns-data-{args.version}.pkl"
+        )
+        stats_path.write_text(json.dumps(stats))
+        return
 
     if not args.skip_maps:
         for location in LOCATIONS:
@@ -197,11 +252,15 @@ def main(argv=None):
     logger.info(f"Sweeps of {len(sweeps['tokens'])} samples")
 
     split = "mini_train" if args.version == "v1.0-mini" else "train"
-    stats = {"classes": build_stats(db, set(create_splits_scenes()[split]), rng), "split": split}
+    stats = {"classes": build_stats(db, set(create_splits_scenes()[split]), annotations, rng), "split": split}
     if args.stream:
-        for cls, hist in intensity_histograms(args.stream, args.intensity_samples, rng).items():
+        hists = intensity_histograms(args.stream, list(annotations.class_aliases), args.intensity_samples, rng)
+        for cls, hist in hists.items():
             stats["classes"][cls]["intensity"] = hist
-    (output / f"stats-{args.version}.json").write_text(json.dumps(stats))
+        fit_returns(
+            stats, annotations, args.stream, args.return_samples, rng, output / f"returns-data-{args.version}.pkl"
+        )
+    stats_path.write_text(json.dumps(stats))
     for cls, s in stats["classes"].items():
         speeds = np.array(s["speeds"]) if s["speeds"] else np.zeros(1)
         logger.info(

@@ -1,11 +1,14 @@
+import dataclasses
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from point_frustums.augmentations.insertion import meshes
+from point_frustums.augmentations.insertion import meshes, returns
 from point_frustums.augmentations.insertion.augmentation import InsertSyntheticObjects, _bev_corners, _overlap
+from point_frustums.augmentations.insertion.build import load_annotations
 from point_frustums.augmentations.insertion.engine import (
     PointStore,
     SweepGeometry,
@@ -19,8 +22,12 @@ from point_frustums.augmentations.insertion.raycast import (
     BEAM_SPACING_DEG,
     COLUMN_SPACING_DEG,
     beam_directions,
+    face_normals,
     intersect,
 )
+from point_frustums.augmentations.insertion.returns import Observed, ReturnModel, fit
+
+ANNOTATIONS = load_annotations(Path(__file__).parents[3] / "configs/datasets/nuscenes.yaml")
 
 
 # -- meshes ------------------------------------------------------------------------------------------------------------
@@ -289,6 +296,7 @@ def test_inserted_cars_drive_in_their_lane(root):
         root=str(root), version="test", distance_bins=[0, 5, 15, 30], probability=1.0, dropout=0.0,
         classes={"car": {"rate": 4, "weights": [3, 1, 1], "moving": 1.0, "speed": [8, 8]}},
     )  # fmt: skip
+    augmentation.set_annotations(ANNOTATIONS)
     torch.manual_seed(0)
     n_cars = 0
     for _ in range(4):
@@ -327,6 +335,7 @@ def test_pedestrians_walk_on_walkways_and_crossings(root):
         root=str(root), version="test", distance_bins=[0, 30, 60], probability=1.0, dropout=0.0,
         classes={"pedestrian": {"rate": 5, "weights": [1, 1]}, "bicycle": {"rate": 3, "weights": [1, 1]}},
     )  # fmt: skip
+    augmentation.set_annotations(ANNOTATIONS)
     torch.manual_seed(1)
     for _ in range(3):
         lidar, targets, metadata = _sample()
@@ -342,8 +351,140 @@ def test_pedestrians_walk_on_walkways_and_crossings(root):
 
 def test_probability_zero_changes_nothing(root):
     augmentation = InsertSyntheticObjects(root=str(root), version="test", probability=0.0, classes={"car": {"rate": 5}})
+    augmentation.set_annotations(ANNOTATIONS)
     lidar, targets, metadata = _sample()
     before = lidar["LIDAR_TOP"].clone()
     augmentation.refresh()
     lidar, _, _, targets, _ = augmentation(lidar, None, None, targets, metadata)
     assert torch.equal(lidar["LIDAR_TOP"], before) and len(targets["class"]) == 0
+
+
+# -- lidar returns -----------------------------------------------------------------------------------------------------
+def test_meshes_carry_their_materials():
+    rng = np.random.default_rng(0)
+    car, _ = meshes.build("car", (1.9, 4.6, 1.7), rng)
+    assert len(car.face_materials) == len(car.faces)
+    assert {meshes.PAINT, meshes.DARK, meshes.GLASS, meshes.RETRO} <= set(car.face_materials.tolist())
+    cone, _ = meshes.build("traffic_cone", (0.4, 0.4, 1.0), rng)
+    assert meshes.RETRO in cone.face_materials
+    pedestrian, _ = meshes.build("pedestrian", (0.67, 0.73, 1.77), rng)
+    assert (pedestrian.face_materials == meshes.PAINT).all()
+    # merge and transform keep them face by face
+    moved = car.transformed(np.eye(3), np.ones(3))
+    assert np.array_equal(moved.face_materials, car.face_materials)
+
+
+def test_rays_report_the_face_they_hit():
+    box = meshes.block((10, 12), (-1, 1), (-1, 1)).with_material(meshes.RETRO, meshes.HEXA_REAR)
+    directions = np.array([[1.0, 0.0, 0.0], [1.0, 0.05, 0.0], [0.0, 1.0, 0.0]])
+    t, face = intersect(np.zeros(3), directions, box, faces=True)
+    assert np.isfinite(t[:2]).all() and face[2] == -1
+    normals = face_normals(box, face[:2])
+    assert np.allclose(np.abs(normals[:, 0]), 1.0)  # the near face, at x = 10
+    assert (box.face_materials[face[:2]] == meshes.RETRO).all()
+    # Culling by parts does not change the face found
+    merged = meshes.merge([meshes.block((20, 21), (-1, 1), (-1, 1)), box])
+    _, face_merged = intersect(np.zeros(3), directions, merged, faces=True)
+    assert np.allclose(merged.vertices[merged.faces[face_merged[:2]]], box.vertices[box.faces[face[:2]]])
+
+
+def test_the_return_threshold_rises_with_range_and_the_intensity_does_not():
+    model = ReturnModel(mu=np.log(10.0), sigma_object=0.0, sigma_point=0.0, incidence=1.0, r0=15.0, gamma=2.0)
+    rng = np.random.default_rng(0)
+    materials = np.full(4, meshes.PAINT)
+    cos = np.ones(4)
+    returned, intensity = model.respond(10.0, materials, cos, np.array([5.0, 30.0, 45.0, 60.0]), rng)
+    assert np.allclose(intensity, 10.0)  # the same intensity at every range
+    assert returned.tolist() == [True, True, True, False]  # 10 >= (r / 15)^2 up to 47 m
+    # Oblique incidence and dark materials are dimmer and drop out first
+    returned, intensity = model.respond(10.0, materials, np.array([1.0, 0.5, 0.2, 0.1]), np.full(4, 40.0), rng)
+    assert np.all(np.diff(intensity) < 0) and returned.tolist() == [True, False, False, False]
+    _, dark = model.respond(10.0, np.array([meshes.PAINT, meshes.DARK, meshes.GLASS]), np.ones(3), np.ones(3), rng)
+    assert dark[0] > dark[1] > dark[2]
+    # A retroreflector is bright and returns at any range and angle
+    returned, intensity = model.respond(0.1, np.full(100, meshes.RETRO), np.full(100, 0.1), np.full(100, 60.0), rng)
+    assert returned.all() and (intensity >= 100).all()
+
+
+def test_insertion_applies_the_return_model():
+    phase = 0.1
+    wall = _grid_scene(np.zeros(3), phase, radius=70.0, az_range=(-10, 10))
+    box = meshes.block((0, 2), (-1, 1), (-1.5, 0.5))
+    model = ReturnModel(mu=np.log(10.0), sigma_object=0.0, sigma_point=0.3, incidence=1.0, r0=15.0, gamma=2.0)
+    counts = []
+    for distance in (10.0, 45.0, 60.0):  # the threshold (r / 15)^2: 0.4, 9, 16
+        store = PointStore(wall, np.zeros(len(wall), int), _single_sweep())
+        mesh = box.transformed(np.eye(3), np.array([distance, 0, 0]))
+        result = insert(
+            store, [mesh], np.random.default_rng(0), range_noise=0.0, phases=np.array([phase]), returns=(model, 10.0)
+        )
+        hits = np.isfinite(intersect(np.zeros(3), wall, mesh, t_max=1.0)).sum()
+        assert len(result.intensity) == len(result.points) and np.isfinite(result.intensity).all()
+        assert len(result.remove) == hits  # the beams are blocked whether or not they return
+        counts.append(len(result.points) / hits)
+    assert counts[0] > 0.95 and counts[0] > counts[1] > counts[2]
+
+
+def test_fit_finds_the_optimum_of_the_return_model():
+    rng = np.random.default_rng(0)
+    truth = ReturnModel(mu=np.log(8.0), sigma_object=0.8, sigma_point=0.5, incidence=0.7, r0=12.0, gamma=1.8)
+    ranges, n_points, intensities, hits = [], [], [], []
+    for _ in range(600):
+        distance = rng.uniform(3, 60)
+        n = rng.integers(40, 300)
+        h = np.stack([rng.uniform(0.1, 1, n), np.zeros(n), distance + rng.normal(0, 0.5, n)], 1)
+        returned, intensity = truth.respond(truth.reflectivity(rng), np.zeros(n, int), h[:, 0], h[:, 2], rng)
+        ranges.append(distance)
+        n_points.append(returned.sum())
+        intensities.append(intensity[returned])
+        hits.append(h.astype(np.float32))
+    observed = Observed(np.array(ranges), np.array(n_points), intensities, hits)
+    # The loss of the true model on the same bins (fit draws them first from its generator)
+    state = rng.bit_generator.state
+    truth_loss = returns._loss(truth, 1.0, returns._bins(observed, 15, 400, rng))
+    rng.bit_generator.state = state
+    model, report = fit(observed, rng)
+    # As good as the truth (better: it also fits the sampling noise of the quantiles), with the observables close
+    assert report["loss"] <= truth_loss
+    assert 0.8 < report["ratio_scale"] < 1.25  # the data are not occluded
+    for b in report["bins"]:
+        assert np.allclose(b["ratio_model"], b["ratio_data"], atol=0.15)
+        assert np.allclose(np.log1p(b["intensity_model"]), np.log1p(b["intensity_data"]), atol=0.3)
+    assert isinstance(model, ReturnModel)
+
+
+def test_the_labels_come_from_the_dataset_config(root):
+    augmentation = InsertSyntheticObjects(root=str(root), version="test", classes={"car": {"rate": 1}})
+    augmentation.refresh()
+    lidar, targets, metadata = _sample()
+    with pytest.raises(RuntimeError, match="annotation config"):
+        augmentation(lidar, None, None, targets, metadata)
+    without_cars = dataclasses.replace(ANNOTATIONS, class_aliases=[c for c in ANNOTATIONS.class_aliases if c != "car"])
+    with pytest.raises(AssertionError, match="not in the dataset's classes"):
+        augmentation.set_annotations(without_cars)
+    # The labels follow the config's order
+    augmentation.set_annotations(ANNOTATIONS)
+    augmentation.refresh()
+    torch.manual_seed(0)
+    for _ in range(5):
+        lidar, targets, metadata = _sample()
+        _, _, _, targets, _ = augmentation(lidar, None, None, targets, metadata)
+        if len(targets["class"]):
+            break
+    assert len(targets["class"]) and (targets["class"] == ANNOTATIONS.class_aliases.index("car")).all()
+    assert set(targets["attribute"].tolist()) <= {
+        ANNOTATIONS.attributes.from_name(a).value for a in ANNOTATIONS.category_to_attributes["vehicle"]
+    }
+
+
+def test_the_datamodule_passes_the_annotations_to_the_augmentations(root, monkeypatch):
+    from point_frustums.config_dataclasses.dataset import DatasetConfig
+    from point_frustums.dataloaders import nuscenes
+    from point_frustums.dataloaders.nuscenes import NuScenesDataModule
+
+    monkeypatch.setattr(nuscenes, "data_root_getter", lambda *args, **kwargs: str(root))  # no data root cache
+
+    augmentation = InsertSyntheticObjects(root=str(root), version="test", classes={"car": {"rate": 1}})
+    dataset = DatasetConfig(name="nuscenes", version="v1.0-mini", sensors={}, annotations=ANNOTATIONS)
+    NuScenesDataModule(dataset=dataset, augmentations={"train": [augmentation]})
+    assert augmentation.annotations is ANNOTATIONS

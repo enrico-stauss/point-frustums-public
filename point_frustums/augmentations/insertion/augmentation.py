@@ -19,23 +19,8 @@ from ..augmentations import RandomAugmentation
 from . import meshes
 from .engine import PointStore, SweepGeometry, assign_sweeps, insert, rotation_time
 from .maps import CARPARK, CROSSING, DRIVABLE, LANE, WALKWAY, MapRaster, uint8_to_heading
+from .returns import ReturnModel
 
-CLASS_NAMES = [
-    "pedestrian", "car", "bus", "bicycle", "truck", "trailer", "construction_vehicle", "traffic_cone", "barrier",
-    "motorcycle",
-]  # fmt: skip
-ATTRIBUTE_NAMES = [
-    "moving",
-    "standing",
-    "sitting_lying_down",
-    "parked",
-    "stopped",
-    "with_rider",
-    "without_rider",
-    "void",
-]
-VEHICLES = ("car", "bus", "truck", "trailer", "construction_vehicle")
-CYCLES = ("bicycle", "motorcycle")
 # Classes without moving examples in the data borrow the speeds of a similar class
 SPEED_DONORS = {"trailer": "truck", "construction_vehicle": "truck", "bicycle": "motorcycle", "motorcycle": "bicycle"}
 MIN_SPEED_SAMPLES = 20
@@ -115,12 +100,16 @@ class InsertSyntheticObjects(RandomAugmentation):
     :param max_objects: The maximum number of objects per sample
     :param min_points: An object with fewer points (all sweeps) is placed elsewhere or skipped
     :param range_noise: Std of the range noise of new points (m)
-    :param dropout: The probability that a ray hitting a model returns nothing
+    :param dropout: The probability that a ray hitting a model returns nothing, for the classes without a fitted return
+        model (with one, the model decides from the material, incidence and range, see returns.py)
     :param heading_noise_deg: Std of the deviation from the lane direction (moving objects)
     :param drop_hidden_targets: Drop existing targets that lose all their points to an inserted object
     :param tries: Placement attempts per object
     :param period: The sweep period (s), as in the timestamp channel
     :param coos: The frame of the point clouds and targets (dataset.annotations.coos): LIDAR_TOP or EGO
+
+    The class and attribute labels of the targets come from the dataset's annotation config, which the datamodule
+    passes in (set_annotations).
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -140,8 +129,6 @@ class InsertSyntheticObjects(RandomAugmentation):
         period: float = 0.05,
         sensor: str = "LIDAR_TOP",
         coos: str = "LIDAR_TOP",
-        class_names: list[str] | None = None,
-        attribute_names: list[str] | None = None,
         **kwargs,
     ):
         kwargs.setdefault("apply_to", ["lidar", "targets"])
@@ -171,14 +158,21 @@ class InsertSyntheticObjects(RandomAugmentation):
         self.sensor = sensor
         assert coos in ("LIDAR_TOP", "EGO"), f"Unsupported frame {coos}"
         self.coos = coos
-        self.class_names = class_names or CLASS_NAMES
-        self.attribute_names = attribute_names or ATTRIBUTE_NAMES
+        self.annotations = None
         # Loaded lazily in each data worker
         self._sweeps = None
         self._index = None
         self._stats = None
         self._maps: dict[str, MapRaster] = {}
         self._warned = False
+
+    def set_annotations(self, annotations) -> None:
+        unknown = set(self.classes) - set(annotations.class_aliases)
+        assert not unknown, f"Classes {sorted(unknown)} are not in the dataset's classes {annotations.class_aliases}"
+        self.annotations = annotations
+
+    def _is_cycle(self, name: str) -> bool:
+        return self.annotations.alias_to_category[name] == "cycle"
 
     def _refresh(self):
         pass
@@ -202,6 +196,7 @@ class InsertSyntheticObjects(RandomAugmentation):
                 "states": states,
                 "speeds": speeds,
                 "intensity": hist / hist.sum() if hist.sum() > 0 else None,
+                "returns": ReturnModel(**s["returns"]) if s.get("returns") else None,
             }
 
     def _map(self, location: str) -> MapRaster:
@@ -225,9 +220,8 @@ class InsertSyntheticObjects(RandomAugmentation):
         p = np.asarray([states[k] for k in keys], np.float64)
         return keys[rng.choice(len(keys), p=p / p.sum())]
 
-    @staticmethod
-    def _attribute(name: str, state: str) -> str:
-        if name in CYCLES:
+    def _attribute(self, name: str, state: str) -> str:
+        if self._is_cycle(name):
             return "without_rider" if state == "parked" else "with_rider"
         if state == "static":
             return "void"
@@ -246,7 +240,7 @@ class InsertSyntheticObjects(RandomAugmentation):
 
     def _size(self, name: str, attribute: str, rng) -> np.ndarray:
         s = self._stats[name]
-        rows = np.nonzero(s["attribute"] == attribute)[0] if name in CYCLES else np.arange(len(s["wlh"]))
+        rows = np.nonzero(s["attribute"] == attribute)[0] if self._is_cycle(name) else np.arange(len(s["wlh"]))
         if len(rows) == 0:
             rows = np.arange(len(s["wlh"]))
         return s["wlh"][rng.choice(rows)] * rng.normal(1, 0.03, 3)
@@ -339,6 +333,8 @@ class InsertSyntheticObjects(RandomAugmentation):
     def forward(self, lidar, camera, radar, targets, metadata):  # pylint: disable=too-many-arguments
         if not self.apply or lidar is None or targets is None or metadata is None:
             return lidar, camera, radar, targets, metadata
+        if self.annotations is None:
+            raise RuntimeError("InsertSyntheticObjects needs the dataset's annotation config: set_annotations()")
         self._load()
         i = self._index.get(metadata.get("sample_token"))
         location = metadata.get("location")
@@ -428,12 +424,14 @@ class InsertSyntheticObjects(RandomAugmentation):
                 if _points_in_box(store.xyz[near], centers[0], wlh, rotation, shrink_bottom=0.3).sum() > 3:
                     continue  # something is already there (a wall, vegetation, an unannotated object)
                 poses = [(_rotation_z(y), c) for y, c in zip(yaws, centers)]
+                model = self._stats[name]["returns"]
                 result = insert(
                     store,
                     [mesh.transformed(*p) for p in poses],
                     rng,
                     self.range_noise,
-                    self.dropout,
+                    0.0 if model is not None else self.dropout,
+                    returns=(model, model.reflectivity(rng)) if model is not None else None,
                 )
                 if len(result.points) < self.min_points:
                     continue
@@ -442,14 +440,17 @@ class InsertSyntheticObjects(RandomAugmentation):
                 removed.append(result.remove)
                 hist = self._stats[name]["intensity"]
                 n_new = len(result.points)
-                new_intensity.append(
-                    rng.choice(256, size=n_new, p=hist) if hist is not None else rng.uniform(0, 40, n_new)
-                )
+                if model is not None:
+                    new_intensity.append(result.intensity)
+                elif hist is not None:
+                    new_intensity.append(rng.choice(256, size=n_new, p=hist).astype(np.float64))
+                else:
+                    new_intensity.append(rng.uniform(0, 40, n_new))
                 new_time.append(geometry.ages[result.sweeps] + rotation_time(to_sensor(result.points), self.period))
                 new_targets.append(
                     {
-                        "class": self.class_names.index(name),
-                        "attribute": self.attribute_names.index(attribute),
+                        "class": self.annotations.classes.from_name(name).value,
+                        "attribute": self.annotations.attributes.from_name(attribute).value,
                         "center": centers[0],
                         "wlh": wlh,
                         "orientation": rotation,

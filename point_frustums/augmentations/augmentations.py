@@ -17,6 +17,11 @@ class Augmentation(nn.Module, ABC):
     def __str__(self):
         return str(self.__class__.__name__)
 
+    def set_annotations(self, annotations) -> None:
+        """Receives the dataset's annotation config (class and attribute labels, see
+        point_frustums.config_dataclasses.dataset.Annotations) from the datamodule; for augmentations that create
+        targets."""
+
     @abstractmethod
     def lidar(self, data: torch.Tensor, metadata: Optional[MutableMapping]):
         pass
