@@ -1474,7 +1474,8 @@
             <label class="field">Color by <select id="pc-mode"><option value="1">Intensity</option><option value="0">Height</option><option value="2">Range</option><option value="3">Gray</option></select></label>
             <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="2"></label>
             <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" checked><span class="swatch" style="background:#2fd65a"></span>Targets</label>
-              <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label></div>
+              <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label>
+              <label class="check" title="An arrow per box from its centre to where it is in 1 s (from 0.2 m/s; frames logged before the velocities were stored have none)"><input type="checkbox" id="pc-vel" checked>Velocity</label></div>
             <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">0.30</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="0.3"></label>
             <div id="pc-classes" class="row small" style="margin-top:6px"></div>
             <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
@@ -1544,6 +1545,7 @@
     $("#pc-size").oninput = (ev) => viewer.update({ size: +ev.target.value });
     $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); counts(); };
     $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); counts(); };
+    $("#pc-vel").onchange = (ev) => viewer.update({ velocity: ev.target.checked });
     $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); counts(); };
     const go = $("#r-go");
     if (go) go.onclick = async () => {

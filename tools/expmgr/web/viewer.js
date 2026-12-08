@@ -75,6 +75,7 @@
     void main() { gl_FragColor = vColor; }`;
 
   // pytorch3d corner order: 0-3 bottom (z=0), 4-7 top; x forward
+  const MIN_SPEED = 0.2; // m/s: slower boxes get no velocity arrow
   const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7],
     [1, 6], [2, 5]]; // the last two: a cross on the front face (x = 1) marks the heading
 
@@ -132,7 +133,7 @@
       this.gridBuf = gl.createBuffer();
       this.nPoints = 0;
       this.nLineVerts = 0;
-      this.settings = { mode: 1, size: 2, gt: true, det: true, minScore: 0.3, classes: null };
+      this.settings = { mode: 1, size: 2, gt: true, det: true, velocity: true, minScore: 0.3, classes: null };
       this.cam = { yaw: Math.PI + 0.35, pitch: 0.6, dist: 55, target: [12, 0, 0] };
       this.frame = null;
       this.buildGrid();
@@ -203,6 +204,23 @@
         for (const [a, b] of EDGES) {
           v.push(k[a * 3] / 100, k[a * 3 + 1] / 100, k[a * 3 + 2] / 100, ...color);
           v.push(k[b * 3] / 100, k[b * 3 + 1] / 100, k[b * 3 + 2] / 100, ...color);
+        }
+        if (s.velocity && box.v) arrow(box, color);
+      };
+      /* The velocity (`v`, cm/s): an arrow from the centre of the box to where it is in 1 s, at half its height; slower
+         than MIN_SPEED (parked, noise) none */
+      const arrow = (box, color) => {
+        const vx = box.v[0] / 100, vy = box.v[1] / 100, speed = Math.hypot(vx, vy);
+        if (speed < MIN_SPEED) return;
+        const k = box.k, c = [0, 0, 0];
+        for (let i = 0; i < 8; i++) for (let j = 0; j < 3; j++) c[j] += k[i * 3 + j] / 800;
+        const tip = [c[0] + vx, c[1] + vy, c[2]];
+        v.push(...c, ...color, ...tip, ...color);
+        // The head: two strokes back from the tip, 25° off the direction
+        const head = Math.min(0.6, 0.3 * speed), ux = vx / speed, uy = vy / speed;
+        for (const sign of [1, -1]) {
+          const cos = Math.cos(0.44), sin = sign * Math.sin(0.44);
+          v.push(...tip, ...color, tip[0] - head * (ux * cos - uy * sin), tip[1] - head * (uy * cos + ux * sin), tip[2], ...color);
         }
       };
       const keep = (b) => !s.classes || s.classes.has(b.c);

@@ -1,10 +1,11 @@
 """
 Lightning integration: `SQLiteLogger` (scalars and hyperparameters into the run's MetricsStore) and `ExpmgrCallback`
-(progress heartbeats, fit/epoch/validation events, the schedule for the ETA and point cloud frames).
+(progress heartbeats, fit/epoch/validation events, the schedule for the ETA, point cloud frames and their images).
 
 Both are added by `expmgr.launch` next to the configured loggers, so the experiment's code needs no changes. Point
-clouds of the point-frustums model are extracted with `frame_from_batch`; for other models the callback only logs
-progress.
+clouds of the point-frustums model are extracted with `frame_from_batch` (boxes with their velocities); every logged
+frame is also logged as a bird's-eye view image (`bev_image`, the model's own plot with the velocity arrows). For other
+models the callback only logs progress.
 """
 
 import os
@@ -114,6 +115,7 @@ class ExpmgrCallback(Callback):
         self._last_beat = 0.0
         self._val_batch_size: int | None = None
         self._pointcloud_errors = 0
+        self._image_errors = 0
         self._last_train_frame_step = -1
 
     # --- schedule and events ----------------------------------------------------------------------------------------
@@ -226,6 +228,22 @@ class ExpmgrCallback(Callback):
         if frame is not None:
             self.store.add_pointcloud(tag=tag, step=trainer.global_step, epoch=trainer.current_epoch, source=source,
                                       **frame)  # fmt: skip
+        self._log_image(trainer, batch, i, detections, source)
+
+    def _log_image(self, trainer, batch, i, detections, source):
+        """The bird's-eye view of the same frame (Images tab), tagged like the images the model logs to TensorBoard"""
+        if self._image_errors >= 3:
+            return
+        try:
+            png = bev_image(batch, i, detections)
+        except Exception as error:  # pylint: disable=broad-except
+            self._image_errors += 1
+            self.store.add_event("image_error", trainer.global_step, trainer.current_epoch, {"message": repr(error)})
+            return
+        if png is not None:
+            prefix = "Train Sample" if source == "train" else "Sample"
+            token = batch["metadata"][i].get("sample_token")
+            self.store.add_image(f"{prefix}: {token}", trainer.global_step, png)
 
 
 def _finite_int(value) -> int | None:
@@ -244,6 +262,18 @@ def class_names(pl_module) -> list[str]:
         return []
 
 
+def denormalized_points(batch: dict, i: int) -> torch.Tensor:
+    """The lidar points of sample i on the CPU, de-normalized (the sensor frame)"""
+    points = batch["lidar"]["LIDAR_TOP"][i].detach().float().cpu().clone()
+    normalization = batch["metadata"][i].get("augmentations", {}).get("Normalize", {}).get("lidar")
+    if normalization is not None:
+        channels = list(normalization["channels"])
+        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
+        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)  # metadata tensors follow the batch device
+        points[:, channels] = points[:, channels] * std + mean
+    return points
+
+
 def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, max_points: int,
                      max_detections: int = 300, min_score: float = 0.05) -> dict | None:  # fmt: skip
     """
@@ -255,14 +285,8 @@ def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, ma
     lidar = batch.get("lidar")
     if not lidar or "LIDAR_TOP" not in lidar:
         return None
-    points = lidar["LIDAR_TOP"][i].detach().float().cpu().clone()
+    points = denormalized_points(batch, i)
     metadata = batch["metadata"][i]
-    normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
-    if normalization is not None:
-        channels = list(normalization["channels"])
-        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
-        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)  # metadata tensors follow the batch device
-        points[:, channels] = points[:, channels] * std + mean
     blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
                                    max_points)  # fmt: skip
 
@@ -271,22 +295,65 @@ def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, ma
     if targets is not None and targets[i] is not None and targets[i]["center"].numel():
         t = {k: v.detach().float().cpu() for k, v in targets[i].items() if isinstance(v, torch.Tensor)}
         boxes["gt"] = encode_boxes(get_corners_3d(t["center"], t["wlh"], t["orientation"]).numpy(),
-                                   t["class"].long().tolist())  # fmt: skip
-    if detections is not None and detections[i] is not None and detections[i]["center"].numel():
-        d = {k: v.detach().float().cpu() for k, v in detections[i].items() if isinstance(v, torch.Tensor)}
-        order = torch.argsort(d["score"], descending=True)
-        order = order[d["score"][order] >= min_score][:max_detections]
-        if order.numel():
-            boxes["det"] = encode_boxes(
-                get_corners_3d(d["center"][order], d["wlh"][order], d["orientation"][order]).numpy(),
-                d["class"][order].long().tolist(),
-                d["score"][order].tolist(),
-            )
+                                   t["class"].long().tolist(), velocities=_velocities(t))  # fmt: skip
+    d = top_detections(detections, i, max_detections, min_score)
+    if d is not None and d["center"].numel():
+        boxes["det"] = encode_boxes(
+            get_corners_3d(d["center"], d["wlh"], d["orientation"]).numpy(),
+            d["class"].long().tolist(),
+            d["score"].tolist(),
+            velocities=_velocities(d),
+        )
     meta = {"classes": class_names(pl_module), "corner_order": "pytorch3d", "quant": 100,
             "n_points_raw": int(points.shape[0]), "sample_token": metadata.get("sample_token"),
             "scene": metadata.get("scene_name")}  # fmt: skip
     return {"sample": metadata.get("sample_token"), "n_points": n_points, "meta": meta, "points": blob,
             "boxes": boxes}  # fmt: skip
+
+
+def _velocities(boxes: dict):
+    velocity = boxes.get("velocity")
+    return None if velocity is None else velocity.numpy()
+
+
+def top_detections(detections: list | None, i: int, max_detections: int = 300, min_score: float = 0.05) -> dict | None:
+    """The detections of sample i on the CPU, the max_detections highest scores of at least min_score"""
+    if detections is None or detections[i] is None:
+        return None
+    d = {k: v.detach().float().cpu() for k, v in detections[i].items() if isinstance(v, torch.Tensor)}
+    if not d.get("score", torch.empty(0)).numel():
+        return d
+    order = torch.argsort(d["score"], descending=True)
+    order = order[d["score"][order] >= min_score][:max_detections]
+    return {k: v[order] if v.shape[:1] == d["score"].shape else v for k, v in d.items()}
+
+
+def bev_image(batch: dict, i: int, detections: list | None, max_detections: int = 300,
+              min_score: float = 0.05) -> bytes | None:  # fmt: skip
+    """
+    The bird's-eye view of sample i as a PNG, drawn by the model's own plot_pointcloud_bev (the points, the targets and
+    the detections with their velocity arrows), None if the frame or the plot is not available.
+    """
+    lidar, targets = batch.get("lidar"), batch.get("targets")
+    if not lidar or "LIDAR_TOP" not in lidar or targets is None or targets[i] is None:
+        return None
+    # pylint: disable=import-outside-toplevel
+    import io
+
+    from matplotlib import pyplot
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from point_frustums.utils.plotting import plot_pointcloud_bev
+
+    points = denormalized_points(batch, i)
+    t = {k: v.detach().float().cpu() for k, v in targets[i].items() if isinstance(v, torch.Tensor)}
+    d = top_detections(detections, i, max_detections, min_score)
+    fig = plot_pointcloud_bev(points=points, targets=t, detections=d)
+    try:
+        buffer = io.BytesIO()
+        FigureCanvasAgg(fig).print_png(buffer)  # independent of the pyplot backend of the process
+        return buffer.getvalue()
+    finally:
+        pyplot.close(fig)
 
 
 def parse_indices(value: str | None, default: tuple[int, ...]) -> tuple[int, ...]:

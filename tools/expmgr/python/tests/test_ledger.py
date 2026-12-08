@@ -86,3 +86,13 @@ def test_failing_probe_warns_once_and_the_ledger_continues(capsys):
     assert failures == {"void": 2}
     err = capsys.readouterr().err
     assert err.count("WARNING: context probe 'void' failed") == 1 and "cannot reshape" in err
+
+
+def test_boxes_carry_their_finite_velocity():
+    from expmgr.pointcloud import encode_boxes
+
+    corners = np.zeros((3, 8, 3))
+    velocities = np.array([[1.234, -0.5], [np.nan, 0.0], [0.0, 2.0]])
+    boxes = encode_boxes(corners, [0, 1, 2], velocities=velocities)
+    assert boxes[0]["v"] == [123, -50] and "v" not in boxes[1] and boxes[2]["v"] == [0, 200]
+    assert "v" not in encode_boxes(corners, [0, 1, 2])[0]

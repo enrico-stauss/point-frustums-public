@@ -45,16 +45,23 @@ def decode_points(blob: bytes) -> np.ndarray:
     )
 
 
-def encode_boxes(corners: np.ndarray, classes: Sequence[int], scores: Sequence[float] | None = None) -> list[dict]:
+def encode_boxes(corners: np.ndarray, classes: Sequence[int], scores: Sequence[float] | None = None,
+                 velocities: np.ndarray | None = None) -> list[dict]:  # fmt: skip
     """
     :param corners: [M, 8, 3] in m
-    :return: [{"c": class, "s": score (detections), "k": 24 corner coordinates in cm}]
+    :param velocities: [M, 2+] in m/s (x, y in the frame of the corners), optional
+    :return: [{"c": class, "s": score (detections), "k": 24 corner coordinates in cm, "v": [vx, vy] in cm/s (if the
+        velocity is given and finite)}]
     """
     corners = np.round(np.asarray(corners, dtype=np.float64).reshape(-1, 24) * QUANT).astype(np.int64)
+    if velocities is not None:
+        velocities = np.asarray(velocities, dtype=np.float64).reshape(len(corners), -1)[:, :2]
     boxes = []
     for i, k in enumerate(corners):
         box = {"c": int(classes[i]), "k": k.tolist()}
         if scores is not None:
             box["s"] = round(float(scores[i]), 3)
+        if velocities is not None and np.isfinite(velocities[i]).all():
+            box["v"] = np.round(velocities[i] * QUANT).astype(np.int64).tolist()
         boxes.append(box)
     return boxes
