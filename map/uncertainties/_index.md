@@ -12,3 +12,4 @@
 - [Is the TFE a learned mean?](2026-12-08-does-tfe-only-average.md) - Does the TFE do more than average its frustum? Resolved - its attention is used (uniform self attention NDS 0.102 -> 0.079), but it gains nothing over a mean overall (resolved)
 - [Which part of cmp-tfe-rope-muon matters?](2026-12-08-tfe-rope-muon-confounded.md) - cmp-tfe-rope-muon changes RoPE, TFE width (64/4/3) and the optimizer at once - a gain cannot be attributed (open)
 - [Velocity and orientation by range](2026-12-08-velocity-orientation-per-range.md) - How much velocity and orientation are learned per range - no metric yet; aggregate mAVE/mAOE hide it (open)
+- [How to handle the lidar mount tilt](2026-12-09-lidar-mount-tilt-handling.md) - Should the model see a levelled height (or a levelled frame) instead of the mount-tilted LIDAR_TOP frame, whose ground tilt differs by calibration? (open)

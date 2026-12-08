@@ -15,7 +15,7 @@ superseded_by:
 **Polar.** The 32 beams of LIDAR_TOP are spaced 1.333° apart (±0.01°). Their median polar angles in the sensor frame run from 79.33° to 120.66°. A single beam's spread is narrow (5–95%: about 0.2° for ring 20, more for the low rings near the vehicle).
 - **Today's grid** (40 rows of 1° over 80–120°) holds 30 beams in 40 rows. It cuts the top beam (79.33°) and the bottom beam (120.66°). It also puts some beams exactly on a row edge, so their points split across two rows, and leaves rows with about a third of the typical count.
 - **60 rows of 0.667° over 80–120°** put every beam centre exactly on a row edge (80 + 0.667 + 1.333k). Every beam is split between two rows by noise, which adds no vertical information.
-- **A beam-aligned grid** (32 rows of 1.333° over 78.67–121.33°) gives exactly one beam per row.
+- **A beam-aligned grid** (32 rows of 1.333° over 78.67–121.33°) gives exactly one beam per row. With rounder bounds, 32 rows over 78.5–121.5° (1.344°) keep each beam within 0.16° of its row centre. Over the whole train split, the 80–120° window loses 3.27% of the keyframe points (2.41% upward beam, 0.87% downward) and 4.58% of all points.
 
 **Azimuth.** A beam fires 1085 times per sweep, an azimuth step of 0.33°. A 0.75° frustum (480 columns) still holds about 2 firings per beam and sweep, before the 10 sweeps add more. The azimuth can go finer; the polar axis cannot.
 
