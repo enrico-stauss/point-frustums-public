@@ -190,6 +190,19 @@ class ConfigReduce:
 
 
 @dataclass(slots=True, kw_only=True)
+class ConfigRotaryAxis:
+    """One coordinate of the rotary position encoding of the TFE self attention."""
+
+    # "longitudinal" / "lateral": the horizontal position along / perpendicular to the center ray of the frustum (m,
+    # from the x and y channels); otherwise the name of an input channel (e.g. "timestamp")
+    axis: str
+    # One rotation pair per wavelength, in the unit of the axis (m, s)
+    wavelengths: Sequence[float]
+    # The normalization std of an input channel, which restores its unit (value * std); 1 for the metric axes
+    std: float = 1.0
+
+
+@dataclass(slots=True, kw_only=True)
 class ConfigTransformerFrustumEncoder:
     n_channels_embedding: int
     n_channels_projection: int
@@ -208,3 +221,6 @@ class ConfigTransformerFrustumEncoder:
     qk_norm: bool = True
     # Reduce the enriched points by these symmetric functions (max, mean, std, skew) instead of the cross attention
     pooling: list[Literal["max", "mean", "std", "skew"]] | None = None
+    # Rotary position encoding of the queries and keys of the self attention (per head, the first 2 x the number of
+    # wavelengths channels): the attention between two points depends on their differences along these axes
+    rope: list[ConfigRotaryAxis] | None = None

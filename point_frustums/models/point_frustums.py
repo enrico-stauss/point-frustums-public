@@ -1210,7 +1210,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         excluded.update(id(p) for p in first.parameters())
         for head in (*self.model.head.head_classification, *self.model.head.head_regression):
             excluded.update(id(p) for p in head[-1].parameters())
-        return [p for p in self.parameters() if p.ndim >= 2 and id(p) not in excluded]
+        # Only the weights of linear and convolution layers: other matrices such as the row queries of the TFE (an
+        # embedding table) stay with AdamW
+        weights = [m.weight for m in self.modules() if isinstance(m, (nn.Linear, nn.Conv2d))]
+        return [p for p in weights if id(p) not in excluded]
 
     def configure_optimizers(self, *args, **kwargs):
         if self.optimizer_name == "muon":
