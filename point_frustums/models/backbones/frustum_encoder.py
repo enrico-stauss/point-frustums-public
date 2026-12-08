@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from functools import cached_property
@@ -210,6 +211,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         zero_init_residual: bool = True,
         qk_norm: bool = True,
         pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
+        rope: Sequence[Mapping] | None = None,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
@@ -245,6 +247,12 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param pooling: Reduce the enriched points of each frustum by these symmetric functions (scatter reductions over
             the packed points, after a projection to n_channels_projection) instead of the cross attention of the row
             queries; the output then has n_channels_projection channels per function.
+        :param rope: The axes of the rotary position encoding of the self attention ({"axis", "wavelengths", ...}, see
+            ConfigRotaryAxis), None for none. Per head, the first 2 P channels of the queries and keys (P: the number
+            of wavelengths of all axes) are rotated pairwise by the angle 2 pi p / wavelength, p the position of the
+            point along the axis of the pair; the logit of two points then depends on the differences of their
+            positions only. The positions are passed to forward(); only the self attention is rotated (the row queries
+            of the cross attention have no position).
         """
         super().__init__()
 
@@ -266,6 +274,16 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         assert self.n_channels_embedding % self.n_heads == 0, "Embedding dimension not divisible by `n_heads`."
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
+
+        # Rotary position encoding: the frequency and the axis of each rotation pair
+        self.rope_axes = [axis["axis"] for axis in rope] if rope else []
+        frequencies = [2 * math.pi / w for axis in rope or [] for w in axis["wavelengths"]]
+        axis_index = [i for i, axis in enumerate(rope or []) for _ in axis["wavelengths"]]
+        assert 2 * len(frequencies) <= self.n_channels_per_head, (
+            f"The rotary encoding needs {2 * len(frequencies)} channels per head, there are {self.n_channels_per_head}."
+        )
+        self.register_buffer("rope_frequency", torch.tensor(frequencies, dtype=torch.float32), persistent=False)
+        self.register_buffer("rope_axis", torch.tensor(axis_index, dtype=torch.long), persistent=False)
 
         self.fc_pre = None
         if self.n_channels_in != self.n_channels_embedding:
@@ -351,6 +369,23 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         feats[i_unique, :] = torch.cat(pooled, dim=1)
         return feats
 
+    def _rotation(
+        self, positions: torch.Tensor | None, cu_seqlens: torch.Tensor, segment_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """
+        The cosine and sine of the rotation angle of each point and rotation pair [N, 1, P], None without rope.
+        The positions are taken relative to the first point of the frustum: the logits depend on the differences
+        within a frustum only (so the result is unchanged), but the angles stay small and precise in float32.
+        """
+        if not self.rope_axes:
+            return None
+        assert positions is not None and positions.shape[1] == len(self.rope_axes), (
+            f"The rotary encoding needs the positions along {self.rope_axes}."
+        )
+        positions = positions - positions[cu_seqlens[:-1][segment_ids]]
+        angle = positions[:, self.rope_axis].float() * self.rope_frequency
+        return torch.cos(angle)[:, None, :], torch.sin(angle)[:, None, :]
+
     def _select_points(self, i_inv: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         """
         Select at most max_points_per_frustum points per frustum.
@@ -378,6 +413,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         segment_ids: torch.Tensor,
         i_encoder: int,
         dropout_p: float,
+        rotation: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         n_points = x.shape[0]
         qkv, out = self.qkv_self_attention[i_encoder], self.out_self_attention[i_encoder]
@@ -388,6 +424,8 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             .unbind(1)
         )
         q, k = self.q_norm_self_attention[i_encoder](q), self.k_norm_self_attention[i_encoder](k)
+        if rotation is not None:
+            q, k = _rotate(q, *rotation), _rotate(k, *rotation)
         attention = segment_attention(q, k, v, cu_seqlens=cu_seqlens, segment_ids=segment_ids, dropout_p=dropout_p)
         x = out(attention.reshape(n_points, self.n_channels_embedding)) + x
         return self.ffn_self_attention[i_encoder](x)
@@ -398,6 +436,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         i_unique: torch.Tensor,
         i_inv: torch.Tensor,
         counts: torch.Tensor,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Enrich the pointcloud with the local context and then apply a reduction to the pseudo-image by performing cross
@@ -406,6 +445,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param i_unique: The indices of the nonempty frustums [I]
         :param i_inv: The index into i_unique for each point [N]
         :param counts: The number of points per nonempty frustum [I]
+        :param positions: The positions of the points along the axes of the rotary encoding [N, A] (required with rope)
         :return: The featuremap [M, L] (M = n_splits)
         """
         # For brevity, the comments use:
@@ -425,19 +465,21 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             point_index = self._select_points(i_inv, counts)
             x, segment_ids = pc[point_index], i_inv[point_index]
             counts = counts.clamp(max=self.max_points_per_frustum)
+            positions = positions[point_index] if positions is not None else None
         n_points, n_frustums = x.shape[0], counts.shape[0]
         cu_seqlens = torch.nn.functional.pad(torch.cumsum(counts, dim=0), (1, 0))
         dropout_p = self.dropout if self.training else 0.0
+        rotation = self._rotation(positions, cu_seqlens, segment_ids)
 
         # SELF ATTENTION (THE POINTS ARE ENRICHED WITH THE CONTEXT OF THEIR FRUSTUM)
         for i_encoder in range(self.n_encoders):
             if self.checkpointing and self.training and torch.is_grad_enabled():
                 # The CPU RNG state is restored on recomputation, hence the same dropout seed is drawn
                 x = torch.utils.checkpoint.checkpoint(
-                    self._encoder_block, x, cu_seqlens, segment_ids, i_encoder, dropout_p, use_reentrant=False
+                    self._encoder_block, x, cu_seqlens, segment_ids, i_encoder, dropout_p, rotation, use_reentrant=False
                 )
             else:
-                x = self._encoder_block(x, cu_seqlens, segment_ids, i_encoder, dropout_p)
+                x = self._encoder_block(x, cu_seqlens, segment_ids, i_encoder, dropout_p, rotation)
 
         if self.pooling is not None:
             return self._pool(x, segment_ids=segment_ids, i_unique=i_unique, counts=counts)
@@ -462,6 +504,14 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         feats[i_unique, :] = (attention + query)[:, 0, :]
         # Apply feed forward network (norm, fully connected network, residual connection, dropout)
         return self.ffn_cross_attention(feats)
+
+
+def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate the pairs (x[..., j], x[..., P + j]) of the first 2 P channels by the angles of cos/sin [N, 1, P]"""
+    n_pairs = cos.shape[-1]
+    x1, x2, rest = x[..., :n_pairs], x[..., n_pairs : 2 * n_pairs], x[..., 2 * n_pairs :]
+    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+    return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos, rest), dim=-1)
 
 
 def _create_ffn(n_channels: int, layers: Sequence[int], dropout: float = 0.1):
@@ -596,7 +646,12 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         self.symmetrize = symmetrize
         self.reduce = reduce
         self.tfe = transformer_frustum_encoder
+        self.transformer_frustum_encoder_config = transformer_frustum_encoder
         self.dropout = dropout
+        for axis in (transformer_frustum_encoder.rope or []) if transformer_frustum_encoder is not None else []:
+            assert axis.axis in ("longitudinal", "lateral") or axis.axis in channels_in, (
+                f"Invalid rotary axis {axis.axis}: 'longitudinal', 'lateral' or one of {list(channels_in)}."
+            )
 
         if self.tfe is not None:
             self.tfe = TransformerFrustumEncoder(
@@ -686,6 +741,26 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         counts_padded = counts.new_zeros((self.discretize.n_splits,))
         counts_padded[i_unique] = counts
         return i_unique, i_inv, counts, counts_padded
+
+    def rope_positions(self, pc: torch.Tensor, i_frustum: torch.Tensor) -> torch.Tensor:
+        """
+        The positions of the points along the axes of the rotary encoding of the TFE [N, A]: "longitudinal" and
+        "lateral" in the horizontal frame of the frustum (along and perpendicular to its center ray, from x and y, m),
+        any other axis is an input channel scaled by its std (back to its unit).
+        """
+        i_azi = torch.remainder(i_frustum, self.discretize.n_splits_azi)
+        azimuth = self.discretize.fov_azi[0] + (i_azi.to(pc.dtype) + 0.5) * self.discretize.delta_azi
+        cos, sin = torch.cos(azimuth), torch.sin(azimuth)
+        x, y = pc[:, self.channels_in.index("x")], pc[:, self.channels_in.index("y")]
+        columns = []
+        for axis in self.transformer_frustum_encoder_config.rope:
+            if axis.axis == "longitudinal":
+                columns.append(cos * x + sin * y)
+            elif axis.axis == "lateral":
+                columns.append(-sin * x + cos * y)
+            else:
+                columns.append(pc[:, self.channels_in.index(axis.axis)] * axis.std)
+        return torch.stack(columns, dim=1)
 
     def apply_decorators(
         self,
@@ -797,6 +872,7 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         i_inv: torch.Tensor,
         counts: torch.Tensor,
         counts_padded: torch.Tensor,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # If the number of symmetric functions (other than the TFE is nonzero, apply vectorization and symmetric fn
         featuremap = []
@@ -814,7 +890,7 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
         if self.tfe is not None:
             # Apply the TFE to the pc to enrich points with local context and project to output dimension
-            featuremap.append(self.tfe(pc=pc, i_unique=i_unique, i_inv=i_inv, counts=counts))
+            featuremap.append(self.tfe(pc=pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions))
 
         return torch.cat(featuremap, dim=1)
 
@@ -837,7 +913,10 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
             # Squash irregular number of points to regular array by applying symmetric function
             # PyTorch automatically assigns tensors C-contiguous which matches the creation of the global index
-            features[i, :, :] = self.vectorize_and_squash(decorated, i_frustum, i_unique, i_inv, counts, counts_padded)
+            positions = self.rope_positions(pc, i_frustum) if self.tfe is not None and self.tfe.rope_axes else None
+            features[i, :, :] = self.vectorize_and_squash(
+                decorated, i_frustum, i_unique, i_inv, counts, counts_padded, positions=positions
+            )
 
         # Apply dimension reduction to the featuremap
         features = self.ffn_reduce(features)

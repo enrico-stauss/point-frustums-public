@@ -303,3 +303,131 @@ def test_empty_pointcloud_gives_the_features_of_empty_frustums(pooling):
     i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
     out = tfe(torch.randn(int(counts.sum()), 6), i_unique=i_unique, i_inv=i_inv, counts=counts)
     torch.testing.assert_close(empty, out[1].expand_as(empty))
+
+
+ROPE = [
+    {"axis": "longitudinal", "wavelengths": [0.25, 1.0]},
+    {"axis": "lateral", "wavelengths": [0.1]},
+    {"axis": "timestamp", "wavelengths": [0.2], "std": 0.5},
+]
+
+
+def make_rope_tfe(max_points=None, n_heads=2, rope=None) -> TransformerFrustumEncoder:
+    torch.manual_seed(0)
+    return TransformerFrustumEncoder(
+        n_splits_azi=N_AZI,
+        n_splits_pol=N_POL,
+        n_channels_in=6,
+        n_channels_embedding=16,
+        n_channels_projection=12,
+        n_heads=n_heads,
+        n_encoders=2,
+        max_points_per_frustum=max_points,
+        dropout=0.0,
+        zero_init_residual=False,
+        rope=ROPE if rope is None else rope,
+    ).eval()
+
+
+def test_rotation_makes_the_logits_depend_on_the_position_differences():
+    from point_frustums.models.backbones.frustum_encoder import _rotate  # pylint: disable=import-outside-toplevel
+
+    q, k = torch.randn(1, 1, 8), torch.randn(1, 1, 8)
+    angle_q, angle_k = torch.randn(1, 1, 3), torch.randn(1, 1, 3)
+    rotated = (_rotate(q, angle_q.cos(), angle_q.sin()) * _rotate(k, angle_k.cos(), angle_k.sin())).sum()
+    relative = (_rotate(q, (angle_q - angle_k).cos(), (angle_q - angle_k).sin()) * k).sum()
+    torch.testing.assert_close(rotated, relative)
+    # The channels beyond the rotated pairs are untouched
+    torch.testing.assert_close(_rotate(q, angle_q.cos(), angle_q.sin())[..., 6:], q[..., 6:])
+
+
+@pytest.mark.parametrize("max_points", [None, 4])
+def test_rope_depends_on_the_relative_positions_within_a_frustum_only(max_points):
+    tfe = make_rope_tfe(max_points=max_points)
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    pc, positions = torch.randn(int(counts.sum()), 6), 3 * torch.randn(int(counts.sum()), 3)
+    out = tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions)
+    # A different offset of all points of each frustum along each axis: the same output
+    shift = 50 * torch.randn(len(counts), 3)
+    shifted = tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions + shift[i_inv])
+    torch.testing.assert_close(out, shifted, atol=1e-4, rtol=1e-4)
+    # Moving points relative to each other changes it (in the frustums with more than one point)
+    moved = tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions * 1.5)
+    assert not torch.allclose(out[i_unique[1:]], moved[i_unique[1:]], atol=1e-4)
+    torch.testing.assert_close(out[i_unique[0]], moved[i_unique[0]])
+
+
+def test_rope_needs_enough_channels_per_head():
+    with pytest.raises(AssertionError, match="rotary encoding needs 10 channels per head, there are 4"):
+        make_rope_tfe(n_heads=4, rope=[*ROPE, {"axis": "lateral", "wavelengths": [0.5]}])
+
+
+def test_rope_checkpointing_gives_the_same_gradients():
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    pc, positions = torch.randn(int(counts.sum()), 6), torch.randn(int(counts.sum()), 3)
+    grads = []
+    for checkpointing in (False, True):
+        tfe = make_rope_tfe().train()
+        tfe.checkpointing = checkpointing
+        tfe(pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions).sum().backward()
+        grads.append([p.grad.clone() for p in tfe.parameters()])
+    for a, b in zip(*grads, strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_frustum_encoder_rope_positions_and_backward():
+    from point_frustums.config_dataclasses.point_frustums import (  # pylint: disable=import-outside-toplevel
+        ConfigRotaryAxis,
+    )
+
+    discretize = ConfigDiscretize(
+        n_splits_azi=N_AZI, n_splits_pol=N_POL, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100)
+    )
+    encoder = FrustumEncoder(
+        channels_in=["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"],
+        discretize=discretize,
+        decorate=ConfigDecorate(
+            functions=[DecoratorFunction(id="distance_to_mean", channel="radial", std=0.55)],
+            channels_out=["z", "intensity", "radial", "delta_r"],
+        ),
+        vectorize=ConfigVectorize(layers=[16]),
+        symmetrize=[],
+        reduce=ConfigReduce(layers=[16]),
+        transformer_frustum_encoder=ConfigTransformerFrustumEncoder(
+            n_channels_embedding=16,
+            n_channels_projection=16,
+            n_heads=2,
+            n_encoders=2,
+            rope=[
+                ConfigRotaryAxis(axis="longitudinal", wavelengths=[0.25, 1.0]),
+                ConfigRotaryAxis(axis="lateral", wavelengths=[0.1]),
+                ConfigRotaryAxis(axis="timestamp", wavelengths=[0.2], std=0.5),
+            ],
+        ),  # fmt: skip
+    )
+    # The positions: along and across the center ray of the frustum of each point, the timestamp in its unit
+    azimuth = torch.tensor([0.1, 0.1, 2.0])
+    radial = torch.tensor([10.0, 12.0, 5.0])
+    lateral = torch.tensor([0.05, -0.02, 0.0])
+    i_frustum = torch.tensor([4, 4, 6]) + N_AZI  # azimuth bins of 45 deg, centred at -157.5 + 45 i
+    center = -torch.pi + (torch.remainder(i_frustum, N_AZI) + 0.5) * (2 * torch.pi / N_AZI)
+    x = radial * torch.cos(center) - lateral * torch.sin(center)
+    y = radial * torch.sin(center) + lateral * torch.cos(center)
+    pc = torch.zeros(3, 8)
+    pc[:, 0], pc[:, 1], pc[:, 4], pc[:, 7] = x, y, torch.tensor([0.0, 0.2, 0.4]), azimuth
+    positions = encoder.rope_positions(pc, i_frustum)
+    torch.testing.assert_close(positions, torch.stack([radial, lateral, torch.tensor([0.0, 0.1, 0.2])], 1))
+
+    batch = []
+    for n_points in (300, 0):
+        radial = 1 + 30 * torch.rand(n_points)
+        polar = torch.deg2rad(60 + 40 * torch.rand(n_points))
+        azimuthal = torch.deg2rad(-180 + 360 * torch.rand(n_points))
+        xyz = torch.stack([radial * torch.sin(polar) * torch.cos(azimuthal),
+                           radial * torch.sin(polar) * torch.sin(azimuthal), radial * torch.cos(polar)], 1)  # fmt: skip
+        batch.append(torch.cat([xyz, torch.rand(n_points, 2), radial[:, None], polar[:, None], azimuthal[:, None]], 1))
+    features = encoder.train()(batch)
+    assert features.shape == (2, 16, N_POL, N_AZI)
+    features.sum().backward()
+    # (zero_init_residual: the attention branches start at zero, their output projections get the first gradient)
+    assert encoder.tfe.out_self_attention[0].weight.grad.abs().sum() > 0
