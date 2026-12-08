@@ -414,6 +414,12 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         if self.fc_pre is not None:
             pc = self.fc_pre(pc)
 
+        if pc.shape[0] == 0:
+            # No points (e.g. all of them outside the field of view): every frustum gets the features of an empty one
+            if self.pooling is not None:
+                return pc.new_zeros((self.n_splits, self.n_channels_projection * len(self.pooling)))
+            return self.ffn_cross_attention(pc.new_zeros((self.n_splits, self.n_channels_projection)))
+
         x, segment_ids = pc, i_inv
         if self.max_points_per_frustum is not None and int(counts.max()) > self.max_points_per_frustum:
             point_index = self._select_points(i_inv, counts)

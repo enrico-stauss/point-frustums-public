@@ -280,3 +280,26 @@ def test_mean_pooling_equals_the_cross_attention_with_a_constant_query():
     with torch.no_grad():
         cross.decoder.normal_()
     assert not torch.allclose(cross(pc, i_unique=i_unique, i_inv=i_inv, counts=counts)[i_unique], out_pool[i_unique])
+
+
+@pytest.mark.parametrize("pooling", [None, ["max"], ["mean", "std"]])
+def test_empty_pointcloud_gives_the_features_of_empty_frustums(pooling):
+    torch.manual_seed(0)
+    tfe = TransformerFrustumEncoder(
+        n_splits_azi=N_AZI,
+        n_splits_pol=N_POL,
+        n_channels_in=6,
+        n_channels_embedding=8,
+        n_channels_projection=12,
+        n_heads=2,
+        n_encoders=2,
+        max_points_per_frustum=5,
+        dropout=0.0,
+        pooling=pooling,
+    ).eval()
+    empty = tfe(torch.zeros(0, 6), i_unique=torch.zeros(0, dtype=torch.long), i_inv=torch.zeros(0, dtype=torch.long),
+                counts=torch.zeros(0, dtype=torch.long))  # fmt: skip
+    # Each frustum equals an empty frustum of a nonempty pointcloud
+    i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
+    out = tfe(torch.randn(int(counts.sum()), 6), i_unique=i_unique, i_inv=i_inv, counts=counts)
+    torch.testing.assert_close(empty, out[1].expand_as(empty))
