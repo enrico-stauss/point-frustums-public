@@ -6,8 +6,11 @@ One of the main contributions of this thesis is the **output encoding in spheric
 
 Models used as reference are, among others `PointPillars` [3], `FCOS` [8] and `FCOS-LiDAR` [6]. It should be noted that [12] takes a similar discretization approach but then maps features back to BEV Cartesian coordinates.
 
+## Working with AI agents
+[AGENTS.md](AGENTS.md) is the entry point for coding agents (Claude Code reads it via `CLAUDE.md`). It routes into [map/](map/AGENTS.md): cards for the code, what a change affects, and the recorded design decisions, findings and open uncertainties.
+
 ## Installation
-The project is developed with Python 3.10 and can be installed via pip within the locally existing repository via:
+The project requires Python 3.14 (see `pyproject.toml`) and can be installed via pip within the locally existing repository via:
 ```bash
   pip install -e .
 ```
@@ -21,7 +24,7 @@ For development or contribution, it is recommended to install the project in edi
 ```
 
 ### Requirements
-
+The dependencies are listed in `pyproject.toml` (locked in `uv.lock`). Building the extension (`point_frustums/ops/csrc`) needs a C++ compiler; the Metal kernels are compiled at runtime on Apple silicon.
 
 ## Basic Structure
 The migrated code fully integrates with PyTorch Lightning. Core components are briefly described below.
@@ -85,8 +88,9 @@ which are decoupled but conveniently grouped in a `LightningModule`.
 
 ### Miscellaneous Noteworthy Details
 - Training target assignment by solving an Optimal Transport Problem [4, 6]
-- 3D IoU (not differentiable, CPU and CUDA implementation, copied from PyTorch3d [7] and modified to pairwise computation)
-- 3D NMS (not differentiable, CPU implementation, based on 3D IoU)
+- 3D IoU (not differentiable; CPU, Metal and CUDA implementation; copied from PyTorch3d [7] and modified to pairwise computation)
+- 3D NMS (not differentiable; CPU, Metal and CUDA implementation, based on 3D IoU; the CUDA paths of IoU and NMS are untested)
+- Exact block-diagonal attention over the points of each frustum (`point_frustums/ops/segment_attention.py`; CPU, Metal and CUDA kernels, linear memory)
 - Feature Pyramid Network [10] with circular padding on the horizontal axis 
 - 6D continuous orientation encoding [7, 11]
 - Integration with the `nuscenes-devkit` [2] evaluation tool
