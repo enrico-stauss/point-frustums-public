@@ -32,6 +32,7 @@
     let ledgers = [];
     let A = null, B = null, D = null; // the two ledgers and the joined duel
     let viewer = null, cams = null;
+    let classProbes = false; // whether the ledgers have the context probes (the class table shows them)
     const charts = [];
     onCleanup(() => { charts.forEach((c) => c.destroy()); if (viewer) viewer.destroy(); if (cams) cams.destroy(); });
 
@@ -317,14 +318,14 @@
             <div class="row"><h3 style="margin:0">Battle map <button class="ci chart-info" data-help="Bird's-eye view around the sensor (driving direction up): rings of 10 m range, 16 direction sectors. A cell's colour shows which run finds more of its objects that the other run misses (blue: A, orange: B, grey: balanced); its dots are such disputed objects. Click a cell to filter the class table, the charts and the disputed list to it." title="Bird's-eye view around the sensor (driving direction up): rings of 10 m range, 16 direction sectors. A cell's colour shows which run finds more of its objects that the other run misses (blue: A, orange: B, grey: balanced); its dots are such disputed objects. Click a cell to filter the class table, the charts and the disputed list to it." aria-label="What this shows">i</button></h3><span class="grow"></span>
               <label class="check small"><input type="checkbox" id="d-dots" ${st.dots ? "checked" : ""}> disputed objects</label></div>
             <p class="faint small">Bird's eye view, sensor in the centre, driving direction up. Colour: share of the objects of a cell that only
-              <span style="color:${color(0)}">A</span> or only <span style="color:${color(1)}">B</span> finds (net). Click a cell to filter everything below.</p>
+              <span style="color:${color(0)}">A</span> or only <span style="color:${color(1)}">B</span> finds (net). Click a cell to filter the class table and everything below to it.</p>
             <div id="d-map"></div>
           </div>
           <div class="card">
-            <h3>Per class <button class="ci chart-info" data-help="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." title="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." aria-label="What this shows">i</button></h3>
+            <div class="row"><h3 style="margin:0">Per class <button class="ci chart-info" data-help="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." title="Recall per class: the share of the class's annotated objects that each run finds, each at its own operating threshold (its best F1 for the class, see thr). only A / only B: objects found by one run but missed by the other. ghost/solo: the context probes (see the probe chart)." aria-label="What this shows">i</button></h3><span class="grow"></span><span class="faint small" id="d-class-cell"></span></div>
             <div class="table-wrap"><table id="d-classes"><thead><tr><th>Class</th><th class="n">n</th><th class="n">A</th><th class="n">B</th><th>B − A</th>
               <th class="n">only A</th><th class="n">only B</th>${hasProbes ? `<th class="n" title="Found although the points in the boxes were removed">ghost A/B</th><th class="n" title="Found from the points in the boxes alone">solo A/B</th>` : ""}<th class="n" title="Operating thresholds">thr A/B</th></tr></thead>
-              <tbody>${classRows(classes, hasProbes)}</tbody></table></div>
+              <tbody id="d-class-rows"></tbody></table></div>
           </div>
         </div>
         <div class="row section"><h2 style="margin:0">Recall by …</h2><span class="faint small" style="margin-left:8px">the share of the annotated objects each run finds (at its operating threshold)</span><span class="grow"></span><span class="faint small" id="d-filter"></span></div>
@@ -354,11 +355,21 @@
         $("#d-who").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
         drawList();
       }));
-      $("#d-classes").querySelectorAll("tr[data-c]").forEach((tr) => (tr.onclick = () => {
-        st.cls = st.cls === +tr.dataset.c ? -1 : +tr.dataset.c;
-        refreshFiltered();
-      }));
+      classProbes = hasProbes;
       refreshFiltered();
+    }
+
+    /* The class table, restricted to the selected battle map cell */
+    function drawClasses() {
+      $("#d-class-rows").innerHTML = classRows(A.meta.classes, classProbes);
+      $("#d-class-cell").textContent = st.cell ? `in ${cellLabel(st.cell)}` : "";
+      $("#d-classes").querySelectorAll("tr[data-c]").forEach((tr) => {
+        tr.classList.toggle("sel", +tr.dataset.c === st.cls);
+        tr.onclick = () => {
+          st.cls = st.cls === +tr.dataset.c ? -1 : +tr.dataset.c;
+          refreshFiltered();
+        };
+      });
     }
 
     function refreshFiltered() {
@@ -368,7 +379,7 @@
       $("#d-filter").innerHTML = parts.length ? `filter: ${esc(parts.join(" · "))} <a href="javascript:void 0" id="d-clear">clear</a>` : "all objects";
       const clear = $("#d-clear");
       if (clear) clear.onclick = () => { st.cls = -1; st.cell = null; refreshFiltered(); };
-      $("#d-classes").querySelectorAll("tr[data-c]").forEach((tr) => tr.classList.toggle("sel", +tr.dataset.c === st.cls));
+      drawClasses();
       drawMap();
       drawCharts();
       drawList();
@@ -381,7 +392,7 @@
     function classRows(classes, hasProbes) {
       const out = [];
       classes.forEach((name, c) => {
-        const rows = D.rows.filter((r) => r.c === c);
+        const rows = D.rows.filter((r) => r.c === c && (!st.cell || cellOf(r) === st.cell));
         if (!rows.length) return;
         const s = stats(rows);
         const d = s.rB - s.rA;
