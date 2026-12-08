@@ -33,7 +33,7 @@ Reference, not a one-change run: cmp/pointpillars (2026-12-06) NDS 0.150, mAP 0.
 
 Not final:
 - cmp-max-fourier was stopped after epoch 4 (2 validations, 2026-12-08). At epoch 4 it was level with cmp-max on NDS (0.0451 vs 0.0454), with a lower val loss (9.62 vs 10.47). That is too early to attribute anything, and the run is confounded with the max-pooling fix.
-- cmp-mean is in its last epoch; see [cmp-mean tracks cmp-tfe](2026-12-08-cmp-mean-tracks-cmp-tfe.md).
+- cmp-mean finished at NDS 0.112, mAP 0.046, val loss 7.92 (Δ +0.007 / −0.007 / +0.249 vs cmp-max); see [cmp-mean tracks cmp-tfe](2026-12-08-cmp-mean-tracks-cmp-tfe.md).
 - cmp-meanstdskew is queued, so there is no data yet.
 
 ## Patterns

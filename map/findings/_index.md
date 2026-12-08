@@ -18,7 +18,7 @@
 - [Duel: Muon everywhere, PointPillars vs context](2026-12-06-duel-muon-and-pointpillars.md) - Object duel - Muon gains recall in every range bin; PointPillars finds cars from their own points, PF uses context (current)
 - [Fusion geometry is correct](2026-12-06-fusion-projection-verified.md) - Camera projection matches the devkit to 1e-4 px; radar radial velocity correlates 0.99 with box velocity (current)
 - [Raw nuScenes lidar format](2026-12-06-raw-lidar-format.md) - Raw LIDAR_TOP format facts - ring column, 32-point firing blocks, ~40% dummy no-return points the loader drops (current)
-- [Mean pooling tracks the TFE closely](2026-12-08-cmp-mean-tracks-cmp-tfe.md) - cmp-mean and cmp-tfe have nearly the same losses and metrics throughout training (current)
+- [Mean pooling tracks the TFE closely](2026-12-08-cmp-mean-tracks-cmp-tfe.md) - cmp-mean ends level with cmp-tfe: NDS 0.112 vs 0.101, mAP 0.046 vs 0.044, val loss 7.92 vs 7.77 (current)
 - [What each cmp change does, by error component](2026-12-08-cmp-series-change-effects.md) - Per change vs cmp-max: which error each change moves (Muon: all, esp. mAOE/mAVE; sharing and lr x5: worse fit; ub4: mATE down, mAOE up) (current)
 - [Frustum geometry of the cmp series](2026-12-08-frustum-geometry.md) - cmp series geometry - 360x40 frustums of 1x1 deg, 10 sweeps, median 11 points per nonempty frustum (current)
 - [The trained TFE relies on non-uniform attention, but it gains nothing over a mean overall](2026-12-08-tfe-attention-is-used.md) - cmp-tfe's attention is not a mean: uniform self attention drops NDS 0.102 -> 0.079; uniform pooling raises the velocity loss 1.27 -> 1.51 (current)
