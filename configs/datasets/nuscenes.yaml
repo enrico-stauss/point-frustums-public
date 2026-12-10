@@ -1,12 +1,14 @@
 class_path: point_frustums.dataloaders.NuScenesDataModule
 init_args:
-  batch_size: 8
-  num_workers: 6
+  batch_size: 4
+  num_workers: 4
   pin_memory: True
   persistent_workers: True
   drop_last: False
-  streaming_data_root: /teamspace/studios/nuscenes/datasets/lit_nuscenes
+  streaming_data_root: litdata/nuscenes-trainval-lidar  # relative to the working directory
   streaming_cache_size: 16GB
+  sampling:
+    strategy: target_count  # draw frames in proportion to their targets (weighted sampler)
   augmentations:
     train:
       - class_path: point_frustums.augmentations.SubsampleData
@@ -17,7 +19,7 @@ init_args:
         init_args:
           apply_to: [lidar, targets]
           dimension_mapping_lidar: {y: 1, azimuthal: 7}
-          probability: 0.4
+          probability: 0.5
       - class_path: point_frustums.augmentations.RandomRotate
         init_args:
           apply_to: [ lidar, targets ]
@@ -28,8 +30,8 @@ init_args:
           apply_to: [lidar]
           lidar:
             channels: [2, 3, 4, 5]  # [z, intensity, timestamp, radial]
-            mean: [ 1.1974e+00,  1.8337e+01,  2.4331e-01, 1.3075e+01 ]  # [-3.7978e-01,  1.6515e-02,  1.1974e+00,  1.8337e+01,  2.4331e-01, 1.3075e+01,  1.4838e+00, -1.2553e-02]
-            std: [ 2.0488, 19.5468,  0.1407, 12.8591 ]  # [13.6565, 11.7635,  2.0488, 19.5468,  0.1407, 12.8591,  0.1318,  1.7852]
+            mean: [ -0.6121, 18.2659, 0.2472, 13.51 ]  # the whole trainval train split (scripts/lidar_statistics)
+            std: [ 2.1382, 20.4559, 0.1445, 12.9925 ]
           camera:
             channels: [ 0, 1, 2 ]
             mean: [ 123.675, 116.28, 103.53 ]
@@ -40,8 +42,8 @@ init_args:
           apply_to: [ lidar ]
           lidar:
             channels: [ 2, 3, 4, 5 ]  # [z, intensity, timestamp, radial]
-            mean: [ 1.1974e+00,  1.8337e+01,  2.4331e-01, 1.3075e+01 ]
-            std: [ 2.0488, 19.5468,  0.1407, 12.8591 ]
+            mean: [ -0.6121, 18.2659, 0.2472, 13.51 ]
+            std: [ 2.1382, 20.4559, 0.1445, 12.9925 ]
           camera:
             channels: [ 0, 1, 2 ]
             mean: [ 123.675, 116.28, 103.53 ]
@@ -52,8 +54,8 @@ init_args:
           apply_to: [ lidar ]
           lidar:
             channels: [ 2, 3, 4, 5 ]  # [z, intensity, timestamp, radial]
-            mean: [ 1.1974e+00,  1.8337e+01,  2.4331e-01, 1.3075e+01 ]
-            std: [ 2.0488, 19.5468,  0.1407, 12.8591 ]
+            mean: [ -0.6121, 18.2659, 0.2472, 13.51 ]
+            std: [ 2.1382, 20.4559, 0.1445, 12.9925 ]
           camera:
             channels: [ 0, 1, 2 ]
             mean: [ 123.675, 116.28, 103.53 ]
@@ -64,14 +66,14 @@ init_args:
           apply_to: [ lidar ]
           lidar:
             channels: [ 2, 3, 4, 5 ]  # [z, intensity, timestamp, radial]
-            mean: [ 1.1974e+00,  1.8337e+01,  2.4331e-01, 1.3075e+01 ]
-            std: [ 2.0488, 19.5468,  0.1407, 12.8591 ]
+            mean: [ -0.6121, 18.2659, 0.2472, 13.51 ]
+            std: [ 2.1382, 20.4559, 0.1445, 12.9925 ]
           camera:
             channels: [ 0, 1, 2 ]
             mean: [ 123.675, 116.28, 103.53 ]
             std: [ 58.395, 57.12, 57.375 ]
   dataset:
-    version: v1.0-trainval
+    version: v1.0-mini  # only the metadata lookup; the samples come from the stream
     name: NuScenes
     sensors:
       LIDAR_TOP:
@@ -99,7 +101,7 @@ init_args:
           polar: 900
           azimuthal: 1600
     annotations:
-      coos: EGO
+      coos: LIDAR_TOP
       visibility: 0
       class_aliases: [ pedestrian, car, bus, bicycle, truck, trailer, construction_vehicle, traffic_cone, barrier, motorcycle ]
       alias_to_class:

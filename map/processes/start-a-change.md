@@ -20,7 +20,7 @@ topic that can become one reviewable PR, while the main checkout and every other
 
 ## Why this shape
 
-The main checkout holds the user's uncommitted configs, and several branches and trainings are in flight at once.
+The main checkout stays on `main`, and several branches and trainings are in flight at once.
 Unrelated edits in one worktree cannot be committed to their own PRs without splitting hunks by hand (on 2026-12-10
 the insertion point marking sat uncommitted in the expmgr worktree, mixed with expmgr's own changes, and had to be
 carved out as a patch).

@@ -24,8 +24,7 @@ a patch (`training_logs/insertion-effect/insertion-marking.patch`) to keep it ou
 ## Rejected
 
 - Asking before each worktree: slows every task for a step that is cheap and fully reversible.
-- Working in the main checkout or a neighbouring branch's worktree: mixes topics and risks the user's uncommitted
-  configs.
+- Working in the main checkout or a neighbouring branch's worktree: mixes topics and leaves the main checkout off `main`.
 
 ## Consequences
 

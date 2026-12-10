@@ -11,24 +11,27 @@ init_args:
             init_args:
               channels_in: [x, y, z, intensity, timestamp, radial, polar, azimuthal]
               discretize:
+                # Polar rows aligned with the 32 beams of the HDL-32E (1.333 deg apart, -30.67 to +10.67 deg): one beam
+                #   per row, none cut; the azimuth has spare resolution (0.33 deg per sweep)
                 n_splits_azi: 480
-                n_splits_pol: 40
+                n_splits_pol: 32
                 fov_azi_deg: [-180, 180]
-                fov_pol_deg: [60, 100]
+                fov_pol_deg: [78.5, 121.5]
               decorate:
                 functions:
                   - { id: relative_angle, channel: azimuthal, std: 0.29 }
                   - { id: relative_angle, channel: polar, std: 0.29 }
                   - { id: distance_to_mean, channel: radial, std: 0.55 }
-                  - { id: distance_to_mean, channel: x, std: 5 }
-                  - { id: distance_to_mean, channel: y, std: 5 }
+                  - { id: distance_to_mean_local, channel: x, std: 3.5 }
+                  - { id: distance_to_mean_local, channel: y, std: 0.09 }
                   - { id: distance_to_mean, channel: z, std: 0.3 }
-                channels_out: [ z, intensity, timestamp, radial, delta_azi, delta_pol, delta_r, delta_x, delta_y, delta_z ]
+                  - { id: distance_to_min, channel: radial, std: 0.4 }
+                channels_out: [ z, intensity, timestamp, radial, delta_azi, delta_pol, delta_r, delta_longitudinal, delta_lateral, delta_z, delta_r_min ]
               vectorize:
-                layers: [ 128 ]
+                layers: [ 64, 64 ]
               symmetrize: [ max ]
               reduce:
-                layers: [ 128 ]
+                layers: [ 64 ]
               dropout: 0.1
       neck:
         class_path: point_frustums.models.necks.PointFrustumsNeck
@@ -37,40 +40,43 @@ init_args:
           fpn:
             class_path: point_frustums.models.necks.spherical_coos_fpn.FPN
             init_args:
-              n_channels_in: 128
-              n_channels_out: 256
+              n_channels_in: 64
+              n_channels_out: 64
+              # l1 downsamples only the azimuth: the cells are close to square from l1 up (32x480, 32x240, 16x120, 8x60)
               layers:
-                l0: {n_blocks: 2, n_channels: 128, downsampling_horizontal: False, downsampling_vertical: False}
-                l1: {n_blocks: 4, n_channels: 256, downsampling_horizontal: True, downsampling_vertical: True}
-                l2: {n_blocks: 4, n_channels: 512, downsampling_horizontal: True, downsampling_vertical: True}
-                l3: {n_blocks: 2, n_channels: 512, downsampling_horizontal: True, downsampling_vertical: True}
-              extra_layers:
-                p4: {downsampling_horizontal: True, downsampling_vertical: False}
-              upsampling_mode: nearest
+                l0: {n_blocks: 3, n_channels: 64, downsampling_horizontal: False, downsampling_vertical: False}
+                l1: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: False}
+                l2: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: True}
+                l3: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: True}
+              extra_layers: {}
+              upsampling_mode: aligned
               dropout: 0.1
       head:
         class_path: point_frustums.models.heads.PointFrustumsHead
         init_args:
-          n_channels_in: 256
-          layers_in: [l0, l1, l2, l3, p4]
+          n_channels_in: 64
+          layers_in: [l0, l1, l2, l3]
           n_classes: 10
           n_attributes: 8
           n_convolutions_classification: 4
           n_convolutions_regression: 4
-          share_weights: True
-          norm_group_size: 4
+          share_weights: False
+          norm_group_size: 8
           dropout: 0.1
+  optimizer: muon
   target_assignment:
-    alpha: 1.0
+    alpha: 1.5
     beta: 1
-    gamma: 1.5
-    max_iter: 10000
-    min_k: 3
+    gamma: 1.2
+    max_iter: 1000
+    min_k: 5
     max_k: 30
     epsilon: 1.0e-1
     threshold: 1e-3
-    upper_bound_multiplier: 1.5
-    lower_bound_multiplier: 0.9
+    upper_bound_multiplier: 4.0
+    lower_bound_multiplier: 1.6
+    dynamic_k: quality_mass
+    limit_positives_to_k: True
   losses:
     label:
       weight: 2
@@ -81,11 +87,11 @@ init_args:
     center_polar:
       weight: 1
       kwargs:
-        beta: 0.5
+        beta: 0.05
     center_azimuthal:
       weight: 1
       kwargs:
-        beta: 0.5
+        beta: 0.05
     orientation:
       weight: 1
       kwargs:
@@ -96,14 +102,14 @@ init_args:
     vfl:
       active: True
       weight: 1.0
-      from_epoch: 10
+      from_epoch: 0
     attribute:
       active: True
       weight: 1.0
   predictions:
-    score_vfl_factor: 0.3
-    score_threshold: 0.1
+    score_vfl_factor: 0.0
+    score_threshold: 0.05
     nms_threshold: 0.4
   logging:
     frequency_log_train_sample: 10000
-    frequency_log_val_sample: 3000
+    frequency_log_val_sample: null

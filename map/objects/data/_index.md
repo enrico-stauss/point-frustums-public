@@ -2,5 +2,5 @@
 # Data
 
 - [Augmentations](augmentations.md) - Multimodal augmentation framework (lidar/camera/radar/targets), Normalize, flips, rotations (verified)
-- [Configs](configs.md) - LightningCLI YAML configs and the dataclasses that type them; repo defaults differ from the cmp series (verified)
+- [Configs](configs.md) - LightningCLI YAML configs and the dataclasses that type them; the repo defaults are the baseline of the series after cmp (verified)
 - [nuScenes data](nuscenes-data.md) - NuScenes dataset, litdata streaming dataset, weighted sampling, the DataModule (verified)

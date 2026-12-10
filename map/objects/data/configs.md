@@ -3,8 +3,8 @@ type: object
 cluster: data
 universe: live
 status: verified
-description: LightningCLI YAML configs and the dataclasses that type them; repo defaults differ from the cmp series
-verified: 2026-12-08 @ 582357e
+description: LightningCLI YAML configs and the dataclasses that type them; the repo defaults are the baseline of the series after cmp
+verified: 2026-12-10 @ next-series-baseline
 entity: configs/point_frustums.yaml
 ---
 
@@ -20,8 +20,9 @@ One resolved YAML per run is the full record of what ran; expmgr stores exactly 
 
 - Model and assignment dataclasses: `point_frustums/config_dataclasses/point_frustums.py` (TargetAssignment `:61`, discretization `:104`, TFE `:179`).
 - Dataset: `point_frustums/config_dataclasses/dataset.py`; FPN levels: `point_frustums/config_dataclasses/fpn.py`.
-- Repo defaults are not the cmp-series settings: `main` has 480x40 frustums (polar 60..100 deg) and l0-l4; the cmp series uses 360x40 (polar 80..120 deg) and l0-l3. The resolved config of each experiment is the truth: `experiments/<group>/<name>/config.yaml` on its branch.
-- The main checkout carries uncommitted `configs/*.yaml` edits by the user. Never touch them ([decision](../../decisions/2026-12-05-cleanup-and-merge-plan.md)).
+- The repo defaults are the baseline of the series after cmp ([decision](../../decisions/2026-12-09-next-series-baseline.md)): cmp-max-muon's settings (Muon, FPN l0-l3 at 64 channels, unshared heads, quality-mass k, LIDAR_TOP frame, weighted sampling, the exact normalization statistics) with 32x480 beam-aligned frustums (polar 78.5..121.5 deg), l1 downsampling only the azimuth, and ub 4 / lb 1.6. The cmp series ran on 40x360 (polar 80..120 deg) with ub 2 / lb 0.8.
+- `streaming_data_root` is relative to the working directory (`litdata/nuscenes-trainval-lidar`); experiment configs carry the absolute path.
+- The resolved config of each experiment is the truth: `experiments/<group>/<name>/config.yaml` on its branch.
 
 ## Connected to
 
@@ -30,7 +31,7 @@ One resolved YAML per run is the full record of what ran; expmgr stores exactly 
 
 ## If you change this
 
-- **Hits:** every new experiment created from the base config; validation of forks; `expmgr new --config` resolves overlays against the base commit's `configs/`, not the main checkout's edited ones.
+- **Hits:** every new experiment created from the base config; validation of forks; `expmgr new --config` resolves overlays against the base commit's `configs/`.
 - **Does not hit:** experiments already created (their config is a full copy).
 
 ## Surfaces
