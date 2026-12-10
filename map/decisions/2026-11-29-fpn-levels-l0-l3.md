@@ -11,7 +11,7 @@ superseded_by:
 
 ## Decision
 
-The user changed the model config to four levels at strides 1/2/4/8: l2 now downsamples and l4 is gone. The edit is in the main checkout's uncommitted `configs/models/point_frustums.yaml`; the cmp configs pin it. `main` still has l0-l4.
+The user changed the model config to four levels at strides 1/2/4/8: l2 now downsamples and l4 is gone. The edit was in the main checkout's uncommitted `configs/models/point_frustums.yaml`; the cmp configs pin it. Since 2026-12-10 the repo defaults have l0-l3.
 
 ## Why
 
