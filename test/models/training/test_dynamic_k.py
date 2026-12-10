@@ -29,9 +29,16 @@ def test_quality_mass():
     k = dynamic_k(iou, n_candidates, "quality_mass", min_k=2, max_k=20, quality_mass=3.0)
     # 0.1: 30 needed, limited to max_k; 0.9: 4 (2.7 < 3 after 3); 1.0+0.8+0.6+0.4 = 2.8 < 3 -> 5; 3 candidates
     torch.testing.assert_close(k, torch.tensor([20.0, 4.0, 5.0, 3.0]))
-    # The lower bound applies to targets with few candidates
+    # The lower bound applies, but not beyond the candidates: the target with 3 candidates keeps 3
     k = dynamic_k(iou, n_candidates, "quality_mass", min_k=5, max_k=20, quality_mass=3.0)
-    torch.testing.assert_close(k, torch.tensor([20.0, 5.0, 5.0, 5.0]))
+    torch.testing.assert_close(k, torch.tensor([20.0, 5.0, 5.0, 3.0]))
+
+
+def test_quality_mass_of_a_target_without_candidates():
+    # A target without candidates keeps a supply of 1: a zero supply would stop the Sinkhorn iteration
+    iou, _ = ious()
+    k = dynamic_k(iou, torch.tensor([30, 30, 6, 0]), "quality_mass", min_k=5, max_k=20, quality_mass=3.0)
+    torch.testing.assert_close(k, torch.tensor([20.0, 5.0, 5.0, 1.0]))
 
 
 def test_quality_mass_of_class_probability_and_iou():

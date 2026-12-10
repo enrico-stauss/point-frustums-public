@@ -135,7 +135,7 @@ def dynamic_k(
     :param strategy:
         `iou_sum`:      the sum of the max_k largest IoUs, at least min_k (OTA/SimOTA)
         `quality_mass`: the number of the largest qualities (in descending order) that accumulate to quality_mass;
-                        max_k if they never do, but at most the number of candidates; at least min_k.
+                        max_k if they never do; at least min_k, but at most the number of candidates (at least 1).
     :param min_k: The lower bound of k
     :param max_k: The number of predictions considered per target, the upper bound of k
     :param quality_mass: The quality mass that the predictions assigned to a target should accumulate
@@ -152,12 +152,16 @@ def dynamic_k(
     quality = iou
     if probability is not None:
         quality = probability ** quality_exponents[0] * iou.clamp(min=0) ** quality_exponents[1]
+    # The qualities of each target's best predictions, in descending order
     top = torch.topk(quality, dim=0, k=min(max_k, quality.shape[0])).values
-    # The number of predictions required to reach the quality mass: those whose preceding partial sum is below it
+    # Aggregate the quality of all better predictions; this allows counting how many predictions are required at least
+    #   to reach the quality mass
     partial_sum = torch.cumsum(top, dim=0) - top
     k = (partial_sum < quality_mass).sum(dim=0)
-    k = torch.minimum(k, n_candidates.to(k))
-    return torch.clamp(k, min=min_k).float()
+    # At least min_k, but never more than the candidates (the predictions with the target in their receptive field),
+    #   which wins over min_k; at least 1, because a zero supply stops the Sinkhorn iteration (a target whose
+    #   projection lies outside the grid can have no candidates)
+    return torch.clamp(k, min=torch.full_like(k, min_k), max=n_candidates.to(k).clamp(min=1)).float()
 
 
 def limit_positives_to_k(match_index: torch.Tensor, pi: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
