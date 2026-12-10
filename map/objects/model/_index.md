@@ -3,6 +3,6 @@
 
 - [FPN neck and head](fpn-neck-head.md) - Spherical FPN neck with circular azimuth padding, and the per-level detection head (verified)
 - [Frustum encoder](frustum-encoder.md) - FrustumEncoder - points to a frustum featuremap; PointNet-like symmetric pooling or the TFE (verified)
-- [NDS metric](nds-metric.md) - NuScenesDetectionScore torchmetric and the devkit evaluator; no range filter (verified)
+- [NDS metric](nds-metric.md) - NuScenesDetectionScore torchmetric and the devkit evaluator; optional official class-range filter (MetricRange/*) (verified)
 - [PointFrustums runtime](point-frustums-runtime.md) - PointFrustums LightningModule - box encoding in spherical coordinates, losses, detections, optimizer (verified)
 - [Target assignment](target-assignment.md) - Training target assignment - receptive-field pre-mapping plus unbalanced optimal transport (or points_in_box) (verified)

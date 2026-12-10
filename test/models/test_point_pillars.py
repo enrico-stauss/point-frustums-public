@@ -120,3 +120,26 @@ def test_training_reduces_the_loss_and_detects(seed):
     for j in range(3):
         same = detections["class"][top] == t["class"][j]
         assert (detections["center"][top][same] - t["center"][j]).norm(dim=-1).min() < 0.3
+
+
+@pytest.mark.parametrize("optimizer", ["adamw", "muon"])
+def test_configure_optimizers(optimizer):
+    """The optimizer setup shared with PointFrustums works for PointPillars, with AdamW and with Muon; Muon gets the
+    convolution weights of the backbone, not the input layer of the pillar net or the output layers of the head."""
+    from point_frustums.models.training.optimizers import MuonAdamW  # pylint: disable=import-outside-toplevel
+
+    m = module(optimizer=optimizer, lr_schedule="constant", lr=1e-3)
+    config = m.configure_optimizers()
+    opt = config["optimizer"]
+    if optimizer == "adamw":
+        assert isinstance(opt, torch.optim.AdamW)
+        return
+    assert isinstance(opt, MuonAdamW)
+    muon_ids = {id(p) for g in opt.param_groups if g["use_muon"] for p in g["params"]}
+    assert id(m.model.pillars.linear.weight) not in muon_ids
+    assert not any(id(p) in muon_ids for p in m.model.head.convs.parameters())
+    backbone_convs = [mod.weight for mod in m.model.backbone.modules() if isinstance(mod, torch.nn.Conv2d)]
+    assert backbone_convs and all(id(p) in muon_ids for p in backbone_convs)
+    # Every parameter is in exactly one group
+    all_ids = [id(p) for g in opt.param_groups for p in g["params"]]
+    assert sorted(all_ids) == sorted(id(p) for p in m.parameters())
