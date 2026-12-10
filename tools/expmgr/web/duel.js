@@ -18,7 +18,7 @@
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
 
   function DuelPage(main, query, h) {
-    const { api, esc, ep, color, toast, waitJob, onCleanup, $ } = h;
+    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every } = h;
     const st = {
       a: query.get("a") || "",
       b: query.get("b") || "",
@@ -245,14 +245,17 @@
         } catch (err) { toast(err.message); }
       };
       showJobs();
+      every(5000, () => { if (jobsRunning) showJobs().catch(() => {}); });
     }
 
+    let jobsRunning = false;
     async function showJobs() {
       const el = $("#b-jobs");
       if (!el) return;
       const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === "ledger").slice(0, 6);
+      jobsRunning = jobs.some((j) => j.status === "running");
       el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
-        <td>${j.status === "running" ? "running / waiting" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
+        <td>${j.status === "running" ? jobProgress(j) || "running" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
         <td>${j.status === "running" ? `<button class="icon" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
       el.querySelectorAll("[data-cancel]").forEach((b) => {
         b.onclick = async () => {

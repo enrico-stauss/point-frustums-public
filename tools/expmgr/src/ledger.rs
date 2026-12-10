@@ -25,6 +25,17 @@ fn open(path: &Path) -> Result<Connection> {
         .with_context(|| format!("open {}", path.display()))
 }
 
+/// The frames already written to a ledger that is being generated (its .partial file), None if it is not readable
+/// (not created yet, or locked by a write at this moment)
+pub fn partial_frames(path: &Path) -> Option<i64> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = open(path).ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(200)).ok()?;
+    conn.query_row("SELECT count(*) FROM frames", [], |r| r.get(0)).ok()
+}
+
 pub fn meta(conn: &Connection) -> Result<Map<String, Value>> {
     let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -202,6 +213,17 @@ mod tests {
                     "samples/CAM_FRONT/missing.jpg", "a/CAM_FRONT/b.jpg"] {
             assert!(camera_file(tmp.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn partial_frames_counts_the_written_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db.partial");
+        assert_eq!(partial_frames(&path), None);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE frames (idx INTEGER PRIMARY KEY, sample TEXT, scene TEXT, n_points INTEGER, points BLOB);
+                            INSERT INTO frames (idx) VALUES (0), (3), (6);").unwrap();
+        assert_eq!(partial_frames(&path), Some(3));
     }
 
     #[test]

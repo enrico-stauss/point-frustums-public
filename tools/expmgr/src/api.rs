@@ -396,7 +396,7 @@ async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiR
     let e = app.get(&name)?;
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(&app, &e, &legacy, true);
-    v["jobs"] = serde_json::to_value(app.db().jobs(Some(&name), 10)?).unwrap();
+    v["jobs"] = jobs_json(&app, app.db().jobs(Some(&name), 10)?);
     if let Some(path) = e.metrics_db.as_deref().filter(|p| Path::new(p).exists()) {
         if let Ok(conn) = metrics::open(Path::new(path)) {
             let mut meta = metrics::meta(&conn).unwrap_or_default();
@@ -893,14 +893,32 @@ struct JobsQuery {
     limit: Option<usize>,
 }
 
+/// Jobs as JSON, the running ones with their progress (App::job_progress)
+fn jobs_json(app: &App, jobs: Vec<crate::db::Job>) -> Value {
+    Value::Array(
+        jobs.into_iter()
+            .map(|j| {
+                let running = j.status == "running";
+                let mut v = serde_json::to_value(&j).unwrap();
+                if running {
+                    if let Some(p) = app.job_progress(j.id) {
+                        v["progress"] = p;
+                    }
+                }
+                v
+            })
+            .collect(),
+    )
+}
+
 async fn jobs(State(app): S, Query(q): Query<JobsQuery>) -> ApiResult<Json<Value>> {
-    Ok(Json(serde_json::to_value(app.db().jobs(q.experiment.as_deref(), q.limit.unwrap_or(30).min(500))?).unwrap()))
+    Ok(Json(jobs_json(&app, app.db().jobs(q.experiment.as_deref(), q.limit.unwrap_or(30).min(500))?)))
 }
 
 async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
     let jobs = app.db().jobs(None, 500)?;
     let job = jobs.into_iter().find(|j| j.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
-    Ok(Json(serde_json::to_value(job).unwrap()))
+    Ok(Json(jobs_json(&app, vec![job])[0].take()))
 }
 
 async fn job_cancel(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {

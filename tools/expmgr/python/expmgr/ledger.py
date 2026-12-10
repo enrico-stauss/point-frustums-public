@@ -325,8 +325,9 @@ def main(argv: list[str] | None = None) -> int:
                     for k in range(len(d["score"]))
                 ],
             )
+            if n % 5 == 0:
+                db.commit()  # the server shows the progress from the frames written so far
             if n % 25 == 0:
-                db.commit()
                 rate = (time.time() - t0) / (n + 1)
                 print(f"{n + 1}/{len(indices)} frames, {rate:.2f} s/frame", flush=True)
     meta["seconds"] = round(time.time() - t0, 1)

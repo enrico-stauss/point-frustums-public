@@ -53,6 +53,18 @@
     if (h > 0) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
     return `${m}m`;
   }
+  /* The progress of a running job (the server's job.progress): waiting for its turn, running, or for a ledger a bar
+     with the frames done, the time per frame and the time left */
+  function jobProgress(j) {
+    if (j.status !== "running") return "";
+    const p = j.progress;
+    if (!p || p.started === null || p.started === undefined) return `<span class="small faint">waiting for its turn</span>`;
+    if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}</span>`;
+    const f = Math.min(1, (p.done || 0) / p.total);
+    const info = p.done ? `${p.done}/${p.total} frames · ${p.seconds_per_frame} s/frame · ${dur(p.eta)} left` : `0/${p.total} frames · loading`;
+    return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}</span></div>
+      <div class="progress"><div style="width:${(100 * f).toFixed(1)}%"></div></div></div>`;
+  }
   function clock(t) {
     if (!t) return "–";
     const d = new Date(t * 1000), today = new Date();
@@ -139,7 +151,7 @@
       if (parts[0] === "exp" && parts[1] && parts[2]) await experimentPage(main, `${parts[1]}/${parts[2]}`, parts[3] || "overview");
       else if (parts[0] === "compare") await comparePage(main, query);
       else if (parts[0] === "system") await systemPage(main);
-      else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $ });
+      else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every });
       else await experimentsPage(main);
     } catch (e) {
       main.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
@@ -731,7 +743,7 @@
             <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
             ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
-        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span></summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
+        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
       $("#save-desc").onclick = async () => {
         await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
         toast("Notes saved");
@@ -745,7 +757,7 @@
       };
     };
     draw(e);
-    if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive) {
+    if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive || (e.jobs || []).some((j) => j.status === "running")) {
       every(5000, async () => {
         if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
         const fresh = await api(`/experiments/${ep(e.name)}`);
@@ -1847,7 +1859,7 @@
             <td class="small mono">${esc(d.last_ip || (d.kind === "cli" ? "this machine" : "–"))}</td><td>${d.kind === "device" ? `<button class="icon" data-revoke="${esc(d.id)}">${d.current ? "Log out" : "Revoke"}</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
           <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
-          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}</td>
+          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}${jobProgress(j)}</td>
             <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button title="Show the output of this job" class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
       root.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
       root.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {

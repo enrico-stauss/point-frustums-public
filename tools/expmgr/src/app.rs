@@ -37,6 +37,10 @@ pub struct App {
     job_procs: Mutex<HashMap<i64, Option<i64>>>,
     /// Jobs cancelled while in flight
     cancelled_jobs: Mutex<HashSet<i64>>,
+    /// Jobs in flight: when they got their slot and started running (a job may wait for its slot first)
+    job_started: Mutex<HashMap<i64, f64>>,
+    /// Jobs whose progress is the number of frames in a partial ledger: (the .partial file, the frames in total)
+    job_frames: Mutex<HashMap<i64, (PathBuf, u32)>>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -194,6 +198,8 @@ impl App {
             progress_cache: Mutex::new(HashMap::new()),
             job_procs: Mutex::new(HashMap::new()),
             cancelled_jobs: Mutex::new(HashSet::new()),
+            job_started: Mutex::new(HashMap::new()),
+            job_frames: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -260,6 +266,7 @@ impl App {
                 Some(s) => Some(s.acquire().await),
                 None => None,
             };
+            app.job_started.lock().unwrap().insert(job, now());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let (ok, log) = match app.python_job(job, &worktree, &args).await {
                 Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
@@ -271,6 +278,28 @@ impl App {
             app.job_finish(job, ok, &log, result.as_ref());
         });
         Ok(job)
+    }
+
+    /// The progress of a running job: {started} once it runs (null while it waits for its slot), and for a ledger
+    /// {done, total, seconds_per_frame, eta} from the frames already in its partial file
+    pub fn job_progress(&self, job: i64) -> Option<Value> {
+        let started = self.job_started.lock().unwrap().get(&job).copied();
+        let frames = self.job_frames.lock().unwrap().get(&job).cloned();
+        if started.is_none() && frames.is_none() {
+            return None;
+        }
+        let mut v = json!({ "started": started });
+        if let Some((partial, total)) = frames {
+            let done = crate::ledger::partial_frames(&partial).unwrap_or(0);
+            v["done"] = json!(done);
+            v["total"] = json!(total);
+            if let (Some(t0), true) = (started, done > 0) {
+                let rate = (now() - t0) / done as f64;
+                v["seconds_per_frame"] = json!((rate * 100.0).round() / 100.0);
+                v["eta"] = json!((rate * total.saturating_sub(done as u32) as f64).round());
+            }
+        }
+        Some(v)
     }
 
     fn job_is_cancelled(&self, job: i64) -> bool {
@@ -297,6 +326,8 @@ impl App {
     /// End a job: done/failed, or cancelled if it was
     fn job_finish(&self, job: i64, ok: bool, log: &str, result: Option<&serde_json::Value>) {
         self.job_procs.lock().unwrap().remove(&job);
+        self.job_started.lock().unwrap().remove(&job);
+        self.job_frames.lock().unwrap().remove(&job);
         let cancelled = self.cancelled_jobs.lock().unwrap().remove(&job);
         let _ = if cancelled {
             self.db().job_cancelled(job, Some(&format!("cancelled\n{}", procs::tail(log, 6000))))
@@ -1464,7 +1495,13 @@ impl App {
         // A cancelled ledger leaves no partial file behind
         let partial = PathBuf::from(format!("{out}.partial"));
         let result = json!({"ledger": out});
-        self.spawn_python_job(Some(name), "ledger", worktree, &args, Some(&LEDGER_SLOT), Some(partial), Some(result))
+        let total: u32 = frames.parse().unwrap_or(0);
+        let job = self.spawn_python_job(Some(name), "ledger", worktree, &args, Some(&LEDGER_SLOT), Some(partial.clone()), Some(result))?;
+        self.job_frames.lock().unwrap().insert(job, (partial, total));
+        if !self.job_procs.lock().unwrap().contains_key(&job) {
+            self.job_frames.lock().unwrap().remove(&job); // it ended already
+        }
+        Ok(job)
     }
 }
 
