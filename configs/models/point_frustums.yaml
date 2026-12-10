@@ -64,6 +64,8 @@ init_args:
           norm_group_size: 8
           dropout: 0.1
   optimizer: muon
+  # The one cycle schedule ends at lr / 50 / final_div_factor = 5e-3 / 50 / 100 = 1e-6
+  final_div_factor: 100
   target_assignment:
     alpha: 1.5
     beta: 1

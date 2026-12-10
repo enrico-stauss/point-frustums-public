@@ -12,34 +12,23 @@ trainer:
   num_sanity_val_steps: 0
   callbacks:
     - LearningRateMonitor
-    #- RichProgressBar
-    - class_path: point_frustums.callbacks.WeightInitLSUV
-      init_args:
-        init_types: [ Linear, Conv1d, Conv2d ]
+    - point_frustums.callbacks.TargetExposureMonitor
+    # The best checkpoint by the validation NDS and the last one
     - class_path: ModelCheckpoint
       init_args:
         monitor: Metric/NDS/val
         mode: max
-        save_top_k: 3
+        save_top_k: 1
         save_on_train_epoch_end: False
         auto_insert_metric_name: False
-        every_n_epochs: 1
-    #- LearningRateFinder
-    #- class_path: point_frustums.callbacks.GradientClipping
-    #  init_args:
-    #    clip_value: 1.0
-    #- point_frustums.callbacks.CreateNuScenesSubmission
-    #- class_path: point_frustums.callbacks.ModelWeightsFromCheckpoint
-    #  init_args:
-    #    checkpoint_path: training_logs/lightning_logs/version_256/checkpoints/epoch=1-step=162.ckpt
+    - class_path: ModelCheckpoint
+      init_args:
+        filename: last
+        save_on_train_epoch_end: False
+        enable_version_counter: False
   logger:
     - class_path: pytorch_lightning.loggers.TensorBoardLogger
       init_args:
         save_dir: training_logs
-    - class_path: pytorch_lightning.loggers.WandbLogger
-      init_args:
-        project: point_frustums
-        save_dir: training_logs
-        offline: False
 
 seed_everything: 42
