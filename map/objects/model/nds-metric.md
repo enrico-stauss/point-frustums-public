@@ -3,8 +3,8 @@ type: object
 cluster: model
 universe: live
 status: verified
-description: NuScenesDetectionScore torchmetric and the devkit evaluator; no range filter
-verified: 2026-12-08 @ 582357e
+description: NuScenesDetectionScore torchmetric and the devkit evaluator; optional official class-range filter (MetricRange/*)
+verified: 2026-12-10 @ pointpillars-fair-comparison
 entity: point_frustums/metrics/detection/nds.py
 ---
 
@@ -18,10 +18,12 @@ A torch implementation evaluates every validation epoch without writing submissi
 
 ## Shape
 
-- Metric: `point_frustums/metrics/detection/nds.py:34`; functional parts `point_frustums/metrics/functional/nds.py` (AP `:208`, NDS `:338`).
+- Metric: `point_frustums/metrics/detection/nds.py:61`; functional parts `point_frustums/metrics/functional/nds.py` (AP `:208`, NDS `:338`).
 - Assignment counters: `point_frustums/metrics/detection/featuremap_level_assignments.py:5` (cumulative level counts), `:31` (MissedTargets, cumulative by design).
 - Devkit evaluator: `point_frustums/evaluators/nuscenes.py:24`.
-- No range filter: targets far outside the model's grid still count (matters for the PointPillars comparison).
+- `Metric/*` has no range filter: targets far outside a model's grid still count.
+- `class_ranges` (e.g. `NUSCENES_CLASS_RANGES`, the official `detection_cvpr_2019` ranges: 50 m for vehicles, 40 m for pedestrians and cycles, 30 m for cones and barriers) drops targets and detections beyond the range of their class, measured in the ground plane from the origin of the boxes' frame (`filter_by_class_range`). PointFrustums and PointPillars log it as a second validation metric under the tag `MetricRange/` (`MetricRange/NDS/val`, `MetricRange/AP/<class>`): the comparable number when the models' extents differ.
+- Unlike the devkit, no filter for boxes without lidar points or inside bike racks.
 
 ## Connected to
 

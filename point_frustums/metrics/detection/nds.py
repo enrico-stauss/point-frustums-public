@@ -1,5 +1,5 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional, Literal
 
 import torch
@@ -30,6 +30,33 @@ from ..functional.nds import (
     _nds_compute_nds,
 )
 
+# The class ranges of the official nuScenes detection evaluation (detection_cvpr_2019): targets and detections farther
+#   from the sensor than the range of their class are ignored
+NUSCENES_CLASS_RANGES = {
+    "car": 50.0,
+    "truck": 50.0,
+    "bus": 50.0,
+    "trailer": 50.0,
+    "construction_vehicle": 50.0,
+    "pedestrian": 40.0,
+    "motorcycle": 40.0,
+    "bicycle": 40.0,
+    "traffic_cone": 30.0,
+    "barrier": 30.0,
+}
+
+
+def filter_by_class_range(boxes: dict[str, torch.Tensor], max_range: torch.Tensor) -> dict[str, torch.Tensor]:
+    """
+    Keep the boxes whose center lies within the range of their class (distance in the ground plane from the origin of
+    the frame of the boxes).
+    :param boxes: Targets or detections, every tensor with the boxes along the first dimension
+    :param max_range: The range per class index [n_classes]
+    :return: The boxes within range
+    """
+    keep = boxes["center"][:, :2].norm(dim=-1) <= max_range.to(boxes["center"].device)[boxes["class"].long()]
+    return {k: v[keep] if isinstance(v, torch.Tensor) and v.shape[:1] == keep.shape else v for k, v in boxes.items()}
+
 
 class NuScenesDetectionScore(Metric):
     tp_metrics_specification = {
@@ -52,7 +79,14 @@ class NuScenesDetectionScore(Metric):
         min_recall: float = 0.1,
         min_precision: float = 0.1,
         nds_map_weight: float = 5.0,
+        class_ranges: Mapping[str, float] | None = None,
+        tag: str = "Metric",
     ):
+        """
+        :param class_ranges: Per class alias the range [m] beyond which targets and detections are ignored (e.g.
+            NUSCENES_CLASS_RANGES, as the official evaluation); None evaluates all boxes
+        :param tag: The first component of the logged names (`<tag>/NDS/val`, `<tag>/AP/<class>`)
+        """
         assert tp_threshold in distance_thresholds
         super().__init__()
         # TODO: Steps involved in calculating the NDS
@@ -69,6 +103,11 @@ class NuScenesDetectionScore(Metric):
         self.min_recall = min_recall
         self.min_precision = min_precision
         self.nds_map_weight = nds_map_weight
+        self.tag = tag
+        self.max_range = None
+        if class_ranges is not None:
+            names = [annotations.classes.from_index(i).name for i in range(n_classes)]
+            self.max_range = torch.tensor([float(class_ranges.get(n, float("inf"))) for n in names])
 
         for i_cls in range(self.n_classes):
             # Register the target count state for each class
@@ -109,6 +148,9 @@ class NuScenesDetectionScore(Metric):
         """
         # Iterate over the samples
         for detections, targets in zip(batch_detections, batch_targets):
+            if self.max_range is not None:
+                detections = filter_by_class_range(detections, self.max_range)
+                targets = filter_by_class_range(targets, self.max_range)
             # Store the number of targets per class
             self._increment_target_counts(*_nds_update_target_count(targets["class"]))
 
@@ -297,13 +339,13 @@ class NuScenesDetectionScore(Metric):
         :return:
         """
 
-        output_dict = {f"Metric/{i}/{mode}": results_dict[i] for i in self.log_metrics}
+        output_dict = {f"{self.tag}/{i}/{mode}": results_dict[i] for i in self.log_metrics}
 
         if mode in ("test", "val"):
             class_names = [self.annotations.classes.from_index(i).name for i in range(self.n_classes)]
             for m in self.log_per_class_metrics:
                 for c in class_names:
-                    output_dict[f"Metric/{m}/{c}"] = results_dict["per_class_value"][m][c]
+                    output_dict[f"{self.tag}/{m}/{c}"] = results_dict["per_class_value"][m][c]
 
         return output_dict
 

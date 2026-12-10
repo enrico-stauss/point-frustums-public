@@ -38,7 +38,7 @@ from point_frustums.metrics.detection.featuremap_level_assignments import (
     MissedTargets,
     PreassignmentOutflows,
 )
-from point_frustums.metrics.detection.nds import NuScenesDetectionScore
+from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore
 from point_frustums.ops.nms import nms_3d
 from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti
 from point_frustums.utils.custom_types import Targets
@@ -105,6 +105,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
         self.nds_train: NuScenesDetectionScore | None = None
         self.nds_val: NuScenesDetectionScore | None = None
+        # The NDS of the official evaluation's class ranges (comparable across models with different extents)
+        self.nds_val_range: NuScenesDetectionScore | None = None
         self._annotations = None
 
         self.featuremap_assignment_count = FeaturemapLevelAssignments(num_levels=len(self.model.neck.fpn.strides))
@@ -130,6 +132,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         # https://github.com/Lightning-AI/pytorch-lightning/issues/10430#issuecomment-1487753339
         self.trainer.fit_loop.setup_data()
         self.nds_val = NuScenesDetectionScore(self.annotations)
+        self.nds_val_range = NuScenesDetectionScore(
+            self.annotations, class_ranges=NUSCENES_CLASS_RANGES, tag="MetricRange"
+        )
         self.nds_train = NuScenesDetectionScore(self.annotations)
         if bool(self.trainer.fast_dev_run) is False:
             self._setup_logger()
@@ -1178,6 +1183,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         losses["sum"] = self.sum_losses(losses)
         detections = self.get_detections(output=network_output, ego_velocities=ego_velocities)
         self.nds_val.update(batch_detections=detections, batch_targets=batch["targets"])
+        self.nds_val_range.update(batch_detections=detections, batch_targets=batch["targets"])
         return {"losses": losses, "detections": detections}
 
     def on_validation_batch_end(self, outputs: VAL_STEP_OUTPUT, batch: Any, batch_idx: int, dataloader_idx: int = 0):
@@ -1194,6 +1200,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         nds = self.nds_val.compute()
         self.log_dict(self.nds_val.log_dict(nds, mode="val"), on_epoch=True)
         self.nds_val.reset()
+        nds = self.nds_val_range.compute()
+        self.log_dict(self.nds_val_range.log_dict(nds, mode="val"), on_epoch=True)
+        self.nds_val_range.reset()
 
     def test_step(self, batch, batch_idx):
         pass

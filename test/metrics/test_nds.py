@@ -17,7 +17,7 @@ from nuscenes.eval.detection.evaluate import config_factory
 from pyquaternion import Quaternion
 
 from point_frustums import ROOT_DIR
-from point_frustums.metrics.detection.nds import NuScenesDetectionScore
+from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore, filter_by_class_range
 from point_frustums.utils.environment_helpers import data_root_getter
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -329,3 +329,36 @@ class TestNuScenesDetectionScore:
         assert isclose(reference_results["tp_errors"]["vel_err"], metric_results["mAVE"], abs_tol=abs_tol)
         assert isclose(reference_results["tp_errors"]["attr_err"], metric_results["mAAE"], abs_tol=abs_tol)
         assert isclose(reference_results["nd_score"], metric_results["NDS"], abs_tol=abs_tol)
+
+
+def test_class_ranges_match_the_official_evaluation():
+    assert NUSCENES_CLASS_RANGES == config_factory("detection_cvpr_2019").class_range
+
+
+def test_range_filter_ignores_boxes_beyond_the_range_of_their_class():
+    """Cars count to 50 m, cones to 30 m: of two cars (10 m, 60 m) and two cones (20 m, 35 m), the metric with class
+    ranges counts one of each, as targets and as detections; the metric without counts all of them."""
+    car, cone = Annotations().classes.from_name("car").value, Annotations().classes.from_name("traffic_cone").value
+    center = torch.tensor([[10.0, 0.0, -1.0], [0.0, 60.0, -1.0], [20.0, 0.0, -1.0], [-25.0, -25.0, -1.0]])
+    boxes = {
+        "class": torch.tensor([car, car, cone, cone]),
+        "center": center,
+        "wlh": torch.ones(4, 3),
+        "orientation": torch.eye(3).expand(4, 3, 3).clone(),
+        "velocity": torch.zeros(4, 3),
+        "attribute": torch.zeros(4, dtype=torch.long),
+    }
+    kept = filter_by_class_range(boxes, torch.tensor([NUSCENES_CLASS_RANGES[n] for n in Annotations.class_aliases]))
+    torch.testing.assert_close(kept["center"], center[[0, 2]])
+    assert all(len(v) == 2 for v in kept.values())
+
+    detections = {**boxes, "score": torch.full((4,), 0.9)}
+    full = NuScenesDetectionScore(Annotations())
+    ranged = NuScenesDetectionScore(Annotations(), class_ranges=NUSCENES_CLASS_RANGES, tag="MetricRange")
+    for metric in (full, ranged):
+        metric.update([detections], [boxes])
+    assert int(full.n_targets(car)) == 2 and int(full.n_targets(cone)) == 2
+    assert int(ranged.n_targets(car)) == 1 and int(ranged.n_targets(cone)) == 1
+    # Every detection within range matches its target: no false positives
+    assert all(len(s) == 0 or s.numel() == 0 for s in ranged.fp_score_t2)
+    assert ranged.tag == "MetricRange"

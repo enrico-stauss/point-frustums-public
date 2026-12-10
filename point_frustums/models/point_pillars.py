@@ -26,7 +26,7 @@ from torchvision.ops import sigmoid_focal_loss
 from point_frustums.config_dataclasses.point_frustums import Logging, Predictions
 from point_frustums.geometry.rotation_matrix import rotation_matrix_to_yaw, rz_from_yaw
 from point_frustums.geometry.utils import get_corners_3d
-from point_frustums.metrics.detection.nds import NuScenesDetectionScore
+from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore
 from point_frustums.ops.nms import nms_3d
 from point_frustums.utils.custom_types import Targets
 
@@ -258,6 +258,8 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr: float = 1e-3,
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
+        optimizer: Literal["adamw", "muon"] = "adamw",
+        final_div_factor: float = 1e4,
         **kwargs,
     ):
         """
@@ -273,11 +275,16 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param lr: The peak learning rate of the one cycle schedule or the constant learning rate
         :param lr_schedule: "one_cycle" or "constant" (linear warmup over warmup_steps), as for PointFrustums
         :param warmup_steps: The number of steps of the linear warmup of the constant schedule
+        :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (see
+            muon_parameters) and AdamW for the rest, as for PointFrustums
+        :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
         self.predictions = predictions
         self.logging = logging
         self.lr, self.lr_schedule, self.warmup_steps = lr, lr_schedule, warmup_steps
+        # Read by the shared configure_optimizers of PointFrustums
+        self.optimizer_name, self.final_div_factor = optimizer, final_div_factor
         self.direction_offset = direction_offset
         self.focal_alpha, self.focal_gamma, self.box_beta = focal_alpha, focal_gamma, box_beta
         self.loss_weights = {"class": 1.0, "box": 2.0, "direction": 0.2, "velocity": 0.4, "attribute": 0.2}
@@ -292,6 +299,8 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
         self.nds_train: NuScenesDetectionScore | None = None
         self.nds_val: NuScenesDetectionScore | None = None
+        # The NDS of the official evaluation's class ranges (comparable across models with different extents)
+        self.nds_val_range: NuScenesDetectionScore | None = None
         self._annotations = None
         self._train_losses: dict[str, list[torch.Tensor]] = {}
         self._assignment_stats: dict[str, list[torch.Tensor]] = {"positives": [], "missed": [], "in_grid": []}
@@ -328,11 +337,24 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
     _post_pointcloud = PointFrustums._post_pointcloud
     _warmup_factor = PointFrustums._warmup_factor
     configure_optimizers = PointFrustums.configure_optimizers
+
+    def muon_parameters(self) -> list[nn.Parameter]:
+        """The hidden weight matrices updated by Muon, by the rule of PointFrustums.muon_parameters: the weights of the
+        linear and convolution layers except the input layer (the linear layer of the pillar feature net) and the
+        output layers (the 1x1 convolutions of the anchor head), which stay with AdamW."""
+        excluded = {id(p) for p in self.model.pillars.linear.parameters()}
+        excluded.update(id(p) for p in self.model.head.convs.parameters())
+        weights = [m.weight for m in self.modules() if isinstance(m, (nn.Linear, nn.Conv2d))]
+        return [p for p in weights if id(p) not in excluded]
+
     on_train_start = PointFrustums.on_train_start
 
     def setup(self, *args, **kwargs):
         self.trainer.fit_loop.setup_data()
         self.nds_val = NuScenesDetectionScore(self.annotations)
+        self.nds_val_range = NuScenesDetectionScore(
+            self.annotations, class_ranges=NUSCENES_CLASS_RANGES, tag="MetricRange"
+        )
         self.nds_train = NuScenesDetectionScore(self.annotations)
         if bool(self.trainer.fast_dev_run) is False:
             for logger in self.loggers:
@@ -582,6 +604,7 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         output, losses, ego_velocities = self._step(batch)
         detections = self.get_detections(output=output, ego_velocities=ego_velocities)
         self.nds_val.update(batch_detections=detections, batch_targets=batch["targets"])
+        self.nds_val_range.update(batch_detections=detections, batch_targets=batch["targets"])
         return {"losses": losses, "detections": detections}
 
     def on_validation_batch_end(self, outputs, batch: Any, batch_idx: int, dataloader_idx: int = 0):
@@ -598,6 +621,9 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         nds = self.nds_val.compute()
         self.log_dict(self.nds_val.log_dict(nds, mode="val"), on_epoch=True)
         self.nds_val.reset()
+        nds = self.nds_val_range.compute()
+        self.log_dict(self.nds_val_range.log_dict(nds, mode="val"), on_epoch=True)
+        self.nds_val_range.reset()
 
     def test_step(self, batch, batch_idx):
         pass
