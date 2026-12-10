@@ -1,0 +1,24 @@
+# effects - what a change hits
+
+A catalog: if you are changing X, open these cards before you start. First-order only; the cards hold the detail. If this index and a card disagree, fix the card.
+
+| Changing | Open | Watch for |
+|---|---|---|
+| frustum grid (`n_splits_*`, FOV) | [frustum-encoder](../objects/model/frustum-encoder.md), [fpn-neck-head](../objects/model/fpn-neck-head.md), [target-assignment](../objects/model/target-assignment.md) | receptive fields per level shift; every config's `discretize` block |
+| encoder pooling, decorators, TFE | [frustum-encoder](../objects/model/frustum-encoder.md), [segment-attention](../objects/ops/segment-attention.md) | checkpoints stop loading; decorator `std` scales |
+| `ops/csrc` or `setup.py` | [segment-attention](../objects/ops/segment-attention.md), [box-iou-nms](../objects/ops/box-iou-nms.md), [test-and-build](../processes/test-and-build.md) | extension rebuild; Metal headers shared with CPU/CUDA; CUDA untested |
+| box encoding, losses, detections | [point-frustums-runtime](../objects/model/point-frustums-runtime.md), [nds-metric](../objects/model/nds-metric.md) | old checkpoints decode wrongly; NMS changes mAP directly |
+| OT config or solver | [target-assignment](../objects/model/target-assignment.md), [sinkhorn](../objects/ops/sinkhorn.md) | positives count vs quality trade-off; float32 underflow |
+| FPN levels, head sharing | [fpn-neck-head](../objects/model/fpn-neck-head.md), [target-assignment](../objects/model/target-assignment.md) | level eligibility set by RF bounds, not learned |
+| dataset, streaming format, sampling | [nuscenes-data](../objects/data/nuscenes-data.md), [augmentations](../objects/data/augmentations.md) | re-export of the stream needs raw data that is not on disk |
+| normalization stats | [augmentations](../objects/data/augmentations.md), [configs](../objects/data/configs.md) | input distribution of every model; comparability |
+| repo configs | [configs](../objects/data/configs.md), [expmgr](../objects/tooling/expmgr.md) | the user's uncommitted edits in the main checkout; expmgr resolves overlays against the base commit |
+| anything in `training_logs/` | [training-logs](../objects/tooling/training-logs.md) | imported runs need their `code-*` worktrees |
+
+## What points into the repo from outside
+
+Nothing in the tree names these; they break silently.
+
+- expmgr (branch `expmgr`): the extension cache keyed by the git hashes of `point_frustums/ops/csrc` and `setup.py`; the base config `configs/point_frustums.yaml`; the logged tag names (`Metric/NDS/val`, `Loss/sum/val`, `TargetAssignments/...`); `point-frustums fit` process detection.
+- Analysis scripts under `training_logs/` (`ot-screen/`, `nms-eval/`, `fpn-eval/`, `layer-usage/`, `object-errors/`, `attention-probe/probe.py`): import `point_frustums` from a pinned worktree and call private methods of `PointFrustums` and the TFE.
+- Imported legacy runs: render only with their `training_logs/code-*` worktree.

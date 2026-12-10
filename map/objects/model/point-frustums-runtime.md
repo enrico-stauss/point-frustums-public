@@ -1,0 +1,49 @@
+---
+type: object
+cluster: model
+universe: live
+status: verified
+description: PointFrustums LightningModule - box encoding in spherical coordinates, losses, detections, optimizer
+verified: 2026-12-08 @ 582357e
+entity: point_frustums/models/point_frustums.py
+---
+
+# PointFrustums runtime
+
+`PointFrustums` (a `LightningModule`) wraps `PointFrustumsModel` (backbone, neck, head) with the output encoding, target assignment, losses, postprocessing and the optimizer. The CLI entry `point-frustums` is a plain `LightningCLI` (`point_frustums/__main__.py:9`).
+
+## Why this shape
+
+The thesis contribution is the output encoding in spherical coordinates: center, size, orientation and velocity are encoded relative to each feature vector's viewing direction, so the same head weights fit every azimuth. Keeping encode/decode, assignment and losses in one module keeps them consistent with the featuremap geometry registered at `setup`.
+
+## Shape
+
+- Encoding pairs: `_encode_center`/`_decode_center` (`:352`/`:379`), `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity` (`:435`).
+- Assignment: `_assign_target_index_to_features` (`:470`) calls the receptive-field pre-mapping (`:501`) and the Sinkhorn solver (`:574`); `points_in_box` alternative at `:608`.
+- Losses: `get_losses` (`:801`), vfl (`point_frustums/models/training/losses.py:5`). Detections: `get_detections` (`:945`), scored with `score_vfl_factor`, then 3D NMS.
+- Optimizer: AdamW (wd 0.01) with OneCycle or warmup (`:1138`). Muon exists only on branch `muon`.
+
+Citations: `point_frustums/models/point_frustums.py:62` (class), lines above.
+
+## Connected to
+
+- **owns:** encode/decode, losses, detection postprocessing, logging of assignment statistics.
+- **owned-by:** the LightningCLI config `configs/models/point_frustums.yaml`.
+- **joins:** [target-assignment](target-assignment.md), [box-iou-nms](../ops/box-iou-nms.md), [nds-metric](nds-metric.md), [fpn-neck-head](fpn-neck-head.md).
+- **looks-like-but-is-not:** `get_detections` does not feed the losses; the losses use the full featuremap.
+
+## If you change this
+
+- **Hits:** every checkpoint's meaning (encodings), the NDS (decode + NMS), the loss logs expmgr and the dashboards read (tag names like `Metric/NDS/val`, `Loss/sum/val`).
+- **Does not hit:** the encoder or data pipeline.
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `test/models/test_point_frustums.py`, `test/models/test_lr_schedule.py` | tests |
+| expmgr launcher and ledger | read logged tags and run `get_detections` on checkpoints |
+
+## See
+
+- Source: `point_frustums/models/point_frustums.py`
