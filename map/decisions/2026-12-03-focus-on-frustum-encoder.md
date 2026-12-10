@@ -11,7 +11,7 @@ superseded_by:
 
 ## Decision
 
-The user put the focus entirely on the frustum encoder (pooling variants, TFE, Fourier features, positional encodings); neck, head and assignment changes come last. The user wants to believe attention can learn local geometry (plane orientation, motion, smoothness). Idea backlog: relative positional encoding in the TFE attention, inter-frustum (SST/Swin-like) attention.
+The user put the focus entirely on the frustum encoder (pooling variants, TFE, positional encodings); neck, head and assignment changes come last. The user wants to believe attention can learn local geometry (plane orientation, motion, smoothness). Idea backlog: relative positional encoding in the TFE attention, inter-frustum (SST/Swin-like) attention.
 
 ## Why
 

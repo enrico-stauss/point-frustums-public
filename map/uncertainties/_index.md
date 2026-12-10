@@ -5,7 +5,6 @@
 - [Two questions still waiting for the user](2026-11-29-open-questions-to-user.md) - Unanswered by the user - a radial error in meters metric, and the intended NMS semantics (fast-NMS, distance/volume) (open)
 - [Head sharing and coarse levels](2026-12-01-head-sharing-and-coarse-levels.md) - Do coarse FPN levels benefit from head weight sharing, or get suppressed? Resolved - sharing fits worse (val loss +0.25, NDS 0.092 vs 0.105) (resolved)
 - [Resolution or encoder?](2026-12-03-finer-resolution-vs-stronger-encoder.md) - Would a finer frustum grid help small objects more than a stronger encoder? Hypothesis from the extent test (open)
-- [Fourier on max pooling is confounded](2026-12-03-max-fourier-confounded.md) - cmp-max-fourier vs cmp-max mixes the Fourier features with the max-pooling fix (open)
 - [PointPillars comparability](2026-12-05-pointpillars-comparability.md) - Is cmp/pointpillars comparable? ~11% of targets lie outside its grid and the repo NDS has no range filter (open)
 - [Insertion: help or shortcut?](2026-12-06-insertion-shortcut-learning.md) - Does synthetic object insertion help, or does the model learn a shortcut on the simple shapes? (open)
 - [Do the CUDA paths work?](2026-12-08-cuda-paths-untested.md) - CUDA kernels (IoU, NMS, segment attention) compile from shared headers but were never built or run on CUDA (open)

@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-01
 description: Fix scatter max pooling (include_self=False, 7320cf8) without an isolated run
-related: [../findings/2026-12-01-encoder-capacity-max-vs-meanstd.md, ../uncertainties/2026-12-03-max-fourier-confounded.md]
+related: [../findings/2026-12-01-encoder-capacity-max-vs-meanstd.md]
 superseded_by:
 ---
 
