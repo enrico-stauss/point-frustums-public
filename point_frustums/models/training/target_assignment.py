@@ -1,3 +1,5 @@
+from typing import Literal
+
 import torch
 
 
@@ -121,7 +123,7 @@ def sinkhorn(
 def dynamic_k(
     iou: torch.Tensor,
     n_candidates: torch.Tensor,
-    strategy: str = "iou_sum",
+    strategy: Literal["iou_sum", "quality_mass"] = "iou_sum",
     min_k: int = 5,
     max_k: int = 30,
     quality_mass: float = 3.0,
