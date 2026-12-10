@@ -16,3 +16,4 @@
 - [Camera (and radar) fusion design](2026-12-06-camera-fusion-design.md) - Camera fusion = ResNet-18 to stride 16 + windowed cross-attention after the point encoder; optional; mini only until the user's go (active)
 - [Physically consistent object insertion](2026-12-06-object-insertion-synthetic-meshes.md) - Object insertion synthesizes simple meshes ray-cast per sweep with z-buffer occlusion; no copy-paste; lidar-only runs (active)
 - [The next series starts from Muon, a finer azimuth grid and ub 4 / lb 1.6](2026-12-09-next-series-baseline.md) - Next series baseline: Muon, a finer azimuth grid with beam-aligned polar rows (proposed 32x480 instead of 60x480), ub 4 / lb 1.6; runs: PointPillars, TFE (rope-muon spec), max pooling (proposed)
+- [Every larger change starts in its own worktree, opened without asking](2026-12-10-worktree-per-larger-change.md) - Agents open a worktree and branch for every larger change on their own, one topic per worktree (active)

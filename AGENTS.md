@@ -16,6 +16,7 @@
 
 | If you are | Go to | Then stop at |
 |---|---|---|
+| starting a code change | [start-a-change](map/processes/start-a-change.md) | its worktree |
 | orienting, or changing code | [map/AGENTS.md](map/AGENTS.md) | the card for the thing you change |
 | about to change X and asking what else moves | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | the cards it names |
 | asking "why is it like this?" or "was this tried?" | [map/decisions/_index.md](map/decisions/_index.md), [map/findings/_index.md](map/findings/_index.md) | the one record that answers |
@@ -34,3 +35,4 @@ These are kept here and not one hop away (a deliberate break of "the entry route
 5. No GPU (MPS) while a training runs: test on CPU with `-k "not mps and not metal"` (see [testing](map/processes/test-and-build.md)).
 6. Answer first: give the simple cause and the workaround before building anything. Propose before building; don't build alternatives nobody asked for.
 7. Experiments go through expmgr, one worktree per experiment; no shell queue scripts ([run-experiment](map/processes/run-experiment.md)).
+8. Start every larger change (a feature, more than a small fix, anything that becomes its own PR) in its own worktree and branch, `training_logs/code-<topic>`, without asking first. One topic per worktree; never mix unrelated changes in one ([start-a-change](map/processes/start-a-change.md)).
