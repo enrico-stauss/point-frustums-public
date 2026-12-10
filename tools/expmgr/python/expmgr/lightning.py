@@ -275,10 +275,11 @@ def denormalized_points(batch: dict, i: int) -> torch.Tensor:
 
 
 def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, max_points: int,
-                     max_detections: int = 300, min_score: float = 0.05) -> dict | None:  # fmt: skip
+                     max_detections: int = 300, min_score: float = 0.05, flags=None) -> dict | None:  # fmt: skip
     """
     Extract a frame (sample i of a point-frustums batch): the de-normalized points (sensor frame), the targets and the
     detections (as boxes with corners). Returns the keyword arguments of MetricsStore.add_pointcloud without tag/step.
+    `flags`: optional uint8 per point of the sample (see pointcloud.encode_points).
     """
     from point_frustums.geometry.utils import get_corners_3d  # pylint: disable=import-outside-toplevel
 
@@ -288,7 +289,7 @@ def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, ma
     points = denormalized_points(batch, i)
     metadata = batch["metadata"][i]
     blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
-                                   max_points)  # fmt: skip
+                                   max_points, flags=flags)  # fmt: skip
 
     boxes = {"gt": [], "det": []}
     targets = batch.get("targets")
