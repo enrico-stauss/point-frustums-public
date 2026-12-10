@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#191919" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<title>expmgr</title>
+<link rel="icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="/vendor/codemirror.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><img src="/icon.svg" alt="">expmgr</a>
+  <nav>
+    <a href="#/" data-nav="experiments">Experiments</a>
+    <a href="#/compare" data-nav="compare">Compare</a>
+    <a href="#/duel" data-nav="duel">Duel</a>
+    <a href="#/system" data-nav="system">System</a>
+  </nav>
+  <div class="sched" id="sched"></div>
+</header>
+<main id="main"><div class="empty">Loading…</div></main>
+<script src="/vendor/codemirror.js"></script>
+<script src="/charts.js"></script>
+<script src="/viewer.js"></script>
+<script src="/cameras.js"></script>
+<script src="/duel.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

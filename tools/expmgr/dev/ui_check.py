@@ -1,0 +1,69 @@
+"""
+Visit every page of a running expmgr instance on a phone and a desktop viewport, save screenshots and fail on
+JavaScript errors (uses browser.py, i.e. headless Chrome).
+
+    python tools/expmgr/dev/ui_check.py http://127.0.0.1:8770 CLI_KEY OUTDIR [EXPERIMENT_WITH_POINTCLOUDS]
+
+CLI_KEY: the content of training_logs/expmgr/cli-key. The browser is paired per viewport (sessions labelled
+"ui_check", revoked at the end).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+
+
+def main() -> int:
+    base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
+    os.makedirs(out, exist_ok=True)
+
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        return json.load(
+            urllib.request.urlopen(urllib.request.Request(f"{base}/api{path}", data, headers, method=method))
+        )
+
+    experiments = call("/experiments")
+    names = [e["name"] for e in experiments]
+    with_metrics = [e["name"] for e in experiments if (e.get("summary") or {}).get("nds")]
+    pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
+    pages = [("list", "#/"), ("system", "#/system"), ("compare", "#/compare?names=" + ",".join(with_metrics[:3]))]
+    if names:
+        e = with_metrics[0] if with_metrics else names[0]
+        pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
+    if pc:
+        pages += [("pointclouds", f"#/exp/{pc}/pointclouds"), ("code", f"#/exp/{pc}/code")]
+    steps = []
+    for device in ("phone", "desktop"):
+        steps.append({"device": device})
+        code = call("/pair", "POST", {"label": "ui_check"})["code"]
+        steps.append({"goto": f"{base}/login?code={code}&next=" + urllib.parse.quote("/#/", safe=""), "settle": 2.5})
+        for label, route in pages:
+            steps.append({"eval": f"location.hash = {json.dumps(route)}; 1", "settle": 3})
+            steps.append(
+                {
+                    "eval": "document.documentElement.scrollWidth <= innerWidth + 1 || 'horizontal overflow: ' + document.documentElement.scrollWidth"
+                }
+            )
+            steps.append({"shot": os.path.join(out, f"{device}-{label}.png")})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fp:
+        json.dump(steps, fp)
+    here = os.path.dirname(os.path.abspath(__file__))
+    proc = subprocess.run([sys.executable, os.path.join(here, "browser.py"), fp.name], capture_output=True, text=True)
+    print(proc.stdout)
+    for session in call("/sessions")["sessions"]:
+        if session["label"] == "ui_check":
+            call(f"/sessions/{session['id']}", "DELETE")
+    overflow = [line for line in proc.stdout.splitlines() if "horizontal overflow" in line]
+    for line in overflow:
+        print("LAYOUT", line)
+    return 1 if proc.returncode or overflow else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,167 @@
+"""
+Render point cloud frames from a checkpoint on demand (CPU by default, so that it does not compete with a training on
+the GPU): load the experiment's config and checkpoint, run the model on the given samples of a split and write the
+frames (points, targets, detections) into a metrics store.
+
+    python -m expmgr.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000 [--split val]
+
+`--indices` takes dataset indices, nuScenes sample tokens or `random` (separated by commas or spaces; empty: one random
+sample). A token is looked up in the token list of the optimized
+dataset (stored with its target counts, in index order) or of the nuScenes dataset; no sample is read for the lookup.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+import tempfile
+import types
+
+import torch
+import yaml
+from pytorch_lightning.cli import LightningCLI
+
+from .cameras import camera_views, coos_of
+from .lightning import frame_from_batch
+from .store import MetricsStore
+
+
+class Indices(list):
+    """Dataset indices; `tokens` maps the indices that were given as sample tokens to their token"""
+
+    tokens: dict[int, str]
+
+
+def split_tokens(dm, dataset, split: str) -> list[str] | None:
+    """The sample tokens of a split in the order of the dataset indices, or None if unknown"""
+    root = getattr(dm, "streaming_data_root", None)
+    if root is not None:
+        from point_frustums.dataloaders.sampling import read_target_counts  # pylint: disable=import-outside-toplevel
+        from point_frustums.utils import storage  # pylint: disable=import-outside-toplevel
+
+        stored = read_target_counts(storage.join(root, split))
+        return list(stored["sample_tokens"]) if stored and stored.get("sample_tokens") else None
+    while dataset is not None:  # unwrap e.g. Subset / IndexedStreamingDataset
+        tokens = getattr(dataset, "sample_tokens", None)
+        if tokens is not None:
+            return list(tokens)
+        dataset = getattr(dataset, "dataset", None)
+    return None
+
+
+# `random` picks from OS entropy: the experiment's `seed_everything` reseeds the global generator, which would pick
+# the same sample on every render
+_RANDOM = random.SystemRandom()
+
+
+def resolve_samples(samples: list[str], dm, dataset, split: str) -> Indices:
+    out = Indices()
+    out.tokens = {}
+    tokens = None
+    for sample in samples:
+        if sample == "random":
+            choices = [i for i in range(len(dataset)) if i not in out]
+            out.append(_RANDOM.choice(choices))
+            continue
+        if sample.isdigit() and len(sample) != 32:  # a token is 32 hex digits
+            out.append(int(sample))
+            continue
+        if tokens is None:
+            tokens = split_tokens(dm, dataset, split)
+            if tokens is None:
+                raise RuntimeError(f"the {split} split has no sample token list: use dataset indices")
+            lookup = {t: i for i, t in enumerate(tokens)}
+        if sample not in lookup:
+            other = "train" if split == "val" else "val"
+            hint = ""
+            try:
+                if sample in (split_tokens(dm, None, other) or []):
+                    hint = f" (it is in the {other} split)"
+            except Exception:  # pylint: disable=broad-except
+                pass
+            raise RuntimeError(f"sample token {sample} is not in the {split} split{hint}")
+        out.append(lookup[sample])
+        out.tokens[lookup[sample]] = sample
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--ckpt", required=True)
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--indices", required=True)
+    parser.add_argument("--split", default="val", choices=["train", "val"])
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--max-points", type=int, default=60000)
+    args = parser.parse_args(argv)
+    samples = [i for i in re.split(r"[\s,;]+", args.indices) if i] or ["random"]
+
+    # The experiment's config is a `fit` config: without a subcommand, the subcommand's own keys (ckpt_path,
+    # weights_only, ...) are rejected; keep the sections of the LightningCLI itself
+    with open(args.config, encoding="utf-8") as fp:
+        config = yaml.safe_load(fp)
+    config = {
+        k: v
+        for k, v in config.items()
+        if k in ("seed_everything", "trainer", "model", "data", "optimizer", "lr_scheduler")
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fp:
+        yaml.safe_dump(config, fp)
+        config_path = fp.name
+    sys.argv = sys.argv[:1]
+    try:
+        cli = LightningCLI(
+            parser_kwargs={"parser_mode": "omegaconf"},
+            run=False,
+            args=["--config", config_path, "--trainer.logger=false"],
+        )
+    finally:
+        os.remove(config_path)
+    model, dm = cli.model, cli.datamodule
+    if hasattr(dm, "dataset") and hasattr(model, "_annotations"):
+        model._annotations = dm.dataset.annotations  # pylint: disable=protected-access
+    checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    model.load_state_dict(checkpoint["state_dict"])
+    model.eval().to(args.device)
+    # The model's inference reads a few trainer attributes (e.g. the epoch a loss term starts at): a minimal stand-in
+    model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access
+        training=False, current_epoch=int(checkpoint.get("epoch", 0)), sanity_checking=False, loggers=[],
+        global_step=int(checkpoint.get("global_step", 0)),
+    )  # fmt: skip
+    dm.prepare_data()
+    dm.setup("fit")
+    # Only the dataset and the collate function are used: the DataLoader's workers are never started
+    loader = dm.val_dataloader() if args.split == "val" else dm.train_dataloader()
+    dataset = loader.dataset
+    store = MetricsStore(args.db)
+    step, epoch = int(checkpoint.get("global_step", 0)), checkpoint.get("epoch")
+    source = f"checkpoint:{os.path.basename(args.ckpt)}"
+    indices = resolve_samples(samples, dm, dataset, args.split)
+    done = []
+    with torch.no_grad():
+        for index in indices:
+            batch = loader.collate_fn([dataset[index]])
+            token = batch["metadata"][0].get("sample_token")
+            if index in indices.tokens and token is not None and token != indices.tokens[index]:
+                raise RuntimeError(f"sample {index} of the {args.split} split is {token}, not {indices.tokens[index]}")
+            batch = model.transfer_batch_to_device(batch, torch.device(args.device), 0)
+            output = model.model(lidar=batch.get("lidar"), camera=batch.get("camera"), radar=batch.get("radar"))
+            ego = [sample["velocity"] for sample in batch["metadata"]]
+            detections = model.get_detections(output=output, ego_velocities=ego)
+            frame = frame_from_batch(model, batch, 0, detections, args.max_points)
+            if frame is None:
+                continue
+            frame["meta"]["checkpoint"] = os.path.abspath(args.ckpt)
+            frame["meta"]["cameras"] = camera_views(token, os.environ.get("EXPMGR_REPO", os.getcwd()), coos_of(dm))
+            store.add_pointcloud(tag=f"{args.split}/{index}", step=step, epoch=epoch, source=source, **frame)
+            done.append(index)
+    store.close()
+    print(json.dumps({"rendered": done, "step": step, "source": source}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,451 @@
+//! Client subcommands: thin wrappers around the HTTP API that print JSON (or plain text for config/log/diff).
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use serde_json::{Value, json};
+
+#[derive(Subcommand)]
+pub enum ClientCommand {
+    /// Paired devices and the CLI key (id, label, last use)
+    Devices,
+    /// End the session of a paired device
+    Revoke { id: String },
+    /// List experiments (name, status, progress, key metrics)
+    Ls {
+        /// Include archived experiments
+        #[arg(long)]
+        all: bool,
+        /// Full JSON instead of the table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one experiment (JSON)
+    Show { name: String },
+    /// Create an experiment `<group>/<name>`: a worktree and branch exp/<group>/<name>, and its complete config
+    New {
+        /// `<group>/<name>`, or `<name>` with --group or a parent (whose group it joins)
+        name: String,
+        #[arg(long)]
+        group: Option<String>,
+        /// Fork this experiment (code and config)
+        #[arg(long)]
+        from: Option<String>,
+        /// Branch/commit to start from (default: the parent's, else main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Overlay config files (relative to the repository) resolved onto configs/point_frustums.yaml
+        #[arg(long = "config")]
+        configs: Vec<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Launcher options KEY=VALUE (EXPMGR_VAL_SAMPLES=0,500 EXPMGR_TRAIN_PC_EVERY=2000 EXPMGR_MAX_POINTS=60000)
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// Wait until the creation has finished
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Print the config (complete YAML)
+    Config { name: String },
+    /// Replace the config with the content of a file ('-' for stdin)
+    SetConfig { name: String, file: String },
+    /// Validate the config (waits for the result)
+    Validate { name: String },
+    /// Start: validate the config and append the experiment to the queue
+    Start {
+        name: String,
+        /// Queue without validating
+        #[arg(long)]
+        no_validate: bool,
+        /// Wait for the validation
+        #[arg(long)]
+        wait: bool,
+        /// Start even while a training outside of expmgr is running (e.g. a small CPU debug run)
+        #[arg(long)]
+        ignore_external: bool,
+    },
+    /// Stop a running experiment (SIGINT), or take a queued one back to draft
+    Stop { name: String },
+    /// Show the queue, or set its order (all queued experiments, in the new order)
+    Queue { order: Vec<String> },
+    /// Scalar tags with their last values
+    Tags { name: String },
+    /// Scalar series (JSON: tag -> [[step, wall_time, value], ...])
+    Scalars {
+        name: String,
+        /// Comma separated tags
+        #[arg(long)]
+        tags: String,
+        #[arg(long, default_value_t = 500)]
+        max_points: usize,
+    },
+    /// The tail of the console log
+    Log {
+        name: String,
+        #[arg(long, default_value_t = 20000)]
+        bytes: u64,
+    },
+    /// Code changes against the base and config changes against the parent
+    Diff { name: String },
+    /// Render point clouds from a checkpoint (path relative to the run directory, see `checkpoints`)
+    Render {
+        name: String,
+        #[arg(long)]
+        ckpt: String,
+        /// Dataset indices, nuScenes sample tokens or `random` (comma separated); default: a random sample
+        #[arg(long, default_value = "")]
+        indices: String,
+        #[arg(long, default_value = "val")]
+        split: String,
+        /// The worktree to run with (imported runs; default: the one the queue scripts name)
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// List the checkpoints of a run
+    Checkpoints { name: String },
+    /// Set description / archived flag
+    Edit {
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        archive: bool,
+        #[arg(long)]
+        unarchive: bool,
+    },
+    /// Delete an experiment that is not running: its worktree (with uncommitted changes!), optionally its run
+    /// directory; the branch is kept
+    Delete {
+        name: String,
+        #[arg(long)]
+        with_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Import the legacy TensorBoard runs (all, or the given ones)
+    Import { runs: Vec<String> },
+    /// Recent jobs (creation, validation, rendering, import)
+    Jobs {
+        #[arg(long)]
+        experiment: Option<String>,
+    },
+    /// Scheduler and machine state
+    System,
+    /// Groups with their baselines
+    Groups,
+    /// Set (or with --clear unset) the baseline of the experiment's group
+    Baseline {
+        id: String,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// The config values that differ from another experiment (default: the group's baseline)
+    ConfigDiff {
+        id: String,
+        #[arg(long)]
+        against: Option<String>,
+    },
+}
+
+pub struct Client {
+    base: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(base: &str, token: &str) -> Self {
+        let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+        Self { base: base.trim_end_matches('/').to_string(), token: token.to_string(), agent: config.into() }
+    }
+
+    fn handle(&self, response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String> {
+        let mut response = response.with_context(|| format!("request to {} failed (is `expmgr serve` running?)", self.base))?;
+        let status = response.status();
+        let text = response.body_mut().read_to_string()?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+                .unwrap_or(text);
+            bail!("{status}: {msg}");
+        }
+        Ok(text)
+    }
+
+    pub fn get_text(&self, path: &str) -> Result<String> {
+        let r = self.agent.get(&format!("{}{path}", self.base)).header("Authorization", &format!("Bearer {}", self.token)).call();
+        self.handle(r)
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value> {
+        Ok(serde_json::from_str(&self.get_text(path)?)?)
+    }
+
+    pub fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        let url = format!("{}{path}", self.base);
+        let auth = format!("Bearer {}", self.token);
+        let body = body.unwrap_or(json!({})).to_string();
+        let r = match method {
+            "POST" => self.agent.post(&url).header("Authorization", &auth).content_type("application/json").send(body.as_bytes()),
+            "PUT" => self.agent.put(&url).header("Authorization", &auth).content_type("application/json").send(body.as_bytes()),
+            "PATCH" => self.agent.patch(&url).header("Authorization", &auth).content_type("application/json").send(body.as_bytes()),
+            "DELETE" => self.agent.delete(&url).header("Authorization", &auth).call(),
+            _ => bail!("method {method}"),
+        };
+        Ok(serde_json::from_str(&self.handle(r)?)?)
+    }
+
+    pub fn put_text(&self, path: &str, text: &str) -> Result<Value> {
+        let r = self
+            .agent
+            .put(&format!("{}{path}", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .content_type("text/plain")
+            .send(text.as_bytes());
+        Ok(serde_json::from_str(&self.handle(r)?)?)
+    }
+
+    /// Poll a job until it ends
+    pub fn wait_job(&self, id: i64) -> Result<Value> {
+        loop {
+            let job = self.get(&format!("/api/jobs/{id}"))?;
+            if job["status"] != "running" {
+                return Ok(job);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    }
+}
+
+/// An experiment id `<group>/<name>` as a URL path (each part encoded)
+fn id_path(id: &str) -> String {
+    id.split('/').map(enc).collect::<Vec<_>>().join("/")
+}
+
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn print(v: &Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap());
+}
+
+fn fmt_eta(eta: Option<f64>) -> String {
+    let Some(eta) = eta else { return "-".into() };
+    let left = eta - crate::db::now();
+    if left <= 0.0 {
+        return "now".into();
+    }
+    let (h, m) = ((left / 3600.0) as i64, ((left % 3600.0) / 60.0) as i64);
+    format!("{h}h{m:02}m")
+}
+
+impl ClientCommand {
+    pub fn run(self, c: &Client) -> Result<()> {
+        match self {
+            ClientCommand::Devices => {
+                let v = c.get("/api/sessions")?;
+                println!("{:<14} {:<34} {:<17} {}", "ID", "DEVICE", "LAST USED", "FROM");
+                for d in v["sessions"].as_array().into_iter().flatten() {
+                    let ago = crate::db::now() - d["last_seen"].as_f64().unwrap_or(0.0);
+                    let ago = if ago < 3600.0 { format!("{:.0} min ago", ago / 60.0) } else if ago < 86400.0 { format!("{:.0} h ago", ago / 3600.0) } else { format!("{:.0} d ago", ago / 86400.0) };
+                    println!("{:<14} {:<34} {:<17} {}", d["id"].as_str().unwrap_or(""), d["label"].as_str().unwrap_or(""), ago, d["last_ip"].as_str().unwrap_or("this machine"));
+                }
+            }
+            ClientCommand::Revoke { id } => print(&c.send("DELETE", &format!("/api/sessions/{}", enc(&id)), None)?),
+            ClientCommand::Ls { all, json } => {
+                let list = c.get(&format!("/api/experiments{}", if all { "?archived=1" } else { "" }))?;
+                if json {
+                    print(&list);
+                    return Ok(());
+                }
+                println!("{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}", "NAME", "KIND", "STATUS", "DONE", "ETA", "NDS", "mAP");
+                for e in list.as_array().into_iter().flatten() {
+                    let p = &e["progress"];
+                    let pct = p["fraction"].as_f64().map_or("-".into(), |f| format!("{:.0}%", f * 100.0));
+                    let nds = e["summary"]["nds"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
+                    let map = e["summary"]["map"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
+                    let status = if e["kind"] == "imported" { p["phase"].as_str().unwrap_or("imported") } else { e["status"].as_str().unwrap_or("") };
+                    println!(
+                        "{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}",
+                        e["name"].as_str().unwrap_or(""),
+                        e["kind"].as_str().unwrap_or(""),
+                        status,
+                        pct,
+                        fmt_eta(p["eta"].as_f64()),
+                        nds,
+                        map
+                    );
+                }
+            }
+            ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),
+            ClientCommand::New { name, group, from, base, configs, description, options, wait } => {
+                let (group, name) = match name.split_once('/') {
+                    Some((g, n)) => (Some(g.to_string()), n.to_string()),
+                    None => (group, name),
+                };
+                let mut opts = serde_json::Map::new();
+                for o in options {
+                    let (k, v) = o.split_once('=').context("options are KEY=VALUE")?;
+                    opts.insert(k.to_string(), Value::String(v.to_string()));
+                }
+                let r = c.send(
+                    "POST",
+                    "/api/experiments",
+                    Some(json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
+                                "description": description, "options": opts})),
+                )?;
+                if wait {
+                    let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
+                    print(&job);
+                    if job["status"] != "done" {
+                        bail!("creation failed");
+                    }
+                } else {
+                    print(&r);
+                }
+            }
+            ClientCommand::Config { name } => print!("{}", c.get_text(&format!("/api/experiments/{}/config", id_path(&name)))?),
+            ClientCommand::SetConfig { name, file } => {
+                let text = if file == "-" {
+                    std::io::read_to_string(std::io::stdin())?
+                } else {
+                    std::fs::read_to_string(&file)?
+                };
+                print(&c.put_text(&format!("/api/experiments/{}/config", id_path(&name)), &text)?);
+            }
+            ClientCommand::Validate { name } => {
+                let r = c.send("POST", &format!("/api/experiments/{}/validate", id_path(&name)), None)?;
+                let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
+                println!("{}", job["log"].as_str().unwrap_or(""));
+                if job["status"] != "done" {
+                    bail!("invalid config");
+                }
+            }
+            ClientCommand::Start { name, no_validate, wait, ignore_external } => {
+                let mut q: Vec<&str> = vec![];
+                if no_validate {
+                    q.push("validate=0");
+                }
+                if ignore_external {
+                    q.push("ignore_external=1");
+                }
+                let q = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let r = c.send("POST", &format!("/api/experiments/{}/start{q}", id_path(&name)), None)?;
+                if let (true, Some(id)) = (wait, r["job"].as_i64()) {
+                    let job = c.wait_job(id)?;
+                    if job["status"] != "done" {
+                        println!("{}", job["log"].as_str().unwrap_or(""));
+                        bail!("not started: the config is invalid");
+                    }
+                    println!("queued");
+                } else {
+                    print(&r);
+                }
+            }
+            ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
+            ClientCommand::Queue { order } => {
+                if order.is_empty() {
+                    print(&c.get("/api/system")?["queue"]);
+                } else {
+                    print(&c.send("PUT", "/api/queue", Some(json!({"order": order})))?);
+                }
+            }
+            ClientCommand::Tags { name } => print(&c.get(&format!("/api/experiments/{}/tags", id_path(&name)))?),
+            ClientCommand::Scalars { name, tags, max_points } => print(&c.get(&format!(
+                "/api/experiments/{}/scalars?tags={}&max_points={max_points}",
+                id_path(&name),
+                enc(&tags)
+            ))?),
+            ClientCommand::Log { name, bytes } => {
+                let r = c.get(&format!("/api/experiments/{}/log?bytes={bytes}", id_path(&name)))?;
+                println!("{}", r["text"].as_str().unwrap_or(""));
+            }
+            ClientCommand::Diff { name } => {
+                let r = c.get(&format!("/api/experiments/{}/diff", id_path(&name)))?;
+                if let Some(code) = r["code"].as_str() {
+                    println!("### code (against {})\n{code}", r["base_commit"].as_str().unwrap_or("?"));
+                }
+                if let Some(config) = r["config"].as_str() {
+                    println!("### config (against the parent)\n{config}");
+                }
+            }
+            ClientCommand::Render { name, ckpt, indices, split, code } => {
+                let r = c.send(
+                    "POST",
+                    &format!("/api/experiments/{}/render", id_path(&name)),
+                    Some(json!({"ckpt": ckpt, "indices": indices, "split": split, "code": code})),
+                )?;
+                print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
+            }
+            ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", id_path(&name)))?),
+            ClientCommand::Edit { name, description, archive, unarchive } => {
+                let mut body = serde_json::Map::new();
+                if let Some(d) = description {
+                    body.insert("description".into(), json!(d));
+                }
+                if archive || unarchive {
+                    body.insert("archived".into(), json!(archive));
+                }
+                print(&c.send("PATCH", &format!("/api/experiments/{}", id_path(&name)), Some(Value::Object(body)))?);
+            }
+            ClientCommand::Delete { name, with_run, yes } => {
+                if !yes {
+                    bail!("deleting removes the worktree (and with --with-run the run directory); pass --yes");
+                }
+                let q = if with_run { "?run=1" } else { "" };
+                print(&c.send("DELETE", &format!("/api/experiments/{}{q}", id_path(&name)), None)?);
+            }
+            ClientCommand::Import { runs } => {
+                let body = if runs.is_empty() { json!({}) } else { json!({"runs": runs}) };
+                print(&c.send("POST", "/api/import", Some(body))?);
+            }
+            ClientCommand::Jobs { experiment } => {
+                let q = experiment.map(|e| format!("?experiment={}", enc(&e))).unwrap_or_default();
+                print(&c.get(&format!("/api/jobs{q}"))?);
+            }
+            ClientCommand::System => print(&c.get("/api/system")?),
+            ClientCommand::Groups => print(&c.get("/api/groups")?),
+            ClientCommand::Baseline { id, clear } => {
+                let group = id.split_once('/').context("ids are <group>/<name>")?.0;
+                let baseline = if clear { String::new() } else { id.clone() };
+                print(&c.send("PATCH", &format!("/api/groups/{}", enc(group)), Some(json!({"baseline": baseline})))?);
+            }
+            ClientCommand::ConfigDiff { id, against } => {
+                let against = match against {
+                    Some(a) => a,
+                    None => {
+                        let group = id.split_once('/').context("ids are <group>/<name>")?.0;
+                        let groups = c.get("/api/groups")?;
+                        groups
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|g| g["name"] == group)
+                            .and_then(|g| g["baseline"].as_str().map(String::from))
+                            .context("the group has no baseline; pass --against")?
+                    }
+                };
+                let r = c.send("POST", "/api/config-tree", Some(json!({"id": id, "against": against})))?;
+                println!("{} differences against {against}", r["tree"]["n"]);
+                fn leaves(n: &Value) {
+                    if n["n"].as_u64().unwrap_or(0) == 0 {
+                        return;
+                    }
+                    match n["c"].as_array() {
+                        Some(children) if !children.is_empty() => children.iter().for_each(leaves),
+                        _ => println!("{} {}: {} -> {}", n["s"].as_str().unwrap_or(""), n["p"].as_str().unwrap_or(""), n["o"], n["v"]),
+                    }
+                }
+                leaves(&r["tree"]);
+            }
+        }
+        Ok(())
+    }
+}

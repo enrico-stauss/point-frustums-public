@@ -1,0 +1,182 @@
+//! expmgr: experiment manager for point-frustums.
+//!
+//! `expmgr serve` runs the server (scheduler + web UI + API); every other subcommand is a client of the API (JSON
+//! output, for scripts and agents). See tools/expmgr/README.md.
+
+use expmgr::{api, app, cli, settings};
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "expmgr", version, about = "Experiment manager: worktree per experiment, start queue, metrics, web UI")]
+struct Args {
+    /// The repository (main checkout or any of its worktrees); default: the current directory
+    #[arg(long, global = true, env = "EXPMGR_REPO")]
+    repo: Option<PathBuf>,
+    /// The server address for client commands
+    #[arg(long, global = true, env = "EXPMGR_URL", default_value = "http://127.0.0.1:8770")]
+    url: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server
+    Serve {
+        /// The address to listen on; 0.0.0.0:8770 for other devices (then give --allow)
+        #[arg(long, default_value = "127.0.0.1:8770")]
+        bind: String,
+        /// Networks other devices may connect from, e.g. 192.168.178.0/24 (repeatable; this machine always may)
+        #[arg(long)]
+        allow: Vec<String>,
+        /// The URL other devices open, for the pairing links (default: this machine's address in its network)
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Start experiments even while a training process that expmgr did not start is running
+        #[arg(long)]
+        no_block_on_external: bool,
+        /// The expmgr Python package directory (default: the one next to the sources this binary was built from)
+        #[arg(long)]
+        pylib: Option<PathBuf>,
+        /// Python interpreter (default: <repo>/.venv/bin/python)
+        #[arg(long)]
+        python: Option<PathBuf>,
+        /// Skip the import of the legacy TensorBoard runs at startup
+        #[arg(long)]
+        no_import: bool,
+        /// expmgr's state directory (default: <repo>/training_logs/expmgr); a separate state makes a separate instance
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Where experiment worktrees and run directories are created (default: <repo>/training_logs/experiments)
+        #[arg(long)]
+        experiments: Option<PathBuf>,
+    },
+    /// Pair a device (browser): a one-time code, valid for 10 minutes, with login links and a QR code
+    Pair {
+        /// A name for the device (default: from its browser, e.g. "iPhone · Safari")
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Log in the browser of this machine: opens the UI with a fresh pairing code
+    #[command(alias = "url")]
+    Open,
+    #[command(flatten)]
+    Client(cli::ClientCommand),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "expmgr=info".into()))
+        .init();
+    let args = Args::parse();
+    let cwd = std::env::current_dir()?;
+    let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
+    let mut settings = settings::Settings::new(&repo)?;
+    match args.command {
+        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, state, experiments } => {
+            if let Some(p) = state {
+                std::fs::create_dir_all(&p)?;
+                settings.state = p.canonicalize()?;
+            }
+            if let Some(p) = experiments {
+                std::fs::create_dir_all(&p)?;
+                settings.experiments = p.canonicalize()?;
+            }
+            settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
+            settings.public_url = public_url;
+            settings.bind = bind.clone();
+            let loopback = bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
+            if !loopback && settings.allow.is_empty() {
+                anyhow::bail!("--bind {bind} listens beyond this machine: give the networks devices connect from with --allow (e.g. --allow 192.168.178.0/24)");
+            }
+            if no_block_on_external {
+                settings.block_on_external = false;
+            }
+            if let Some(p) = pylib {
+                settings.pylib = p.canonicalize()?;
+            }
+            if let Some(p) = python {
+                settings.python = p;
+            }
+            serve(settings, &bind, !no_import).await
+        }
+        Command::Open => {
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
+            let url = format!("{}/login?code={}", args.url.trim_end_matches('/'), p["code"].as_str().unwrap_or(""));
+            std::process::Command::new("open").arg(&url).status()?;
+            println!("opened {}", args.url);
+            Ok(())
+        }
+        Command::Pair { label } => {
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
+            println!("Pairing code {}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
+            for u in p["urls"].as_array().into_iter().flatten() {
+                println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
+            }
+            println!("\nScan with the phone (the first link), or open /login there and type the code:\n");
+            println!("{}", p["qr_text"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        Command::Client(command) => {
+            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            command.run(&client)
+        }
+    }
+}
+
+/// The CLI key of this repository's server, unless given (e.g. for a server with another --state)
+fn client_key(settings: &settings::Settings) -> Result<String> {
+    match std::env::var("EXPMGR_TOKEN") {
+        Ok(t) if !t.is_empty() => Ok(t),
+        _ => settings.cli_key(),
+    }
+}
+
+async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result<()> {
+    if settings.caffeinate {
+        keep_awake();
+    }
+    let app = app::App::new(settings)?;
+    let seeded = app.seed_ext_cache().await.unwrap_or(0);
+    tracing::info!("extension cache: {seeded} new entries from existing worktrees");
+    if import {
+        let a = app.clone();
+        tokio::spawn(async move {
+            match a.import(None, true).await {
+                Ok(v) => tracing::info!("imported legacy runs: {}", v.as_array().map_or(0, |x| x.len())),
+                Err(e) => tracing::error!("import: {e:#}"),
+            }
+        });
+    }
+    tokio::spawn(app.clone().scheduler());
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let allowed: Vec<String> = app.settings.allow.iter().map(|n| n.to_string()).collect();
+    tracing::info!("listening on http://{bind}  (other devices from: {})  pair a device: expmgr pair",
+        if allowed.is_empty() { "none".into() } else { allowed.join(", ") });
+    let service = api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, service).with_graceful_shutdown(shutdown()).await?;
+    Ok(())
+}
+
+/// Keep the machine awake (also with the lid closed, on AC) for as long as the server runs: the trainings hold their
+/// own assertion, but between two of them, after a stop or with an empty queue the machine would sleep and take the
+/// server (and the queue) with it. caffeinate exits by itself when the server process does (-w).
+fn keep_awake() {
+    let pid = std::process::id().to_string();
+    match std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-s", "-w", &pid]).spawn() {
+        Ok(child) => tracing::info!("keeping the machine awake while the server runs (caffeinate pid {})", child.id()),
+        Err(e) => tracing::warn!("caffeinate: {e}: the machine may sleep while no training runs"),
+    }
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutting down (running experiments continue and are adopted at the next start)");
+}

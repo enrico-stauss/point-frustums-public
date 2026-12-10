@@ -1,0 +1,233 @@
+# expmgr — experiment manager
+
+A small server (Rust) with a web UI, an HTTP API and a CLI to create, schedule, run, monitor and compare training
+experiments of this repository, plus a Python side that logs into SQLite.
+
+- **Experiments are worktrees, in groups.** An experiment `<group>/<name>` gets a fresh git worktree and branch
+  `exp/<group>/<name>` (`training_logs/experiments/<group>/<name>/{code,run}`) and one complete config file at
+  `experiments/<group>/<name>/config.yaml` inside its worktree: everything an experiment adds to its branch lives under
+  its own path, so experiment branches merge without conflicts. Code and config can be changed until the experiment is
+  started; at start, everything in the worktree (tracked changes and new files that git does not ignore) is committed
+  onto its branch, so the branch records exactly what ran.
+- **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
+  metric differences to it, and the config viewer compares with it by default.
+- **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
+  to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
+- **Trainings outside of expmgr block the queue** (any `point_frustums fit` process and queue scripts
+  `training_logs/configs-*/run_*.sh`), so that two trainings never share the GPU by accident. An experiment can be
+  marked to ignore them (Overview → Options), e.g. a small CPU debug run.
+- **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
+  server re-adopts it by pid at the next start.
+- **Metrics in SQLite.** The launcher adds a logger and a callback to the configured ones (TensorBoard keeps working):
+  scalars, progress heartbeats (for an exact ETA), events, and point cloud frames go into `run/metrics.db`. Runs logged
+  to TensorBoard before expmgr are imported read-only into the group of their name prefix (`cmp-max` → `cmp`; movable)
+  and re-imported every 5 min while their training runs.
+- **Point clouds** are logged compactly (≤ 60k points, int16 cm + intensity, ~220 kB per frame compressed) and rendered
+  with WebGL; the browser inflates and uploads them to the GPU without per-point JavaScript.
+
+## Running it
+
+```sh
+cd tools/expmgr && cargo build --release
+./target/release/expmgr serve                      # http://127.0.0.1:8770 (this machine only), run from anywhere inside the repository
+./target/release/expmgr serve --bind 0.0.0.0:8770 --allow 192.168.178.0/24   # also for devices in the home network
+./target/release/expmgr pair                       # pair another device: one-time code, links and a QR code
+./target/release/expmgr open                       # log in the browser of this machine (a fresh code, opened directly)
+```
+
+On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w <server pid>`, also with the lid
+closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
+dashboard becomes unreachable.
+
+### Access and devices
+
+- **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
+  creates a one-time code, valid for 10 minutes; the phone scans the QR code, opens the link or types the code on
+  the login page (opening a link only fills in the code, the page submits it: link previews cannot use it up). Every paired device gets its own session (a cookie with a 256-bit random secret), listed with its
+  last use and address on the System page and in `expmgr devices`, and ended with Revoke / `expmgr revoke ID` /
+  logging out. A session ends 90 days after its last use. Devices can only be paired on this machine.
+- **No secrets on the server.** The central database stores SHA-256 hashes of the session secrets and of the CLI key;
+  pairing codes are hashed and kept in memory only. 20 wrong codes within 10 minutes discard all pending codes.
+- **The CLI key** (`training_logs/expmgr/cli-key`, mode 600, created by the server) is the CLI's credential. It is only
+  accepted from this machine (loopback, not through a proxy), so it is useless on the network; delete it and restart
+  the server to replace it.
+- **Networks.** With `--bind` beyond loopback, `--allow` is required: other machines are only answered from those
+  networks (403 otherwise), and still need a paired session. From outside the home, connect the phone to the home
+  network with the router's VPN (FRITZ!Box: WireGuard; its clients get addresses in the home network), nothing is
+  exposed to the internet. The traffic in the home network is plain HTTP (encrypted by Wi-Fi/VPN, not by expmgr).
+- `--public-url URL` sets the address the pairing links and QR code use (default: this machine's address in its
+  network, e.g. `http://192.168.178.40:8770`; give the Mac a fixed address in the router, or use its name). A
+  session belongs to the host name it was paired with: pair the phone with the address you will bookmark.
+
+Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
+
+## Config viewer
+
+The Config tab shows the config as a foldable tree compared with the group's baseline (or the parent, or any
+experiment): every node shows how many values below it differ, changed/added/removed values are marked (`~ + −`) with
+the other value struck through; "Only differences" hides the rest. Output locations (`default_root_dir`, `save_dir`,
+`dirpath`) differ between any two runs and are not counted. Parameter descriptions (tooltip, or (i) on touch screens)
+are derived from the experiment's own code by `python/expmgr/configdocs.py`: it follows the `class_path`s and the type
+hints of the constructors (dataclasses included) and reads their docstrings (reST, Google, numpydoc) and dataclass field
+comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
+resolved onto the base config (not saved until Save), to refine from there.
+
+## Rendering from checkpoints
+
+Point clouds with targets and detections can be rendered from any checkpoint (CPU, so that it does not compete with a
+training), also of imported runs: they render with the config saved next to the checkpoint and the code of the worktree
+the queue scripts ran them with (`<run>:code-<x>` or the only `training_logs/code-<x>` in a script that names the run;
+else chosen in the UI, and remembered). Rendered frames are kept when a run is re-imported.
+
+## Object duel
+
+`Duel` compares two runs object by object instead of by aggregate metrics. Each run first gets an *object ledger* of a
+checkpoint (built in the Duel tab or `POST .../ledgers`; `python -m expmgr.ledger`, CPU, one at a time, ~1–2 s per
+frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
+detection that claims it (nuScenes matching, 2 m), and every detection. Ledgers with the same split and frame count
+cover the same samples; the duel joins the objects by sample, class and centre.
+
+An object is *found* by a run if its score reaches the run's operating threshold for the class: by default the
+threshold of the best F1 of the class for each run (models with differently calibrated scores meet at their own best
+trade-off), or a fixed score. The page shows who finds what (both / only A / only B / neither), a battle map (bird's
+eye view: per range ring and direction the net share of objects only one run finds), recall by range, points in the
+box and size, a per-class table, generated observations and the disputed objects, each opening in the 3D viewer with
+both runs' detections.
+
+Context probes (on by default) run each frame three more times: *ghost* without the points inside the (enlarged)
+annotated boxes (an object found anyway is detected from its surroundings), *solo* with only those points (the object's
+own points suffice), *void* without any points (the learned prior).
+
+## Workflow
+
+1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
+   it ran, or its branch with uncommitted changes — and its config), or resolve overlay config files onto
+   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
+2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
+   the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
+3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
+   and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
+4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
+   from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
+   changes), so its config validates.
+5. **Delete** removes the worktree (with uncommitted changes). The run directory goes with "with run directory"
+   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a branch
+   with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
+
+## Housekeeping
+
+- **Storage** (System page, measured on demand): disk use per experiment, largest first (checkpoints, ledgers, code),
+  with Archive and Delete. Deleting an imported TensorBoard run removes it from expmgr (not imported again; "Import
+  again" restores it) and, if ticked, its files (`training_logs/<run>`: logs, checkpoints, ledgers).
+- **Groups**: "Archive group" in the history hides all finished runs of a group; an empty group can be deleted.
+- **Point clouds**: delete a frame, or all frames of a tag. **Ledgers**: delete them in the duel's build panel.
+
+## Crash, reboot and resume
+
+Trainings run detached from the server. When the machine crashes or reboots, start the server again:
+
+- A training whose process ended without shutting down (no exit recorded by the launcher) is **interrupted**. A
+  process id recorded before the last boot never counts as alive, even if the number was reused.
+- If the server finds such trainings at startup, the **queue is on hold**: the Experiments page shows them with their
+  newest checkpoint and offers **Resume and continue the queue** (the interrupted trainings go first) or **Continue
+  the queue without resuming**. The queue can also be held by hand (Hold / Continue).
+- **Resume** (any interrupted, failed or stopped managed experiment) queues it first with `EXPMGR_RESUME`: the
+  launcher takes the newest checkpoint of the run that loads (a crash can leave the last one half written), passes it
+  as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
+  the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
+  repeated.
+
+## CLI (JSON output; for scripts and agents)
+
+```sh
+expmgr ls                                   # table; --json for everything
+expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
+expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr groups ; expmgr baseline GROUP/NAME [--clear]
+expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
+expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
+expmgr start NAME [--no-validate] [--ignore-external] [--wait]
+expmgr stop NAME                            # running: SIGINT; queued: back to draft
+expmgr queue [NAME ...]                     # show / set the order
+expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
+expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
+expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
+                                            # indices, sample tokens or random (default: one random sample); --code: imported runs
+expmgr import [RUN ...] ; expmgr jobs ; expmgr system
+expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
+```
+
+Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES` (validation sample indices logged as point clouds at
+every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training frame every n steps, default 2000, 0 = off),
+`EXPMGR_MAX_POINTS` (default 60000).
+
+`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine.
+
+## For agents
+
+Use the CLI (or the HTTP API it wraps) rather than editing files of other experiments:
+
+- Create with `expmgr new GROUP/NAME --from PARENT --wait`; change code only inside that experiment's worktree
+  (`expmgr show ID` → `worktree`) and the config through `set-config`; check `expmgr config-diff ID` (against the
+  group's baseline) and `expmgr validate ID` before `start`.
+- Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
+  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
+- Do not stop or reorder experiments you did not start unless asked.
+
+## HTTP API
+
+All under `/api`, JSON unless noted:
+
+| Method | Path | |
+|---|---|---|
+| GET | `/experiments[?archived=1]` | list with progress and key metrics |
+| POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options?, group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
+| POST/DELETE | `/queue/hold[?resume=1]` | hold the queue / continue it (with `resume=1`: resume the interrupted trainings of the hold first) |
+| GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
+| GET | `/experiments/{group}/{name}/config-from?source=ID` or `?file=PATH` | a config to start from (output paths rewritten; not saved) |
+| GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
+| POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
+| GET/POST, PATCH | `/groups`, `/groups/{group}` | groups / `{name, description?}` / `{baseline?: ID or "", description?}` |
+| POST | `/experiments/{group}/{name}/validate`, `/start[?validate=0][&ignore_external=1]`, `/stop` | |
+| GET | `/experiments/{group}/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
+| GET | `/experiments/{group}/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
+| GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
+| GET/POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/ledgers/{file}`, `/frames/{idx}`, `/frames/{idx}/points` | objects and detections as columns / one frame's boxes / its points (deflate) |
+| GET | `/ledgers` | the ledgers of all experiments |
+| POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
+| GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
+| PUT | `/queue` | `{order: [all queued names]}` |
+| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import |
+| POST | `/jobs/{id}/cancel` | cancel a render or ledger job: a waiting one never starts, a running one is stopped with its process group (SIGTERM, SIGKILL after 5 s), a ledger's partial file is removed → `{status: cancelled \| stopping}` |
+| POST | `/import` | `{runs?, if_changed?}` |
+| GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
+
+## Layout
+
+```
+tools/expmgr/
+  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+              progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
+  web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
+              ledger.py (object ledgers), configdocs.py (parameter descriptions)
+  dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
+training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
+```
+
+The compiled extension (`point_frustums/_C*.so`) of a new worktree comes from a cache keyed by the git hashes of
+`point_frustums/ops/csrc` and `setup.py`; if the sources changed it is built at start (`run/build.log`).
+
+## Tests
+
+```sh
+cargo test                                               # unit tests + end-to-end lifecycle with a toy model
+../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
+python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors
+```

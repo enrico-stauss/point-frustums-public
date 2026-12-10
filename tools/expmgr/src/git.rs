@@ -1,0 +1,256 @@
+//! Git operations: a worktree and branch per experiment, the snapshot at start, diffs, refs.
+
+use std::path::Path;
+
+use anyhow::{Result, bail};
+
+use crate::procs::{Output, run};
+
+pub async fn git(cwd: &Path, args: &[&str]) -> Result<Output> {
+    run("git", args, cwd, &[]).await
+}
+
+pub async fn git_ok(cwd: &Path, args: &[&str]) -> Result<String> {
+    Ok(git(cwd, args).await?.check(&format!("git {}", args.join(" ")))?.stdout.trim().to_string())
+}
+
+pub async fn resolve_commit(repo: &Path, reference: &str) -> Result<String> {
+    if reference.starts_with('-') {
+        bail!("invalid ref {reference}");
+    }
+    git_ok(repo, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")]).await
+}
+
+pub async fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
+    Ok(git(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await?.ok)
+}
+
+/// Whether the branch has no commits of its own: its tip is also on another branch (or tag), so deleting or moving it
+/// loses nothing (e.g. the branch of a deleted draft that never ran, still at its base commit)
+pub async fn branch_is_redundant(repo: &Path, branch: &str) -> Result<bool> {
+    let tip = resolve_commit(repo, &format!("refs/heads/{branch}")).await?;
+    let refs = git_ok(repo, &["for-each-ref", "--contains", &tip, "--format=%(refname)", "refs/heads/", "refs/tags/"]).await?;
+    Ok(refs.lines().any(|r| r.trim() != format!("refs/heads/{branch}")))
+}
+
+/// Create `branch` at `commit` and check it out into a new worktree at `path`. An existing branch without commits of
+/// its own (left by a deleted experiment) is moved to `commit`; one with commits of its own is kept and refused.
+pub async fn add_worktree(repo: &Path, path: &Path, branch: &str, commit: &str) -> Result<()> {
+    let flag = if branch_exists(repo, branch).await? {
+        if !branch_is_redundant(repo, branch).await? {
+            bail!(
+                "branch {branch} exists already with commits of its own (the snapshots of a deleted experiment): \
+                 choose another name, or delete the branch (git branch -D {branch})"
+            );
+        }
+        "-B"
+    } else {
+        "-b"
+    };
+    git_ok(repo, &["worktree", "add", flag, branch, &path.to_string_lossy(), commit]).await?;
+    Ok(())
+}
+
+/// Delete a branch that has no commits of its own (see branch_is_redundant); returns whether it was deleted
+pub async fn delete_redundant_branch(repo: &Path, branch: &str) -> Result<bool> {
+    if !branch_exists(repo, branch).await? || !branch_is_redundant(repo, branch).await? {
+        return Ok(false);
+    }
+    git_ok(repo, &["branch", "-D", branch]).await?;
+    Ok(true)
+}
+
+/// Remove a worktree (with its uncommitted changes); the branch is kept
+pub async fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
+    if path.exists() {
+        git_ok(repo, &["worktree", "remove", "--force", &path.to_string_lossy()]).await?;
+    }
+    git(repo, &["worktree", "prune"]).await?;
+    Ok(())
+}
+
+/// Commit the complete state of the worktree (tracked changes and new files that are not ignored) onto its branch,
+/// without touching the working tree and without running hooks (plumbing only). Returns the commit that is checked
+/// out afterwards: HEAD itself when there is nothing to commit.
+pub async fn snapshot(worktree: &Path, message: &str) -> Result<String> {
+    // The temporary index lives in the worktree's git directory (not in the working tree, where `add -A` sees it)
+    let git_dir = git_ok(worktree, &["rev-parse", "--absolute-git-dir"]).await?;
+    let index = Path::new(&git_dir).join("expmgr-snapshot-index");
+    let index_str = index.to_string_lossy().to_string();
+    let env = [("GIT_INDEX_FILE", index_str.clone())];
+    let _ = std::fs::remove_file(&index);
+    let result = async {
+        run("git", &["read-tree", "HEAD"], worktree, &env).await?.check("git read-tree")?;
+        run("git", &["add", "-A"], worktree, &env)
+            .await?
+            .check("git add")?;
+        let tree = run("git", &["write-tree"], worktree, &env).await?.check("git write-tree")?.stdout.trim().to_string();
+        let head = git_ok(worktree, &["rev-parse", "HEAD"]).await?;
+        let head_tree = git_ok(worktree, &["rev-parse", "HEAD^{tree}"]).await?;
+        if tree == head_tree {
+            return Ok(head);
+        }
+        let commit = git_ok(worktree, &["commit-tree", &tree, "-p", &head, "-m", message]).await?;
+        let branch = git_ok(worktree, &["symbolic-ref", "HEAD"]).await?;
+        git_ok(worktree, &["update-ref", &branch, &commit, &head]).await?;
+        // Align the worktree's index with the new commit (the files are unchanged)
+        git_ok(worktree, &["reset", "-q"]).await?;
+        Ok(commit)
+    }
+    .await;
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+/// The code changes of an experiment: its branch and working tree against the commit it was created from
+pub async fn diff_against(worktree: &Path, base: &str) -> Result<String> {
+    // Include new files: an intent-to-add in a temporary index would be cleaner; list them separately instead
+    let tracked = git_ok(worktree, &["diff", base, "--stat", "--patch", "--", ".", ":(exclude)experiment.yaml"]).await?;
+    let untracked = git_ok(worktree, &["ls-files", "--others", "--exclude-standard"]).await?;
+    let mut out = tracked;
+    let untracked: Vec<&str> = untracked.lines().filter(|l| *l != "experiment.yaml").collect();
+    if !untracked.is_empty() {
+        out.push_str("\n\nNew files not yet in git (included in the snapshot at start):\n");
+        for f in untracked {
+            out.push_str(&format!("  {f}\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// The uncommitted changes of tracked files as a patch (for forking a draft)
+pub async fn uncommitted_patch(worktree: &Path) -> Result<String> {
+    git_ok(worktree, &["diff", "HEAD", "--binary"]).await.map(|s| if s.is_empty() { s } else { s + "\n" })
+}
+
+pub async fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
+    if patch.trim().is_empty() {
+        return Ok(());
+    }
+    let file = worktree.join(".git-expmgr-fork.patch");
+    std::fs::write(&file, patch)?;
+    let out = git(worktree, &["apply", "--whitespace=nowarn", &file.to_string_lossy()]).await;
+    let _ = std::fs::remove_file(&file);
+    out?.check("git apply")?;
+    Ok(())
+}
+
+/// The hash of the tree at `path` in `commit` (empty if missing)
+pub async fn tree_hash(repo: &Path, commit: &str, path: &str) -> String {
+    git_ok(repo, &["rev-parse", &format!("{commit}:{path}")]).await.unwrap_or_default()
+}
+
+#[derive(serde::Serialize)]
+pub struct Ref {
+    pub name: String,
+    pub commit: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Local branches, most recently committed first
+pub async fn refs(repo: &Path, limit: usize) -> Result<Vec<Ref>> {
+    let out = git_ok(
+        repo,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            &format!("--count={limit}"),
+            "--format=%(refname:short)%09%(objectname:short)%09%(committerdate:iso8601)%09%(subject)",
+            "refs/heads",
+        ],
+    )
+    .await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(4, '\t');
+            Some(Ref {
+                name: p.next()?.into(),
+                commit: p.next()?.into(),
+                date: p.next()?.into(),
+                subject: p.next().unwrap_or("").into(),
+            })
+        })
+        .collect())
+}
+
+/// Worktrees of the repository: (path, HEAD commit)
+pub async fn worktrees(repo: &Path) -> Result<Vec<(String, String)>> {
+    let out = git_ok(repo, &["worktree", "list", "--porcelain"]).await?;
+    let mut list = vec![];
+    let mut path = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(p.to_string());
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            if let Some(p) = path.take() {
+                list.push((p, h.to_string()));
+            }
+        }
+    }
+    Ok(list)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A repository with one commit on main
+    pub async fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git_ok(p, &args).await.unwrap();
+        }
+        std::fs::write(p.join(".gitignore"), "*.so\n").unwrap();
+        std::fs::write(p.join("a.txt"), "a\n").unwrap();
+        git_ok(p, &["add", "."]).await.unwrap();
+        git_ok(p, &["commit", "-q", "-m", "init"]).await.unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn worktree_snapshot_and_diff() {
+        let repo = repo().await;
+        let base = resolve_commit(repo.path(), "main").await.unwrap();
+        let wt = repo.path().join("wt");
+        add_worktree(repo.path(), &wt, "exp/x", &base).await.unwrap();
+        assert!(add_worktree(repo.path(), &repo.path().join("wt2"), "exp/x", &base).await.is_err());
+        // Nothing changed: the snapshot is HEAD
+        assert_eq!(snapshot(&wt, "s").await.unwrap(), base);
+        // A modified, a new and an ignored file
+        std::fs::write(wt.join("a.txt"), "b\n").unwrap();
+        std::fs::write(wt.join("new.py"), "x\n").unwrap();
+        std::fs::write(wt.join("ext.so"), "binary").unwrap();
+        let diff = diff_against(&wt, &base).await.unwrap();
+        assert!(diff.contains("+b") && diff.contains("new.py"));
+        let commit = snapshot(&wt, "expmgr: snapshot").await.unwrap();
+        assert_ne!(commit, base);
+        let files = git_ok(&wt, &["ls-tree", "-r", "--name-only", &commit]).await.unwrap();
+        assert!(files.contains("new.py") && !files.contains("ext.so"));
+        // The branch moved, the worktree is clean, nothing was lost, main is untouched
+        assert_eq!(git_ok(&wt, &["rev-parse", "exp/x"]).await.unwrap(), commit);
+        assert_eq!(git_ok(&wt, &["status", "--porcelain"]).await.unwrap(), "");
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "b\n");
+        assert_eq!(resolve_commit(repo.path(), "main").await.unwrap(), base);
+        assert_eq!(git_ok(&wt, &["log", "-1", "--format=%s"]).await.unwrap(), "expmgr: snapshot");
+        // Forking with uncommitted changes
+        std::fs::write(wt.join("a.txt"), "c\n").unwrap();
+        let patch = uncommitted_patch(&wt).await.unwrap();
+        let wt2 = repo.path().join("wt2");
+        add_worktree(repo.path(), &wt2, "exp/y", &commit).await.unwrap();
+        apply_patch(&wt2, &patch).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt2.join("a.txt")).unwrap(), "c\n");
+        remove_worktree(repo.path(), &wt2).await.unwrap();
+        assert!(!wt2.exists() && branch_exists(repo.path(), "exp/y").await.unwrap());
+        let refs = refs(repo.path(), 10).await.unwrap();
+        assert!(refs.iter().any(|r| r.name == "exp/x"));
+        assert_eq!(worktrees(repo.path()).await.unwrap().len(), 2);
+    }
+}
