@@ -70,4 +70,4 @@ With finer rows, an object spans more rows. The pre-assignment compares sizes in
 
 - Beam-aligned rows are not worth the coarser vertical resolution. The [beam-geometry finding](2026-12-09-beam-geometry-vs-grid.md) still holds as a measurement; its recommendation of 32 rows does not.
 - The next series uses square 0.75° cells, 56 x 480 over 79–121° ([baseline decision](../decisions/2026-12-09-next-series-baseline.md)).
-- The level bounds tuned on 32x480 (lb 1.6) shift vehicles to coarser levels on 56x480. Choosing lb for the new grid is open.
+- On 56x480, lb 1.6 shifts vehicles to coarser levels than on 32x480. The user keeps lb 1.6 (2026-12-11), as it was chosen with finer grids in mind.
