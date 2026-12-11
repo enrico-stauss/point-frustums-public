@@ -1,11 +1,11 @@
 ---
 type: finding
-status: current
+status: superseded
 basis: measured
 date: 2026-12-09
 description: "The 32 beams sit 1.333 deg apart (79.33-120.66 deg polar), 0.33 deg azimuth step per sweep; the 40-row 80-120 grid cuts 2 beams and splits others across rows"
-related: [2026-12-08-frustum-geometry.md, ../decisions/2026-12-09-next-series-baseline.md, ../objects/model/frustum-encoder.md]
-superseded_by:
+related: [2026-12-11-polar-rows-duel.md, 2026-12-08-frustum-geometry.md, ../decisions/2026-12-09-next-series-baseline.md, ../objects/model/frustum-encoder.md]
+superseded_by: 2026-12-11-polar-rows-duel.md
 ---
 
 # Polar rows should follow the beams; only the azimuth has spare resolution
@@ -32,5 +32,5 @@ superseded_by:
 
 ## Implies
 
-- Choose the polar grid by the beams (32 rows). Spend extra resolution on the azimuth; see the [next-series baseline](../decisions/2026-12-09-next-series-baseline.md).
+- ~~Choose the polar grid by the beams (32 rows).~~ Superseded (2026-12-11): the [duel of 32 vs 40 rows](2026-12-11-polar-rows-duel.md) shows that 40 non-aligned rows find more objects than 32 beam-aligned ones. The beam positions measured here still hold; the next series uses square 0.75° cells (56 x 480 over 79–121°, [next-series baseline](../decisions/2026-12-09-next-series-baseline.md)).
 - The current cmp grid has been dropping 2 of the 32 beams.
