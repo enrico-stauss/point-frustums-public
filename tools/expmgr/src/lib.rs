@@ -8,6 +8,7 @@ pub mod configtree;
 pub mod db;
 pub mod git;
 pub mod ledger;
+pub mod manifest;
 pub mod metrics;
 pub mod procs;
 pub mod settings;

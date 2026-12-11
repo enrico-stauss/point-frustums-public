@@ -570,7 +570,8 @@
   }
 
   async function newExperimentDialog({ parent, group }) {
-    const [list, files, refs, groups] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs"), api("/groups")]);
+    const [list, files, refs, groups, sys] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs"), api("/groups"), api("/system")]);
+    const baseConfig = sys.project.train.base_config, experimentsDir = sys.project.experiments;
     const defaultGroup = group || (parent ? groupOf(parent) : "");
     const d = document.createElement("dialog");
     const mode = { v: parent ? "fork" : "fork" };
@@ -583,10 +584,10 @@
           <label class="field" style="flex:2">Name <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,79}" placeholder="e.g. max-ub4-lb2" autofocus></label></div>
         <span class="faint small" id="nf-paths"></span>
         <div class="field">Start from
-          <div class="seg" id="mode"><button title="Copy the code and config of an existing experiment" type="button" data-m="fork">Fork an experiment</button><button title="Resolve overlay config files onto the base config" type="button" data-m="files">Config files</button><button title="Start from configs/point_frustums.yaml" type="button" data-m="base">Base config</button></div></div>
+          <div class="seg" id="mode"><button title="Copy the code and config of an existing experiment" type="button" data-m="fork">Fork an experiment</button><button title="Resolve overlay config files onto the base config" type="button" data-m="files">Config files</button><button title="Start from ${esc(baseConfig)}" type="button" data-m="base">Base config</button></div></div>
         <div data-show="fork"><label class="field">Experiment (its config; its code if it is managed)
           <select name="parent">${experimentOptions(list, parent)}</select></label></div>
-        <div data-show="files"><div class="field">Overlays on <code>configs/point_frustums.yaml</code> (in this order)
+        <div data-show="files"><div class="field">Overlays on <code>${esc(baseConfig)}</code> (in this order)
           <input id="file-filter" placeholder="Filter…"><div class="multi" id="files">${files.map((f) => `<label class="check"><input type="checkbox" value="${esc(f)}"> <span class="mono">${esc(f)}</span></label>`).join("")}</div></div></div>
         <label class="field">Code: branch or commit to start from
           <input name="base" list="refs" placeholder="default: the parent's code, else main"><datalist id="refs">${refs.map((r) => `<option value="${esc(r.name)}">${esc(r.commit)} ${esc(r.subject)}</option>`).join("")}</datalist></label>
@@ -614,7 +615,7 @@
     let groupTouched = !!group;
     const paths = () => {
       const id = `${form.group.value.trim() || "<group>"}/${form.name.value.trim() || "<name>"}`;
-      $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config <code>experiments/${esc(id)}/config.yaml</code>, worktree and run in <code>training_logs/experiments/${esc(id)}/</code>.`;
+      $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config <code>experiments/${esc(id)}/config.yaml</code>, worktree and run in <code>${esc(experimentsDir)}/${esc(id)}/</code>.`;
     };
     form.group.addEventListener("input", () => { groupTouched = true; paths(); });
     form.name.addEventListener("input", paths);

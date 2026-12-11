@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::manifest::Manifest;
+
 /// Paths and switches of a server instance. All paths are absolute.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -33,21 +35,23 @@ pub struct Settings {
     pub reimport_every: std::time::Duration,
     /// The command that launches an experiment: the Python module run with `fit --config <experiment.yaml>`
     pub launch_module: String,
-    /// The base config that new experiments are resolved from (relative to the experiment's worktree)
-    pub base_config: String,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
     pub caffeinate: bool,
+    /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
+    pub manifest: Manifest,
 }
 
 impl Settings {
+    /// The defaults, overridden by the repository's manifest (the CLI overrides both)
     pub fn new(repo: &Path) -> Result<Self> {
         let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
         let logs = repo.join("training_logs");
+        let manifest = Manifest::load(&repo)?;
         Ok(Self {
-            state: logs.join("expmgr"),
-            experiments: logs.join("experiments"),
+            state: repo.join(&manifest.project.state),
+            experiments: repo.join(&manifest.project.experiments),
             legacy_logs: logs.clone(),
-            python: repo.join(".venv/bin/python"),
+            python: repo.join(&manifest.project.python),
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
@@ -57,8 +61,8 @@ impl Settings {
             tick: std::time::Duration::from_secs(3),
             reimport_every: std::time::Duration::from_secs(300),
             launch_module: "expmgr.launch".into(),
-            base_config: "configs/point_frustums.yaml".into(),
             caffeinate: cfg!(target_os = "macos"),
+            manifest,
             repo,
         })
     }

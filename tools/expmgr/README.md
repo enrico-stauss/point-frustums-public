@@ -13,7 +13,8 @@ experiments of this repository, plus a Python side that logs into SQLite.
   metric differences to it, and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
-- **Trainings outside of expmgr block the queue** (any `point_frustums fit` process and queue scripts
+- **Trainings outside of expmgr block the queue** (any `point_frustums fit` process, see `[external]` in
+  `expmgr.toml`, and queue scripts
   `training_logs/configs-*/run_*.sh`), so that two trainings never share the GPU by accident. An experiment can be
   marked to ignore them (Overview → Options), e.g. a small CPU debug run.
 - **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
@@ -38,6 +39,15 @@ cd tools/expmgr && cargo build --release
 On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w <server pid>`, also with the lid
 closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
 dashboard becomes unreachable.
+
+### The project manifest (`expmgr.toml`)
+
+What expmgr knows about the project lives in `expmgr.toml` at the root of the main checkout: the interpreter and
+state paths (`[project]`), the LightningCLI module, base config and overlay directories (`[train]`), files linked into
+every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
+(`[external]`) and an optional environment allowlist for child processes (`[env]`). Every key is optional; the
+defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
+again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
 ### Access and devices
 
@@ -153,7 +163,7 @@ expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
-expmgr import [RUN ...] ; expmgr jobs ; expmgr system
+expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 ```
 
@@ -206,6 +216,7 @@ All under `/api`, JSON unless noted:
 | POST | `/jobs/{id}/cancel` | cancel a render or ledger job: a waiting one never starts, a running one is stopped with its process group (SIGTERM, SIGKILL after 5 s), a ledger's partial file is removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
+| POST | `/reload` | read `expmgr.toml` again |
 
 ## Layout
 
@@ -222,7 +233,8 @@ training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/
 ```
 
 The compiled extension (`point_frustums/_C*.so`) of a new worktree comes from a cache keyed by the git hashes of
-`point_frustums/ops/csrc` and `setup.py`; if the sources changed it is built at start (`run/build.log`).
+`point_frustums/ops/csrc` and `setup.py`; if the sources changed it is built at start (`run/build.log`). All three
+are `[build]` in `expmgr.toml`.
 
 ## Tests
 

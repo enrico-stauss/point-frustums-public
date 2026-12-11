@@ -95,6 +95,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jobs/{id}/cancel", post(job_cancel))
         .route("/import", post(import))
         .route("/system", get(system))
+        .route("/reload", post(reload))
         .route("/refs", get(refs))
         .route("/config-files", get(config_files))
         .route("/compare", get(compare))
@@ -963,23 +964,46 @@ async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "disk_free": procs::disk_free_bytes(&app.settings.experiments),
         "repo": app.settings.repo,
         "version": env!("CARGO_PKG_VERSION"),
+        "project": project(&app),
     })))
+}
+
+/// What the UI and clients need to know about the project (from the manifest, so that they hard-code none of it)
+fn project(app: &App) -> Value {
+    let m = app.manifest();
+    let repo = &app.settings.repo;
+    let rel = |p: &Path| p.strip_prefix(repo).unwrap_or(p).display().to_string();
+    let name = m.project.name.clone().unwrap_or_else(|| repo.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default());
+    json!({
+        "name": name,
+        "manifest": repo.join(crate::manifest::FILE).exists().then_some(crate::manifest::FILE),
+        "python": rel(&app.settings.python),
+        "state": rel(&app.settings.state),
+        "experiments": rel(&app.settings.experiments),
+        "train": m.train,
+        "worktree": m.worktree,
+        "build": m.build,
+        "external": m.external,
+        "env": m.env,
+    })
+}
+
+/// Read expmgr.toml again (an invalid one is refused and the current one stays)
+async fn reload(State(app): S) -> ApiResult<Json<Value>> {
+    let mut v = app.reload_manifest().map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    v["project"] = project(&app);
+    Ok(Json(v))
 }
 
 async fn refs(State(app): S) -> ApiResult<Json<Value>> {
     Ok(Json(serde_json::to_value(git::refs(&app.settings.repo, 200).await?).unwrap()))
 }
 
-/// YAML files that can serve as overlays for new experiments
+/// YAML files that can serve as overlays for new experiments (in the manifest's `train.overlay_dirs`)
 async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
     let repo = &app.settings.repo;
     let mut files = vec![];
-    let mut dirs: Vec<PathBuf> = vec![repo.join("configs")];
-    if let Ok(entries) = std::fs::read_dir(repo.join("training_logs")) {
-        dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| {
-            p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("configs"))
-        }));
-    }
+    let mut dirs = app.manifest().overlay_dirs(repo);
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {

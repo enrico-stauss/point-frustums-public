@@ -21,21 +21,42 @@ fn sh(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// The toy project's manifest: its own module, base config and overlay directories, a linked machine-local file, no
+/// extension to build
+const TOY_MANIFEST: &str = r#"
+[project]
+name = "toy"
+[train]
+module = "toy_project"
+base_config = "configs/toy.yaml"
+overlay_dirs = ["configs", "overlays-*"]
+[worktree]
+link = [".local.yaml"]
+[build]
+key_paths = []
+[external]
+patterns = ["toy_project fit"]
+"#;
+
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    std::fs::create_dir_all(p.join("point_frustums")).unwrap();
+    std::fs::create_dir_all(p.join("toy_project")).unwrap();
     std::fs::create_dir_all(p.join("configs")).unwrap();
-    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n").unwrap();
-    std::fs::write(p.join("point_frustums/__init__.py"), "").unwrap();
+    std::fs::create_dir_all(p.join("overlays-a")).unwrap();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n.local.yaml\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), TOY_MANIFEST).unwrap();
+    std::fs::write(p.join(".local.yaml"), "data_root: /nowhere\n").unwrap();
+    std::fs::write(p.join("overlays-a/longer.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
+    std::fs::write(p.join("toy_project/__init__.py"), "").unwrap();
     std::fs::write(
-        p.join("point_frustums/__main__.py"),
+        p.join("toy_project/__main__.py"),
         "from pytorch_lightning.cli import LightningCLI\nLightningCLI(parser_kwargs={'parser_mode': 'omegaconf'})\n",
     )
     .unwrap();
     std::fs::write(p.join("toy.py"), TOY).unwrap();
     std::fs::write(
-        p.join("configs/point_frustums.yaml"),
+        p.join("configs/toy.yaml"),
         "seed_everything: 0\ntrainer:\n  accelerator: cpu\n  max_epochs: 1\n  log_every_n_steps: 2\n  enable_progress_bar: false\n  \
          enable_model_summary: false\n  default_root_dir: /tmp/expmgr-should-be-rewritten\n  logger:\n  - class_path: pytorch_lightning.loggers.TensorBoardLogger\n    \
          init_args:\n      save_dir: /tmp/expmgr-should-be-rewritten\nmodel:\n  class_path: toy.ToyModel\ndata:\n  class_path: toy.ToyData\n",
@@ -153,6 +174,8 @@ async fn experiment_lifecycle() {
     assert_eq!((a["status"].as_str(), a["branch"].as_str()), (Some("draft"), Some("exp/g/a")));
     let worktree = PathBuf::from(a["worktree"].as_str().unwrap());
     let run_dir = a["run_dir"].as_str().unwrap().to_string();
+    // The manifest's links are in the worktree
+    assert_eq!(std::fs::read_link(worktree.join(".local.yaml")).unwrap(), repo.path().canonicalize().unwrap().join(".local.yaml"));
     let config = h.get("/api/experiments/g/a/config").await;
     let config = config.as_str().unwrap().to_string();
     assert!(config.contains("max_epochs: 2") && config.contains("toy.ToyModel"), "{config}");
@@ -600,4 +623,32 @@ async fn jobs_are_cancelled() {
     // A finished job cannot be cancelled
     let (status, _) = h.call(Method::POST, &format!("/api/jobs/{running}/cancel"), None, true).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// The project comes from the toy's expmgr.toml: /system shows it, overlays are listed from its directories, and a
+/// reload takes a changed manifest and refuses an invalid one
+#[tokio::test]
+async fn manifest_is_exposed_and_reloaded() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let p = &h.get("/api/system").await["project"];
+    assert_eq!((p["name"].as_str(), p["manifest"].as_str()), (Some("toy"), Some("expmgr.toml")));
+    assert_eq!(p["train"]["module"], "toy_project");
+    assert_eq!(p["train"]["base_config"], "configs/toy.yaml");
+    assert_eq!(p["experiments"], "training_logs/experiments");
+    assert_eq!(p["build"]["key_paths"], json!([]));
+    assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml", "overlays-a/longer.yaml"]));
+
+    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"")).unwrap();
+    let r = h.send(Method::POST, "/api/reload", json!({})).await;
+    assert_eq!((r["reloaded"].as_bool(), r["restart_needed"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml"]));
+    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("name = \"toy\"", "name = \"toy2\"\npython = \"other/python\"")).unwrap();
+    assert_eq!(h.send(Method::POST, "/api/reload", json!({})).await["restart_needed"], true);
+
+    std::fs::write(repo.path().join("expmgr.toml"), "[train]\nmodul = \"typo\"\n").unwrap();
+    let (status, body) = h.call(Method::POST, "/api/reload", None, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.to_string().contains("modul"), "{body}");
+    assert_eq!(h.get("/api/system").await["project"]["name"], "toy2");
 }
