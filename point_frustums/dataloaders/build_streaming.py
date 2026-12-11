@@ -13,6 +13,16 @@ order of the litdata indices) for weighted sampling and the sample tokens of the
 directory lists the parts that are done. Both are rewritten after each part, so an interrupted build resumes with the
 first part that is not done; samples that are already stored are skipped.
 
+An interrupted build is safe to resume:
+- The extracted raw files of a part are listed in <data_root>/.build-part-NN.files as they are written, so that they
+  are overwritten and deleted after an interruption as well.
+- Before a split is appended to, its index.json and target_counts.pt are copied to *.prev. If they disagree on start
+  (interrupted between optimizing and writing the target counts), the *.prev are restored; chunks that the index does
+  not reference are deleted (local output only).
+- SIGTERM exits at once while a part is downloaded, but only after the part is done while it is optimized (exit 3).
+- build_config.yaml in the output directory pins the dataset settings that change the stored samples
+  (STORED_SAMPLE_FIELDS); an append with different settings is refused.
+
 Usage (the dataset, sensor and annotation settings are read from the regular training configs):
 
     # Cloudflare R2: create an API token with object read/write permissions and export
@@ -29,8 +39,11 @@ Without --parts, the samples whose files are already on disk are optimized once 
 """
 
 import argparse
+import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -38,12 +51,20 @@ import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Optional
 
 import torch
+import yaml
 from loguru import logger
 
-from point_frustums.dataloaders.sampling import read_target_counts, write_target_counts
+from point_frustums.config_dataclasses.dataset import DatasetConfig
+from point_frustums.dataloaders.sampling import (
+    TARGET_COUNTS_FILE,
+    _fingerprint,
+    read_target_counts,
+    write_target_counts,
+)
 from point_frustums.utils import storage
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
@@ -51,10 +72,48 @@ NUSCENES_URL = "https://d36yt3mvayqw5m.cloudfront.net/public/v1.0"
 N_TRAINVAL_PARTS = 10
 SPLITS = ("train", "val")
 STATE_FILE = "build_state.json"
+BUILD_CONFIG_FILE = "build_config.yaml"
+INDEX_FILE = "index.json"
+PREV_SUFFIX = ".prev"
+# The exit code after SIGTERM (as for a cancelled expmgr job)
+EXIT_TERMINATED = 3
+
+# The fields of DatasetConfig (nested ones dotted, "sensors.<field>" for every sensor) that change the stored samples or
+# their target counts. Only active sensors are stored, so their fields are pinned only for those.
+STORED_SAMPLE_FIELDS = (
+    "name",
+    "version",
+    "sensors.active",
+    "sensors.modality",
+    "sensors.sweeps",
+    "annotations.coos",
+    "annotations.visibility",
+    "annotations.class_aliases",
+    "annotations.alias_to_class",
+    "annotations.alias_to_category",
+    "annotations.category_to_attributes",
+    "load_velocity",
+    "load_can",
+)
+# The fields that do not: the spherical channels are recomputed on load
+IGNORED_DATASET_FIELDS = (
+    "sensors.channels_out",
+    "sensors.angle_of_view_degrees",
+    "sensors.orientation_degrees",
+    "sensors.resolution",
+)
 
 
 def part_archive(version: str, part: int, modality: str = "lidar") -> str:
     return f"{version}{part:02d}_blobs_{modality}.tgz"
+
+
+def part_url(version: str, part: int, source_url: str = NUSCENES_URL, source_dir: Optional[str] = None) -> str:
+    """The URL of the archive of a part: a file in source_dir if it is there, else from source_url."""
+    archive = part_archive(version, part)
+    if source_dir is not None and os.path.isfile(os.path.join(source_dir, archive)):
+        return Path(os.path.abspath(os.path.join(source_dir, archive))).as_uri()
+    return f"{source_url}/{archive}"
 
 
 def parse_parts(spec: str) -> list[int]:
@@ -68,14 +127,24 @@ def parse_parts(spec: str) -> list[int]:
     return sorted(set(parts))
 
 
-def download_and_extract(url: str, dest_dir: str, retries: int = 3) -> list[str]:
+def read_file_list(path: str) -> list[str]:
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [line for line in f.read().splitlines() if line]
+
+
+def download_and_extract(url: str, dest_dir: str, retries: int = 3, file_list: Optional[str] = None) -> list[str]:
     """
     Download a .tgz archive and extract it on the fly into dest_dir (the archive is not stored). Files that already
     exist in dest_dir and were not extracted by this call are skipped and not returned, so that removing the returned
     files later does not delete data that was there before (e.g. v1.0-mini, whose scenes are part of v1.0-trainval).
+    :param file_list: Append the path of every file to this file before it is extracted; the files listed there by an
+        interrupted call count as extracted by this call (they are overwritten, as they may be truncated, and returned)
     :return: The paths of the extracted files
     """
-    extracted: set[str] = set()  # Across attempts: files of an interrupted attempt are overwritten and still returned
+    # Across attempts: files of an interrupted attempt are overwritten and still returned
+    extracted: set[str] = set(read_file_list(file_list)) if file_list is not None else set()
     for attempt in range(1, retries + 1):
         n_bytes, t_start, t_log = 0, time.time(), time.time()
         try:
@@ -85,6 +154,10 @@ def download_and_extract(url: str, dest_dir: str, retries: int = 3) -> list[str]
                     if member.isfile():
                         if path not in extracted and os.path.exists(path):
                             continue
+                        if file_list is not None and path not in extracted:
+                            # Before extracting: an interruption may leave the file truncated
+                            with open(file_list, "a", encoding="utf-8") as f:
+                                f.write(path + "\n")
                         extracted.add(path)
                         n_bytes += member.size
                     archive.extract(member, dest_dir, filter="data")
@@ -138,6 +211,158 @@ def remove_files(files: Sequence[str], root: str) -> None:
             directory = os.path.dirname(directory)
 
 
+def git_commit() -> Optional[str]:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def stored_sample_config(dataset_config: DatasetConfig) -> dict:
+    """The values of the STORED_SAMPLE_FIELDS, the sensor fields for the active sensors only."""
+    config = {}
+    for field in STORED_SAMPLE_FIELDS:
+        group, _, name = field.partition(".")
+        if group == "sensors":
+            for sensor_id, sensor in dataset_config.sensors.items():
+                if sensor.active:
+                    config.setdefault("sensors", {}).setdefault(sensor_id, {})[name] = getattr(sensor, name)
+        elif name:
+            config.setdefault(group, {})[name] = getattr(getattr(dataset_config, group), name)
+        else:
+            config[group] = getattr(dataset_config, group)
+    # Plain types (e.g. no OmegaConf containers) for a readable YAML file
+    return json.loads(json.dumps(config))
+
+
+def _flatten(config: dict) -> dict:
+    """{"sensors": {"LIDAR_TOP": {"sweeps": 10}}, ...} -> {"sensors.LIDAR_TOP.sweeps": 10, ...}"""
+    flat = {}
+    for key, value in config.items():
+        if key == "sensors":
+            for sensor_id, sensor in value.items():
+                flat.update({f"sensors.{sensor_id}.{name}": v for name, v in sensor.items()})
+        elif key == "annotations":
+            flat.update({f"annotations.{name}": v for name, v in value.items()})
+        else:
+            flat[key] = value
+    return flat
+
+
+def check_build_config(output_dir: str, dataset_config: DatasetConfig, chunk_bytes: Optional[int | str]) -> None:
+    """
+    Compare the stored-sample settings with the build_config.yaml of output_dir and refuse to append on any difference.
+    If there is none yet, write it from the current settings: these are pinned from the first build on (streams built
+    before build_config.yaml existed are assumed to match the current settings).
+    """
+    path = storage.join(output_dir, BUILD_CONFIG_FILE)
+    current = {"dataset": stored_sample_config(dataset_config), "chunk_bytes": chunk_bytes}
+    if storage.exists(path):
+        pinned = yaml.safe_load(storage.read_bytes(path))
+        pinned_fields, current_fields = _flatten(pinned.get("dataset", {})), _flatten(current["dataset"])
+        differences = [
+            f"{field}: {pinned_fields.get(field)!r} (pinned) != {current_fields.get(field)!r}"
+            for field in sorted(set(pinned_fields) | set(current_fields))
+            if pinned_fields.get(field) != current_fields.get(field)
+        ]
+        if differences:
+            raise RuntimeError(
+                f"The dataset settings differ from {path}, the stored samples would not match:\n  "
+                + "\n  ".join(differences)
+            )
+        if str(pinned.get("chunk_bytes")) != str(chunk_bytes):
+            logger.warning(f"chunk_bytes {chunk_bytes} differs from {pinned.get('chunk_bytes')} of {path}")
+        return
+    if storage.exists(storage.join(output_dir, STATE_FILE)):
+        logger.warning(f"{output_dir} has no {BUILD_CONFIG_FILE} yet, pinning the current settings")
+    with tempfile.TemporaryDirectory() as tmp:
+        local = os.path.join(tmp, BUILD_CONFIG_FILE)
+        with open(local, "w", encoding="utf-8") as f:
+            yaml.safe_dump({**current, "commit": git_commit()}, f, sort_keys=False)
+        storage.write_file(local, path)
+
+
+def _copy(src: str, dst: str) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        local = os.path.join(tmp, os.path.basename(dst))
+        with open(local, "wb") as f:
+            f.write(storage.read_bytes(src))
+        storage.write_file(local, dst)
+
+
+def snapshot_split(split_dir: str) -> None:
+    """Copy index.json and target_counts.pt to *.prev, the restore point before the split is appended to."""
+    for name in (INDEX_FILE, TARGET_COUNTS_FILE):
+        _copy(storage.join(split_dir, name), storage.join(split_dir, name + PREV_SUFFIX))
+
+
+def restore_split(split_dir: str) -> bool:
+    """
+    Restore index.json and target_counts.pt from the *.prev if these exist and agree with each other. litdata appends
+    only chunks with new indices, so the previous index is still valid.
+    :return: Whether the split was restored
+    """
+    index_prev, counts_prev = (storage.join(split_dir, name + PREV_SUFFIX) for name in (INDEX_FILE, TARGET_COUNTS_FILE))
+    if not (storage.exists(index_prev) and storage.exists(counts_prev)):
+        return False
+    index = storage.read_bytes(index_prev)
+    if torch.load(io.BytesIO(storage.read_bytes(counts_prev)), weights_only=True)["fingerprint"] != _fingerprint(index):
+        return False
+    _copy(counts_prev, storage.join(split_dir, TARGET_COUNTS_FILE))
+    _copy(index_prev, storage.join(split_dir, INDEX_FILE))
+    return True
+
+
+def remove_orphaned_chunks(split_dir: str) -> list[str]:
+    """Remove the chunks that the index.json of a local split does not reference (left by an interrupted optimize)."""
+    if storage.is_remote(split_dir) or not os.path.isdir(split_dir):
+        return []
+    index_path = os.path.join(split_dir, INDEX_FILE)
+    referenced = set()
+    if os.path.exists(index_path):
+        with open(index_path, encoding="utf-8") as f:
+            referenced = {chunk["filename"] for chunk in json.load(f)["chunks"]}
+    orphaned = sorted(name for name in os.listdir(split_dir) if name.startswith("chunk-") and name not in referenced)
+    for name in orphaned:
+        os.remove(os.path.join(split_dir, name))
+    return orphaned
+
+
+class Termination:
+    """
+    The SIGTERM handler of a build: exit at once (EXIT_TERMINATED) unless deferred, then exit when the deferred block
+    ends. Optimizing and writing the state of a part is deferred, as an interruption there needs a restore.
+    """
+
+    def __init__(self):
+        self.deferred = False
+        self.requested = False
+
+    def handle(self, signum, frame):  # pylint: disable=unused-argument
+        if not self.deferred:
+            logger.warning("Terminated")
+            raise SystemExit(EXIT_TERMINATED)
+        if not self.requested:
+            logger.warning("Terminating once the current part is done")
+        self.requested = True
+
+    def __enter__(self):
+        self.deferred = True
+        return self
+
+    def __exit__(self, *exc):
+        self.deferred = False
+        if self.requested and exc[0] is None:
+            logger.warning("Terminated after the part was done")
+            raise SystemExit(EXIT_TERMINATED)
+
+
 class StreamingBuild:
     """
     The state of an incremental build of the train and val splits into output_dir (local or s3://).
@@ -163,8 +388,14 @@ class StreamingBuild:
         self.parts_done = set(state.get("parts_done", []))
         for split in SPLITS:
             split_dir = storage.join(output_dir, split)
-            stored = read_target_counts(split_dir) if storage.exists(storage.join(split_dir, "index.json")) else None
-            if stored is None and storage.exists(storage.join(split_dir, "index.json")):
+            has_index = storage.exists(storage.join(split_dir, INDEX_FILE))
+            stored = read_target_counts(split_dir) if has_index else None
+            if stored is None and has_index and restore_split(split_dir):
+                logger.warning(f"{split_dir}: the last part was interrupted, restored the index from before it")
+                stored = read_target_counts(split_dir)
+            if orphaned := remove_orphaned_chunks(split_dir):
+                logger.warning(f"{split_dir}: removed {len(orphaned)} chunks of an interrupted part")
+            if stored is None and has_index:
                 raise RuntimeError(
                     f"{split_dir} holds an optimized dataset without matching target_counts.pt, it was not created by "
                     "an incremental build or the last part was interrupted while writing; remove it to start over."
@@ -205,6 +436,8 @@ class StreamingBuild:
             if incomplete:
                 logger.warning(f"{incomplete} {split} samples have only part of their sensor data files on disk")
             if indices:
+                if self.tokens[split]:
+                    snapshot_split(split_dir)
                 tokens = self.datamodule.optimize_split(
                     output_dir=split_dir,
                     split=split,
@@ -236,6 +469,7 @@ def build(
     chunk_bytes: Optional[int | str] = None,
     keep_raw: bool = False,
     source_url: str = NUSCENES_URL,
+    source_dir: Optional[str] = None,
     fetch_part: Optional[Callable[[int], list[str]]] = None,
 ) -> None:
     """
@@ -246,10 +480,12 @@ def build(
     :param chunk_bytes: The size of the litdata chunks
     :param keep_raw: Do not delete the raw files of a part after processing it
     :param source_url: Base URL of the nuScenes archives
+    :param source_dir: A directory with (manually) downloaded archives, used instead of source_url where present
     :param fetch_part: Override how the raw files of a part are obtained (returns the paths of the files to delete)
     """
     dataset_config = datamodule.dataset
     data_root = datamodule.data_root
+    check_build_config(output_dir, dataset_config, chunk_bytes)
     if parts is not None:
         ensure_metadata(data_root, dataset_config.version, dataset_config.load_can, source_url)
     state = StreamingBuild(datamodule, output_dir, num_workers=num_workers, chunk_bytes=chunk_bytes)
@@ -259,27 +495,45 @@ def build(
         logger.info(f"Added {added} samples to {output_dir}")
         return
 
-    if fetch_part is None:
+    def file_list(part: int) -> str:
+        return os.path.join(data_root, f".build-part-{part:02d}.files")
 
-        def fetch_part(part: int) -> list[str]:
-            url = f"{source_url}/{part_archive(dataset_config.version, part)}"
-            logger.info(f"Downloading and extracting {url} into {data_root}")
-            return download_and_extract(url, data_root)
+    def fetch_part_listed(part: int) -> list[str]:
+        url = part_url(dataset_config.version, part, source_url, source_dir)
+        logger.info(f"Downloading and extracting {url} into {data_root}")
+        return download_and_extract(url, data_root, file_list=file_list(part))
 
-    for part in parts:
-        if state.is_done(part):
-            logger.info(f"Part {part} is already done, skipping")
-            continue
-        t_start = time.time()
-        files = fetch_part(part)
-        added = state.add_available_samples()
-        state.mark_done(part)
+    def clean_up(part: int, files: Sequence[str] = ()) -> None:
         if not keep_raw:
-            remove_files(files, data_root)
-        logger.info(
-            f"Part {part}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in total "
-            f"{ {split: len(state.tokens[split]) for split in SPLITS} }"
-        )
+            remove_files(sorted(set(files) | set(read_file_list(file_list(part)))), data_root)
+        if os.path.exists(file_list(part)):
+            os.remove(file_list(part))
+
+    termination = Termination()
+    previous_handler = signal.signal(signal.SIGTERM, termination.handle)
+    try:
+        for part in parts:
+            if state.is_done(part):
+                logger.info(f"Part {part} is already done, skipping")
+                clean_up(part)  # Terminated after the part was done but before its raw files were removed
+                continue
+            t_start = time.time()
+            if fetch_part is None:
+                files = fetch_part_listed(part)
+            else:
+                files = fetch_part(part)
+                with open(file_list(part), "a", encoding="utf-8") as f:
+                    f.writelines(file + "\n" for file in files)
+            with termination:
+                added = state.add_available_samples()
+                state.mark_done(part)
+                clean_up(part, files)
+            logger.info(
+                f"Part {part}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in "
+                f"total { {split: len(state.tokens[split]) for split in SPLITS} }"
+            )
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -294,6 +548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--chunk-bytes", default="64MB", help="Size of the litdata chunks")
     parser.add_argument("--keep-raw", action="store_true", help="Keep the raw files of the parts")
     parser.add_argument("--source-url", default=NUSCENES_URL, help="Base URL of the nuScenes archives")
+    parser.add_argument("--source-dir", default=None, help="Directory with downloaded archives, used where present")
     args, cli_args = parser.parse_known_args(argv)
 
     from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
@@ -311,6 +566,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         chunk_bytes=args.chunk_bytes,
         keep_raw=args.keep_raw,
         source_url=args.source_url,
+        source_dir=args.source_dir,
     )
 
 

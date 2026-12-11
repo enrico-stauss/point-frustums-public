@@ -1,6 +1,9 @@
+import dataclasses
 import json
 import os
+import signal
 import tarfile
+import typing
 
 import pytest
 import torch
@@ -8,10 +11,16 @@ import yaml
 from litdata import StreamingDataset
 
 from point_frustums import ROOT_DIR
+from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig, Sensor
 from point_frustums.dataloaders import build_streaming
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.dataloaders.nuscenes import NuScenesStreamingDataset, compact_lidar, expand_lidar
-from point_frustums.dataloaders.sampling import count_targets_streaming, num_streaming_items, read_target_counts
+from point_frustums.dataloaders.sampling import (
+    count_targets_streaming,
+    num_streaming_items,
+    read_target_counts,
+    write_target_counts,
+)
 
 CONFIG = os.path.join(os.path.dirname(__file__), "..", "..", "configs", "point_frustums.yaml")
 
@@ -93,6 +102,214 @@ def test_download_and_extract_keeps_preexisting_files(tmp_path):
     assert not (dest / "samples" / "LIDAR_TOP" / "b.pcd.bin").exists()
 
 
+def _part_archive(tmp_path, files: dict[str, bytes]):
+    source = tmp_path / "source"
+    for name, content in files.items():
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_bytes(content)
+    archive = tmp_path / "part.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(source / "samples", arcname="samples")
+    return archive
+
+
+def test_download_and_extract_resumes_interrupted_part(tmp_path, monkeypatch):
+    archive = _part_archive(tmp_path, {f"samples/LIDAR_TOP/{c}.pcd.bin": c.encode() * 100 for c in "abc"})
+    dest = tmp_path / "root"
+    (dest / "samples" / "LIDAR_TOP").mkdir(parents=True)
+    (dest / "samples" / "LIDAR_TOP" / "mini.pcd.bin").write_bytes(b"m")  # On disk before, e.g. v1.0-mini
+    file_list = str(dest / ".build-part-01.files")
+
+    # Interrupt the extraction of the second file after it was created (truncated)
+    extract, calls = tarfile.TarFile.extract, []
+
+    def interrupted_extract(self, member, path="", **kwargs):
+        if member.isfile():
+            calls.append(member.name)
+            if len(calls) == 2:
+                (dest / member.name).write_bytes(b"truncated")
+                raise KeyboardInterrupt
+        return extract(self, member, path, **kwargs)
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", interrupted_extract)
+    with pytest.raises(KeyboardInterrupt):
+        build_streaming.download_and_extract(archive.as_uri(), str(dest), file_list=file_list)
+    assert len(build_streaming.read_file_list(file_list)) == 2
+    monkeypatch.setattr(tarfile.TarFile, "extract", extract)
+
+    # The resumed extraction overwrites the (possibly truncated) files of the interrupted one and returns them as well
+    files = build_streaming.download_and_extract(archive.as_uri(), str(dest), file_list=file_list)
+    assert sorted(os.path.relpath(f, dest) for f in files) == [f"samples/LIDAR_TOP/{c}.pcd.bin" for c in "abc"]
+    assert sorted(build_streaming.read_file_list(file_list)) == sorted(files)
+    for c in "abc":
+        assert (dest / "samples" / "LIDAR_TOP" / f"{c}.pcd.bin").read_bytes() == c.encode() * 100
+
+    build_streaming.remove_files(build_streaming.read_file_list(file_list), str(dest))
+    assert os.listdir(dest / "samples" / "LIDAR_TOP") == ["mini.pcd.bin"]
+
+
+def test_part_url_prefers_source_dir(tmp_path):
+    archive = build_streaming.part_archive("v1.0-trainval", 4)
+    assert (
+        build_streaming.part_url("v1.0-trainval", 4, "https://host/v1.0", str(tmp_path))
+        == f"https://host/v1.0/{archive}"
+    )
+    (tmp_path / archive).write_bytes(b"")
+    assert (
+        build_streaming.part_url("v1.0-trainval", 4, "https://host/v1.0", str(tmp_path))
+        == (tmp_path / archive).as_uri()
+    )
+
+
+def _write_split(split_dir, chunk_sizes: list[int], counts: bool = True):
+    split_dir.mkdir(parents=True, exist_ok=True)
+    chunks = [{"filename": f"chunk-0-{i}.bin", "chunk_size": n} for i, n in enumerate(chunk_sizes)]
+    for chunk in chunks:
+        (split_dir / chunk["filename"]).write_bytes(b"")
+    (split_dir / "index.json").write_text(json.dumps({"chunks": chunks, "config": {}}))
+    if counts:
+        n = sum(chunk_sizes)
+        write_target_counts(str(split_dir), torch.ones((n, 3), dtype=torch.int64), [f"token-{i}" for i in range(n)])
+
+
+def test_restore_split_after_interrupted_part(tmp_path):
+    split_dir = tmp_path / "train"
+    _write_split(split_dir, [2])
+    build_streaming.snapshot_split(str(split_dir))
+    # Interrupted after optimizing a part (index.json with its chunk) but before writing the target counts
+    _write_split(split_dir, [2, 3], counts=False)
+    (split_dir / "chunk-1-0.bin").write_bytes(b"")  # Written by another worker before the index was merged
+    assert read_target_counts(str(split_dir)) is None
+
+    assert build_streaming.restore_split(str(split_dir))
+    assert read_target_counts(str(split_dir))["sample_tokens"] == ["token-0", "token-1"]
+    assert build_streaming.remove_orphaned_chunks(str(split_dir)) == ["chunk-0-1.bin", "chunk-1-0.bin"]
+    assert sorted(f for f in os.listdir(split_dir) if f.startswith("chunk-")) == ["chunk-0-0.bin"]
+
+
+def test_restore_split_requires_matching_restore_point(tmp_path):
+    split_dir = tmp_path / "train"
+    _write_split(split_dir, [2], counts=False)
+    assert not build_streaming.restore_split(str(split_dir))  # No restore point
+    _write_split(split_dir, [2])
+    build_streaming.snapshot_split(str(split_dir))
+    (split_dir / "index.json.prev").write_text(json.dumps({"chunks": [], "config": {}}))
+    assert not build_streaming.restore_split(str(split_dir))  # Interrupted while copying the restore point
+
+
+def test_termination_at_safe_point():
+    termination = build_streaming.Termination()
+    previous = signal.signal(signal.SIGTERM, termination.handle)
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            signal.raise_signal(signal.SIGTERM)
+        assert exit_info.value.code == build_streaming.EXIT_TERMINATED
+
+        finished = []
+        with pytest.raises(SystemExit) as exit_info:
+            with termination:
+                signal.raise_signal(signal.SIGTERM)
+                finished.append(True)  # The deferred block runs to its end
+        assert finished and exit_info.value.code == build_streaming.EXIT_TERMINATED
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _dataset_field_names(cls, prefix: str = "") -> set[str]:
+    names = set()
+    hints = typing.get_type_hints(cls)
+    for field in dataclasses.fields(cls):
+        hint = hints[field.name]
+        if typing.get_origin(hint) is dict and dataclasses.is_dataclass(typing.get_args(hint)[1]):
+            names |= _dataset_field_names(typing.get_args(hint)[1], f"{prefix}{field.name}.")
+        elif dataclasses.is_dataclass(hint):
+            names |= _dataset_field_names(hint, f"{prefix}{field.name}.")
+        else:
+            names.add(prefix + field.name)
+    return names
+
+
+def test_stored_sample_fields_classify_every_dataset_field():
+    # A new DatasetConfig field must be classified: does it change the stored samples (pinned) or not
+    stored, ignored = set(build_streaming.STORED_SAMPLE_FIELDS), set(build_streaming.IGNORED_DATASET_FIELDS)
+    assert not stored & ignored
+    assert stored | ignored == _dataset_field_names(DatasetConfig)
+
+
+def _dataset_config(**changes) -> DatasetConfig:
+    lidar = Sensor(
+        active=True,
+        modality="lidar",
+        channels_out=["x", "y", "z"],
+        angle_of_view_degrees={"polar": 40, "azimuthal": 360},
+        orientation_degrees={"polar": 0, "azimuthal": 0},
+        sweeps=10,
+    )
+    camera = dataclasses.replace(lidar, active=False, modality="camera", sweeps=None)
+    annotations = Annotations(
+        coos="LIDAR_TOP",
+        visibility=0,
+        class_aliases=["car"],
+        alias_to_class={"car": "vehicle.car"},
+        alias_to_category={"car": "vehicle"},
+        category_to_attributes={"vehicle": ["moving", "parked"]},
+    )
+    config = DatasetConfig(
+        name="NuScenes",
+        version="v1.0-trainval",
+        sensors={"LIDAR_TOP": lidar, "CAM_FRONT": camera},
+        annotations=annotations,
+        load_can=True,
+    )
+    for key, value in changes.items():
+        if key in ("sensors", "annotations"):
+            value = value(getattr(config, key))
+        config = dataclasses.replace(config, **{key: value})
+    return config
+
+
+def test_build_config_is_pinned(tmp_path):
+    output = str(tmp_path / "stream")
+    build_streaming.check_build_config(output, _dataset_config(), "64MB")
+    with open(tmp_path / "stream" / build_streaming.BUILD_CONFIG_FILE, encoding="utf-8") as f:
+        pinned = yaml.safe_load(f)
+    assert pinned["dataset"]["sensors"] == {"LIDAR_TOP": {"active": True, "modality": "lidar", "sweeps": 10}}
+    assert pinned["dataset"]["annotations"]["coos"] == "LIDAR_TOP" and pinned["dataset"]["load_can"] is True
+    assert pinned["chunk_bytes"] == "64MB" and "commit" in pinned
+
+    # Settings that do not change the stored samples (and chunk_bytes) are accepted
+    build_streaming.check_build_config(output, _dataset_config(), "16MB")
+    channels = _dataset_config(
+        sensors=lambda sensors: {
+            **sensors,
+            "LIDAR_TOP": dataclasses.replace(sensors["LIDAR_TOP"], channels_out=["x"], resolution={"polar": 1}),
+        }
+    )
+    build_streaming.check_build_config(output, channels, "64MB")
+
+    # Settings that do are refused and listed
+    changed = _dataset_config(
+        annotations=lambda a: dataclasses.replace(a, visibility=2),
+        sensors=lambda sensors: {**sensors, "CAM_FRONT": dataclasses.replace(sensors["CAM_FRONT"], active=True)},
+        load_can=False,
+    )
+    with pytest.raises(RuntimeError) as error:
+        build_streaming.check_build_config(output, changed, "64MB")
+    message = str(error.value)
+    for field in ("annotations.visibility", "sensors.CAM_FRONT.active", "sensors.CAM_FRONT.modality", "load_can"):
+        assert field in message
+    assert "sensors.LIDAR_TOP" not in message and "coos" not in message
+
+
+def test_build_config_is_pinned_for_existing_stream(tmp_path):
+    # Streams built before build_config.yaml existed are accepted and pinned to the current settings
+    (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1, 2, 3]}))
+    build_streaming.check_build_config(str(tmp_path), _dataset_config(), "64MB")
+    assert (tmp_path / build_streaming.BUILD_CONFIG_FILE).exists()
+    with pytest.raises(RuntimeError):
+        build_streaming.check_build_config(str(tmp_path), _dataset_config(version="v1.0-mini"), "64MB")
+
+
 @pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
 def test_incremental_build_on_mini(tmp_path, monkeypatch):
     from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
@@ -135,21 +352,68 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
         files = []
         for filename in part_files[part]:
             os.makedirs(data_root / os.path.dirname(filename), exist_ok=True)
-            os.symlink(os.path.join(mini_root, filename), data_root / filename)
+            if not os.path.lexists(data_root / filename):  # Left by an interrupted part
+                os.symlink(os.path.join(mini_root, filename), data_root / filename)
             files.append(str(data_root / filename))
         return files
 
+    def chunks(split_dir: str) -> tuple[set[str], set[str]]:
+        with open(os.path.join(split_dir, "index.json"), encoding="utf-8") as f:
+            referenced = {chunk["filename"] for chunk in json.load(f)["chunks"]}
+        return referenced, {name for name in os.listdir(split_dir) if name.startswith("chunk-")}
+
     output = str(tmp_path / "optimized")
-    build_streaming.build(datamodule, output, parts=[1], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part)
+    # SIGTERM while the part is optimized: the part is finished and the build exits after it
+    optimize_split = datamodule.optimize_split
+
+    def optimize_split_terminated(*args, **kwargs):
+        signal.raise_signal(signal.SIGTERM)
+        return optimize_split(*args, **kwargs)
+
+    monkeypatch.setattr(datamodule, "optimize_split", optimize_split_terminated)
+    with pytest.raises(SystemExit) as exit_info:
+        build_streaming.build(
+            datamodule, output, parts=[1, 2], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part
+        )
+    assert exit_info.value.code == build_streaming.EXIT_TERMINATED
+    monkeypatch.setattr(datamodule, "optimize_split", optimize_split)
+    with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
+        assert json.load(f) == {"parts_done": [1]}
     # The raw files of the part are removed again
     assert not (data_root / "samples").exists()
+    assert not (data_root / ".build-part-01.files").exists()
+    with open(os.path.join(output, build_streaming.BUILD_CONFIG_FILE), encoding="utf-8") as f:
+        assert (
+            yaml.safe_load(f)["dataset"]["sensors"]["LIDAR_TOP"]["sweeps"]
+            == datamodule.dataset.sensors["LIDAR_TOP"].sweeps
+        )
     n_part_1 = {
         split: num_streaming_items(os.path.join(output, split)) if os.path.exists(os.path.join(output, split)) else 0
         for split in ("train", "val")
     }
 
     assert n_part_1["train"] > 0
-    # A restarted build skips the parts that are done
+
+    # Interrupted after optimizing the train split of part 2 but before writing its target counts
+    def crash(*args, **kwargs):
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(build_streaming, "write_target_counts", crash)
+    with pytest.raises(RuntimeError, match="crash"):
+        build_streaming.build(datamodule, output, parts=[2], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part)
+    monkeypatch.setattr(build_streaming, "write_target_counts", write_target_counts)
+    train_dir = os.path.join(output, "train")
+    referenced, _ = chunks(train_dir)
+    assert read_target_counts(train_dir) is None
+    with open(os.path.join(train_dir, "index.json.prev"), encoding="utf-8") as f:
+        referenced_before = {chunk["filename"] for chunk in json.load(f)["chunks"]}
+    assert referenced_before < referenced
+    # On start, the index from before the part is restored and the chunks of the part are removed
+    build_streaming.StreamingBuild(datamodule, output)
+    assert chunks(train_dir) == (referenced_before, referenced_before)
+    assert read_target_counts(train_dir)["sample_tokens"] is not None
+
+    # A restarted build skips the parts that are done and removes the raw files of the interrupted part
     fetched = []
     build_streaming.build(
         datamodule, output, parts=[1, 2], num_workers=2, chunk_bytes="16MB", fetch_part=lambda p: fetched.append(p) or fetch_part(p)
@@ -157,6 +421,10 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     assert fetched == [2]
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
         assert json.load(f) == {"parts_done": [1, 2]}
+    assert not (data_root / "samples").exists()
+    for split in ("train", "val"):
+        referenced, present = chunks(os.path.join(output, split))
+        assert referenced == present
 
     # Restore the raw files (removed by the build) to compare the stored with the original point clouds
     fetch_part(1)
