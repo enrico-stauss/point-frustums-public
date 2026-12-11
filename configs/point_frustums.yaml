@@ -3,9 +3,9 @@ model: ./models/point_frustums.yaml
 
 trainer:
   default_root_dir: training
-  max_epochs: 12
+  max_epochs: 20
   log_every_n_steps: 10
-  accumulate_grad_batches: 1
+  accumulate_grad_batches: 4
   gradient_clip_val: 1
   gradient_clip_algorithm: norm
   check_val_every_n_epoch: 2

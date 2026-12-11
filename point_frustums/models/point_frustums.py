@@ -1081,7 +1081,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def _writes_logs(self) -> bool:
         """Whether the loggers write the values logged in this training step (every `log_every_n_steps`-th step)"""
-        return self.trainer._logger_connector.should_update_logs  # pylint: disable=protected-access
+        # pylint: disable=protected-access
+        # With gradient accumulation, should_update_logs holds for every batch of the optimizer step that is written,
+        #   but Lightning writes only after its last batch: aggregate until then
+        return self.trainer._logger_connector.should_update_logs and not self.trainer.fit_loop._should_accumulate()
 
     def _post_loss(self, step_output, batch, mode: Literal["train", "val"]):
         if mode != "train":
