@@ -38,7 +38,7 @@ from point_frustums.geometry.quaternion import quaternion_to_rotation_matrix
 from point_frustums.geometry.utils import cart_to_sph_numpy
 from point_frustums.utils.custom_types import Targets
 from point_frustums.utils import storage
-from point_frustums.utils.environment_helpers import data_root_getter
+from point_frustums.utils.environment_helpers import data_root_getter, require_data_root
 
 
 def compact_lidar(pc: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -814,12 +814,14 @@ class NuScenesDataModule(LightningDataModule):
 
     @cached_property
     def nuscenes_database(self):
-        return NuScDB(version=self.dataset.version, dataroot=self.data_root, verbose=False)
+        data_root = require_data_root(self.data_root, self.dataset.name, self.dataset.version)
+        return NuScDB(version=self.dataset.version, dataroot=data_root, verbose=False)
 
     @cached_property
     def nuscenes_database_test(self):
         version = self.dataset.version.rsplit("-")[0] + "-test"
-        return NuScDB(version=version, dataroot=self.data_root, verbose=False)
+        data_root = require_data_root(self.data_root, self.dataset.name, self.dataset.version)
+        return NuScDB(version=version, dataroot=data_root, verbose=False)
 
     def nuscenes_split(self, split: Literal["train", "val", "test"]) -> "NuScenes":
         """The NuScenes dataset of a split as it is stored in the optimized (streaming) format."""

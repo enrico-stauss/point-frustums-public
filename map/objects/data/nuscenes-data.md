@@ -22,7 +22,7 @@ Raw trainval lidar is too large to keep on disk, so it is converted part by part
 - Streaming build CLI: `python -m point_frustums.dataloaders.build_streaming` (`point_frustums/dataloaders/build_streaming.py:285`); remote storage helpers `point_frustums/utils/storage.py`.
 - Sampling: `point_frustums/dataloaders/sampling.py:34` (SamplingConfig), `:67` (frame weights from per-class target counts).
 - Dataset config: `point_frustums/config_dataclasses/dataset.py:108`, YAML `configs/datasets/nuscenes.yaml`.
-- Data roots are cached per machine in `.data-root.yaml` (gitignored); never commit it.
+- Data roots are cached per machine in `.data-root.yaml` (gitignored); never commit it. Without a terminal (nohup, a DDP rank, a remote launch), a missing root is not prompted for: `data_root_getter` returns None and only reading the raw dataset fails (`require_data_root`).
 
 ## Connected to
 

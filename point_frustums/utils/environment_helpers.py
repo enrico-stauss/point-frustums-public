@@ -1,11 +1,18 @@
 import os
+import sys
 from typing import Optional
 
 import yaml
 from loguru import logger
 
 
-def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = None) -> str:
+def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = None) -> Optional[str]:
+    """
+    The local root of the raw dataset from `.data-root.yaml`, or `data_root` (which is then stored there). A missing
+    root is asked for on a terminal; without one (nohup, a DDP rank, a remote launch) input() would fail with an EOFError
+    or block, and a training from the streaming format does not need the raw root at all: return None instead and let
+    the code that reads the raw dataset fail (see `require_data_root`).
+    """
     filepath = os.path.abspath(f"{root_dir}/../.data-root.yaml")
 
     if os.path.exists(filepath):
@@ -15,6 +22,7 @@ def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = N
             data_roots = {}
     else:
         data_roots = {}
+    stored = {k: dict(v) for k, v in data_roots.items()}
 
     if data_root is not None:
         if dataloader not in data_roots:
@@ -24,6 +32,9 @@ def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = N
     try:
         data_root = data_roots[dataloader][version]
     except KeyError as err:
+        if sys.stdin is None or not sys.stdin.isatty():
+            logger.warning(f"No data root for '{dataloader}/{version}' in {filepath} and no terminal to ask for one")
+            return None
         data_root = input(f"Please enter the absolute path to the local dataset '{dataloader}/{version}': ")
         data_root = os.path.abspath(data_root)
         if not os.path.exists(data_root):
@@ -34,8 +45,21 @@ def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = N
         else:
             data_roots[dataloader] = {version: data_root}
 
-    with open(filepath, "w", encoding="UTF-8") as data_root_file:
-        yaml.dump(data_roots, data_root_file)
+    # Write only a change: the ranks of a DDP training look up the root at the same time, and a rank that reads while
+    #   another one rewrites the file would find it empty
+    if data_roots != stored:
+        with open(filepath, "w", encoding="UTF-8") as data_root_file:
+            yaml.dump(data_roots, data_root_file)
 
     logger.debug(f"Local data root: {data_root}")
+    return data_root
+
+
+def require_data_root(data_root: Optional[str], dataloader, version) -> str:
+    """The data root returned by `data_root_getter`, or a clear error where the raw dataset is read without one"""
+    if data_root is None:
+        raise RuntimeError(
+            f"No data root for the raw dataset '{dataloader}/{version}': pass `data_root` or add it to .data-root.yaml"
+            " (the prompt for it needs a terminal)."
+        )
     return data_root

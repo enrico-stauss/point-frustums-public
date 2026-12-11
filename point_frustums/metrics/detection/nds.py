@@ -113,15 +113,18 @@ class NuScenesDetectionScore(Metric):
             # Register the target count state for each class
             self.add_state(f"n_targets_{i_cls}", default=torch.tensor(0), dist_reduce_fx="sum")
 
+        # The list states reduce by "cat": torchmetrics then concatenates each one before a single all_gather. With None,
+        #   it gathers element by element, which breaks (gloo aborts, NCCL hangs) when the ranks hold different numbers
+        #   of elements, and costs one collective per sample and state
         for threshold, _ in enumerate(self.distance_thresholds):
             # Register states applied to all parsed detections
-            self.add_state(f"tp_score_t{threshold}", default=[], dist_reduce_fx=None)
-            self.add_state(f"tp_class_t{threshold}", default=[], dist_reduce_fx=None)
-            self.add_state(f"fp_score_t{threshold}", default=[], dist_reduce_fx=None)
-            self.add_state(f"fp_class_t{threshold}", default=[], dist_reduce_fx=None)
+            self.add_state(f"tp_score_t{threshold}", default=[], dist_reduce_fx="cat")
+            self.add_state(f"tp_class_t{threshold}", default=[], dist_reduce_fx="cat")
+            self.add_state(f"fp_score_t{threshold}", default=[], dist_reduce_fx="cat")
+            self.add_state(f"fp_class_t{threshold}", default=[], dist_reduce_fx="cat")
             # Register states applied to TP detections (error metrics)
             for metric in self.tp_metrics_specification:
-                self.add_state(f"tp_err_{metric}_t{threshold}", default=[], dist_reduce_fx=None)
+                self.add_state(f"tp_err_{metric}_t{threshold}", default=[], dist_reduce_fx="cat")
 
     def n_targets(self, i: int) -> torch.Tensor:
         return getattr(self, f"n_targets_{i}")
