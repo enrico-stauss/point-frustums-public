@@ -319,8 +319,12 @@ def restore_split(split_dir: str) -> bool:
     return True
 
 
-def remove_orphaned_chunks(split_dir: str) -> list[str]:
-    """Remove the chunks that the index.json of a local split does not reference (left by an interrupted optimize)."""
+def remove_orphaned_chunks(split_dir: str, allow_unindexed: bool = False) -> list[str]:
+    """
+    Remove the chunks that the index.json of a local split does not reference (left by an interrupted optimize).
+    :param allow_unindexed: Remove the chunks of a split without index.json, only safe if no part was done before (an
+        interrupted first optimize); else a lost index.json would delete the whole split
+    """
     if storage.is_remote(split_dir) or not os.path.isdir(split_dir):
         return []
     index_path = os.path.join(split_dir, INDEX_FILE)
@@ -329,6 +333,11 @@ def remove_orphaned_chunks(split_dir: str) -> list[str]:
         with open(index_path, encoding="utf-8") as f:
             referenced = {chunk["filename"] for chunk in json.load(f)["chunks"]}
     orphaned = sorted(name for name in os.listdir(split_dir) if name.startswith("chunk-") and name not in referenced)
+    if orphaned and not referenced and not allow_unindexed:
+        raise RuntimeError(
+            f"{split_dir} holds {len(orphaned)} chunks but no {INDEX_FILE} (and no restore point), although parts are "
+            "recorded as done; not removing them. Restore the index or remove the split to start over."
+        )
     for name in orphaned:
         os.remove(os.path.join(split_dir, name))
     return orphaned
@@ -390,10 +399,11 @@ class StreamingBuild:
             split_dir = storage.join(output_dir, split)
             has_index = storage.exists(storage.join(split_dir, INDEX_FILE))
             stored = read_target_counts(split_dir) if has_index else None
-            if stored is None and has_index and restore_split(split_dir):
+            # Also without index.json: litdata may have been interrupted while merging it
+            if stored is None and restore_split(split_dir):
                 logger.warning(f"{split_dir}: the last part was interrupted, restored the index from before it")
-                stored = read_target_counts(split_dir)
-            if orphaned := remove_orphaned_chunks(split_dir):
+                has_index, stored = True, read_target_counts(split_dir)
+            if orphaned := remove_orphaned_chunks(split_dir, allow_unindexed=not self.parts_done):
                 logger.warning(f"{split_dir}: removed {len(orphaned)} chunks of an interrupted part")
             if stored is None and has_index:
                 raise RuntimeError(

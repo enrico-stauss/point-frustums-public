@@ -187,6 +187,33 @@ def test_restore_split_after_interrupted_part(tmp_path):
     assert sorted(f for f in os.listdir(split_dir) if f.startswith("chunk-")) == ["chunk-0-0.bin"]
 
 
+def test_restore_split_without_index(tmp_path):
+    # Interrupted while litdata merged the index.json of the part: restored from the restore point
+    split_dir = tmp_path / "train"
+    _write_split(split_dir, [2])
+    build_streaming.snapshot_split(str(split_dir))
+    (split_dir / "chunk-0-1.bin").write_bytes(b"")
+    os.remove(split_dir / "index.json")
+    assert build_streaming.restore_split(str(split_dir))
+    assert read_target_counts(str(split_dir))["sample_tokens"] == ["token-0", "token-1"]
+    assert build_streaming.remove_orphaned_chunks(str(split_dir)) == ["chunk-0-1.bin"]
+
+
+def test_remove_orphaned_chunks_keeps_unindexed_split(tmp_path):
+    split_dir = tmp_path / "train"
+    _write_split(split_dir, [2, 3])
+    os.remove(split_dir / "index.json")
+    # Parts are done (the default): a lost index.json must not delete the whole split
+    with pytest.raises(RuntimeError, match="no index.json"):
+        build_streaming.remove_orphaned_chunks(str(split_dir))
+    assert len([f for f in os.listdir(split_dir) if f.startswith("chunk-")]) == 2
+    # An interrupted first optimize (no part done): the chunks are removed
+    assert build_streaming.remove_orphaned_chunks(str(split_dir), allow_unindexed=True) == [
+        "chunk-0-0.bin",
+        "chunk-0-1.bin",
+    ]
+
+
 def test_restore_split_requires_matching_restore_point(tmp_path):
     split_dir = tmp_path / "train"
     _write_split(split_dir, [2], counts=False)
