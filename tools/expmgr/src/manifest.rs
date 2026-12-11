@@ -211,6 +211,13 @@ impl Manifest {
     }
 }
 
+/// `project.state` of a manifest that does not load as a whole, if that key alone can still be read
+pub fn state_of_invalid(repo: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(repo.join(FILE)).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    Some(PathBuf::from(table.get("project")?.get("state")?.as_str()?))
+}
+
 fn split_artifact(a: &str) -> (&str, &str) {
     a.rsplit_once('/').unwrap_or(("", a))
 }

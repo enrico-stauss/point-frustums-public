@@ -45,9 +45,30 @@ impl Settings {
     /// The defaults, overridden by the repository's manifest (the CLI overrides both)
     pub fn new(repo: &Path) -> Result<Self> {
         let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
-        let logs = repo.join("training_logs");
         let manifest = Manifest::load(&repo)?;
-        Ok(Self {
+        Ok(Self::with_manifest(repo, manifest))
+    }
+
+    /// For client commands, which only need the state directory (the CLI key): an invalid manifest does not stop
+    /// them. Its `project.state` is used if it can still be read, else the default; the warning says why
+    pub fn for_client(repo: &Path) -> Result<(Self, Option<String>)> {
+        let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
+        match Manifest::load(&repo) {
+            Ok(m) => Ok((Self::with_manifest(repo, m), None)),
+            Err(e) => {
+                let mut manifest = Manifest::default();
+                if let Some(state) = crate::manifest::state_of_invalid(&repo) {
+                    manifest.project.state = state;
+                }
+                let warning = format!("ignoring the invalid manifest ({e:#}); state {}", repo.join(&manifest.project.state).display());
+                Ok((Self::with_manifest(repo, manifest), Some(warning)))
+            }
+        }
+    }
+
+    fn with_manifest(repo: PathBuf, manifest: Manifest) -> Self {
+        let logs = repo.join("training_logs");
+        Self {
             state: repo.join(&manifest.project.state),
             experiments: repo.join(&manifest.project.experiments),
             legacy_logs: logs.clone(),
@@ -64,7 +85,7 @@ impl Settings {
             caffeinate: cfg!(target_os = "macos"),
             manifest,
             repo,
-        })
+        }
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -99,6 +120,31 @@ impl Settings {
         let key = std::fs::read_to_string(&path)
             .with_context(|| format!("no CLI key at {path:?}: the server creates it at start (expmgr serve)"))?;
         Ok(key.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clients_survive_an_invalid_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let file = repo.join(crate::manifest::FILE);
+        // A typo elsewhere: the state key still counts
+        std::fs::write(&file, "[project]\nstate = \"st\"\n[train]\nmodul = \"x\"\n").unwrap();
+        assert!(Settings::new(&repo).is_err());
+        let (s, warning) = Settings::for_client(&repo).unwrap();
+        assert_eq!(s.state, repo.join("st"));
+        assert!(warning.unwrap().contains("modul"));
+        // Not even TOML: the default state
+        std::fs::write(&file, "[project\n").unwrap();
+        let (s, warning) = Settings::for_client(&repo).unwrap();
+        assert_eq!(s.state, repo.join("training_logs/expmgr"));
+        assert!(warning.is_some());
+        std::fs::remove_file(&file).unwrap();
+        assert!(Settings::for_client(&repo).unwrap().1.is_none());
     }
 }
 

@@ -78,7 +78,16 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let cwd = std::env::current_dir()?;
     let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
-    let mut settings = settings::Settings::new(&repo)?;
+    // The server refuses an invalid manifest; client commands only need the CLI key and go on with a warning
+    let mut settings = if matches!(args.command, Command::Serve { .. }) {
+        settings::Settings::new(&repo)?
+    } else {
+        let (settings, warning) = settings::Settings::for_client(&repo)?;
+        if let Some(w) = warning {
+            eprintln!("warning: {}", w.replace('\n', " "));
+        }
+        settings
+    };
     match args.command {
         Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, state, experiments } => {
             if let Some(p) = state {
