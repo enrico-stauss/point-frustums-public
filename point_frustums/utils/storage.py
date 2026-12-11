@@ -2,20 +2,31 @@
 Minimal file access that works for local paths and S3-compatible object storage (AWS S3, Cloudflare R2, ...).
 
 Remote paths use the ``s3://bucket/prefix`` scheme. Credentials and the endpoint are taken from the standard AWS
-environment variables, which are read by boto3 (and thereby litdata):
+configuration chain of boto3 (and thereby litdata), never from arguments. Preferably select a profile of
+~/.aws/config that sets ``endpoint_url`` (e.g. https://<account_id>.r2.cloudflarestorage.com), ``region = auto`` (R2)
+and obtains the secret through ``credential_process`` (e.g. from the Keychain):
 
-    AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY  # e.g. an R2 API token with object read/write permissions
-    AWS_ENDPOINT_URL                          # e.g. https://<account_id>.r2.cloudflarestorage.com (R2)
-    AWS_DEFAULT_REGION                        # "auto" for R2
+    AWS_PROFILE=<profile> python -m ...
+
+The environment variables AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL and AWS_DEFAULT_REGION work as
+well.
 """
 
+import hashlib
 import os
 import posixpath
 import shutil
 import tempfile
+from collections.abc import Callable
 from typing import Any, Optional
 
+import boto3
+from botocore.config import Config
+from boto3.s3.transfer import TransferConfig
 from litdata.streaming.fs_provider import S3FsProvider
+
+# Large files are transferred in ranged parts of 16MB, 4 at a time
+TRANSFER_CONFIG = TransferConfig(multipart_threshold=16 * 2**20, multipart_chunksize=16 * 2**20, max_concurrency=4)
 
 
 def is_remote(path: str) -> bool:
@@ -62,3 +73,87 @@ def write_file(local_path: str, path: str, storage_options: Optional[dict[str, A
     tmp = f"{path}.tmp"
     shutil.copyfile(local_path, tmp)
     os.replace(tmp, path)
+
+
+def split_url(url: str) -> tuple[str, str]:
+    """Split s3://bucket/key into (bucket, key)."""
+    if not url.startswith("s3://"):
+        raise ValueError(f"Unsupported remote path '{url}', only s3:// (incl. S3-compatible storage) is supported")
+    bucket, _, key = url[len("s3://") :].partition("/")
+    return bucket, key
+
+
+def s3_client(storage_options: Optional[dict[str, Any]] = None, max_pool_connections: int = 10) -> Any:
+    """A boto3 S3 client (thread-safe) configured by the AWS configuration chain; storage_options are client kwargs."""
+    config = Config(max_pool_connections=max_pool_connections)
+    return boto3.session.Session().client("s3", config=config, **(storage_options or {}))
+
+
+def list_files(prefix: str, client: Any = None) -> dict[str, int]:
+    """
+    List all files below a local directory or remote prefix.
+    :return: {relative path (forward slashes): size in bytes}
+    """
+    files = {}
+    if not is_remote(prefix):
+        for root, _, names in os.walk(prefix):
+            for name in names:
+                path = os.path.join(root, name)
+                files[os.path.relpath(path, prefix).replace(os.sep, "/")] = os.path.getsize(path)
+        return files
+    bucket, key = split_url(prefix)
+    key = key.rstrip("/") + "/" if key else ""
+    client = client or s3_client()
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key):
+        for obj in page.get("Contents", []):
+            files[obj["Key"][len(key) :]] = obj["Size"]
+    return files
+
+
+def sha256_file(path: str) -> str:
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(2**20):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def upload_file(
+    local_path: str, url: str, client: Any = None, callback: Optional[Callable[[int], None]] = None
+) -> None:
+    """Upload a local file (in ranged parts if large); callback receives the bytes sent since its last call."""
+    bucket, key = split_url(url)
+    (client or s3_client()).upload_file(local_path, bucket, key, Config=TRANSFER_CONFIG, Callback=callback)
+
+
+class _HashingWriter:
+    """Write-only, non-seekable file: s3transfer then writes the ranged parts in order, so they can be hashed."""
+
+    def __init__(self, f):
+        self.f = f
+        self.sha = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        self.sha.update(data)
+        return self.f.write(data)
+
+    def seekable(self) -> bool:
+        return False
+
+
+def download_file(
+    url: str, local_path: str, client: Any = None, callback: Optional[Callable[[int], None]] = None
+) -> str:
+    """
+    Download a remote file (in ranged parts if large) to local_path, through a temporary file so that local_path never
+    holds a partial file; callback receives the number of bytes received since its last call.
+    :return: The sha256 hex digest of the content, computed while writing
+    """
+    bucket, key = split_url(url)
+    os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+    tmp = f"{local_path}.part"
+    with open(tmp, "wb") as f:
+        writer = _HashingWriter(f)
+        (client or s3_client()).download_fileobj(bucket, key, writer, Config=TRANSFER_CONFIG, Callback=callback)
+    os.replace(tmp, local_path)
+    return writer.sha.hexdigest()
