@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::procs::{Output, run};
 
@@ -100,6 +100,57 @@ pub async fn snapshot(worktree: &Path, message: &str) -> Result<String> {
     .await;
     let _ = std::fs::remove_file(&index);
     result
+}
+
+pub const REBASE_TEMP_MESSAGE: &str = "expmgr: uncommitted changes (temporary, during rebase)";
+
+/// Move the branch checked out in `worktree` from `old_base` onto `new_base`, keeping the uncommitted changes
+/// (tracked changes and new files that are not ignored) uncommitted. They are committed as a temporary commit with the
+/// plumbing of `snapshot` (no stash: its stack is shared by all worktrees), rebased with the branch and turned back into
+/// uncommitted changes. On a conflict the rebase is aborted and the previous state restored; returns the conflicting
+/// files then (empty: rebased).
+pub async fn rebase_worktree(worktree: &Path, old_base: &str, new_base: &str) -> Result<Vec<String>> {
+    let branch = git_ok(worktree, &["symbolic-ref", "--short", "HEAD"]).await.context("the worktree has no branch checked out")?;
+    let git_dir = git_ok(worktree, &["rev-parse", "--absolute-git-dir"]).await?;
+    if ["rebase-merge", "rebase-apply"].iter().any(|d| Path::new(&git_dir).join(d).exists()) {
+        bail!("a rebase is in progress in {}", worktree.display());
+    }
+    let head = git_ok(worktree, &["rev-parse", "HEAD"]).await?;
+    let temp = snapshot(worktree, REBASE_TEMP_MESSAGE).await? != head;
+    let out = run("git", &["rebase", "--onto", new_base, old_base, &branch], worktree, &[("GIT_EDITOR", "true".into())]).await?;
+    let mut conflicts = vec![];
+    let mut failure = None;
+    if !out.ok {
+        let files = git_ok(worktree, &["diff", "--name-only", "--diff-filter=U"]).await.unwrap_or_default();
+        conflicts = files.lines().map(String::from).collect();
+        if Path::new(&git_dir).join("rebase-merge").exists() || Path::new(&git_dir).join("rebase-apply").exists() {
+            git_ok(worktree, &["rebase", "--abort"]).await?;
+        }
+        if conflicts.is_empty() {
+            failure = Some(format!("git rebase failed: {}{}", out.stdout.trim(), out.stderr.trim()));
+        }
+    }
+    if temp {
+        // HEAD is the temporary commit again (rebased, or restored by the abort): only then is it safe to drop it
+        let subject = git_ok(worktree, &["log", "-1", "--format=%s"]).await?;
+        if subject != REBASE_TEMP_MESSAGE {
+            bail!("unexpected state after the rebase: HEAD is not the temporary commit of the uncommitted changes");
+        }
+        git_ok(worktree, &["reset", "-q", "HEAD~1"]).await?;
+    }
+    if let Some(f) = failure {
+        bail!(f);
+    }
+    Ok(conflicts)
+}
+
+/// The number of commits reachable from `to` but not from `from`, synchronously (for listings)
+pub fn count_commits(repo: &Path, from: &str, to: &str) -> Option<u64> {
+    let out = std::process::Command::new("git").args(["rev-list", "--count", &format!("{from}..{to}")]).current_dir(repo).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// The code changes of an experiment: its branch and working tree against the commit it was created from
