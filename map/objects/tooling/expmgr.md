@@ -38,7 +38,7 @@ Experiments must record exactly the code and config that ran, never share the GP
 | Surface | Role |
 |---|---|
 | user (browser, phone) | runs and compares experiments |
-| agents | `expmgr` CLI: `new`, `config-diff`, `validate`, `start`, `scalars`, `log` |
+| agents | `expmgr` CLI: `new`, `config-diff`, `rebase`, `validate`, `start`, `scalars`, `log` |
 
 ## See
 

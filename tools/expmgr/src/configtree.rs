@@ -146,6 +146,17 @@ fn build(key: &str, path: &str, this: Option<&Yaml>, other: Option<&Yaml>, compa
     node
 }
 
+/// The differing leaves of a compared tree: (path, status, value of the other config, value of this one)
+pub fn differences(node: &Node) -> Vec<(String, &'static str, Option<Json>, Option<Json>)> {
+    if node.n == 0 {
+        return vec![];
+    }
+    if node.c.is_empty() {
+        return vec![(node.p.clone(), node.s, node.o.clone(), node.v.clone())];
+    }
+    node.c.iter().flat_map(differences).collect()
+}
+
 /// Mark a whole subtree (added or removed); every leaf counts as one difference
 fn mark(node: &mut Node, status: &'static str) {
     node.s = status;

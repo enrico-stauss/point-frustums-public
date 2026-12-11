@@ -64,6 +64,17 @@ pub enum ClientCommand {
         #[arg(long)]
         ignore_external: bool,
     },
+    /// Move the base of a draft or queued experiment (or of all in --group) onto a newer commit, keeping its uncommitted
+    /// changes and its config; reports conflicts, the default config values that changed and the validation
+    Rebase {
+        name: Option<String>,
+        /// Rebase every draft and queued experiment of this group
+        #[arg(long, conflicts_with = "name")]
+        group: Option<String>,
+        /// The branch/commit to rebase onto
+        #[arg(long, default_value = "main")]
+        onto: String,
+    },
     /// Stop a running experiment (SIGINT), or take a queued one back to draft
     Stop { name: String },
     /// Show the queue, or set its order (all queued experiments, in the new order)
@@ -265,22 +276,27 @@ impl ClientCommand {
                     print(&list);
                     return Ok(());
                 }
-                println!("{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}", "NAME", "KIND", "STATUS", "DONE", "ETA", "NDS", "mAP");
+                println!("{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}  {}", "NAME", "KIND", "STATUS", "DONE", "ETA", "NDS", "mAP", "BEHIND");
                 for e in list.as_array().into_iter().flatten() {
                     let p = &e["progress"];
                     let pct = p["fraction"].as_f64().map_or("-".into(), |f| format!("{:.0}%", f * 100.0));
                     let nds = e["summary"]["nds"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
                     let map = e["summary"]["map"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
                     let status = if e["kind"] == "imported" { p["phase"].as_str().unwrap_or("imported") } else { e["status"].as_str().unwrap_or("") };
+                    let behind = match e["behind"]["commits"].as_u64() {
+                        Some(n) if n > 0 => format!("{n} ({})", e["behind"]["ref"].as_str().unwrap_or("")),
+                        _ => String::new(),
+                    };
                     println!(
-                        "{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}",
+                        "{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}  {}",
                         e["name"].as_str().unwrap_or(""),
                         e["kind"].as_str().unwrap_or(""),
                         status,
                         pct,
                         fmt_eta(p["eta"].as_f64()),
                         nds,
-                        map
+                        map,
+                        behind
                     );
                 }
             }
@@ -347,6 +363,19 @@ impl ClientCommand {
                     println!("queued");
                 } else {
                     print(&r);
+                }
+            }
+            ClientCommand::Rebase { name, group, onto } => {
+                let path = match (&name, &group) {
+                    (_, Some(g)) => format!("/api/groups/{}/rebase", enc(g)),
+                    (Some(n), None) => format!("/api/experiments/{}/rebase", id_path(n)),
+                    (None, None) => bail!("give an experiment or --group"),
+                };
+                let r = c.send("POST", &path, Some(json!({"onto": onto})))?;
+                let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
+                print!("{}", job["log"].as_str().unwrap_or(""));
+                if job["status"] != "done" {
+                    bail!("rebase failed or incomplete (see above)");
                 }
             }
             ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),

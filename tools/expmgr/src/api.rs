@@ -60,6 +60,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/validate", post(validate))
         .route("/experiments/{group}/{name}/start", post(start))
         .route("/experiments/{group}/{name}/stop", post(stop))
+        .route("/experiments/{group}/{name}/rebase", post(rebase))
         .route("/experiments/{group}/{name}/diff", get(diff))
         .route("/experiments/{group}/{name}/log", get(log))
         .route("/experiments/{group}/{name}/tags", get(tags))
@@ -85,6 +86,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/config-tree", post(config_tree))
         .route("/groups", get(groups).post(create_group))
         .route("/groups/{group}", axum::routing::patch(patch_group).delete(delete_group))
+        .route("/groups/{group}/rebase", post(rebase_group))
         .route("/storage", get(storage))
         .route("/ignored-runs/{run}", axum::routing::delete(restore_run))
         .route("/queue", put(reorder))
@@ -362,6 +364,7 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
     v["alive"] = json!(alive);
     v["busy"] = json!(app.is_busy(&e.name));
+    v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
     if with_summary {
         v["summary"] = summary(e);
     }
@@ -518,6 +521,23 @@ async fn queue_release(State(app): S, Query(q): Query<ReleaseQuery>) -> ApiResul
 async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     Ok(Json(json!({"result": app.stop(&name)?})))
+}
+
+#[derive(Deserialize, Default)]
+struct RebaseBody {
+    /// The ref to move the base to (default: main)
+    onto: Option<String>,
+}
+
+async fn rebase(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    let onto = body.map(|b| b.0).unwrap_or_default().onto;
+    Ok(Json(json!({"job": app.rebase_job(&name, onto.as_deref())?})))
+}
+
+async fn rebase_group(State(app): S, UrlPath(group): UrlPath<String>, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
+    let onto = body.map(|b| b.0).unwrap_or_default().onto;
+    Ok(Json(json!({"job": app.rebase_group_job(&group, onto.as_deref())?})))
 }
 
 async fn diff(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
