@@ -10,7 +10,7 @@ from prettytable import PrettyTable
 
 from point_frustums import ROOT_DIR
 from point_frustums.config_dataclasses.dataset import DatasetConfig
-from point_frustums.utils.environment_helpers import data_root_getter
+from point_frustums.utils.environment_helpers import data_root_getter, require_data_root
 
 from point_frustums.geometry.quaternion import (
     apply_quaternion_to_vector,
@@ -27,6 +27,7 @@ class NuScenesEvaluator(Evaluator):
         self.annotations = dataset.annotations
         self.parsed_detections = {"meta": meta, "results": {}}
         data_root = data_root_getter(self.dataset.name, self.dataset.version, root_dir=ROOT_DIR)
+        data_root = require_data_root(data_root, self.dataset.name, self.dataset.version)
         self.db = NuScenes(version=self.dataset.version, dataroot=data_root, verbose=False)
         self.evaluation_dir = evaluation_dir
         if not os.path.exists(evaluation_dir):

@@ -24,6 +24,7 @@ A torch implementation evaluates every validation epoch without writing submissi
 - `Metric/*` has no range filter: targets far outside a model's grid still count.
 - `class_ranges` (e.g. `NUSCENES_CLASS_RANGES`, the official `detection_cvpr_2019` ranges: 50 m for vehicles, 40 m for pedestrians and cycles, 30 m for cones and barriers) drops targets and detections beyond the range of their class, measured in the ground plane from the origin of the boxes' frame (`filter_by_class_range`). PointFrustums and PointPillars log it as a second validation metric under the tag `MetricRange/` (`MetricRange/NDS/val`, `MetricRange/AP/<class>`): the comparable number when the models' extents differ.
 - Unlike the devkit, no filter for boxes without lidar points or inside bike racks.
+- Under DDP, `compute()` gathers the list states of all ranks (`dist_reduce_fx="cat"`: one all_gather per state, also with unequal shards), so every rank computes the NDS of the whole split (`test/metrics/test_nds_ddp.py`).
 
 ## Connected to
 

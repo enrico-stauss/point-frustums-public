@@ -3,7 +3,7 @@ import os
 import random
 from copy import deepcopy
 from functools import cached_property
-from math import ceil, exp, isclose, prod
+from math import exp, isclose, prod
 from typing import Any, Literal
 
 import pytorch_lightning.loggers
@@ -818,13 +818,16 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         # The counters are cumulative; the per-step statistics are averaged over all steps since the last write
         if not self._writes_logs():
             return
+        # compute() sums the counters of all ranks under DDP (a collective: every rank writes at the same step)
         counts = self.featuremap_assignment_count.compute()
         self.log_dict({f"TargetAssignments/Level {k}": v for k, v in enumerate(counts)}, reduce_fx="sum")
         missed_targets = self.missed_targets.compute()
         outflows = self.preassignment_outflows.compute()
         self.log("TargetAssignments/Missed Targets", missed_targets, reduce_fx="sum")
         self.log("TargetAssignments/Number of Outflows", outflows, reduce_fx="sum")
-        # Per step: the mean dynamic k, the mean number of positives per target and the mean IoU of the positives
+        # Per step: the mean dynamic k, the mean number of positives per target and the mean IoU of the positives.
+        #   Under DDP, these (and their epoch means) are those of rank 0: without sync_dist, as a collective in this
+        #   data-dependent branch would deadlock when one rank has no values
         stats = {key: torch.cat(values) for key, values in self._assignment_stats.items() if values}
         names = {"k": "Dynamic k", "positives": "Positives per Target", "iou": "IoU of Positives"}
         for key, values in stats.items():
@@ -1088,8 +1091,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def _post_loss(self, step_output, batch, mode: Literal["train", "val"]):
         if mode != "train":
+            # The epoch mean over the batches of all ranks (each one validates its shard of the split)
             for key, value in step_output["losses"].items():
-                self.log(f"Loss/{key}/{mode}", value, batch_size=len(batch["metadata"]))
+                self.log(f"Loss/{key}/{mode}", value, batch_size=len(batch["metadata"]), sync_dist=True)
             return
         # Lightning writes only every log_every_n_steps-th step: log the mean over the steps since the last write
         for key, value in step_output["losses"].items():
@@ -1200,6 +1204,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         super().on_validation_batch_end(outputs, batch, batch_idx, dataloader_idx)
 
     def on_validation_epoch_end(self) -> None:
+        # compute() gathers the states of all ranks, so the values (and the checkpoint monitor) agree on every rank
         nds = self.nds_val.compute()
         self.log_dict(self.nds_val.log_dict(nds, mode="val"), on_epoch=True)
         self.nds_val.reset()
@@ -1239,12 +1244,12 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         else:
             optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=0.01, amsgrad=False)
         if self.lr_schedule == "one_cycle":
-            steps_per_epoch = ceil(len(self.trainer.train_dataloader) / self.trainer.accumulate_grad_batches)
+            # The optimizer steps of the whole fit: the batches per rank (the sampler is sharded under DDP) by
+            #   accumulate_grad_batches (rounded up), limit_train_batches and max_steps
             lr_scheduler = optim.lr_scheduler.OneCycleLR(
                 optimizer=optimizer,
                 max_lr=self.lr,
-                epochs=self.trainer.max_epochs,
-                steps_per_epoch=steps_per_epoch,
+                total_steps=self.trainer.estimated_stepping_batches,
                 div_factor=50,
                 final_div_factor=self.final_div_factor,
             )
