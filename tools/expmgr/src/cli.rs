@@ -33,7 +33,7 @@ pub enum ClientCommand {
         /// Branch/commit to start from (default: the parent's, else main)
         #[arg(long)]
         base: Option<String>,
-        /// Overlay config files (relative to the repository) resolved onto configs/point_frustums.yaml
+        /// Overlay config files (relative to the repository) resolved onto the base config (train.base_config)
         #[arg(long = "config")]
         configs: Vec<String>,
         #[arg(long, default_value = "")]
@@ -129,8 +129,10 @@ pub enum ClientCommand {
         #[arg(long)]
         experiment: Option<String>,
     },
-    /// Scheduler and machine state
+    /// Scheduler and machine state, and the project (expmgr.toml)
     System,
+    /// Read expmgr.toml again ([project] paths need a restart of the server)
+    Reload,
     /// Groups with their baselines
     Groups,
     /// Set (or with --clear unset) the baseline of the experiment's group
@@ -411,6 +413,7 @@ impl ClientCommand {
                 print(&c.get(&format!("/api/jobs{q}"))?);
             }
             ClientCommand::System => print(&c.get("/api/system")?),
+            ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),
             ClientCommand::Groups => print(&c.get("/api/groups")?),
             ClientCommand::Baseline { id, clear } => {
                 let group = id.split_once('/').context("ids are <group>/<name>")?.0;

@@ -1,0 +1,34 @@
+# The project manifest of expmgr (tools/expmgr): what it needs to know about point-frustums. Every key is optional;
+# paths are relative to the repository. The server reads it at start and on `expmgr reload` (POST /api/reload);
+# command-line flags of `expmgr serve` override it.
+
+[project]
+name = "point-frustums"
+python = ".venv/bin/python"
+state = "training_logs/expmgr"
+experiments = "training_logs/experiments"
+
+[train]
+# Resolves and validates configs: python -m <module> fit --config <base_config> [--config <overlay>...] --print_config
+module = "point_frustums"
+base_config = "configs/point_frustums.yaml"
+# Searched recursively for overlay configs (`*` and `?` within one path component)
+overlay_dirs = ["configs", "training_logs/configs*"]
+
+[worktree]
+# Machine specific files of the main checkout (ignored by git), symlinked into every experiment worktree
+link = [".data-root.yaml"]
+
+[build]
+# The compiled extension: built in the worktree at start unless the cache, keyed by the git hashes of key_paths, has it
+command = ["{python}", "setup.py", "build_ext", "--inplace"]
+key_paths = ["point_frustums/ops/csrc", "setup.py"]
+artifacts = ["point_frustums/_C*.so"]
+
+[external]
+# Trainings started outside of expmgr hold its queue (words: the first anywhere, the others at the start of an argument)
+patterns = ["point_frustums fit"]
+
+# [env]
+# pass = ["AWS_PROFILE"]  # if set, child processes get only these variables (and PATH, HOME, ...) of the server's
+#                         # environment; without it they inherit all of it

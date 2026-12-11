@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
+use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
 use crate::{git, metrics};
@@ -19,6 +20,8 @@ pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
 
 pub struct App {
     pub settings: Settings,
+    /// The project manifest in effect (re-read by POST /reload)
+    manifest: RwLock<Arc<Manifest>>,
     pub db: Mutex<Db>,
     pub auth: crate::auth::Auth,
     /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
@@ -186,6 +189,7 @@ impl App {
         // The shared token of earlier versions is no longer accepted
         let _ = std::fs::remove_file(settings.legacy_token_path());
         Ok(Arc::new(Self {
+            manifest: RwLock::new(Arc::new(settings.manifest.clone())),
             settings,
             db: Mutex::new(db),
             auth,
@@ -222,6 +226,26 @@ impl App {
         self.busy.lock().unwrap().contains(name)
     }
 
+    pub fn manifest(&self) -> Arc<Manifest> {
+        self.manifest.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Read the manifest again. The [project] paths (python, state, experiments) are resolved once at start: a change
+    /// there needs a restart, which the result says
+    pub fn reload_manifest(&self) -> Result<Value> {
+        let new = Manifest::load(&self.settings.repo)?;
+        let paths = |p: &crate::manifest::Project| (p.python.clone(), p.state.clone(), p.experiments.clone());
+        let restart = paths(&self.manifest().project) != paths(&new.project);
+        *self.manifest.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
+        Ok(json!({"reloaded": true, "restart_needed": restart}))
+    }
+
+    /// The variables of the server's environment that child processes get: all, or BASE_ENV and `[env].pass`
+    fn env_pass(&self) -> Option<Vec<String>> {
+        let pass = self.manifest().env.pass.clone()?;
+        Some(crate::manifest::BASE_ENV.iter().map(|s| s.to_string()).chain(pass).collect())
+    }
+
     fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
         let mut env = vec![
             ("PYTHONPATH", format!("{}:{}", worktree.display(), self.settings.pylib.display())),
@@ -240,7 +264,7 @@ impl App {
         let python = self.settings.python.to_string_lossy().to_string();
         let mut all = vec!["-P"];
         all.extend_from_slice(args);
-        procs::run(&python, &all, worktree, &env).await
+        procs::run_with(&python, &all, worktree, &env, self.env_pass().as_deref()).await
     }
 
     // --- cancellable jobs ----------------------------------------------------------------------------------------------
@@ -315,7 +339,7 @@ impl App {
         let python = self.settings.python.to_string_lossy().to_string();
         let mut all = vec!["-P"];
         all.extend_from_slice(args);
-        let out = procs::run_in_group(&python, &all, worktree, &env, |pid| {
+        let out = procs::run_in_group(&python, &all, worktree, &env, self.env_pass().as_deref(), |pid| {
             self.job_procs.lock().unwrap().insert(job, Some(pid));
         })
         .await;
@@ -486,12 +510,18 @@ impl App {
             }
         }
 
-        // The data root link (machine specific, ignored by git)
-        let data_root = repo.join(".data-root.yaml");
-        if data_root.exists() {
-            let target = worktree.join(".data-root.yaml");
-            let _ = std::fs::remove_file(&target);
-            std::os::unix::fs::symlink(&data_root, &target)?;
+        // Links to machine specific files of the main checkout that git ignores (e.g. the data root)
+        let manifest = self.manifest();
+        for rel in &manifest.worktree.link {
+            let source = repo.join(rel);
+            if source.exists() {
+                let target = worktree.join(rel);
+                let _ = std::fs::remove_file(&target);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::os::unix::fs::symlink(&source, &target)?;
+            }
         }
         // The compiled extension, if cached for this version of the sources
         match self.ext_from_cache(worktree, &base_commit).await? {
@@ -515,7 +545,7 @@ impl App {
                     .to_string()
             }
         } else {
-            let mut args = vec!["-m", "point_frustums", "fit", "--config", self.settings.base_config.as_str()];
+            let mut args = vec!["-m", manifest.train.module.as_str(), "fit", "--config", manifest.train.base_config.as_str()];
             let files: Vec<String> = req
                 .config_files
                 .iter()
@@ -577,7 +607,8 @@ impl App {
                     bail!("no such file {file}");
                 }
                 let path = path.display().to_string();
-                let args = ["-m", "point_frustums", "fit", "--config", self.settings.base_config.as_str(), "--config", &path, "--print_config"];
+                let m = self.manifest();
+                let args = ["-m", m.train.module.as_str(), "fit", "--config", m.train.base_config.as_str(), "--config", &path, "--print_config"];
                 self.python(&worktree, &args).await?.check("resolving the config (print_config)")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
@@ -622,8 +653,8 @@ impl App {
         let e = self.get(name)?;
         let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
         let config = self.config_path(&e)?.display().to_string();
-        let out =
-            self.python(&worktree, &["-m", "point_frustums", "fit", "--config", &config, "--print_config"]).await?;
+        let module = self.manifest().train.module.clone();
+        let out = self.python(&worktree, &["-m", &module, "fit", "--config", &config, "--print_config"]).await?;
         Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
     }
 
@@ -910,10 +941,18 @@ impl App {
     }
 
     // --- extension cache -------------------------------------------------------------------------------------------------
+    /// The cache key of the extension sources at `commit`: their git hashes (empty without the first key path, or with
+    /// no build configured)
     async fn ext_key(&self, cwd: &Path, commit: &str) -> String {
-        let csrc = git::tree_hash(cwd, commit, "point_frustums/ops/csrc").await;
-        let setup = git::tree_hash(cwd, commit, "setup.py").await;
-        if csrc.is_empty() { String::new() } else { format!("{}-{}", &csrc[..12.min(csrc.len())], &setup[..12.min(setup.len())]) }
+        let mut parts = vec![];
+        for (i, path) in self.manifest().build.key_paths.iter().enumerate() {
+            let hash = git::tree_hash(cwd, commit, path).await;
+            if i == 0 && hash.is_empty() {
+                return String::new();
+            }
+            parts.push(hash[..12.min(hash.len())].to_string());
+        }
+        parts.join("-")
     }
 
     async fn ext_from_cache(&self, worktree: &Path, commit: &str) -> Result<Option<String>> {
@@ -923,42 +962,58 @@ impl App {
         }
         let dir = self.settings.ext_cache().join(&key);
         let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(None) };
+        let manifest = self.manifest();
+        // The cache is flat: a file goes back to the directory of the artifact pattern it matches
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".so") {
-                std::fs::copy(entry.path(), worktree.join("point_frustums").join(&name))?;
+            if let Some((rel, _)) = manifest.artifacts().find(|(_, pattern)| crate::manifest::glob_match(pattern, &name)) {
+                std::fs::copy(entry.path(), worktree.join(rel).join(&name))?;
                 return Ok(Some(name));
             }
         }
         Ok(None)
     }
 
+    /// The built artifacts in a worktree
+    fn ext_artifacts(&self, worktree: &Path) -> Vec<PathBuf> {
+        let manifest = self.manifest();
+        let mut files = vec![];
+        for (rel, pattern) in manifest.artifacts() {
+            let Ok(entries) = std::fs::read_dir(worktree.join(rel)) else { continue };
+            files.extend(
+                entries.flatten().filter(|e| crate::manifest::glob_match(pattern, &e.file_name().to_string_lossy())).map(|e| e.path()),
+            );
+        }
+        files
+    }
+
     fn ext_to_cache(&self, worktree: &Path, key: &str) -> Result<()> {
         let dir = self.settings.ext_cache().join(key);
-        for entry in std::fs::read_dir(worktree.join("point_frustums"))?.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("_C") && name.ends_with(".so") {
-                std::fs::create_dir_all(&dir)?;
-                let tmp = dir.join(format!("{name}.tmp"));
-                std::fs::copy(entry.path(), &tmp)?;
-                std::fs::rename(&tmp, dir.join(&name))?;
-            }
+        for path in self.ext_artifacts(worktree) {
+            let name = path.file_name().context("artifact name")?.to_string_lossy().to_string();
+            std::fs::create_dir_all(&dir)?;
+            let tmp = dir.join(format!("{name}.tmp"));
+            std::fs::copy(&path, &tmp)?;
+            std::fs::rename(&tmp, dir.join(&name))?;
         }
         Ok(())
     }
 
     /// Fill the cache from the existing worktrees whose extension sources are unmodified
     pub async fn seed_ext_cache(&self) -> Result<usize> {
+        let key_paths = self.manifest().build.key_paths.clone();
+        if key_paths.is_empty() {
+            return Ok(0);
+        }
         let mut added = 0;
         for (path, head) in git::worktrees(&self.settings.repo).await? {
             let wt = PathBuf::from(&path);
-            let has_so = std::fs::read_dir(wt.join("point_frustums"))
-                .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("_C")))
-                .unwrap_or(false);
-            if !has_so {
+            if self.ext_artifacts(&wt).is_empty() {
                 continue;
             }
-            let dirty = git::git(&wt, &["status", "--porcelain", "--", "point_frustums/ops/csrc", "setup.py"]).await;
+            let mut args = vec!["status", "--porcelain", "--"];
+            args.extend(key_paths.iter().map(String::as_str));
+            let dirty = git::git(&wt, &args).await;
             if !dirty.map(|o| o.ok && o.stdout.trim().is_empty()).unwrap_or(false) {
                 continue;
             }
@@ -997,7 +1052,7 @@ impl App {
             .filter_map(|e| e.pid)
             .map(procs::pgid_of)
             .collect();
-        procs::training_processes().into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
+        procs::training_processes(&self.manifest()).into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
     }
 
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
@@ -1057,7 +1112,7 @@ impl App {
 
     /// Legacy runs (directory names under the legacy logs) with a live training process, imported or not yet
     pub fn running_legacy_runs(&self) -> HashSet<String> {
-        let trainings: Vec<_> = procs::training_processes().into_iter().filter(|p| p.kind == "training").collect();
+        let trainings: Vec<_> = procs::training_processes(&self.manifest()).into_iter().filter(|p| p.kind == "training").collect();
         procs::legacy_run_names(&trainings)
             .into_iter()
             .filter(|name| self.settings.legacy_logs.join(name).join("lightning_logs").is_dir())
@@ -1077,9 +1132,10 @@ impl App {
         // The extension: from the cache, else built in the worktree (and cached)
         let key = self.ext_key(&worktree, &commit).await;
         if !key.is_empty() && self.ext_from_cache(&worktree, &commit).await?.is_none() {
-            let python = self.settings.python.to_string_lossy().to_string();
+            let argv = self.manifest().build_argv(&self.settings.python.to_string_lossy());
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
             let env = self.python_env(&worktree, None);
-            let out = procs::run(&python, &["setup.py", "build_ext", "--inplace"], &worktree, &env).await?;
+            let out = procs::run_with(&argv[0], &args, &worktree, &env, self.env_pass().as_deref()).await?;
             std::fs::write(run_dir.join("build.log"), out.log())?;
             out.check("building the extension (see run/build.log)")?;
             self.ext_to_cache(&worktree, &key)?;
@@ -1112,6 +1168,7 @@ impl App {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .env("EXPMGR_LOG", &log);
+        procs::restrict_env(&mut cmd, self.env_pass().as_deref());
         for (k, v) in self.python_env(&worktree, Some(&run_dir)) {
             cmd.env(k, v);
         }

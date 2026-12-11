@@ -42,16 +42,18 @@ enum Command {
         /// The expmgr Python package directory (default: the one next to the sources this binary was built from)
         #[arg(long)]
         pylib: Option<PathBuf>,
-        /// Python interpreter (default: <repo>/.venv/bin/python)
+        /// Python interpreter (default: project.python of expmgr.toml, else <repo>/.venv/bin/python)
         #[arg(long)]
         python: Option<PathBuf>,
         /// Skip the import of the legacy TensorBoard runs at startup
         #[arg(long)]
         no_import: bool,
-        /// expmgr's state directory (default: <repo>/training_logs/expmgr); a separate state makes a separate instance
+        /// expmgr's state directory (default: project.state of expmgr.toml, else <repo>/training_logs/expmgr); a
+        /// separate state makes a separate instance
         #[arg(long)]
         state: Option<PathBuf>,
-        /// Where experiment worktrees and run directories are created (default: <repo>/training_logs/experiments)
+        /// Where experiment worktrees and run directories are created (default: project.experiments of expmgr.toml, else
+        /// <repo>/training_logs/experiments)
         #[arg(long)]
         experiments: Option<PathBuf>,
     },

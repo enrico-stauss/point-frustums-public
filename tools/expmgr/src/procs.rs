@@ -37,10 +37,28 @@ pub fn tail(s: &str, n: usize) -> String {
     chars[chars.len().saturating_sub(n)..].iter().collect()
 }
 
+/// Keep only the `pass` variables of the server's environment (all of it if None); set variables before calling this
+/// would be removed, so set them after
+pub fn restrict_env(cmd: &mut tokio::process::Command, pass: Option<&[String]>) {
+    let Some(pass) = pass else { return };
+    cmd.env_clear();
+    for name in pass {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 /// Run a command to completion (async)
 pub async fn run(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<Output> {
+    run_with(program, args, cwd, env, None).await
+}
+
+/// `run`, with `pass` restricting the inherited environment (see restrict_env)
+pub async fn run_with(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> Result<Output> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    restrict_env(&mut cmd, pass);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -60,6 +78,7 @@ pub async fn run_in_group(
     args: &[&str],
     cwd: &Path,
     env: &[(&str, String)],
+    pass: Option<&[String]>,
     on_spawn: impl FnOnce(i64),
 ) -> Result<Output> {
     let mut cmd = tokio::process::Command::new(program);
@@ -70,6 +89,7 @@ pub async fn run_in_group(
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    restrict_env(&mut cmd, pass);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -167,17 +187,17 @@ pub struct TrainingProcess {
     pub kind: String,
 }
 
-/// All training processes on the machine (`point_frustums fit`, or the expmgr launcher) and the shell scripts that queue
-/// trainings outside of expmgr (`training_logs/configs-*/run_*.sh`): a waiting script starts its next training when
-/// the current one ends, at the same moment expmgr would start the head of its queue
-pub fn training_processes() -> Vec<TrainingProcess> {
+/// All training processes on the machine (the manifest's `[external].patterns`, or the expmgr launcher) and the shell
+/// scripts that queue trainings outside of expmgr (`training_logs/configs-*/run_*.sh`): a waiting script starts its
+/// next training when the current one ends, at the same moment expmgr would start the head of its queue
+pub fn training_processes(manifest: &crate::manifest::Manifest) -> Vec<TrainingProcess> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,command="]).output() else {
         return vec![];
     };
-    parse_processes(&String::from_utf8_lossy(&out.stdout))
+    parse_processes(&String::from_utf8_lossy(&out.stdout), manifest)
 }
 
-pub fn parse_processes(ps: &str) -> Vec<TrainingProcess> {
+pub fn parse_processes(ps: &str, manifest: &crate::manifest::Manifest) -> Vec<TrainingProcess> {
     let mut scripts = std::collections::BTreeSet::new();
     ps.lines()
         .filter_map(|line| {
@@ -187,7 +207,7 @@ pub fn parse_processes(ps: &str) -> Vec<TrainingProcess> {
             let command: String = parts.collect::<Vec<_>>().join(" ");
             let python = command.contains("python") || command.contains("Python");
             let training = python
-                && ((command.contains("point_frustums") && command.contains(" fit")) || command.contains("expmgr.launch"))
+                && (manifest.is_external_training(&command) || command.contains("expmgr.launch"))
                 && !command.contains("--print_config");
             if training {
                 return Some(TrainingProcess { pid, pgid, command, kind: "training".into() });
@@ -249,7 +269,7 @@ mod tests {
  4242 4242 /x/python -P -m point_frustums fit --config a.yaml --print_config
  5000 5000 /x/python -m expmgr.launch fit --config /e/experiment.yaml
  6000 6000 vim training_logs/configs-comparison/cmp-max.yaml";
-        let p = parse_processes(ps);
+        let p = parse_processes(ps, &crate::manifest::Manifest::default());
         let kinds: Vec<(i64, &str)> = p.iter().map(|x| (x.pid, x.kind.as_str())).collect();
         assert_eq!(kinds, [(717, "training"), (31504, "queue script"), (5000, "training")]);
     }
@@ -275,5 +295,16 @@ mod tests {
         let out = run("sh", &["-c", "echo out; echo err >&2; exit 3"], Path::new("/"), &[]).await.unwrap();
         assert!(!out.ok && out.code == Some(3) && out.log() == "out\n\nerr\n");
         assert!(out.check("x").is_err());
+    }
+
+    #[tokio::test]
+    async fn environment_is_restricted_to_the_allowlist() {
+        let set = [("EXPMGR_SET", "1".to_string())];
+        let pass = ["PATH".to_string(), "EXPMGR_TEST_NOT_SET".to_string()];
+        let out = run_with("sh", &["-c", "env"], Path::new("/"), &set, Some(&pass)).await.unwrap();
+        let names: Vec<&str> = out.stdout.lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k).collect();
+        assert!(names.contains(&"PATH") && names.contains(&"EXPMGR_SET") && !names.contains(&"HOME"), "{names:?}");
+        let all = run("sh", &["-c", "env"], Path::new("/"), &[]).await.unwrap();
+        assert!(all.stdout.contains("HOME="));
     }
 }
