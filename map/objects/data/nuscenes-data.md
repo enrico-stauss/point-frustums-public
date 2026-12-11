@@ -19,7 +19,7 @@ Raw trainval lidar is too large to keep on disk, so it is converted part by part
 ## Shape
 
 - Dataset: `point_frustums/dataloaders/nuscenes.py:105`; streaming `:682`; collate `:713`; DataModule `:766`.
-- Streaming build CLI: `python -m point_frustums.dataloaders.build_streaming` (`point_frustums/dataloaders/build_streaming.py:285`); remote storage helpers `point_frustums/utils/storage.py`.
+- Streaming build CLI: `python -m point_frustums.dataloaders.build_streaming` (`point_frustums/dataloaders/build_streaming.py:539`; resumable: per-part raw file lists, `*.prev` restore point, SIGTERM exit 3 at a safe point, pinned `build_config.yaml`, `--source-dir`); remote storage helpers `point_frustums/utils/storage.py`.
 - Sampling: `point_frustums/dataloaders/sampling.py:34` (SamplingConfig), `:67` (frame weights from per-class target counts).
 - Dataset config: `point_frustums/config_dataclasses/dataset.py:108`, YAML `configs/datasets/nuscenes.yaml`.
 - Data roots are cached per machine in `.data-root.yaml` (gitignored); never commit it.
