@@ -8,7 +8,7 @@ import pytest
 import torch
 import yaml
 
-from point_frustums.dataloaders import describe
+from point_frustums.dataloaders import build_streaming, describe
 from point_frustums.utils import storage, stream_sync
 
 from .test_build_streaming import CONFIG, _mini_root
@@ -206,6 +206,27 @@ def test_main_writes_atomically(stream, tmp_path, capsys):
 
 
 # Remote locations, against a local S3 server (moto); skipped if moto is not installed
+
+
+def test_build_hook_keeps_remote_and_never_raises(stream, monkeypatch):
+    # Without the mirror the build cannot read the remote, so its last values are carried over unchanged
+    path = stream / describe.DESCRIPTOR_FILE
+    r2 = {"id": "r2", "kind": "s3", "uri": "s3://b/stream", "status": "ok", "as_of": "2026-12-01T00:00:00Z"}
+    previous = describe.describe(str(stream))
+    previous["streams"][0]["locations"].append(r2)
+    path.write_text(json.dumps(previous))
+    write_state(stream, [1], e1=True)
+    build_streaming.refresh_descriptor(str(stream), None, None)
+    descriptor = json.loads(path.read_text())
+    validate(descriptor)
+    assert locations(descriptor)["r2"] == r2 and "part_entries" in locations(descriptor)["local"]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("describe failed")
+
+    monkeypatch.setattr(describe, "describe", fail)
+    build_streaming.refresh_descriptor(str(stream), None, None)  # Logs a warning, keeps the last descriptor
+    assert json.loads(path.read_text()) == descriptor
 
 
 @pytest.fixture(scope="module")

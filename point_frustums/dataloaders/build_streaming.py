@@ -38,6 +38,10 @@ stream_sync). The local stream must stay a prefix of the mirror: the build refus
 that the local stream does not (then build the next parts straight into the bucket with --output s3://...), and first
 copies what an earlier run failed to copy.
 
+After each part of a local build, the expmgr descriptor <output>/dataset.json is refreshed (point_frustums.dataloaders.
+describe, quick mode; with --mirror including the mirror). It is never copied to the mirror, and a failure to write it
+only logs a warning.
+
 Usage (the dataset, sensor and annotation settings are read from the regular training configs). Credentials and the
 endpoint come from an AWS profile (see point_frustums.utils.storage and scripts/aws_keychain_creds.py), e.g. one for
 Cloudflare R2 with an API token that may read and write the bucket:
@@ -429,6 +433,41 @@ def mirror_stream(output_dir: str, mirror: str) -> None:
         signal.signal(signal.SIGTERM, previous_handler)
 
 
+def refresh_descriptor(output_dir: str, mirror: Optional[str], datamodule) -> None:
+    """
+    Rewrite the expmgr dataset descriptor (<stream>/dataset.json, point_frustums.dataloaders.describe, quick mode) of a
+    local stream. The mirror is read only by a build that copies to it, which has the credentials anyway; otherwise
+    the last remote values are kept. The descriptor is informational: a failure is logged and the build goes on.
+    """
+    path = os.path.join(output_dir, stream_sync.DESCRIPTOR_FILE)
+    try:
+        # describe imports this module
+        # pylint: disable-next=import-outside-toplevel
+        from point_frustums.dataloaders.describe import _read_json, describe, write_descriptor
+
+        previous = _read_json(path)
+        remotes = [
+            location
+            for stream in previous.get("streams", [])
+            for location in stream["locations"]
+            if location["kind"] != "local"
+        ]
+        remote_id = next((loc["id"] for loc in remotes if loc["uri"] == mirror), "remote")
+        descriptor = describe(
+            output_dir,
+            remote=mirror,
+            remote_id=remote_id,
+            profile=os.environ.get("AWS_PROFILE"),
+            previous=previous,
+            datamodule=datamodule,
+        )
+        if mirror is None:  # Not read now: carry the remote locations over unchanged
+            descriptor["streams"][0]["locations"].extend(remotes)
+        write_descriptor(descriptor, path)
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        logger.warning(f"Could not refresh {path}: {type(err).__name__}: {err}")
+
+
 class Termination:
     """
     The SIGTERM handler of a build: exit at once (EXIT_TERMINATED) unless deferred, then exit when the deferred block
@@ -691,6 +730,8 @@ def build(
             )
             if mirror is not None:
                 mirror_stream(output_dir, mirror)
+            if not storage.is_remote(output_dir):  # After the copy, so that the mirror is read with the part
+                refresh_descriptor(output_dir, mirror, datamodule)
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
         if state.in_progress is not None:  # Stopped while fetching or optimizing a part
