@@ -219,7 +219,7 @@ impl App {
     }
 
     /// The environment of a job's process (and of its check): PYTHONPATH with its code, EXPMGR_REPO/RUN_DIR
-    fn job_base_env(&self, t: &Target) -> Vec<(String, String)> {
+    pub(crate) fn job_base_env(&self, t: &Target) -> Vec<(String, String)> {
         let code = t.worktree.clone().unwrap_or_else(|| self.settings.repo.clone());
         self.python_env(&code, t.run_dir.as_deref()).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
@@ -610,6 +610,9 @@ impl App {
         let result = read_json(&spec.result);
         self.db().job_finish(j.id, status, &log, result.as_ref())?;
         tracing::info!("job {} ({}) ended: {status} ({exit:?})", j.id, j.kind);
+        if let Err(e) = self.datasets_after_job(&spec, status, &log, result.as_ref()) {
+            tracing::warn!("datasets after job {}: {e:#}", j.id);
+        }
         Ok(())
     }
 

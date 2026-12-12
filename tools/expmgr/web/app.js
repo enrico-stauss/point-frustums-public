@@ -1932,6 +1932,26 @@
   const isoAgo = (t) => { const s = Date.parse(t); return isFinite(s) ? ago(s / 1000) : "–"; };
   const int = (n) => (n === null || n === undefined ? "–" : Number(n).toLocaleString("en-US"));
   const shortFp = (f) => esc(String(f || "").replace(/^sha1:/, "").slice(0, 10));
+  /* A copy that a job writes or waits to write: the page warns (values change while it runs), the locks decide */
+  const lockBadges = (l) => (l.locks || []).map((k) => `<span class="badge ${k.started ? "running" : "queued"}" title="${k.started ? "being written by" : "waits to write it:"} job ${k.job} (${esc(k.kind)})">${k.started ? "being written" : "write queued"} · job ${k.job}</span>`).join(" ");
+  const lockWarning = (d) => {
+    const ls = d.locations.flatMap((l) => (l.locks || []).filter((k) => k.started).map((k) => `${esc(l.id)} is being written by job ${k.job} (${esc(k.kind)})`));
+    return ls.length ? `<div class="msg info">${ls.join("; ")}: its values change while the job runs; trainings that read it wait for it.</div>` : "";
+  };
+  /* Refresh (the project's describe command as job datasets.describe) and the state of the last one */
+  const canDescribe = () => !!(project && project.datasets && project.datasets.describe);
+  function refreshBar(jobs) {
+    if (!canDescribe()) return "";
+    const j = jobs.find((x) => x.kind === "datasets.describe");
+    const last = !j ? "" : j.status === "running" ? `${jobBadge(j)}${jobProgress(j)}` : `<span class="small faint">last refresh ${ago(j.ended)}</span> ${jobBadge(j)}${j.status === "failed" ? ` <button class="icon" data-dlog="${j.id}">Log</button>` : ""}`;
+    return `<span class="row" style="gap:8px; flex-wrap:wrap">${last}<button data-refresh="0" title="Run the project's describe command (reads the copies again)">Refresh</button>${(project.datasets.describe_full || []).length ? `<button data-refresh="1" title="Also the statistics from the dataset's metadata (slow: minutes)">Full refresh</button>` : ""}</span>`;
+  }
+  function wireRefresh(root, jobs, redraw) {
+    root.querySelectorAll("[data-refresh]").forEach((b) => (b.onclick = async () => {
+      try { const r = await api(`/datasets/refresh${b.dataset.refresh === "1" ? "?full=1" : ""}`, { method: "POST" }); toast(`Describe queued (job ${r.job})`); redraw(); } catch (e) { showError(e.message); }
+    }));
+    root.querySelectorAll("[data-dlog]").forEach((b) => (b.onclick = async () => showError("datasets.describe", (await api(`/jobs/${b.dataset.dlog}/log`).catch(() => ({ text: "" }))).text || "(empty)")));
+  }
   const locName = (l) => `${esc(l.id)}${l.kind && l.kind !== l.id ? ` <span class="faint small">${esc(l.kind)}</span>` : ""}`;
 
   /* One bar per stream and split: built in a local copy, only in a remote one (hatched while it is unreachable), missing
@@ -1963,17 +1983,19 @@
     if (!d.locations) return `<div class="card"><div class="row"><b class="grow">Invalid descriptor</b><span class="badge failed">not read</span></div><div class="mono small faint" style="overflow-wrap:anywhere">${esc(d.path)}</div><div class="msg err">${esc(d.error)}</div></div>`;
     const [family, version] = String(d.id).split("/");
     return `<div class="card"><div class="row" style="flex-wrap:wrap"><a class="grow" href="#/data/${enc(family)}/${enc(version)}"><b>${esc(d.title)}</b></a>
-        ${d.locations.map((l) => `<span class="small">${esc(l.id)} ${locBadge(l)}</span>`).join(" ")}</div>
+        ${d.locations.map((l) => `<span class="small">${esc(l.id)} ${locBadge(l)} ${lockBadges(l)}</span>`).join(" ")}</div>
       <div class="small faint" style="margin:2px 0 8px">${esc(d.id)} · described ${isoAgo(d.generated?.at)}${d.generated?.mode ? ` (${esc(d.generated.mode)})` : ""}${d.parts ? ` · ${d.parts.length} parts` : ""}</div>
       ${d.error ? `<div class="msg err">${esc(d.error)} (showing the last valid content)</div>` : ""}
-      ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}
+      ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}${lockWarning(d)}
       ${coverage(d)}</div>`;
   }
 
   async function dataPage(main, parts) {
     if (parts[1] && parts[2]) return datasetPage(main, `${parts[1]}/${parts[2]}`);
-    main.innerHTML = `<div class="row section"><h1 class="grow">Data</h1></div><div id="ds"></div>`;
+    main.innerHTML = `<div class="row section" style="flex-wrap:wrap"><h1 class="grow">Data</h1><span id="ds-refresh"></span></div><div id="ds"></div>`;
     const draw = async () => {
+      const jobs = canDescribe() ? await api("/jobs?limit=50").catch(() => []) : [];
+      if ($("#ds-refresh")) { morph($("#ds-refresh"), refreshBar(jobs)); wireRefresh($("#ds-refresh"), jobs, draw); }
       // The ones that cannot be read last
       const list = (await api("/datasets")).sort((a, b) => !a.locations - !b.locations || String(a.title).localeCompare(String(b.title)));
       const el = $("#ds");
@@ -2028,7 +2050,7 @@
   async function datasetPage(main, id) {
     main.innerHTML = `<div id="ds"></div>`;
     const draw = async () => {
-      const d = await api(`/datasets/${ep(id)}`);
+      const [d, jobs] = await Promise.all([api(`/datasets/${ep(id)}`), canDescribe() ? api("/jobs?limit=50").catch(() => []) : []]);
       const desc = d.descriptor, el = $("#ds");
       if (!el) return;
       const locs = d.locations;
@@ -2040,14 +2062,14 @@
       const kinds = ((project && project.jobs) || []).filter((k) => k.group === id && k.scope === "global");
       const full = (l, s) => desc.streams.find((x) => x.id === l.stream)?.locations.find((x) => x.id === l.id)?.splits?.[s] || {};
       morph(el, `
-        <div class="row section" style="flex-wrap:wrap"><h1 class="grow"><a class="crumb" href="#/data">Data</a> <span class="crumb">/</span> ${esc(desc.title)}</h1></div>
+        <div class="row section" style="flex-wrap:wrap"><h1 class="grow"><a class="crumb" href="#/data">Data</a> <span class="crumb">/</span> ${esc(desc.title)}</h1>${refreshBar(jobs)}</div>
         <div class="small faint section">${esc(desc.id)} · described ${isoAgo(g.at)} (${esc(g.mode || "?")}) by <span class="mono">${esc(g.by || "?")}</span>${g.commit ? ` at <span class="mono">${esc(String(g.commit).slice(0, 8))}</span>` : ""}
           · <span class="mono" style="overflow-wrap:anywhere">${esc(d.path)}</span></div>
         ${d.error ? `<div class="msg err">${esc(d.error)} (showing the last valid content)</div>` : ""}
-        ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}
+        ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}${lockWarning(d)}
         <div class="grid2 section">
           <div class="card"><h3>Coverage</h3>${coverage(d)}</div>
-          <div class="card"><h3>Copies</h3>${locs.map((l) => `<div style="margin-bottom:8px"><div class="row" style="flex-wrap:wrap">${locName(l)} ${locBadge(l)}${l.prefix_of ? ` <span class="tag" title="the producer checked that this copy holds a prefix of the parts and chunks of ${esc(l.prefix_of)}">prefix of ${esc(l.prefix_of)}</span>` : ""}</div>
+          <div class="card"><h3>Copies</h3>${locs.map((l) => `<div style="margin-bottom:8px"><div class="row" style="flex-wrap:wrap">${locName(l)} ${locBadge(l)} ${lockBadges(l)}${l.prefix_of ? ` <span class="tag" title="the producer checked that this copy holds a prefix of the parts and chunks of ${esc(l.prefix_of)}">prefix of ${esc(l.prefix_of)}</span>` : ""}</div>
               <div class="mono small" style="overflow-wrap:anywhere">${esc(l.uri)}</div>
               <div class="small faint">${l.status === "unreachable" ? `unreachable (${esc(l.error || "?")}), last seen ${isoAgo(l.as_of)}` : l.as_of ? `read ${isoAgo(l.as_of)}` : "not checked yet"}${l.in_progress ? ` · build in progress: ${esc(JSON.stringify(l.in_progress))}` : ""}</div></div>`).join("")}</div></div>
         <div class="card section" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Split</th><th class="n">Scenes</th><th class="n">Frames</th>${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>
@@ -2069,6 +2091,7 @@
         ${kinds.length ? `<div class="card section"><h3>Actions</h3><div class="row" style="flex-wrap:wrap">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
         ${d.also_at.length ? `<div class="small faint section">Also described in ${d.also_at.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")}</div>` : ""}`);
       el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind])));
+      wireRefresh(el, jobs, draw);
     };
     await draw();
     every(10000, draw);
