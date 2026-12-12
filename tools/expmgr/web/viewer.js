@@ -1,4 +1,5 @@
-/* WebGL point cloud viewer. The frame's point records (8 bytes: x, y, z int16 in cm, intensity uint8, pad) are
+/* WebGL point cloud viewer. The frame's point records (8 bytes: x, y, z int16 in cm, intensity uint8, flags uint8;
+   flag bit 0 = an inserted, synthetic point, drawn in magenta in every color mode) are
    uploaded to the GPU as they arrive (the browser inflates the HTTP deflate encoding), so a 60k point frame costs
    ~480 kB of GPU memory and no per-point JavaScript. Boxes are drawn as lines. Rendering happens only on change
    (camera, settings), not in a loop. Controls: drag = orbit, shift/right drag or two fingers = pan, wheel/pinch = zoom. */
@@ -47,7 +48,7 @@
   window.PointColors = PointColors;
 
   const VS_POINTS = `
-    attribute vec3 aPos; attribute float aInt;
+    attribute vec3 aPos; attribute float aInt; attribute float aFlag;
     uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1; uniform float uI0; uniform float uI1;
     varying vec3 vColor;
     vec3 ramp(float t) {               // dark blue -> cyan -> yellow -> white (readable on the dark background)
@@ -63,6 +64,7 @@
               : uMode == 1 ? sqrt(clamp((aInt - uI0) / (uI1 - uI0), 0.0, 1.0))
               : length(p.xy) / 60.0;
       vColor = uMode == 3 ? vec3(0.78) : ramp(t);
+      if (mod(aFlag, 2.0) > 0.5) vColor = vec3(1.0, 0.25, 0.82); // inserted, synthetic point
     }`;
   const FS_POINTS = `
     precision mediump float; varying vec3 vColor;
@@ -291,6 +293,11 @@
         gl.vertexAttribPointer(aPos, 3, gl.SHORT, false, 8, 0);
         gl.enableVertexAttribArray(aInt);
         gl.vertexAttribPointer(aInt, 1, gl.UNSIGNED_BYTE, true, 8, 6);
+        const aFlag = gl.getAttribLocation(this.pts, "aFlag");
+        if (aFlag >= 0) {
+          gl.enableVertexAttribArray(aFlag);
+          gl.vertexAttribPointer(aFlag, 1, gl.UNSIGNED_BYTE, false, 8, 7);
+        }
         gl.uniformMatrix4fv(gl.getUniformLocation(this.pts, "uMVP"), false, mvp);
         gl.uniform1f(gl.getUniformLocation(this.pts, "uSize"), this.settings.size * dpr);
         gl.uniform1i(gl.getUniformLocation(this.pts, "uMode"), this.settings.mode);
@@ -300,6 +307,7 @@
         gl.uniform1f(gl.getUniformLocation(this.pts, "uI1"), this.i1);
         gl.drawArrays(gl.POINTS, 0, this.nPoints);
         gl.disableVertexAttribArray(aInt);
+        if (aFlag >= 0) gl.disableVertexAttribArray(aFlag);
       }
       // grid and boxes
       gl.useProgram(this.lines);

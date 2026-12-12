@@ -3,6 +3,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import zlib
 
 import numpy as np
 import pytest
@@ -52,6 +53,21 @@ def test_pointcloud_roundtrip_and_subsampling():
     assert n == 1000 and len(decode_points(blob)) == 1000
     boxes = encode_boxes(np.zeros((2, 8, 3)) + 1.234, [3, 1], [0.91234, 0.5])
     assert boxes[0] == {"c": 3, "k": [123] * 24, "s": 0.912}
+
+
+def test_pointcloud_flags_survive_subsampling():
+    """Flagged (inserted) points land in the last byte of their record and are all kept when the frame is subsampled"""
+    rng = np.random.default_rng(1)
+    xyz = rng.uniform(-50, 50, size=(5000, 3)).astype(np.float32)
+    flags = np.zeros(5000, np.uint8)
+    flags[-300:] = 1
+    blob, n = encode_points(xyz, None, max_points=1000, flags=flags)
+    records = np.frombuffer(zlib.decompress(blob), dtype=[("p", "<i2", 3), ("i", "u1"), ("f", "u1")])
+    assert n == 1000 and int((records["f"] == 1).sum()) == 300
+    flagged = np.round(xyz[-300:] * 100).astype(np.int16)
+    assert {tuple(p) for p in records["p"][records["f"] == 1]} == {tuple(p) for p in flagged}
+    blob, _ = encode_points(xyz, None, max_points=1000)  # without flags the byte stays 0
+    assert not np.frombuffer(zlib.decompress(blob), dtype=[("p", "<i2", 3), ("i", "u1"), ("f", "u1")])["f"].any()
 
 
 def launch(tmp_path, env: dict | None = None, **kwargs):

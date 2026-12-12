@@ -1535,7 +1535,7 @@
       }));
       viewer.update({ classes: classes.length ? classesShown : null });
       ov.textContent = `${f.n_points.toLocaleString()} points · ${(f.bytes / 1024).toFixed(0)} kB · ${f.source}`;
-      $("#pc-info").innerHTML = `${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}`;
+      $("#pc-info").innerHTML = `${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}${frame.meta.inserted ? ` · <span style="color:${esc(frame.meta.inserted.color || "#ff3fd2")}">■</span> inserted: ${esc((frame.meta.inserted.classes || []).join(", "))} (${Number(frame.meta.inserted.points).toLocaleString()} points, ${Number(frame.meta.inserted.removed_points).toLocaleString()} occluded points removed)` : ""}`;
       counts();
     };
     $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };

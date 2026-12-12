@@ -789,6 +789,9 @@ class NuScenesDataModule(LightningDataModule):
         self.dataset = dataset
         self.sampling = sampling
         self.augmentations = augmentations
+        for split_augmentations in (augmentations or {}).values():
+            for augmentation in split_augmentations or []:
+                augmentation.set_annotations(dataset.annotations)
         self.predict_split = predict_split
         if streaming_data_root is not None and not storage.is_remote(streaming_data_root):
             streaming_data_root = os.path.abspath(os.path.expanduser(streaming_data_root))
