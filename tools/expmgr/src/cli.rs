@@ -140,6 +140,29 @@ pub enum ClientCommand {
         #[arg(long)]
         experiment: Option<String>,
     },
+    /// The jobs of the project (`[[jobs]]` in expmgr.toml) with their parameters
+    JobKinds,
+    /// Check a job without running it (its parameters, and the project's check if it has one)
+    JobCheck {
+        kind: String,
+        #[command(flatten)]
+        target: JobTarget,
+    },
+    /// Queue a job of the project (it starts when its slot is free)
+    JobRun {
+        kind: String,
+        #[command(flatten)]
+        target: JobTarget,
+        /// Wait until it has ended
+        #[arg(long)]
+        wait: bool,
+    },
+    /// The tail of a job's log (also while it runs)
+    JobLog {
+        id: i64,
+        #[arg(long, default_value_t = 20000)]
+        tail: u64,
+    },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
     /// Read expmgr.toml again ([project] paths need a restart of the server)
@@ -158,6 +181,30 @@ pub enum ClientCommand {
         #[arg(long)]
         against: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+pub struct JobTarget {
+    /// The experiment (scopes experiment and checkpoint)
+    #[arg(long)]
+    experiment: Option<String>,
+    /// The checkpoint, relative to the run directory (scope checkpoint)
+    #[arg(long)]
+    ckpt: Option<String>,
+    /// A parameter NAME=VALUE (a multi: comma separated)
+    #[arg(long = "param")]
+    params: Vec<String>,
+}
+
+impl JobTarget {
+    fn body(&self, kind: &str) -> Result<Value> {
+        let mut params = serde_json::Map::new();
+        for p in &self.params {
+            let (k, v) = p.split_once('=').with_context(|| format!("--param {p}: NAME=VALUE"))?;
+            params.insert(k.to_string(), json!(v));
+        }
+        Ok(json!({"kind": kind, "experiment": self.experiment, "ckpt": self.ckpt, "params": params}))
+    }
 }
 
 pub struct Client {
@@ -460,6 +507,18 @@ impl ClientCommand {
             ClientCommand::Jobs { experiment } => {
                 let q = experiment.map(|e| format!("?experiment={}", enc(&e))).unwrap_or_default();
                 print(&c.get(&format!("/api/jobs{q}"))?);
+            }
+            ClientCommand::JobKinds => print(&c.get("/api/job-kinds")?),
+            ClientCommand::JobCheck { kind, target } => {
+                print(&c.send("POST", &format!("/api/job-kinds/{}/check", enc(&kind)), Some(target.body(&kind)?))?)
+            }
+            ClientCommand::JobRun { kind, target, wait } => {
+                let r = c.send("POST", "/api/jobs", Some(target.body(&kind)?))?;
+                let id = r["job"].as_i64().context("no job")?;
+                if wait { print(&c.wait_job(id)?) } else { print(&r) }
+            }
+            ClientCommand::JobLog { id, tail } => {
+                print!("{}", c.get(&format!("/api/jobs/{id}/log?tail={tail}"))?["text"].as_str().unwrap_or(""))
             }
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),

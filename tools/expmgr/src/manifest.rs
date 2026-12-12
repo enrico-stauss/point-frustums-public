@@ -3,6 +3,7 @@
 //! expmgr had hard-coded for point-frustums, so a repository without a manifest behaves as before. Precedence: CLI flag
 //! > manifest > default.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -20,11 +21,10 @@ pub struct Manifest {
     pub external: External,
     pub env: Env,
     pub summary: Vec<Summary>,
+    pub jobs: Vec<JobDef>,
+    /// Capacity per slot name (counted per executor); merged over DEFAULT_SLOTS
+    pub slots: BTreeMap<String, u32>,
     // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
-    #[serde(skip_serializing)]
-    pub jobs: Option<toml::Value>,
-    #[serde(skip_serializing)]
-    pub slots: Option<toml::Value>,
     #[serde(skip_serializing)]
     pub file_roots: Option<toml::Value>,
     #[serde(skip_serializing)]
@@ -41,8 +41,8 @@ impl Default for Manifest {
             external: External::default(),
             env: Env::default(),
             summary: Summary::defaults(),
-            jobs: None,
-            slots: None,
+            jobs: vec![],
+            slots: BTreeMap::new(),
             file_roots: None,
             datasets: None,
         }
@@ -202,6 +202,328 @@ impl Summary {
     }
 }
 
+/// A job the project offers (`[[jobs]]`): a command expmgr starts detached with validated parameters, in a slot,
+/// with progress, result and cancel through files and signals (see jobs.rs)
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobDef {
+    /// Unique name, e.g. `nuscenes.build`
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub scope: Scope,
+    /// A name of `[slots]`: at most its capacity of the jobs in it run at once per executor; none: no limit
+    #[serde(default)]
+    pub slot: Option<String>,
+    #[serde(default = "JobDef::default_executor")]
+    pub executor: String,
+    /// The command, with placeholders (see PLACEHOLDERS); no shell
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub params: Vec<Param>,
+    /// What the job writes (a file; relative to its cwd): `{out}`, removed (and `{out}.partial`) when it is cancelled
+    #[serde(default)]
+    pub out: Option<String>,
+    /// `worktree` (default of the experiment scopes) or `repo`
+    #[serde(default)]
+    pub cwd: Option<Cwd>,
+    /// Locations it reads and writes (absolute paths, `s3://`, `ssh://`): what locks consider (without `check`)
+    #[serde(default)]
+    pub reads: Vec<String>,
+    #[serde(default)]
+    pub writes: Vec<String>,
+    /// Run with the path of a JSON file of the parameters appended; prints the check result (see jobs::CheckResult)
+    #[serde(default)]
+    pub check: Option<Vec<String>>,
+    /// After a cancel (SIGTERM to the job's process), the process group gets SIGKILL this much later
+    #[serde(default = "JobDef::default_kill_after_s")]
+    pub kill_after_s: u64,
+    /// A free label (e.g. a dataset id) that pages use to place the job
+    #[serde(default)]
+    pub group: Option<String>,
+    /// The data type the job produces (`ledger/v1`, `frames/v1`, ...): a viewer of that type is offered even before
+    /// such data exists
+    #[serde(default)]
+    pub produces: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    Global,
+    Experiment,
+    Checkpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cwd {
+    Worktree,
+    Repo,
+}
+
+/// A parameter of a job (also the type list of plan 3's checks)
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    pub name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: ParamType,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// The values of an enum, the allowed values of a multi
+    #[serde(default)]
+    pub choices: Vec<String>,
+    /// A regular expression the whole string matches
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamType {
+    Int,
+    Float,
+    Bool,
+    Enum,
+    String,
+    Multi,
+}
+
+/// Slots every manifest has (capacity 1 unless `[slots]` says otherwise): `analysis` (renders, ledgers), `data`
+/// (dataset builds and syncs), `meta` (dataset descriptions, so that a refresh never waits behind a build)
+pub const DEFAULT_SLOTS: &[(&str, u32)] = &[("analysis", 1), ("data", 1), ("meta", 1)];
+
+/// The placeholders of job templates (besides `{param.<name>}`), and the scope they need
+pub const PLACEHOLDERS: &[(&str, Scope)] = &[
+    ("python", Scope::Global),
+    ("repo", Scope::Global),
+    ("job_id", Scope::Global),
+    ("out", Scope::Global),
+    ("experiment", Scope::Experiment),
+    ("worktree", Scope::Experiment),
+    ("run_dir", Scope::Experiment),
+    ("config", Scope::Experiment),
+    ("ckpt", Scope::Checkpoint),
+    ("ckpt_stem", Scope::Checkpoint),
+    ("ckpt_mtime", Scope::Checkpoint),
+];
+
+impl JobDef {
+    fn default_executor() -> String {
+        "local".into()
+    }
+
+    fn default_kill_after_s() -> u64 {
+        5
+    }
+
+    pub fn cwd(&self) -> Cwd {
+        self.cwd.unwrap_or(if self.scope == Scope::Global { Cwd::Repo } else { Cwd::Worktree })
+    }
+
+    fn validate(&self, slots: &BTreeMap<String, u32>) -> Result<()> {
+        let k = &self.kind;
+        ensure!(
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+            "jobs.kind: letters, digits and . _ - only ({k:?})"
+        );
+        ensure!(!self.argv.is_empty(), "jobs {k:?}: argv is empty");
+        ensure!(!self.executor.is_empty(), "jobs {k:?}: executor is empty");
+        if let Some(slot) = &self.slot {
+            ensure!(slots.contains_key(slot), "jobs {k:?}: unknown slot {slot:?} (see [slots])");
+        }
+        // A data job changes datasets: the locks need to know what it touches
+        if self.slot.as_deref() == Some("data") {
+            ensure!(
+                self.check.is_some() || !self.reads.is_empty() || !self.writes.is_empty(),
+                "jobs {k:?}: a job in the data slot declares check or reads/writes"
+            );
+        }
+        if self.scope == Scope::Global {
+            ensure!(self.cwd() == Cwd::Repo, "jobs {k:?}: a global job runs in the repository (cwd = \"repo\")");
+        }
+        let mut names = std::collections::HashSet::new();
+        for p in &self.params {
+            ensure!(
+                !p.name.is_empty() && p.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "jobs {k:?}: param name: letters, digits and _ only ({:?})",
+                p.name
+            );
+            ensure!(names.insert(&p.name), "jobs {k:?}: param {:?} appears twice", p.name);
+            if matches!(p.kind, ParamType::Enum) {
+                ensure!(!p.choices.is_empty(), "jobs {k:?}: enum param {:?} has no choices", p.name);
+            }
+            if let Some(pattern) = &p.pattern {
+                full_match_regex(pattern).with_context(|| format!("jobs {k:?}: param {:?}: pattern", p.name))?;
+            }
+            if let Some(d) = &p.default {
+                p.value(Some(d)).with_context(|| format!("jobs {k:?}: param {:?}: default", p.name))?;
+            }
+        }
+        let check = |what: &str, t: &str, job_id: bool| -> Result<()> {
+            pieces(t).with_context(|| format!("jobs {k:?}: {what}"))?;
+            for name in placeholders(t) {
+                if let Some(param) = name.strip_prefix("param.") {
+                    ensure!(names.contains(&param.to_string()), "jobs {k:?}: {what}: no param {param:?}");
+                    continue;
+                }
+                let Some((_, scope)) = PLACEHOLDERS.iter().find(|(n, _)| *n == name) else {
+                    anyhow::bail!("jobs {k:?}: {what}: unknown placeholder {{{name}}}");
+                };
+                ensure!(scope_covers(self.scope, *scope), "jobs {k:?}: {what}: {{{name}}} needs scope {scope:?}");
+                ensure!(name != "out" || (self.out.is_some() && what != "out"), "jobs {k:?}: {what}: {{out}} without out");
+                ensure!(name != "job_id" || job_id, "jobs {k:?}: {what}: {{job_id}} is not known yet");
+            }
+            Ok(())
+        };
+        for a in &self.argv {
+            check("argv", a, true)?;
+        }
+        for a in self.check.iter().flatten() {
+            check("check", a, false)?;
+        }
+        if let Some(out) = &self.out {
+            check("out", out, true)?;
+        }
+        for l in self.reads.iter().chain(&self.writes) {
+            check("reads/writes", l, true)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a job of scope `job` knows the placeholders of scope `needed`
+fn scope_covers(job: Scope, needed: Scope) -> bool {
+    match needed {
+        Scope::Global => true,
+        Scope::Experiment => job != Scope::Global,
+        Scope::Checkpoint => job == Scope::Checkpoint,
+    }
+}
+
+/// A piece of a template: text, or a `{name}` placeholder (`{{` and `}}` are literal braces)
+#[derive(Debug, PartialEq)]
+pub enum Piece<'a> {
+    Text(String),
+    Var(&'a str),
+}
+
+pub fn pieces(t: &str) -> Result<Vec<Piece<'_>>> {
+    let mut out = vec![];
+    let mut text = String::new();
+    let mut rest = t;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            text.push(c);
+            rest = &rest[2..];
+        } else if c == '{' {
+            let end = rest.find('}').with_context(|| format!("unclosed {{ in {t:?} (a literal brace is {{{{)"))?;
+            out.push(Piece::Text(std::mem::take(&mut text)));
+            out.push(Piece::Var(&rest[1..end]));
+            rest = &rest[end + 1..];
+        } else {
+            ensure!(c != '}', "a single }} in {t:?} (a literal brace is }}}})");
+            text.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out.push(Piece::Text(text));
+    Ok(out.into_iter().filter(|p| *p != Piece::Text(String::new())).collect())
+}
+
+/// The `{name}` placeholders of a template (none if it is malformed: the manifest validation reports that)
+pub fn placeholders(t: &str) -> Vec<&str> {
+    pieces(t).unwrap_or_default().into_iter().filter_map(|p| if let Piece::Var(v) = p { Some(v) } else { None }).collect()
+}
+
+pub fn full_match_regex(pattern: &str) -> Result<regex_automata::meta::Regex> {
+    Ok(regex_automata::meta::Regex::new(&format!("^(?:{pattern})$"))?)
+}
+
+impl Param {
+    /// The validated value of a parameter (the default if not given): a JSON value of its type. Numbers and booleans
+    /// may come as strings (from a form or the command line)
+    pub fn value(&self, given: Option<&serde_json::Value>) -> Result<serde_json::Value> {
+        use serde_json::Value as V;
+        let n = &self.name;
+        let v = match given.filter(|v| !v.is_null()).or(self.default.as_ref()) {
+            Some(v) => v,
+            None => anyhow::bail!("{n}: required"),
+        };
+        let text = v.as_str().map(str::trim);
+        let range = |x: f64| -> Result<()> {
+            ensure!(self.min.is_none_or(|m| x >= m), "{n}: at least {}", self.min.unwrap_or_default());
+            ensure!(self.max.is_none_or(|m| x <= m), "{n}: at most {}", self.max.unwrap_or_default());
+            Ok(())
+        };
+        Ok(match self.kind {
+            ParamType::Int => {
+                let x = v.as_i64().or_else(|| text.and_then(|t| t.parse().ok())).with_context(|| format!("{n}: an integer"))?;
+                range(x as f64)?;
+                V::from(x)
+            }
+            ParamType::Float => {
+                let x = v.as_f64().or_else(|| text.and_then(|t| t.parse().ok())).filter(|x: &f64| x.is_finite());
+                let x = x.with_context(|| format!("{n}: a number"))?;
+                range(x)?;
+                V::from(x)
+            }
+            ParamType::Bool => V::Bool(match (v.as_bool(), text) {
+                (Some(b), _) => b,
+                (_, Some("true" | "1" | "yes")) => true,
+                (_, Some("false" | "0" | "no")) => false,
+                _ => anyhow::bail!("{n}: true or false"),
+            }),
+            ParamType::Enum => {
+                let t = text.with_context(|| format!("{n}: one of {:?}", self.choices))?;
+                ensure!(self.choices.iter().any(|c| c == t), "{n}: one of {:?}", self.choices);
+                V::from(t)
+            }
+            ParamType::String => {
+                let t = v.as_str().with_context(|| format!("{n}: a string"))?;
+                if let Some(p) = &self.pattern {
+                    ensure!(full_match_regex(p)?.is_match(t), "{n}: does not match {p:?}");
+                }
+                V::from(t)
+            }
+            ParamType::Multi => {
+                let items: Vec<String> = match v {
+                    V::Array(a) => a.iter().map(|x| x.as_str().map(String::from).with_context(|| format!("{n}: strings"))).collect::<Result<_>>()?,
+                    V::String(s) => s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect(),
+                    _ => anyhow::bail!("{n}: a list"),
+                };
+                for i in &items {
+                    ensure!(self.choices.is_empty() || self.choices.contains(i), "{n}: {i:?} is not one of {:?}", self.choices);
+                    if let Some(p) = &self.pattern {
+                        ensure!(full_match_regex(p)?.is_match(i), "{n}: {i:?} does not match {p:?}");
+                    }
+                }
+                V::from(items)
+            }
+        })
+    }
+}
+
+/// A validated parameter value as it appears in a command (a multi: comma separated)
+pub fn param_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
+        other => other.to_string(),
+    }
+}
+
 /// What every child process keeps when `[env].pass` restricts the environment
 pub const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
 
@@ -260,7 +582,27 @@ impl Manifest {
         if let Some(h) = &self.train.frame_hook {
             ensure!(h.contains(':'), "train.frame_hook is module:function ({h:?})");
         }
+        let slots = self.slots();
+        for (name, n) in &slots {
+            ensure!(*n >= 1, "slots.{name}: at least 1");
+        }
+        let mut kinds = std::collections::HashSet::new();
+        for j in &self.jobs {
+            j.validate(&slots)?;
+            ensure!(kinds.insert(&j.kind), "jobs.kind {:?} appears twice", j.kind);
+        }
         Ok(())
+    }
+
+    /// The slots and their capacities: DEFAULT_SLOTS with `[slots]` over them
+    pub fn slots(&self) -> BTreeMap<String, u32> {
+        let mut slots: BTreeMap<String, u32> = DEFAULT_SLOTS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        slots.extend(self.slots.iter().map(|(k, v)| (k.clone(), *v)));
+        slots
+    }
+
+    pub fn job(&self, kind: &str) -> Option<&JobDef> {
+        self.jobs.iter().find(|j| j.kind == kind)
     }
 
     /// The build command for a worktree
@@ -379,7 +721,8 @@ mod tests {
 
     #[test]
     fn later_sections_are_accepted_and_typos_are_not() {
-        assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\n").is_ok());
+        assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
+        assert!(Manifest::parse("[file_roots]\nx = 1\n[datasets]\ny = 2\n").is_ok());
         assert!(Manifest::parse("[trian]\nmodule = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodul = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodule = 3\n").is_err());
@@ -411,6 +754,53 @@ mod tests {
         assert!(Manifest::parse("[[summary]]\nkey = \"a b\"\ntag = \"t\"\n").is_err());
         assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\n[[summary]]\nkey = \"a\"\ntag = \"u\"\n").is_err());
         assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\nbetter = \"up\"\n").is_err());
+    }
+
+    #[test]
+    fn jobs_are_validated() {
+        let job = |extra: &str| Manifest::parse(&format!("[[jobs]]\nkind = \"a.b\"\nargv = [\"{{python}}\", \"x\"]\n{extra}"));
+        let m = job("scope = \"checkpoint\"\nslot = \"analysis\"\nproduces = \"ledger/v1\"\nout = \"{run_dir}/{ckpt_stem}-{param.n}.db\"\n[[jobs.params]]\nname = \"n\"\ntype = \"int\"\ndefault = 600\n").unwrap();
+        let j = &m.jobs[0];
+        assert_eq!((j.scope, j.cwd(), j.kill_after_s, j.executor.as_str()), (Scope::Checkpoint, Cwd::Worktree, 5, "local"));
+        assert_eq!(m.job("a.b").unwrap().produces.as_deref(), Some("ledger/v1"));
+        assert_eq!(m.slots()["meta"], 1);
+        assert!(job("slot = \"gpu\"\n").is_err(), "unknown slot");
+        assert!(Manifest::parse("[slots]\ngpu = 2\n[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\nslot = \"gpu\"\n").is_ok());
+        assert!(job("slot = \"data\"\n").is_err(), "a data job declares what it touches");
+        assert!(job("slot = \"data\"\nwrites = [\"s3://b/p\"]\n").is_ok());
+        assert!(job("slot = \"data\"\ncheck = [\"{python}\", \"-m\", \"c\"]\n").is_ok());
+        assert!(job("out = \"{ckpt}.db\"\n").is_err(), "a global job has no checkpoint");
+        assert!(job("out = \"{nope}\"\n").is_err());
+        assert!(job("out = \"{param.n}\"\n").is_err(), "no such param");
+        assert!(job("check = [\"c\", \"{job_id}\"]\n").is_err(), "the check runs before the job exists");
+        assert!(job("check = [\"c\", \"{out}\"]\n").is_err(), "no out");
+        assert!(job("cwd = \"worktree\"\n").is_err(), "a global job runs in the repository");
+        assert!(job("[[jobs.params]]\nname = \"e\"\ntype = \"enum\"\n").is_err(), "an enum has choices");
+        assert!(job("[[jobs.params]]\nname = \"s\"\ntype = \"string\"\npattern = \"(\"\n").is_err());
+        assert!(job("[[jobs.params]]\nname = \"n\"\ntype = \"int\"\nmax = 3\ndefault = 5\n").is_err(), "default out of range");
+        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\n[[jobs]]\nkind = \"a\"\nargv = [\"y\"]\n").is_err());
+        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({{1: 2}})\"]\n").is_ok());
+        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({1: 2})\"]\n").is_err());
+    }
+
+    #[test]
+    fn param_values() {
+        let p = |t: &str| -> Param { toml::from_str(t).unwrap() };
+        let int = p("name = \"n\"\ntype = \"int\"\nmin = 1\nmax = 10\n");
+        assert_eq!(int.value(Some(&serde_json::json!("7"))).unwrap(), 7);
+        assert!(int.value(Some(&serde_json::json!(11))).is_err() && int.value(None).is_err() && int.value(Some(&serde_json::json!(1.5))).is_err());
+        let multi = p("name = \"m\"\ntype = \"multi\"\nchoices = [\"a\", \"b\"]\ndefault = [\"a\"]\n");
+        assert_eq!(multi.value(None).unwrap(), serde_json::json!(["a"]));
+        assert_eq!(param_text(&multi.value(Some(&serde_json::json!("a, b"))).unwrap()), "a,b");
+        assert!(multi.value(Some(&serde_json::json!(["c"]))).is_err());
+        let s = p("name = \"s\"\ntype = \"string\"\npattern = \"[a-z]+\"\n");
+        assert!(s.value(Some(&serde_json::json!("abc"))).is_ok() && s.value(Some(&serde_json::json!("abc1"))).is_err());
+        let b = p("name = \"b\"\ntype = \"bool\"\ndefault = false\n");
+        assert_eq!(b.value(Some(&serde_json::json!("true"))).unwrap(), true);
+        let e = p("name = \"e\"\ntype = \"enum\"\nchoices = [\"val\", \"train\"]\n");
+        assert!(e.value(Some(&serde_json::json!("val"))).is_ok() && e.value(Some(&serde_json::json!("test"))).is_err());
+        let f = p("name = \"f\"\ntype = \"float\"\n");
+        assert_eq!(param_text(&f.value(Some(&serde_json::json!(0.5))).unwrap()), "0.5");
     }
 
     #[test]

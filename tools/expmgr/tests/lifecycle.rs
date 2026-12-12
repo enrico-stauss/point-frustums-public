@@ -591,35 +591,100 @@ async fn housekeeping() {
     assert!(!legacy.exists());
 }
 
-static TEST_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Jobs of the toy project: inline scripts (literal braces doubled), a check that replaces the command, a slot of one
+const TOY_JOBS: &str = r#"
+[[jobs]]
+kind = "toy.py"
+title = "Run a Python snippet"
+slot = "analysis"
+argv = ["{python}", "-c", "{param.script}"]
+out = "out"
+produces = "toy/v1"
+[[jobs.params]]
+name = "script"
+type = "string"
+
+[[jobs]]
+kind = "toy.sh"
+argv = ["/bin/sh", "-c", "{param.script}"]
+kill_after_s = 1
+[[jobs.params]]
+name = "script"
+type = "string"
+
+[[jobs]]
+kind = "toy.progress"
+argv = ["/bin/sh", "-c", "echo '{{\"done\": 2, \"total\": 4, \"unit\": \"frames\"}}' >\"$EXPMGR_PROGRESS\"; sleep {param.secs}; echo '{{\"n\": {param.n}, \"job\": '$EXPMGR_JOB_ID'}}' >\"$EXPMGR_RESULT\"; echo hello {param.n}"]
+slot = "data"
+writes = ["{repo}/data"]
+[[jobs.params]]
+name = "n"
+type = "int"
+min = 1
+[[jobs.params]]
+name = "secs"
+type = "float"
+default = 1.5
+
+[[jobs]]
+kind = "toy.checked"
+scope = "experiment"
+argv = ["/bin/sh", "-c", "echo template"]
+check = ["/bin/sh", "{repo}/check.sh", "{experiment}"]
+[[jobs.params]]
+name = "n"
+type = "int"
+"#;
+
+/// The check of toy.checked: refuses n = 0, else replaces the command (and says what it writes)
+const TOY_CHECK: &str = r#"case "$(cat "$2")" in
+  *'"n":0'*) echo '{"ok": false, "errors": ["n must not be 0"]}' ;;
+  *) echo '{"ok": true, "argv": ["/bin/sh", "-c", "echo replaced for '"$1"'"], "writes": ["/tmp/toy"], "warnings": ["w"]}' ;;
+esac
+"#;
+
+/// The toy project with its jobs
+fn job_project() -> tempfile::TempDir {
+    let repo = project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}")).unwrap();
+    std::fs::write(repo.path().join("check.sh"), TOY_CHECK).unwrap();
+    repo
+}
+
+async fn run_job(h: &Harness, kind: &str, params: Value) -> i64 {
+    h.send(Method::POST, "/api/jobs", json!({"kind": kind, "params": params})).await["job"].as_i64().unwrap()
+}
+
+async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    for _ in 0..150 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out: {what}");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jobs_are_cancelled() {
-    let repo = project();
+    let repo = job_project();
     let h = harness(repo.path()).await;
     let marker = repo.path().join("child.pid");
     let partial = repo.path().join("out.partial");
     std::fs::write(&partial, "half a ledger").unwrap();
-    // A helper with a worker process of its own (like a DataLoader worker), both sleeping
+    // A job with a worker process of its own (like a DataLoader worker), both sleeping
     let script = format!(
         "import os, subprocess, sys, time\np = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n\
          open({:?}, 'w').write(str(p.pid))\ntime.sleep(120)\n",
         marker.display().to_string()
     );
-    let worktree = repo.path().to_path_buf();
-    let running = h
-        .app
-        .spawn_python_job(None, "ledger", worktree.clone(), &["-c", &script], Some(&TEST_SLOT), Some(partial.clone()), None)
-        .unwrap();
+    let running = run_job(&h, "toy.py", json!({"script": script})).await;
     // A second one waits for the slot
-    let waiting = h.app.spawn_python_job(None, "ledger", worktree, &["-c", "print('ran')"], Some(&TEST_SLOT), None, None).unwrap();
-    for _ in 0..100 {
-        if marker.exists() && !std::fs::read_to_string(&marker).unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let waiting = run_job(&h, "toy.py", json!({"script": "print('ran')"})).await;
+    wait_until("the worker runs", async || marker.exists() && !std::fs::read_to_string(&marker).unwrap().is_empty()).await;
     let child: i64 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let job = h.get(&format!("/api/jobs/{waiting}")).await;
+    assert_eq!((job["status"].as_str(), &job["progress"]["started"]), (Some("running"), &Value::Null), "{job}");
 
     // Cancelling the waiting one ends it at once, without running it
     assert_eq!(h.send(Method::POST, &format!("/api/jobs/{waiting}/cancel"), json!({})).await["status"], "cancelled");
@@ -630,13 +695,7 @@ async fn jobs_are_cancelled() {
     let job = h.wait_job(running).await;
     assert_eq!(job["status"], "cancelled", "{job}");
     assert!(t0.elapsed() < Duration::from_secs(10));
-    for _ in 0..50 {
-        if !expmgr::procs::alive(child) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!expmgr::procs::alive(child), "the worker survived");
+    wait_until("the worker is killed", async || !expmgr::procs::alive(child)).await;
     assert!(!partial.exists());
     // The waiting job never ran, even though the slot is free now
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -646,6 +705,188 @@ async fn jobs_are_cancelled() {
     // A finished job cannot be cancelled
     let (status, _) = h.call(Method::POST, &format!("/api/jobs/{running}/cancel"), None, true).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// SIGTERM goes to the job's process alone (it stops at a safe point, exit code 3); one that ignores it is killed with
+/// its group after kill_after_s; exit code 3 alone means cancelled
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_signals_the_process_then_kills_the_group() {
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let started = repo.path().join("started");
+    let worker = repo.path().join("worker");
+    // The process traps TERM and exits 3; its worker would die from a TERM to the group, but must not get one
+    let script = format!(
+        "sh -c 'trap \"\" INT; trap \"echo worker got TERM >{w}; exit 9\" TERM; sleep 30 & wait $!' & echo $! >{w}.pid; \
+         trap 'sleep 0.3; echo safe point; exit 3' TERM; touch {s}; sleep 30 & wait $!",
+        w = worker.display(),
+        s = started.display()
+    );
+    let id = run_job(&h, "toy.sh", json!({"script": script})).await;
+    wait_until("it runs", async || started.exists()).await;
+    assert_eq!(h.send(Method::POST, &format!("/api/jobs/{id}/cancel"), json!({})).await["status"], "stopping");
+    let job = h.wait_job(id).await;
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert!(job["log"].as_str().unwrap().contains("safe point"), "{job}");
+    assert!(!worker.exists(), "the worker got TERM");
+    // The worker that outlived the process is killed with the group
+    let wpid: i64 = std::fs::read_to_string(format!("{}.pid", worker.display())).unwrap().trim().parse().unwrap();
+    wait_until("the worker is killed", async || !expmgr::procs::alive(wpid)).await;
+
+    // Ignores TERM: SIGKILL after kill_after_s (1 s)
+    let _ = std::fs::remove_file(&started);
+    let id = run_job(&h, "toy.sh", json!({"script": format!("trap '' TERM; touch {}; sleep 30", started.display())})).await;
+    wait_until("it runs", async || started.exists()).await;
+    let t0 = std::time::Instant::now();
+    h.send(Method::POST, &format!("/api/jobs/{id}/cancel"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.get(&format!("/api/jobs/{id}")).await["status"], "running", "TERM is ignored");
+    let job = h.wait_job(id).await;
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert!(t0.elapsed() >= Duration::from_secs(1) && t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+
+    let id = run_job(&h, "toy.sh", json!({"script": "exit 3"})).await;
+    assert_eq!(h.wait_job(id).await["status"], "cancelled");
+    let id = run_job(&h, "toy.sh", json!({"script": "echo bad; exit 4"})).await;
+    let job = h.wait_job(id).await;
+    assert_eq!(job["status"], "failed");
+    assert!(job["log"].as_str().unwrap().contains("bad\n\n(exit code 4)"), "{job}");
+}
+
+/// Progress, result and log of a manifest job; parameters are validated; a check refuses or replaces the command
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_jobs_report_progress_and_results() {
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let kinds = h.get("/api/job-kinds").await;
+    assert_eq!(kinds.as_array().unwrap().len(), 4);
+    assert_eq!((kinds[0]["kind"].as_str(), kinds[0]["produces"].as_str()), (Some("toy.py"), Some("toy/v1")));
+    assert_eq!(h.get("/api/system").await["project"]["slots"], json!({"analysis": 1, "data": 1, "meta": 1}));
+
+    // Parameters: checked without running
+    let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": 0, "x": 1}})).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["errors"].to_string(), json!(["x: no such parameter; n: at least 1"]).to_string(), "{r}");
+    let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": "2"}})).await;
+    assert_eq!((r["ok"].as_bool(), r["writes"][0].as_str()), (Some(true), Some(format!("{}/data", repo.path().canonicalize().unwrap().display()).as_str())), "{r}");
+    let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.progress", "params": {}})), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "nope"})), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let id = run_job(&h, "toy.progress", json!({"n": 7})).await;
+    let mut seen = Value::Null;
+    wait_until("progress", async || {
+        seen = h.get(&format!("/api/jobs/{id}")).await;
+        seen["progress"]["done"] == 2
+    })
+    .await;
+    let p = &seen["progress"];
+    assert_eq!((p["total"].as_i64(), p["unit"].as_str()), (Some(4), Some("frames")), "{seen}");
+    assert!(p["started"].as_f64().is_some() && p["eta"].as_f64().is_some() && p["seconds_per_frame"] == p["seconds_per_unit"], "{seen}");
+    assert_eq!(seen["slot"], "data");
+    assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", repo.path().canonicalize().unwrap().display())]));
+    let job = h.wait_job(id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["result"], json!({"n": 7, "job": id}));
+    assert_eq!(job["params"], json!({"n": 7, "secs": 1.5}));
+    assert!(job["log"].as_str().unwrap().ends_with("hello 7\n"), "{job}");
+    let log = h.get(&format!("/api/jobs/{id}/log?tail=8")).await;
+    assert_eq!(log["text"], "hello 7\n");
+
+    // The check runs with the parameters (and the experiment); it refuses, or replaces the command
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"experiment": "g/c", "params": {"n": 0}})).await;
+    assert_eq!((r["ok"].as_bool(), r["errors"][0].as_str()), (Some(false), Some("n must not be 0")), "{r}");
+    let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"params": {"n": 1}})).await;
+    assert_eq!(r["ok"], false, "an experiment job needs its experiment: {r}");
+    let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.checked", "experiment": "g/c", "params": {"n": 0}})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("n must not be 0"), "{body}");
+    let id = h.send(Method::POST, "/api/jobs", json!({"kind": "toy.checked", "experiment": "g/c", "params": {"n": 1}})).await["job"].as_i64().unwrap();
+    let job = h.wait_job(id).await;
+    assert_eq!((job["status"].as_str(), job["experiment"].as_str()), (Some("done"), Some("g/c")), "{job}");
+    assert!(job["log"].as_str().unwrap().contains("replaced for g/c\n") && !job["log"].as_str().unwrap().contains("template"), "{job}");
+    let spec = &h.get(&format!("/api/jobs/{id}")).await["spec"];
+    assert_eq!((spec["writes"].clone(), spec["warnings"].clone()), (json!(["/tmp/toy"]), json!(["w"])));
+    assert_eq!(spec["cwd"], h.get("/api/experiments/g/c").await["worktree"]);
+
+    // The ledger route queues a detached job in the analysis slot, its size known before the model loads
+    let run_dir = PathBuf::from(h.get("/api/experiments/g/c").await["run_dir"].as_str().unwrap().to_string());
+    std::fs::create_dir_all(run_dir.join("ckpts")).unwrap();
+    std::fs::write(run_dir.join("ckpts/last.ckpt"), "not a checkpoint").unwrap();
+    let id = h.send(Method::POST, "/api/experiments/g/c/ledgers", json!({"ckpt": "ckpts/last.ckpt", "frames": 10})).await["job"].as_i64().unwrap();
+    let job = h.get(&format!("/api/jobs/{id}")).await;
+    assert_eq!((job["kind"].as_str(), job["slot"].as_str(), job["detached"].as_bool()), (Some("ledger"), Some("analysis"), Some(true)), "{job}");
+    assert!(job["spec"]["argv"].as_array().unwrap().iter().any(|a| a == "expmgr.ledger"), "{job}");
+    assert!(job["spec"]["out"].as_str().unwrap().contains("/ledgers/last-val-10-"), "{job}");
+    let progress: Value = serde_json::from_str(&std::fs::read_to_string(job["spec"]["progress"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(progress, json!({"done": 0, "total": 10, "unit": "frames"}));
+    assert_eq!(h.wait_job(id).await["status"], "failed", "the toy checkpoint does not load");
+}
+
+/// A pre-start hook (locks, disk space) holds a job whose slot is free, with its reason, until it says go
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_start_hook_holds_a_job() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let (o, s) = (open.clone(), seen.clone());
+    h.app.add_pre_start_hook(Arc::new(move |spec, _others| {
+        s.lock().unwrap().push(spec.writes.clone());
+        if o.load(Ordering::SeqCst) { expmgr::jobs::Gate::Go } else { expmgr::jobs::Gate::Wait("data is locked".into()) }
+    }));
+    let id = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0})).await;
+    wait_until("it waits", async || h.get(&format!("/api/jobs/{id}")).await["progress"]["waiting"] == "data is locked").await;
+    assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", repo.path().canonicalize().unwrap().display())]);
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(h.wait_job(id).await["status"], "done");
+}
+
+/// Jobs outlive the server: a new one on the same database adopts the running job (and finishes it) and starts the
+/// one that waited for the slot; a job whose process vanished without an exit code is lost
+#[test]
+fn jobs_survive_a_restart() {
+    let repo = job_project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (first, second, lost) = rt1.block_on(async {
+        let first = run_job(&h, "toy.progress", json!({"n": 1, "secs": 3})).await;
+        let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0})).await;
+        let lost = run_job(&h, "toy.sh", json!({"script": "sleep 30"})).await;
+        wait_until("both run", async || {
+            let ok = |j: Value| j["progress"]["started"].is_f64();
+            ok(h.get(&format!("/api/jobs/{first}")).await) && ok(h.get(&format!("/api/jobs/{lost}")).await)
+        })
+        .await;
+        assert_eq!(h.get(&format!("/api/jobs/{second}")).await["progress"]["started"], Value::Null, "the slot is taken");
+        (first, second, lost)
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+    // While no server runs: one job's process is killed with its waiter (no exit code)
+    let state: Value = {
+        let db = expmgr::db::Db::open(&db_path).unwrap();
+        serde_json::from_value(db.job(lost).unwrap().unwrap().executor_state.unwrap()).unwrap()
+    };
+    expmgr::procs::signal_tree(state["pid"].as_i64().unwrap(), libc::SIGKILL);
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let job = h.wait_job(first).await;
+        assert_eq!((job["status"].as_str(), &job["result"]), (Some("done"), &json!({"n": 1, "job": first})), "{job}");
+        let job = h.wait_job(second).await;
+        assert_eq!((job["status"].as_str(), &job["result"]), (Some("done"), &json!({"n": 2, "job": second})), "{job}");
+        let job = h.wait_job(lost).await;
+        assert_eq!(job["status"], "failed");
+        assert!(job["log"].as_str().unwrap().contains("(lost"), "{job}");
+    });
+    drop(h);
+    rt2.shutdown_background();
 }
 
 /// The project comes from the toy's expmgr.toml: /system shows it, overlays are listed from its directories, and a

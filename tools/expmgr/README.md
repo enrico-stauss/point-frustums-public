@@ -52,6 +52,32 @@ experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits). Every ke
 defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
+### Jobs
+
+`[[jobs]]` in the manifest declares commands expmgr runs for the project (dataset builds, syncs, analyses): `kind`,
+`title`, `scope` (`global` | `experiment` | `checkpoint`), `slot` (a name of `[slots]`; default slots `analysis`,
+`data`, `meta` with one place each, counted per executor), `argv` (no shell; placeholders `{python} {repo} {job_id}
+{out} {experiment} {worktree} {run_dir} {config} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
+`{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, default, min, max, choices, pattern, help`), `out`
+(removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
+`group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
+`reads`/`writes`.
+
+- `check` (an argv) runs with a JSON file of the validated parameters appended and prints `{ok, errors[],
+  warnings[], argv?, reads[], writes[], disk[{path, bytes}], estimate_s?}`; with `argv` that command runs instead of
+  the template. It runs at submission and again right before the start.
+- Jobs run detached like trainings (own process group, log `<state>/jobs/<id>.log`, exit code in `<log>.exit`): they
+  survive a restart of the server, which adopts them; jobs waiting for their slot start later. A pre-start hook
+  (`App::add_pre_start_hook`: locks, disk space) may hold a job whose slot is free.
+- The job reports through files named by its environment (`expmgr.job.progress(...)`, `expmgr.job.result({...})`):
+  `EXPMGR_PROGRESS` (`{done, total, unit, phase?, message?, safe_to_cancel?}`; the server adds the rate and ETA),
+  `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`.
+- Cancel: SIGTERM to the job's process alone (it stops its workers at a safe point), SIGKILL to its process group
+  `kill_after_s` later. Exit code 3, or any end after a cancel, is `cancelled`; 0 is `done`; else `failed`.
+
+Renders and ledgers are built-in jobs of this kind (render without a slot, ledgers in `analysis`). The UI offers a form
+per job: global ones on the System page, the others on an experiment's overview.
+
 ### Access and devices
 
 - **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
@@ -175,6 +201,8 @@ expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
+expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
+expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 ```
 
@@ -223,8 +251,12 @@ All under `/api`, JSON unless noted:
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
 | PUT | `/queue` | `{order: [all queued names]}` |
-| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import |
-| POST | `/jobs/{id}/cancel` | cancel a render or ledger job: a waiting one never starts, a running one is stopped with its process group (SIGTERM, SIGKILL after 5 s), a ledger's partial file is removed → `{status: cancelled \| stopping}` |
+| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import, manifest jobs (`progress` while running; `/jobs/{id}` with its `spec`) |
+| POST | `/jobs` | `{kind, experiment?, ckpt?, params}` → `{job}` (a job of the manifest; its check must pass) |
+| GET | `/jobs/{id}/log?tail=` | the tail of a job's log (also while it runs) |
+| GET | `/job-kinds` | the manifest's `[[jobs]]` |
+| POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) |
+| POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
 | POST | `/reload` | read `expmgr.toml` again |
@@ -233,11 +265,11 @@ All under `/api`, JSON unless noted:
 
 ```
 tools/expmgr/
-  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), jobs.rs (detached jobs), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
-              ledger.py (object ledgers), configdocs.py (parameter descriptions)
+              ledger.py (object ledgers), configdocs.py (parameter descriptions), job.py (progress and result of a job)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
