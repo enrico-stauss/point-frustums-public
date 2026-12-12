@@ -18,7 +18,9 @@ experiments of this repository, plus a Python side that logs into SQLite.
   `training_logs/configs-*/run_*.sh`), so that two trainings never share the GPU by accident. An experiment can be
   marked to ignore them (Overview → Options), e.g. a small CPU debug run.
 - **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
-  server re-adopts it by pid at the next start.
+  server re-adopts it by pid at the next start. A waiter shell writes the exit code to `run/run.log.exit`, so it is
+  known even if the training ended while no server ran. Trainings start, are polled and signalled through an executor
+  (`src/executor/`; this machine: `local`), stored as `executor`/`executor_state` of the experiment.
 - **Metrics in SQLite.** The launcher adds a logger and a callback to the configured ones (TensorBoard keeps working):
   scalars, progress heartbeats (for an exact ETA), events, and point cloud frames go into `run/metrics.db`. Runs logged
   to TensorBoard before expmgr are imported read-only into the group of their name prefix (`cmp-max` → `cmp`; movable)

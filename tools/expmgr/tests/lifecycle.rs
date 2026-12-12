@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState};
 use expmgr::{api, app::App, settings};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -147,6 +148,10 @@ impl Harness {
 }
 
 async fn harness(repo: &Path) -> Harness {
+    harness_with(repo, None).await
+}
+
+async fn harness_with(repo: &Path, executor: Option<Arc<dyn Executor>>) -> Harness {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var("EXPMGR_TEST_PYTHON")
         .map(PathBuf::from)
@@ -158,7 +163,10 @@ async fn harness(repo: &Path) -> Harness {
     s.caffeinate = false;
     s.tick = Duration::from_millis(300);
     s.reimport_every = Duration::from_secs(3600);
-    let app = App::new(s).unwrap();
+    let app = match executor {
+        Some(x) => App::with_executor(s, x).unwrap(),
+        None => App::new(s).unwrap(),
+    };
     tokio::spawn(app.clone().scheduler());
     let token = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
     Harness { router: api::router(app.clone()), app, token }
@@ -758,4 +766,133 @@ async fn rebase_onto_main() {
     let (status, body) = h.call(Method::POST, "/api/experiments/rb/a/rebase", Some(json!({})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("cannot be rebased"), "{body}");
+}
+
+/// An executor that runs nothing: it records what it is asked to start and signal, and ends the process on SIGINT
+#[derive(Default)]
+struct FakeExecutor {
+    spawned: std::sync::Mutex<Vec<ProcSpec>>,
+    signals: std::sync::Mutex<Vec<i32>>,
+    ended: std::sync::Mutex<Option<i32>>,
+}
+
+impl Executor for FakeExecutor {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
+        self.spawned.lock().unwrap().push(p.clone());
+        let log = p.log.display().to_string();
+        Box::pin(async move {
+            Ok(Handle { executor: "fake".into(), pid: 4242, boot_id: "b".into(), started: 1.0, run_dir: String::new(), log })
+        })
+    }
+
+    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, RunState> {
+        let state = match *self.ended.lock().unwrap() {
+            Some(code) => RunState::Gone { exit: Some(code) },
+            None => RunState::Alive,
+        };
+        Box::pin(async move { state })
+    }
+
+    fn signal<'a>(&'a self, _h: &'a Handle, sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+        self.signals.lock().unwrap().push(sig);
+        if sig == libc::SIGINT {
+            *self.ended.lock().unwrap() = Some(130);
+        }
+        Box::pin(async { Ok(true) })
+    }
+
+    fn checkpoints<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+}
+
+/// The scheduler starts, watches and stops a training only through its executor: what it launches, the handle it
+/// stores, the signal of Stop, and the exit code the executor reports
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trainings_go_through_the_executor() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    let h = harness_with(repo.path(), Some(fake.clone())).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
+    let e = h.wait_status("g/f", &["running"], 60).await;
+    assert_eq!((e["executor"].as_str(), e["pid"].as_i64(), e["alive"].as_bool()), (Some("fake"), Some(4242), Some(true)));
+    assert_eq!(e["executor_state"]["run_dir"], e["run_dir"], "{e}");
+    {
+        let spawned = fake.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        let p = &spawned[0];
+        assert!(p.argv.ends_with(&["fit".into(), "--config".into(), format!("{}/experiments/g/f/config.yaml", e["worktree"].as_str().unwrap())]), "{:?}", p.argv);
+        assert_eq!(p.cwd, PathBuf::from(e["worktree"].as_str().unwrap()));
+        assert_eq!(p.log, Path::new(e["run_dir"].as_str().unwrap()).join("run.log"));
+        assert!(p.keep_awake && p.env.iter().any(|(k, _)| k == "PYTHONPATH"), "{:?}", p.env);
+    }
+    h.send(Method::POST, "/api/experiments/g/f/stop", json!({})).await;
+    let e = h.wait_status("g/f", &["stopped", "failed", "interrupted"], 30).await;
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
+    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(e["alive"], false);
+}
+
+/// A training that ends while no server runs: the next server reads its exit code from the `.exit` file its waiter
+/// wrote (the launcher recorded nothing, as when it is killed)
+#[test]
+fn exit_code_is_read_after_a_restart() {
+    let repo = project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (run_dir, worktree) = rt1.block_on(async {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "x"})).await;
+        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        let e = h.get("/api/experiments/g/x").await;
+        (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+
+    // As if the previous server had launched it: a process that ends with 5 while no server watches
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let spec = ProcSpec {
+        argv: ["/bin/sh", "-c", "sleep 0.5; exit 5"].map(String::from).into(),
+        cwd: worktree,
+        log: run_dir.join("run.log"),
+        ..Default::default()
+    };
+    let mut handle = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
+    handle.run_dir = run_dir.display().to_string();
+    {
+        let db = expmgr::db::Db::open(&db_path).unwrap();
+        db.update(
+            "g/x",
+            &[
+                ("status", "running".to_string().into()),
+                ("pid", handle.pid.into()),
+                ("started", handle.started.into()),
+                ("executor_state", serde_json::to_string(&handle).unwrap().into()),
+            ],
+        )
+        .unwrap();
+    }
+    for _ in 0..100 {
+        if run_dir.join("run.log.exit").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let e = h.wait_status("g/x", &["interrupted", "failed", "finished"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("interrupted"), Some(5)), "{e}");
+    });
+    drop(h);
+    rt2.shutdown_background();
 }
