@@ -301,7 +301,7 @@ class TestNuScenesDetectionScore:
         return prepare_boxes(self.nuscenes_db, detections, self.annotations_config, transform=transform)
 
     @pytest.mark.parametrize("coos", ["global", "lidar"])
-    def test_cases(self, case: str, coos: str):
+    def test_cases(self, case: str, coos: str, tmp_path):
         assert coos in ("global", "lidar")
         detections_file = f"{TEST_DIR}/nds_test_data/{case}_detections.json"
         targets = self._prepare_targets(coos=coos)
@@ -311,7 +311,7 @@ class TestNuScenesDetectionScore:
         assert set(detections.keys()) == set(targets.keys())
         for sample_token, sample_detections in detections.items():
             metric.update([sample_detections], [targets[sample_token]])
-        metric_results = metric.compute(f"{TEST_DIR}/nds_test_output/metric_results_{case}_{coos}.json")
+        metric_results = metric.compute(str(tmp_path / f"metric_results_{case}_{coos}.json"))
 
         with open(f"{TEST_DIR}/nds_test_data/{case}_results.json", "r", encoding="utf-8") as f:
             reference_results = json.load(f)
