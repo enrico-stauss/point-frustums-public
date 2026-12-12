@@ -49,6 +49,14 @@ label = "Val loss"
 better = "min"
 digits = 3
 
+# The dataset descriptors (expmgr.dataset/1) of the Data page, and the command that writes them: run by expmgr as the
+# job datasets.describe (slot meta) on Refresh and after a job that wrote a stream a descriptor names
+[datasets]
+descriptors = ["litdata/*/dataset.json"]
+describe = ["{python}", "-m", "point_frustums.dataloaders.describe", "--stream", "litdata/nuscenes-trainval-lidar"]
+# with the remote copy: "--remote", "s3://<bucket>/nuscenes-trainval-lidar", "--remote-id", "r2", "--profile", "pf-r2-ro"
+describe_full = ["--full", "--config", "configs/point_frustums.yaml"]
+
 # [locks]
 # disk_margin_gb = 10   # space a job leaves free on a filesystem (besides what running jobs reserved)
 
