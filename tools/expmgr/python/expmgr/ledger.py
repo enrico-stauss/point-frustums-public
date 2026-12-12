@@ -52,8 +52,8 @@ import yaml
 
 from . import job
 from .cameras import camera_views, coos_of
-from .lightning import class_names
 from .pointcloud import encode_points
+from .render import class_names
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);

@@ -5,7 +5,7 @@ import os
 import time
 
 import torch
-from pytorch_lightning import LightningDataModule, LightningModule
+from pytorch_lightning import Callback, LightningDataModule, LightningModule
 from torch.utils.data import DataLoader, TensorDataset
 
 
@@ -55,6 +55,22 @@ class ToyData(LightningDataModule):
         return DataLoader(self.data, batch_size=self.batch_size)
 
 
+class ToyFrames(Callback):
+    """A project's own frame callback: pushes the first validation batch through every logger's media API"""
+
+    def __init__(self, tag: str = "toy/0"):
+        self.tag = tag
+
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+        if trainer.sanity_checking or batch_idx != 0:
+            return
+        points = batch[0].abs()  # [batch size, 4]: x, y, z and the intensity
+        for logger in trainer.loggers:
+            if hasattr(logger, "log_pointcloud"):
+                logger.log_pointcloud(self.tag, trainer.global_step, points, source="val", sample="toy",
+                                      epoch=trainer.current_epoch)  # fmt: skip
+
+
 TENSORBOARD = """  - class_path: pytorch_lightning.loggers.TensorBoardLogger
     init_args:
       save_dir: /nonexistent/should/be/redirected
@@ -67,6 +83,10 @@ EXPMGR_CALLBACK = """  callbacks:
   - class_path: expmgr.lightning.ExpmgrCallback
     init_args:
       heartbeat_secs: 0
+"""
+
+TOY_FRAMES = """  callbacks:
+  - class_path: toy.ToyFrames
 """
 
 
