@@ -8,7 +8,7 @@ Source: [pytorch/pytorch `AGENTS.md`](https://github.com/pytorch/pytorch/blob/ma
 
 Applies here, adapted:
 
-- **Tensor tests compare with tolerances, over parametrized inputs and devices.** PyTorch uses its own `TestCase.assertEqual`, `@parametrize` and `instantiate_device_type_tests`. Those are PyTorch-internal; here the equivalent is pytest with `torch.testing.assert_close`, `@pytest.mark.parametrize`, and a device list that includes `"mps"`/`"cuda"` only when available (`test/ops/test_segment_attention.py`). Name device cases so `-k "not mps and not metal"` deselects them.
+- **Tensor tests compare with tolerances, over parametrized inputs and devices.** PyTorch uses its own `TestCase.assertEqual`, `@parametrize` and `instantiate_device_type_tests`. Those are PyTorch-internal; here the equivalent is pytest with `torch.testing.assert_close`, `@pytest.mark.parametrize`, and a device list that includes `"mps"`/`"cuda"` only when available (`test/ops/test_segment_attention.py`). Name device cases so `-k "not mps and not metal and not accelerator"` deselects them.
 - **Kernels are tested against a reference.** Every custom op has a dense or float64 reference in the tests (segment attention vs dense attention, Metal vs the CPU extension, Sinkhorn vs POT). Keep that pattern for new ops.
 - **Don't silence lint; fix it.** Upstream forbids `# noqa: S101` on asserts because `python -O` strips them: raise `AssertionError` (or a better exception) instead. Lint here is the pre-commit ruff + pycln, line length 120 (`pyproject.toml`).
 - **Coding style.** Few comments, only for non-local context; no one-use 1-2 line helpers; explicit state (no dynamic `setattr`/`getattr` fields); match existing patterns; ASCII in new comments; prefer the simpler implementation.

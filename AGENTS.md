@@ -32,7 +32,7 @@ These are kept here and not one hop away (a deliberate break of "the entry route
 2. Commit only when asked. Open a PR only after the user approved it. Never merge.
 3. Never use `--no-verify`, `git reset --hard`, or bare `git stash` (the stash stack is shared by all worktrees; if you must, `git stash push -u -m <tag>` and apply by SHA).
 4. Keep the main checkout on `main` and clean (only the user's own untracked files). Work in a worktree.
-5. No GPU (MPS) while a training runs: test on CPU with `-k "not mps and not metal"` (see [testing](map/processes/test-and-build.md)).
+5. No GPU (MPS) while a training runs: test on CPU with `-k "not mps and not metal and not accelerator"` (see [testing](map/processes/test-and-build.md)).
 6. Answer first: give the simple cause and the workaround before building anything. Propose before building; don't build alternatives nobody asked for.
 7. Experiments go through expmgr, one worktree per experiment; no shell queue scripts ([run-experiment](map/processes/run-experiment.md)).
 8. Start every larger change (a feature, more than a small fix, anything that becomes its own PR) in its own worktree and branch, `training_logs/code-<topic>`, without asking first. One topic per worktree; never mix unrelated changes in one ([start-a-change](map/processes/start-a-change.md)).
