@@ -7,9 +7,10 @@ Entry point of an expmgr experiment: the LightningCLI of point-frustums (`python
 
     EXPMGR_RUN_DIR=<run dir> python -m expmgr.launch fit --config <worktree>/experiment.yaml
 
-Environment: EXPMGR_RUN_DIR (required), EXPMGR_DB (default <run dir>/metrics.db), EXPMGR_VAL_SAMPLES (comma separated
-validation sample indices, default 0,1000,2000), EXPMGR_TRAIN_PC_EVERY (global steps, default 2000, 0 disables),
-EXPMGR_MAX_POINTS (default 60000), EXPMGR_HEARTBEAT_SECS (default 5).
+Environment: EXPMGR_RUN_DIR (required), EXPMGR_DB (default <run dir>/metrics.db), EXPMGR_HEARTBEAT_SECS (default 5),
+EXPMGR_FLUSH_SECS (default 5). Deprecated and ignored (a note on stderr): EXPMGR_VAL_SAMPLES, EXPMGR_TRAIN_PC_EVERY,
+EXPMGR_MAX_POINTS; frames come from the project's own callback (point-frustums: `LogFrames`, whose init args they are
+now).
 
 Resume (EXPMGR_RESUME=<checkpoint>, set by the server's Resume): the newest checkpoint of the given one's directory that
 loads (a crash can leave the last one written half) is passed as `ckpt_path`; the loggers continue in the version
@@ -26,8 +27,11 @@ import time
 
 from pytorch_lightning.cli import LightningCLI
 
-from .lightning import ExpmgrCallback, ExpmgrLogger, parse_indices
+from .lightning import ExpmgrCallback, ExpmgrLogger
 from .store import MetricsStore
+
+# The frame settings of the ExpmgrCallback before frames moved into the project's callback
+DEPRECATED_ENV = ("EXPMGR_VAL_SAMPLES", "EXPMGR_TRAIN_PC_EVERY", "EXPMGR_MAX_POINTS")
 
 
 def run_dir() -> str:
@@ -120,12 +124,7 @@ class ExpmgrCLI(LightningCLI):
             trainer.loggers = [*trainer.loggers, logger]
         if not any(isinstance(cb, ExpmgrCallback) for cb in trainer.callbacks):
             # The store comes from the ExpmgrLogger (in setup)
-            trainer.callbacks.append(ExpmgrCallback(
-                heartbeat_secs=float(os.environ.get("EXPMGR_HEARTBEAT_SECS", "5")),
-                val_samples=parse_indices(os.environ.get("EXPMGR_VAL_SAMPLES"), (0, 1000, 2000)),
-                train_every_n_steps=int(os.environ.get("EXPMGR_TRAIN_PC_EVERY", "2000")),
-                max_points=int(os.environ.get("EXPMGR_MAX_POINTS", "60000")),
-            ))  # fmt: skip
+            trainer.callbacks.append(ExpmgrCallback(heartbeat_secs=float(os.environ.get("EXPMGR_HEARTBEAT_SECS", "5"))))
         return trainer
 
 
@@ -133,7 +132,16 @@ def _same_path(a: str | None, b: str) -> bool:
     return isinstance(a, str) and os.path.abspath(a) == os.path.abspath(b)
 
 
+def warn_deprecated_env() -> None:
+    names = [name for name in DEPRECATED_ENV if os.environ.get(name)]
+    if names:
+        print(f"expmgr: {', '.join(names)} deprecated and ignored: frames are logged by the project's own callback "
+              "(point-frustums: point_frustums.logging.LogFrames, set them as its init args in the config)",
+              file=sys.stderr)  # fmt: skip
+
+
 def main(args: list[str] | None = None) -> int:
+    warn_deprecated_env()
     directory = run_dir()
     os.makedirs(directory, exist_ok=True)
     store = MetricsStore(db_path())

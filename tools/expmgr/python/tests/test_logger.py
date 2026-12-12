@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 from expmgr.lightning import ExpmgrCallback, ExpmgrLogger, SQLiteLogger  # noqa: E402
 from expmgr.pointcloud import decode_points  # noqa: E402
 from test_expmgr import launch, rows  # noqa: E402
-from toy import EXPMGR_CALLBACK, EXPMGR_LOGGER, TENSORBOARD, ToyData, ToyModel  # noqa: E402
+from toy import EXPMGR_CALLBACK, EXPMGR_LOGGER, TENSORBOARD, TOY_FRAMES, ToyData, ToyFrames, ToyModel  # noqa: E402
 
 # Steps at which the training loss was written more than once (a second logger on the same store); "epoch" is logged
 # by training and validation at the same step anyway
@@ -119,6 +119,20 @@ def test_media(tmp_path, no_expmgr_env):
     assert boxes["det"] == [{"c": 1, "k": [100] * 24, "s": 0.9, "v": [100, -200]}]
 
 
+@pytest.mark.parametrize("frames", [True, False])
+def test_frames_come_from_the_project_through_the_logger(tmp_path, no_expmgr_env, frames):
+    logger = ExpmgrLogger(save_dir=str(tmp_path), flush_secs=0)
+    fit(tmp_path, [logger], [ExpmgrCallback(heartbeat_secs=0), *([ToyFrames()] if frames else [])], max_epochs=2)
+    db = logger.path
+    # The callback logs progress and events only, whatever the batch holds
+    kinds = [k for (k,) in rows(db, "SELECT kind FROM events ORDER BY rowid")]
+    assert kinds[0] == "fit_start" and kinds[-1] == "fit_end" and kinds.count("val_end") == 2
+    assert rows(db, "SELECT MAX(step) FROM progress WHERE phase = 'train'")[0][0] == 16
+    assert rows(db, "SELECT COUNT(*) FROM images") == [(0,)]
+    clouds = rows(db, "SELECT tag, step, source, sample, n_points FROM pointclouds ORDER BY step")
+    assert clouds == ([("toy/0", 8, "val", "toy", 8), ("toy/0", 16, "val", "toy", 8)] if frames else [])
+
+
 # --- under the launcher ---------------------------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "loggers,callbacks",
@@ -172,3 +186,14 @@ def test_continue_in_truncates_a_store_of_its_own(tmp_path, monkeypatch):
     continue_in(config, {"path": "x.ckpt", "step": 8, "epoch": 0, "version": 3})
     assert logger.init_args.version == 3 and config.ckpt_path == "x.ckpt"
     assert rows(own, "SELECT step FROM scalars") == [(8,)]
+
+
+def test_launch_ignores_the_deprecated_frame_options(tmp_path):
+    env = {"EXPMGR_VAL_SAMPLES": "0,1", "EXPMGR_TRAIN_PC_EVERY": "1", "EXPMGR_MAX_POINTS": "5"}
+    proc, _, db = launch(tmp_path, max_epochs=1, callbacks=TOY_FRAMES, env=env)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    notes = [line for line in proc.stderr.splitlines() if "deprecated and ignored" in line]
+    assert len(notes) == 1 and all(name in notes[0] for name in env)
+    # Only the project's frame (max_points of the env not applied); the appended callback logs progress
+    assert rows(db, "SELECT tag, source, n_points FROM pointclouds") == [("toy/0", "val", 8)]
+    assert rows(db, "SELECT COUNT(*) FROM progress")[0][0] > 0

@@ -4,7 +4,7 @@ cluster: tooling
 universe: live
 status: verified
 description: Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr
-verified: 2026-12-14 @ 4c7b44b
+verified: 2026-12-14 @ expmgr-callback-slim
 entity: tools/expmgr/README.md
 ---
 
@@ -18,7 +18,9 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 ## Shape
 
-- Code in `tools/expmgr/` on `main`: `src/` (Rust server: `api/` HTTP routes, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI: ES modules in `web/js`, one per page), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `ledger.py`, `render.py`, `configdocs.py`).
+- Code in `tools/expmgr/` on `main`: `src/` (Rust server: `api/` HTTP routes, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI: ES modules in `web/js`, one per page), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `pointcloud.py` frame encoding, `ledger.py`, `render.py`, `configdocs.py`).
+- Lightning side, generic: `ExpmgrLogger` (scalars, hparams, media API `log_image` / `log_pointcloud`) and `ExpmgrCallback` (heartbeats, fit/epoch/validation events, ETA schedule), both configurable in `trainer.logger` / `trainer.callbacks`, appended by `launch.py` if absent. expmgr extracts no frames during training: the project pushes them through the logger (point-frustums: `LogFrames`). `EXPMGR_VAL_SAMPLES` / `EXPMGR_TRAIN_PC_EVERY` / `EXPMGR_MAX_POINTS` are deprecated and ignored (one stderr note). The point-frustums frame extraction left (`frame_from_batch`, `class_names`) lives in `render.py` for the checkpoint render and ledger jobs.
+- `importer.py` (TensorBoard events to a metrics store) is core and generic; only the discovery of legacy runs in `training_logs/` is specific to this repo.
 - Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
 - Server port 8770. Trainings and jobs run detached; a restarted server adopts them, and finishes or undoes launches, stops and rebases it was in the middle of. Use the CLI with JSON output for agent work.
 - State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
@@ -42,8 +44,8 @@ For people: `tools/expmgr/docs/architecture.md` (layers, state chart, restart st
 ## If you change this
 
 - **Rules:** [code-quality](../../processes/code-quality.md), section expmgr.
-- **Hits:** the queue and every running experiment's monitoring; imported legacy runs depend on their `training_logs/code-*` worktrees to render.
-- **Does not hit:** training numerics (it only adds a logger and a callback).
+- **Hits:** the queue and every running experiment's monitoring; imported legacy runs depend on their `training_logs/code-*` worktrees to render. Frames during training appear only for experiments whose config lists the project's frame callback.
+- **Does not hit:** training numerics (it only adds a logger and a callback; neither reads the model or the batch).
 
 ## Surfaces
 
