@@ -24,24 +24,18 @@ def get_extensions() -> list[Extension]:
     # Gather .cpp sources (relative paths)
     extensions_sources = [
         os.path.relpath(p, BASE_DIR)
-        for p in glob.glob(
-            os.path.join(BASE_DIR, extensions_dir, "**", "*.cpp"), recursive=True
-        )
+        for p in glob.glob(os.path.join(BASE_DIR, extensions_dir, "**", "*.cpp"), recursive=True)
     ]
 
     # Ensure no duplicates
-    sources = [extensions_main] + [
-        s for s in extensions_sources if not s.endswith("ext.cpp")
-    ]
+    sources = [extensions_main] + [s for s in extensions_sources if not s.endswith("ext.cpp")]
 
     is_rocm_pytorch = bool((torch.version.hip is not None) and (ROCM_HOME is not None))
 
     extensions_sources_cuda = [
         os.path.relpath(p, BASE_DIR)
-        for p in glob.glob(
-            os.path.join(BASE_DIR, extensions_dir, "**", "*.cu"), recursive=True
-        )
-        + glob.glob(os.path.join(BASE_DIR, extensions_dir, "*.cu"))
+        # The recursive glob includes the top level of csrc: a second glob of it linked cuda_version.o twice
+        for p in glob.glob(os.path.join(BASE_DIR, extensions_dir, "**", "*.cu"), recursive=True)
     ]
     extension = CppExtension
 
@@ -55,9 +49,9 @@ def get_extensions() -> list[Extension]:
             ]
         )
 
-    if (
-        torch.cuda.is_available() and ((CUDA_HOME is not None) or is_rocm_pytorch)
-    ) or os.getenv("FORCE_CUDA", "0") == "1":
+    if (torch.cuda.is_available() and ((CUDA_HOME is not None) or is_rocm_pytorch)) or os.getenv(
+        "FORCE_CUDA", "0"
+    ) == "1":
         extension = CUDAExtension
         sources += extensions_sources_cuda
 
