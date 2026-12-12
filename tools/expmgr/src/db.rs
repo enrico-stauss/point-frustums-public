@@ -222,11 +222,57 @@ pub struct Job {
     pub id: i64,
     pub experiment: Option<String>,
     pub kind: String,
+    /// running (also while it waits for its slot: `started` is null) | done | failed | cancelled
     pub status: String,
     pub created: f64,
     pub ended: Option<f64>,
     pub log: String,
     pub result: Option<serde_json::Value>,
+    /// Detached jobs (jobs.rs; the others run inside the server): when the process started
+    pub started: Option<f64>,
+    pub slot: Option<String>,
+    pub executor: String,
+    pub params: Option<serde_json::Value>,
+    /// When a cancel was requested
+    pub cancelled_at: Option<f64>,
+    /// What runs (jobs::JobSpec); None for the jobs that run inside the server (create, validate, import)
+    #[serde(skip)]
+    pub spec: Option<serde_json::Value>,
+    /// The executor's handle of the process (executor::Handle) once it started
+    #[serde(skip)]
+    pub executor_state: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub log_path: Option<String>,
+    #[serde(skip)]
+    pub progress_path: Option<String>,
+}
+
+const JOB_COLUMNS: &str = "id, experiment, kind, status, created, ended, log, result, started, slot, executor, params, \
+    cancelled_at, spec, executor_state, log_path, progress_path";
+
+fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
+    let json = |i: usize| -> rusqlite::Result<Option<serde_json::Value>> {
+        Ok(r.get::<_, Option<String>>(i)?.and_then(|s| serde_json::from_str(&s).ok()))
+    };
+    Ok(Job {
+        id: r.get(0)?,
+        experiment: r.get(1)?,
+        kind: r.get(2)?,
+        status: r.get(3)?,
+        created: r.get(4)?,
+        ended: r.get(5)?,
+        log: r.get(6)?,
+        result: json(7)?,
+        started: r.get(8)?,
+        slot: r.get(9)?,
+        executor: r.get(10)?,
+        params: json(11)?,
+        cancelled_at: r.get(12)?,
+        spec: json(13)?,
+        executor_state: json(14)?,
+        log_path: r.get(15)?,
+        progress_path: r.get(16)?,
+    })
 }
 
 pub fn now() -> f64 {
@@ -259,6 +305,20 @@ impl Db {
             self.conn.execute_batch(
                 "ALTER TABLE experiments ADD COLUMN executor TEXT NOT NULL DEFAULT 'local';
                  ALTER TABLE experiments ADD COLUMN executor_state TEXT;",
+            )?;
+        }
+        // Detached jobs (jobs.rs): what runs, where, in which slot, and its files
+        if !self.has_column("jobs", "spec")? {
+            self.conn.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN spec TEXT;
+                 ALTER TABLE jobs ADD COLUMN params TEXT;
+                 ALTER TABLE jobs ADD COLUMN executor TEXT NOT NULL DEFAULT 'local';
+                 ALTER TABLE jobs ADD COLUMN executor_state TEXT;
+                 ALTER TABLE jobs ADD COLUMN log_path TEXT;
+                 ALTER TABLE jobs ADD COLUMN progress_path TEXT;
+                 ALTER TABLE jobs ADD COLUMN slot TEXT;
+                 ALTER TABLE jobs ADD COLUMN started REAL;
+                 ALTER TABLE jobs ADD COLUMN cancelled_at REAL;",
             )?;
         }
         self.migrate_groups()
@@ -565,30 +625,78 @@ impl Db {
     }
 
     pub fn jobs(&self, experiment: Option<&str>, limit: usize) -> Result<Vec<Job>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, experiment, kind, status, created, ended, log, result FROM jobs \
-             WHERE (?1 IS NULL OR experiment = ?1) ORDER BY id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![experiment, limit as i64], |r| {
-            let result: Option<String> = r.get(7)?;
-            Ok(Job {
-                id: r.get(0)?,
-                experiment: r.get(1)?,
-                kind: r.get(2)?,
-                status: r.get(3)?,
-                created: r.get(4)?,
-                ended: r.get(5)?,
-                log: r.get(6)?,
-                result: result.and_then(|s| serde_json::from_str(&s).ok()),
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE (?1 IS NULL OR experiment = ?1) ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![experiment, limit as i64], job_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Jobs left running by a previous server process can never finish
+    pub fn job(&self, id: i64) -> Result<Option<Job>> {
+        Ok(self.conn.query_row(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?"), [id], job_from_row).optional()?)
+    }
+
+    /// The running detached jobs (waiting for their slot or started), oldest first
+    pub fn detached_jobs(&self) -> Result<Vec<Job>> {
+        let mut stmt =
+            self.conn.prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE status = 'running' AND spec IS NOT NULL ORDER BY id"))?;
+        let rows = stmt.query_map([], job_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A detached job, waiting for its slot until it starts
+    pub fn job_insert(&self, experiment: Option<&str>, kind: &str, slot: Option<&str>, executor: &str, params: &serde_json::Value) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO jobs (experiment, kind, status, created, slot, executor, params) VALUES (?, ?, 'running', ?, ?, ?, ?)",
+            params![experiment, kind, now(), slot, executor, params.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn job_set_spec(&self, id: i64, spec: &serde_json::Value, log_path: &str, progress_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET spec = ?, log_path = ?, progress_path = ? WHERE id = ?",
+            params![spec.to_string(), log_path, progress_path, id],
+        )?;
+        Ok(())
+    }
+
+    /// The job's process is about to be started (a restart before job_started leaves it unknown whether it exists)
+    pub fn job_starting(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET started = ? WHERE id = ?", params![now(), id])?;
+        Ok(())
+    }
+
+    pub fn job_started(&self, id: i64, spec: &serde_json::Value, handle: &serde_json::Value, started: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET spec = ?, executor_state = ?, started = ? WHERE id = ?",
+            params![spec.to_string(), handle.to_string(), started, id],
+        )?;
+        Ok(())
+    }
+
+    /// Record a cancel request (the first one counts)
+    pub fn job_cancel_requested(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET cancelled_at = COALESCE(cancelled_at, ?) WHERE id = ?", params![now(), id])?;
+        Ok(())
+    }
+
+    /// The end of a detached job: its status, the tail of its log and its result
+    pub fn job_finish(&self, id: i64, status: &str, log: &str, result: Option<&serde_json::Value>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = ?, ended = ?, log = ?, result = ? WHERE id = ? AND status = 'running'",
+            params![status, now(), log, result.map(|r| r.to_string()), id],
+        )?;
+        Ok(())
+    }
+
+    /// Jobs left running by a previous server process. Those that ran inside it can never finish; detached jobs that
+    /// wait for their slot or run are kept (the job runner adopts them), except one that was being started: whether
+    /// its process exists is unknown
     pub fn fail_orphaned_jobs(&self) -> Result<()> {
         self.conn.execute(
-            "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' WHERE status = 'running'",
+            "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' \
+             WHERE status = 'running' AND (spec IS NULL OR (started IS NOT NULL AND executor_state IS NULL))",
             [now()],
         )?;
         Ok(())

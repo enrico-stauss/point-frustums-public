@@ -54,17 +54,75 @@
     if (h > 0) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
     return `${m}m`;
   }
-  /* The progress of a running job (the server's job.progress): waiting for its turn, running, or for a ledger a bar
-     with the frames done, the time per frame and the time left */
+  /* The progress of a running job (the server's job.progress): waiting for its turn (or for the pre-start check), running,
+     or a bar with the units done, the time per unit and the time left (what the job reports through EXPMGR_PROGRESS) */
   function jobProgress(j) {
     if (j.status !== "running") return "";
     const p = j.progress;
-    if (!p || p.started === null || p.started === undefined) return `<span class="small faint">waiting for its turn</span>`;
-    if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}</span>`;
-    const f = Math.min(1, (p.done || 0) / p.total);
-    const info = p.done ? `${p.done}/${p.total} frames · ${p.seconds_per_frame} s/frame · ${dur(p.eta)} left` : `0/${p.total} frames · loading`;
-    return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}</span></div>
+    if (!p || p.started === null || p.started === undefined) return `<span class="small faint">${p && p.waiting ? `waiting: ${esc(p.waiting)}` : "waiting for its turn"}</span>`;
+    const what = [p.phase, p.message].filter(Boolean).map(esc).join(" · ");
+    if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}${p.done ? ` · ${p.done} ${esc(p.unit || "")}` : ""}${what ? ` · ${what}` : ""}</span>`;
+    const f = Math.min(1, (p.done || 0) / p.total), unit = esc(p.unit || "");
+    const info = p.done ? `${p.done}/${p.total} ${unit} · ${p.seconds_per_unit} s/${unit.replace(/s$/, "")} · ${dur(p.eta)} left` : `0/${p.total} ${unit} · loading`;
+    return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}${what ? ` · ${what}` : ""}</span></div>
       <div class="progress"><div style="width:${(100 * f).toFixed(1)}%"></div></div></div>`;
+  }
+  const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status] || "running");
+
+  /* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
+     project's check (or shows the command), Run queues it */
+  async function jobForm(kind, experiment) {
+    const d = document.createElement("dialog");
+    const ckpts = kind.scope === "checkpoint" ? await api(`/experiments/${ep(experiment)}/checkpoints`).catch(() => []) : [];
+    const field = (p) => {
+      const label = esc(p.label || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = p.default ?? "";
+      if (p.type === "bool") return `<label class="check"${help}><input type="checkbox" data-p="${esc(p.name)}" ${dv === true ? "checked" : ""}> ${label}</label>`;
+      if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => `<option ${c === dv ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
+      if (p.type === "multi" && p.choices.length) return `<div class="field"${help}>${label}<div class="multi">${p.choices.map((c) => `<label class="check"><input type="checkbox" data-m="${esc(p.name)}" value="${esc(c)}" ${(dv || []).includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("")}</div></div>`;
+      const num = p.type === "int" || p.type === "float";
+      const range = [p.min !== null && p.min !== undefined ? `min ${p.min}` : "", p.max !== null && p.max !== undefined ? `max ${p.max}` : ""].filter(Boolean).join(", ");
+      return `<label class="field"${help}>${label}${range ? ` <span class="faint small">(${range})</span>` : ""} <input data-p="${esc(p.name)}" value="${esc(Array.isArray(dv) ? dv.join(",") : dv)}" ${num ? 'inputmode="decimal"' : ""}></label>`;
+    };
+    d.innerHTML = `<div class="dlg-head"><b>${esc(kind.title || kind.kind)}</b> <span class="faint small mono" style="margin-left:8px">${esc(kind.kind)}</span></div>
+      <form class="dlg-body" id="jf">
+        ${experiment ? `<div class="small">Experiment <b>${esc(experiment)}</b></div>` : ""}
+        ${kind.scope === "checkpoint" ? `<label class="field">Checkpoint <select id="jf-ckpt">${ckpts.map((c) => `<option>${esc(c.path)}</option>`).join("")}</select></label>` : ""}
+        ${kind.params.map(field).join("")}
+        <div class="small faint">${kind.slot ? `Runs in the slot <b>${esc(kind.slot)}</b> (waits for its turn). ` : ""}Cancel stops it (SIGTERM, then SIGKILL after ${kind.kill_after_s} s).</div>
+        <div id="jf-msg"></div></form>
+      <div class="dlg-foot"><button type="button" id="jf-close">Close</button><button type="button" id="jf-check" title="Validate the parameters and run the project's check, without starting the job">Check</button><button class="primary" type="submit" form="jf" id="jf-run" title="Queue the job">Run</button></div>`;
+    document.body.append(d);
+    d.addEventListener("close", () => d.remove());
+    $("#jf-close", d).onclick = () => d.close();
+    const body = () => {
+      const params = {};
+      d.querySelectorAll("[data-p]").forEach((x) => { if (x.type === "checkbox") params[x.dataset.p] = x.checked; else if (x.value.trim() !== "") params[x.dataset.p] = x.value.trim(); });
+      for (const p of kind.params.filter((p) => p.type === "multi" && p.choices.length)) params[p.name] = [...d.querySelectorAll(`[data-m="${p.name}"]:checked`)].map((x) => x.value);
+      const b = { kind: kind.kind, params };
+      if (experiment) b.experiment = experiment;
+      if ($("#jf-ckpt", d)) b.ckpt = $("#jf-ckpt", d).value;
+      return b;
+    };
+    const msg = $("#jf-msg", d);
+    $("#jf-check", d).onclick = async () => {
+      msg.innerHTML = `<div class="msg info">Checking…</div>`;
+      try {
+        const r = await api(`/job-kinds/${encodeURIComponent(kind.kind)}/check`, { method: "POST", json: body() });
+        const list = (xs) => xs.map((x) => `<div>${esc(x)}</div>`).join("");
+        msg.innerHTML = `<div class="msg ${r.ok ? "ok" : "err"}">${r.ok ? "OK" : "Refused"}${list(r.errors || [])}${list(r.warnings || [])}
+          ${r.argv ? `<pre class="small">${esc(r.argv.join(" "))}</pre>` : ""}${(r.writes || []).length ? `<div class="small">writes ${r.writes.map(esc).join(", ")}</div>` : ""}</div>`;
+      } catch (e) { msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+    };
+    $("#jf", d).onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await api("/jobs", { method: "POST", json: body() });
+        d.close();
+        toast(`Job ${r.job} queued`);
+        route();
+      } catch (e) { msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+    };
+    d.showModal();
   }
   function clock(t) {
     if (!t) return "–";
@@ -725,6 +783,8 @@
 
   // Overview
   async function overviewTab(el, e) {
+    // The project's jobs that run on an experiment or one of its checkpoints
+    const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global");
     const draw = (e) => {
       const p = e.progress;
       const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
@@ -757,7 +817,13 @@
             <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
             ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
           </div></div>
-        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
+        ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
+        ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
+      el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind], e.name)));
+      el.querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = async (ev) => {
+        ev.preventDefault();
+        try { await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }); toast(`Cancelling job ${b.dataset.cancel}`); } catch (err) { showError(err.message); }
+      }));
       $("#save-desc").onclick = async () => {
         await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
         toast("Notes saved");
@@ -1852,6 +1918,7 @@
   async function systemPage(main) {
     const draw = async () => {
       const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
+      const globalKinds = (s.project.jobs || []).filter((k) => k.scope === "global");
       if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
       const root = $("#sys");
       root.innerHTML = `
@@ -1873,10 +1940,19 @@
           ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td><td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
             <td class="small mono">${esc(d.last_ip || (d.kind === "cli" ? "this machine" : "–"))}</td><td>${d.kind === "device" ? `<button class="icon" data-revoke="${esc(d.id)}">${d.current ? "Log out" : "Revoke"}</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
           <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
+        ${globalKinds.length ? `<div class="card section"><h3>Jobs of the project</h3><div class="row">${globalKinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}${k.slot ? ` (slot ${esc(k.slot)})` : ""}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
         <div class="card" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Job</th><th>Experiment</th><th>Status</th><th>Started</th><th>Took</th><th></th></tr></thead><tbody>
-          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${badge(j.status === "done" ? "finished" : j.status === "failed" ? "failed" : "running")}${jobProgress(j)}</td>
-            <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td>${j.log ? `<button title="Show the output of this job" class="icon" data-log="${j.id}">Log</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
-      root.querySelectorAll("[data-log]").forEach((b) => (b.onclick = () => { const j = jobs.find((x) => x.id === +b.dataset.log); showError(`${j.kind} ${j.experiment || ""}`, j.log); }));
+          ${jobs.map((j) => `<tr><td>${esc(j.kind)}</td><td>${j.experiment ? `<a href="#/exp/${ep(j.experiment)}">${esc(j.experiment)}</a>` : "–"}</td><td>${jobBadge(j)}${jobProgress(j)}</td>
+            <td class="small">${clock(j.created)}</td><td class="small num">${j.ended ? dur(j.ended - j.created) : "…"}</td><td style="white-space:nowrap">${j.log || j.detached ? `<button title="Show the output of this job" class="icon" data-log="${j.id}">Log</button>` : ""}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div></div>`;
+      root.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(globalKinds[+b.dataset.kind])));
+      root.querySelectorAll("[data-log]").forEach((b) => (b.onclick = async () => {
+        const j = jobs.find((x) => x.id === +b.dataset.log);
+        const log = j.detached ? (await api(`/jobs/${j.id}/log`).catch(() => ({ text: j.log }))).text : j.log;
+        showError(`${j.kind} ${j.experiment || ""}`, log || "(empty)");
+      }));
+      root.querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = async () => {
+        try { await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }); toast(`Cancelling job ${b.dataset.cancel}`); draw(); } catch (err) { showError(err.message); }
+      }));
       root.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
         const d = sess.sessions.find((x) => x.id === b.dataset.revoke);
         if (d.current) { location.href = "/logout"; return; }
@@ -2026,7 +2102,7 @@
         ${st.experiments.map((r) => `<tr class="${r.archived ? "faint" : ""}"><td><span class="swatch" style="background:${colorOf.get(r.group) || "var(--axis)"}"></span><a href="#/exp/${ep(r.name)}">${esc(r.name)}</a>${r.kind === "imported" ? ` <span class="tag">import</span>` : ""}${r.archived ? ` <span class="small">archived</span>` : ""}</td>
           <td>${badge(r.status)}</td><td class="n num">${gb(r.total)}</td><td class="n num">${gb(r.checkpoints)}${r.n_checkpoints ? ` <span class="faint small">(${r.n_checkpoints})</span>` : ""}</td>
           <td class="n num">${gb(r.ledgers)}${r.n_ledgers ? ` <span class="faint small">(${r.n_ledgers})</span>` : ""}</td><td class="n num">${gb(r.worktree)}</td>
-          <td class="nowrap">${busy(r) ? "" : `<button class="icon" title="Hide it from the lists (nothing is deleted) / show it again" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}">${r.archived ? "Unarchive" : "Archive"}</button>
+          <td style="white-space:nowrap">${busy(r) ? "" : `<button class="icon" title="Hide it from the lists (nothing is deleted) / show it again" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}">${r.archived ? "Unarchive" : "Archive"}</button>
             <button class="icon danger" title="Delete it (asks what to remove)" data-del="${esc(r.name)}">Delete…</button>`}</td></tr>`).join("")}</tbody></table></div></div>`;
     bottom.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => action("delete", b.dataset.del, refresh)));
     bottom.querySelectorAll("[data-arch]").forEach((b) => (b.onclick = async () => {

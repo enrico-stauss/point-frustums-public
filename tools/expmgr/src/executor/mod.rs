@@ -126,5 +126,11 @@ pub trait Executor: Send + Sync {
     /// is the caller's
     fn signal<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>>;
 
+    /// Send a signal to the process alone, not its group: a job that stops at a safe point stops its own workers
+    /// (signalling them too would interrupt them mid-write). Executors that cannot tell them apart signal the group
+    fn signal_main<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>> {
+        self.signal(h, sig)
+    }
+
     fn checkpoints<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Result<Vec<Ckpt>>>;
 }

@@ -29,6 +29,7 @@ def main() -> int:
         )
 
     experiments = call("/experiments")
+    kinds = call("/job-kinds")
     names = [e["name"] for e in experiments]
     # Runs with a value of any key metric of the project
     with_metrics = [e["name"] for e in experiments if e.get("summary")]
@@ -52,6 +53,12 @@ def main() -> int:
                 }
             )
             steps.append({"shot": os.path.join(out, f"{device}-{label}.png")})
+            if label == "system" and any(k["scope"] == "global" for k in kinds):
+                # The form of the first job of the project: open, check, close
+                steps.append({"eval": "document.querySelector('#sys [data-kind]').click(); 1", "settle": 1.5})
+                steps.append({"eval": "document.querySelector('#jf-check').click(); 1", "settle": 2.5})
+                steps.append({"shot": os.path.join(out, f"{device}-jobform.png")})
+                steps.append({"eval": "document.querySelector('#jf-close').click(); 1", "settle": 0.5})
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fp:
         json.dump(steps, fp)
     here = os.path.dirname(os.path.abspath(__file__))
