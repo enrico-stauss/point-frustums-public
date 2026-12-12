@@ -22,8 +22,8 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 
 ## Steps
 
-1. Python is the main checkout's `.venv` (Python 3.14). From a worktree, import that worktree's package: `PYTHONPATH=$PWD <repo>/.venv/bin/python -P -m pytest test -k "not mps and not metal"` (verified 2026-12-08 on `test/geometry`).
-2. A fresh worktree has no `_C*.so`. If `point_frustums/ops/csrc` and `setup.py` are unchanged, copy it from a worktree at the same csrc state (expmgr keeps a cache in `training_logs/expmgr/ext/`); else build in place with `python setup.py build_ext --inplace` (the command expmgr runs, `tools/expmgr/src/app.rs:1051` on branch `expmgr`). CUDA builds only with `FORCE_CUDA=1` or a CUDA device.
+1. Python is the main checkout's `.venv` (Python 3.14). From a worktree, import that worktree's package: `PYTHONPATH=$PWD <repo>/.venv/bin/python -P -m pytest test -k "not mps and not metal and not accelerator"` (verified 2026-12-12; `accelerator` catches `test_ledger`'s device test, which picks MPS when present).
+2. A fresh worktree has no `_C*.so`. Without one, the editable install would load the main checkout's binary, which may be older than the worktree's `ops/csrc`; `point_frustums/__init__.py` (`_check_extension`) now refuses that at import (2026-12-12: a stale main-checkout binary made `test_nms_matches_reference[0.3-cpu]` fail). Copy `_C*.so` only from expmgr's cache entry for the same csrc state (`training_logs/expmgr/ext/`, keyed by the sources), never from the main checkout; else build in place with `python setup.py build_ext --inplace` (CPU compile, no GPU). CUDA builds only with `FORCE_CUDA=1` or a CUDA device.
 3. Lint: `pre-commit run --files <changed files>` (ruff check, ruff format, pycln; line length 120). Never skip hooks.
 4. MPS/Metal tests run only when no training is running and the user agrees.
 
