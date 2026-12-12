@@ -53,7 +53,7 @@ digits = 3
 # pass = ["AWS_PROFILE"]  # if set, child processes get only these variables (and PATH, HOME, ...) of the server's
 #                         # environment; without it they inherit all of it
 
-# The nuScenes dataset jobs
+# Jobs expmgr runs for the project (see tools/expmgr/README.md, Jobs): the nuScenes dataset jobs
 # Build trainval parts into a stream (point_frustums.dataloaders.build_streaming). The check refuses parts that are
 # done and names the space the build needs; the build runs as the check's argv (niced), so argv here is only what the
 # check would return for a local stream. A cancel stops a download at once and an optimize after the part (~7 min),

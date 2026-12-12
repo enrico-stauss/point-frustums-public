@@ -23,6 +23,7 @@ import torch
 import yaml
 from pytorch_lightning.cli import LightningCLI
 
+from . import job
 from .cameras import camera_views, coos_of
 from .lightning import frame_from_batch
 from .store import MetricsStore
@@ -141,8 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     source = f"checkpoint:{os.path.basename(args.ckpt)}"
     indices = resolve_samples(samples, dm, dataset, args.split)
     done = []
+    job.progress(0, len(indices), unit="frames")
     with torch.no_grad():
-        for index in indices:
+        for n, index in enumerate(indices):
             batch = loader.collate_fn([dataset[index]])
             token = batch["metadata"][0].get("sample_token")
             if index in indices.tokens and token is not None and token != indices.tokens[index]:
@@ -158,8 +160,11 @@ def main(argv: list[str] | None = None) -> int:
             frame["meta"]["cameras"] = camera_views(token, os.environ.get("EXPMGR_REPO", os.getcwd()), coos_of(dm))
             store.add_pointcloud(tag=f"{args.split}/{index}", step=step, epoch=epoch, source=source, **frame)
             done.append(index)
+            job.progress(n + 1, len(indices), unit="frames")
     store.close()
-    print(json.dumps({"rendered": done, "step": step, "source": source}))
+    summary = {"rendered": done, "step": step, "source": source}
+    job.result(summary)
+    print(json.dumps(summary))
     return 0
 
 
