@@ -1137,3 +1137,88 @@ fn exit_code_is_read_after_a_restart() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// Locks: the queue head waits while a job writes what its training reads (here through the linked machine-local
+/// file), and a job that writes what a queued or running training reads waits until the training ended
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_and_trainings_lock_their_data() {
+    let repo = job_project();
+    let data = repo.path().canonicalize().unwrap().join("data");
+    std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}/stream\n", data.display())).unwrap();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "l"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+
+    // A job writes {repo}/data; the training queued after it waits at the head of the queue
+    let writer = run_job(&h, "toy.progress", json!({"n": 1, "secs": 4})).await;
+    wait_until("the writer runs", async || h.get(&format!("/api/jobs/{writer}")).await["progress"]["started"].is_f64()).await;
+    h.send(Method::POST, "/api/experiments/g/l/start?validate=0", json!({})).await;
+    let mut sys = Value::Null;
+    wait_until("the queue waits", async || {
+        sys = h.get("/api/system").await;
+        !sys["queue_waiting"].is_null()
+    })
+    .await;
+    assert_eq!(sys["queue_waiting"]["experiment"], "g/l");
+    let reason = sys["queue_waiting"]["reason"].as_str().unwrap();
+    assert_eq!(reason, format!("waiting for job {writer} (toy.progress) writes {}", data.display()));
+    assert_eq!(h.get("/api/experiments/g/l").await["status"], "queued");
+
+    // A second writer waits for the first and for the queued training; the check says so beforehand
+    let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": 2}})).await;
+    let blockers: Vec<String> = r["blocked_by"].as_array().unwrap().iter().map(|b| b["reason"].as_str().unwrap().to_string()).collect();
+    assert_eq!(r["ok"], true, "a lock makes it wait, it does not refuse it: {r}");
+    assert_eq!(blockers, [format!("job {writer} (toy.progress) writes {}", data.display()), format!("experiment g/l reads {}/stream", data.display())]);
+    assert_eq!(r["blocked_by"][1]["experiment"], "g/l");
+    let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0})).await;
+    wait_until("the second waits for the training", async || {
+        h.get(&format!("/api/jobs/{second}")).await["progress"]["waiting"].as_str().is_some_and(|w| w.contains("experiment g/l reads"))
+    })
+    .await;
+
+    // The first ends: the training starts (the second still waits for it), ends, then the second runs
+    assert_eq!(h.wait_job(writer).await["status"], "done");
+    let e = h.wait_status("g/l", &["finished", "failed"], 180).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    let job = h.wait_job(second).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert!(job["started"].as_f64().unwrap() >= e["ended"].as_f64().unwrap(), "{job}\n{e}");
+    assert!(h.get("/api/system").await["queue_waiting"].is_null());
+}
+
+/// The disk check: a job whose check needs more space than is free (with the reservations and the margin) is refused
+/// with the numbers; one that fits runs
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_check_refuses_a_job() {
+    let repo = job_project();
+    let big = r#"
+[[jobs]]
+kind = "toy.big"
+argv = ["/bin/sh", "-c", "echo big"]
+check = ["/bin/sh", "-c", "echo '{{\"ok\": true, \"writes\": [\"{repo}/big\"], \"disk\": [{{\"path\": \"{repo}/big\", \"bytes\": {param.gb}e9}}]}}'"]
+slot = "data"
+[[jobs.params]]
+name = "gb"
+type = "int"
+
+[locks]
+disk_margin_gb = 0
+"#;
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{big}")).unwrap();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/job-kinds/toy.big/check", json!({"params": {"gb": 1}})).await;
+    assert_eq!((r["ok"].as_bool(), r["disk_check"][0]["ok"].as_bool(), r["disk_check"][0]["need"].as_u64()), (Some(true), Some(true), Some(1_000_000_000)), "{r}");
+    assert_eq!(r["blocked_by"], json!([]));
+
+    // 100 PB
+    let r = h.send(Method::POST, "/api/job-kinds/toy.big/check", json!({"params": {"gb": 100_000_000}})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["errors"][0].as_str().unwrap().starts_with("not enough disk space: "), "{r}");
+    let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.big", "params": {"gb": 100_000_000}})), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("GB free") && body["disk_check"][0]["ok"] == false, "{body}");
+    assert!(h.get("/api/jobs").await.as_array().unwrap().iter().all(|j| j["kind"] != "toy.big"), "a refused job is not queued");
+
+    let id = run_job(&h, "toy.big", json!({"gb": 1})).await;
+    assert_eq!(h.wait_job(id).await["status"], "done");
+}

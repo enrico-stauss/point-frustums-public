@@ -74,6 +74,14 @@ again; `[project]` paths need a restart. `GET /system` returns it under `project
   `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`.
 - Cancel: SIGTERM to the job's process alone (it stops its workers at a safe point), SIGKILL to its process group
   `kill_after_s` later. Exit code 3, or any end after a cancel, is `cancelled`; 0 is `done`; else `failed`.
+- Locks (`src/locks.rs`). Locations are absolute paths, `s3://bucket/prefix` or `ssh://<alias>/<abs path>`; two
+  overlap when one lies inside the other (local paths canonicalised, URIs by component within scheme and host). A job
+  waits while its `writes` overlap what a started job reads or writes (or its `reads` what one writes), what a
+  queued or active experiment reads (every location in its resolved config and in the files of `[worktree].link`),
+  or while a training outside of expmgr runs. The queue head waits while a started job writes what it reads
+  (`/system` → `queue_waiting`).
+- Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
+  (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (else it fails).
 
 Renders and ledgers are built-in jobs of this kind (render without a slot, ledgers in `analysis`). The UI offers a form
 per job: global ones on the System page, the others on an experiment's overview.
@@ -255,7 +263,7 @@ All under `/api`, JSON unless noted:
 | POST | `/jobs` | `{kind, experiment?, ckpt?, params}` → `{job}` (a job of the manifest; its check must pass) |
 | GET | `/jobs/{id}/log?tail=` | the tail of a job's log (also while it runs) |
 | GET | `/job-kinds` | the manifest's `[[jobs]]` |
-| POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) |
+| POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) with `blocked_by` (the locks it would wait for) and `disk_check` |
 | POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |

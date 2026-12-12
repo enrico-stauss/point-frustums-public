@@ -24,6 +24,7 @@ pub struct Manifest {
     pub jobs: Vec<JobDef>,
     /// Capacity per slot name (counted per executor); merged over DEFAULT_SLOTS
     pub slots: BTreeMap<String, u32>,
+    pub locks: Locks,
     // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
     #[serde(skip_serializing)]
     pub file_roots: Option<toml::Value>,
@@ -43,6 +44,7 @@ impl Default for Manifest {
             summary: Summary::defaults(),
             jobs: vec![],
             slots: BTreeMap::new(),
+            locks: Locks::default(),
             file_roots: None,
             datasets: None,
         }
@@ -144,6 +146,20 @@ pub struct External {
 impl Default for External {
     fn default() -> Self {
         Self { patterns: vec!["point_frustums fit".into()] }
+    }
+}
+
+/// Locks and the disk check of jobs (locks.rs)
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Locks {
+    /// Space that must stay free on a filesystem after the needs of a job and the reservations of the running ones
+    pub disk_margin_gb: f64,
+}
+
+impl Default for Locks {
+    fn default() -> Self {
+        Self { disk_margin_gb: 10.0 }
     }
 }
 
@@ -582,6 +598,7 @@ impl Manifest {
         if let Some(h) = &self.train.frame_hook {
             ensure!(h.contains(':'), "train.frame_hook is module:function ({h:?})");
         }
+        ensure!(self.locks.disk_margin_gb >= 0.0, "locks.disk_margin_gb: at least 0");
         let slots = self.slots();
         for (name, n) in &slots {
             ensure!(*n >= 1, "slots.{name}: at least 1");
