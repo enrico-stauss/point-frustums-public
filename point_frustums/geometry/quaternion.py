@@ -200,7 +200,6 @@ def quaternion_conj(q: torch.Tensor) -> torch.Tensor:
     return q * scaling
 
 
-@torch.jit.script
 def apply_quaternion_to_vector(q: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     """
     Apply the quaternion(s) to the batch of vectors. The computation is either conducted pairwise
@@ -223,7 +222,6 @@ def apply_quaternion_to_2d_vector(q: torch.Tensor, x: torch.Tensor) -> torch.Ten
     return apply_quaternion_to_vector(q=q, x=x)[..., :2]
 
 
-@torch.jit.script
 def apply_quaternion_to_quaternion(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
     """
     Apply q1 from the left to q2. The computation is either conducted pairwise (q1.shape == q2.shape == [N, 4]) or by
@@ -244,7 +242,6 @@ def apply_quaternion_to_quaternion(q1: torch.Tensor, q2: torch.Tensor) -> torch.
     return q_out
 
 
-@torch.jit.script
 def rotate_2d(phi: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     """
     Rotates a sequence of 2D vectors by the angles phi.
@@ -294,7 +291,6 @@ def standardize_quaternion(q: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.normalize(q * q[..., [0]].sign(), dim=-1)
 
 
-@torch.jit.script
 def rotate_3d_spherical(theta: torch.Tensor, phi: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     """
     Rotates a sequence of 3D vectors by the angles from the spherical coordinate system theta and phi.

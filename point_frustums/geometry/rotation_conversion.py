@@ -16,7 +16,6 @@ def levi_civita_symbol(device: str | torch.device = "cpu") -> torch.Tensor:
     return levi
 
 
-@torch.jit.script
 def _rotation_matrix_to_quaternion(m: torch.Tensor) -> torch.Tensor:
     """
     Batched conversion from rotation matrix to quaternion representation.
@@ -60,7 +59,6 @@ def _rotation_matrix_to_quaternion(m: torch.Tensor) -> torch.Tensor:
     return q
 
 
-@torch.jit.script
 def _spherical_coordinates_to_quaternion(theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
     """
     Construct a batch of quaternions from the given polar and azimuthal angle.
@@ -87,7 +85,6 @@ def _spherical_coordinates_to_quaternion(theta: torch.Tensor, phi: torch.Tensor)
     return q
 
 
-@torch.jit.script
 def _quaternion_to_rotation_matrix(q: torch.Tensor, normalize: bool = False) -> torch.Tensor:
     """
     Batched conversion from quaternion to rotation matrix representation.
@@ -117,7 +114,6 @@ def _quaternion_to_rotation_matrix(q: torch.Tensor, normalize: bool = False) -> 
     return matrix.reshape(batch_dim + (3, 3))
 
 
-@torch.jit.script
 def _spherical_coordinates_to_rotation_matrix(theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
     """
     Create a rotation matrix from the euler angles specified as theta and phi in the ZYX convention.
@@ -168,7 +164,6 @@ def _axis_angle_to_quaternion(axis: torch.Tensor, angle: torch.Tensor) -> torch.
     return torch.cat((angle.cos(), angle.sin() * torch.nn.functional.normalize(axis, dim=-1)), dim=-1)
 
 
-@torch.jit.script
 def _rotation_6d_to_matrix(d6: torch.Tensor) -> torch.Tensor:
     """
     Converts 6D rotation representation by Zhou et al. [1] to rotation matrix
@@ -193,7 +188,6 @@ def _rotation_6d_to_matrix(d6: torch.Tensor) -> torch.Tensor:
     return torch.stack((b1, b2, b3), dim=-2)
 
 
-@torch.jit.script
 def _matrix_to_rotation_6d(matrix: torch.Tensor) -> torch.Tensor:
     """
     Converts rotation matrices to 6D rotation representation by Zhou et al. [1]

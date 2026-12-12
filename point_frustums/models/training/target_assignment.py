@@ -71,7 +71,6 @@ def match_target_projection_to_receptive_field(
     return binary_match
 
 
-@torch.jit.script
 def sinkhorn(
     col_marginals: torch.Tensor,
     row_marginals: torch.Tensor,
