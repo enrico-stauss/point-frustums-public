@@ -17,7 +17,7 @@ The ground in the model's frame is tilted by +2.2°, +0.3° or +1.3°, depending
 ## What we know
 
 - The calibration explains the tilt; see the [ground tilt finding](../findings/2026-12-09-ground-tilt-in-lidar-frame.md).
-- The beam-aligned polar grid needs the sensor frame: in a levelled frame, the beams cross the polar rows with azimuth.
+- The beam-aligned polar grid needed the sensor frame: in a levelled frame, the beams cross the polar rows with azimuth. Since 2026-12-11 the grid is no longer beam-aligned (56 x 480, [duel](../findings/2026-12-11-polar-rows-duel.md)), so this argument is weaker.
 
 ## How to resolve
 

@@ -11,12 +11,12 @@ init_args:
             init_args:
               channels_in: [x, y, z, intensity, timestamp, radial, polar, azimuthal]
               discretize:
-                # Polar rows aligned with the 32 beams of the HDL-32E (1.333 deg apart, -30.67 to +10.67 deg): one beam
-                #   per row, none cut; the azimuth has spare resolution (0.33 deg per sweep)
+                # Square 0.75 deg cells: 56 rows over 79-121 deg keep the outermost beams of the HDL-32E (79.33 and
+                #   120.66 deg); finer rows beat beam-aligned ones (map/findings/2026-12-11-polar-rows-duel.md)
                 n_splits_azi: 480
-                n_splits_pol: 32
+                n_splits_pol: 56
                 fov_azi_deg: [-180, 180]
-                fov_pol_deg: [78.5, 121.5]
+                fov_pol_deg: [79.0, 121.0]
               decorate:
                 functions:
                   - { id: relative_angle, channel: azimuthal, std: 0.29 }
@@ -42,10 +42,10 @@ init_args:
             init_args:
               n_channels_in: 64
               n_channels_out: 64
-              # l1 downsamples only the azimuth: the cells are close to square from l1 up (32x480, 32x240, 16x120, 8x60)
+              # Square 0.75 deg cells at l0; l1-l3 halve both axes, so every level stays square (56x480, 28x240, 14x120, 7x60)
               layers:
                 l0: {n_blocks: 3, n_channels: 64, downsampling_horizontal: False, downsampling_vertical: False}
-                l1: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: False}
+                l1: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: True}
                 l2: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: True}
                 l3: {n_blocks: 3, n_channels: 64, downsampling_horizontal: True, downsampling_vertical: True}
               extra_layers: {}
