@@ -591,6 +591,56 @@ async fn housekeeping() {
     assert!(!legacy.exists());
 }
 
+/// The web UI's view settings of an experiment: stored whole per experiment, behind the same auth as the rest of the
+/// API, moved with an imported run to another group and deleted with the experiment
+#[tokio::test]
+async fn view_settings_per_experiment() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let (a, b) = {
+        let db = h.app.db();
+        let run = |r: &str| repo.path().join("training_logs").join(r).display().to_string();
+        let a = db.upsert_imported("vs-a", &run("vs-a"), &format!("{}/metrics.db", run("vs-a"))).unwrap();
+        let b = db.upsert_imported("vs-b", &run("vs-b"), &format!("{}/metrics.db", run("vs-b"))).unwrap();
+        (a, b)
+    };
+    let view = |id: &str| format!("/api/experiments/{id}/view");
+    assert_eq!(h.get(&view(&a)).await, json!({}));
+    // Keys the server does not know are kept as they are
+    let settings = json!({"compare": [b.clone()], "robust": false, "smooth": 0.3, "x": "step", "log": {"Loss/sum": true}, "future": {"k": [1, 2]}});
+    h.send(Method::PUT, &view(&a), settings.clone()).await;
+    assert_eq!(h.get(&view(&a)).await, settings);
+    assert_eq!(h.get(&view(&b)).await, json!({}));
+    // The whole object is replaced: the last write wins
+    h.send(Method::PUT, &view(&b), json!({"x": "epoch"})).await;
+    h.send(Method::PUT, &view(&a), json!({"robust": true})).await;
+    assert_eq!(h.get(&view(&a)).await, json!({"robust": true}));
+    assert_eq!(h.get(&view(&b)).await, json!({"x": "epoch"}));
+    // Objects only, of experiments that exist, with a key
+    let (status, _) = h.call(Method::PUT, &view(&a), Some(json!([1])), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = h.call(Method::PUT, "/api/experiments/vs/nope/view", Some(json!({})), true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h.call(Method::GET, "/api/experiments/vs/nope/view", None, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for method in [Method::GET, Method::PUT] {
+        let (status, _) = h.call(method, &view(&a), Some(json!({"x": "step"})), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(h.get(&view(&a)).await, json!({"robust": true}));
+    // Moved with the run to another group
+    let moved = h.send(Method::PATCH, &format!("/api/experiments/{a}"), json!({"group": "other"})).await["id"].as_str().unwrap().to_string();
+    assert_eq!(moved, "other/vs-a");
+    assert_eq!(h.get(&view(&moved)).await, json!({"robust": true}));
+    // Deleted with the experiment: a run imported again under the same name starts without settings
+    h.send(Method::DELETE, &format!("/api/experiments/{moved}"), json!({})).await;
+    assert_eq!(h.call(Method::GET, &view(&moved), None, true).await.0, StatusCode::NOT_FOUND);
+    h.app.db().upsert_imported("vs-a", "/elsewhere/vs-a", "/elsewhere/vs-a/metrics.db").unwrap();
+    h.app.db().regroup_imported("vs/vs-a", "other").unwrap();
+    assert_eq!(h.get(&view(&moved)).await, json!({}));
+    assert_eq!(h.get(&view(&b)).await, json!({"x": "epoch"}));
+}
+
 /// Jobs of the toy project: inline scripts (literal braces doubled), a check that replaces the command, a slot of one
 const TOY_JOBS: &str = r#"
 [[jobs]]
