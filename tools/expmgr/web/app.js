@@ -1414,8 +1414,8 @@
     return made;
   }
 
-  /* The runs compared with an experiment, shared by its Metrics and Images tabs (kept for the browser session): the
-     same "Compare with…" control (and baseline checkbox) in both tabs, at most 7 runs */
+  const COMPARE_MAX = 7;
+  /* The runs compared with an experiment, shared by its Metrics and Images tabs (kept for the browser session) */
   const compareState = new Map();
   function comparedWith(name) {
     if (!compareState.has(name)) {
@@ -1429,24 +1429,81 @@
     compareState.set(name, list);
     try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(list)); } catch (err) { /* no storage */ }
   }
-  function compareControlsHtml(all, baseline, selected) {
+
+  /* "Compare with…": the runs with metrics, per group (the experiment's own group first, then by their latest run),
+     collapsible: only the experiment's group is open at first, a folded group says how many of its runs are selected,
+     the filter opens every group with a match. On a phone the list is a sheet over the page; on a desktop a panel under
+     the button, kept inside the window. At most COMPARE_MAX runs. */
+  function compareControlsHtml(all, baseline, selected, group) {
     const base = baseline && all.some((x) => x.name === baseline) ? baseline : null;
+    const groups = new Map(group && all.some((x) => x.group === group) ? [[group, []]] : []);
+    for (const x of all) { if (!groups.has(x.group)) groups.set(x.group, []); groups.get(x.group).push(x); }
+    const hint = (x) => { const d = summaryDefs()[0], v = d && x.summary?.[d.key]; return v ? `${esc(summaryLabel(d))} ${num(v.last, d.digits)}` : ""; };
     return `${base ? `<label class="check small"><input type="checkbox" id="cmp-base" ${selected.includes(base) ? "checked" : ""}> ★ baseline ${esc(shortOf(base))}</label>` : ""}
-        <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint">${selected.length ? `(${selected.length})` : ""}</span></summary>
-          <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
-            <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
-            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}> ${esc(x.name)} <span class="faint small">${(() => { const d = summaryDefs()[0], v = d && x.summary?.[d.key]; return v ? `${esc(summaryLabel(d))} ${num(v.last, d.digits)}` : ""; })()}</span></label>`).join("")}</div></div></details>`;
+        <details class="cmp-pick"><summary class="btn">Compare with… <span id="cmp-n" class="faint">${selected.length ? `(${selected.length})` : ""}</span></summary>
+          <div class="card cmp-panel" role="dialog" aria-label="Runs to compare with">
+            <div class="cmp-head"><input id="cmp-filter" type="search" placeholder="Filter…" autocapitalize="off" autocomplete="off" spellcheck="false">
+              <span class="small faint nowrap" id="cmp-limit"></span><button type="button" class="icon" id="cmp-done">Done</button></div>
+            <div class="multi grouped" id="cmp-list">${[...groups.entries()].map(([g, xs]) => `<details data-group="${esc(g)}" ${g === group ? "open" : ""}>
+              <summary><b>${esc(g)}</b> <span class="faint small" data-count></span></summary>
+              ${xs.map((x) => `<label class="check" data-name="${esc(x.name)}"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}><span class="cmp-run">${esc(shortOf(x.name))}</span> <span class="faint small nowrap">${hint(x)}</span></label>`).join("")}</details>`).join("")}</div></div></details>`;
   }
   function bindCompareControls(root, name, baseline, onChange) {
-    const boxes = () => [...root.querySelectorAll("#cmp-list input")];
-    root.querySelector("#cmp-filter").oninput = (ev) => root.querySelectorAll("#cmp-list label").forEach((l) => (l.hidden = !l.textContent.toLowerCase().includes(ev.target.value.toLowerCase())));
+    const pick = root.querySelector(".cmp-pick"), panel = pick.querySelector(".cmp-panel"), filter = pick.querySelector("#cmp-filter");
+    const boxes = () => [...pick.querySelectorAll("#cmp-list input")];
+    const folds = [...pick.querySelectorAll("#cmp-list details")];
+    const userOpen = new Set(folds.filter((d) => d.open).map((d) => d.dataset.group)); // the folding without a filter
+    const counts = () => {
+      const sel = comparedWith(name), full = sel.length >= COMPARE_MAX;
+      folds.forEach((d) => {
+        const n = [...d.querySelectorAll("input")].filter((x) => x.checked).length;
+        d.querySelector("[data-count]").textContent = `${d.querySelectorAll("label").length}${n ? ` · ${n} selected` : ""}`;
+      });
+      boxes().forEach((x) => (x.disabled = full && !x.checked));
+      pick.querySelector("#cmp-limit").textContent = full ? `${COMPARE_MAX} at most` : `${sel.length} / ${COMPARE_MAX}`;
+      pick.querySelector("#cmp-n").textContent = sel.length ? `(${sel.length})` : "";
+      place(); // the button's width changed with the count
+    };
+    // Desktop: under the button, right-aligned, moved left or right as far as needed to stay inside the window (on a
+    //   phone the stylesheet makes it a sheet at the bottom of the screen)
+    const place = () => {
+      panel.style.left = "";
+      if (!pick.open || matchMedia("(max-width: 600px)").matches) return;
+      const r = pick.getBoundingClientRect(), w = panel.offsetWidth, vw = document.documentElement.clientWidth;
+      const left = Math.max(8, Math.min(r.right - w, vw - w - 8));
+      panel.style.left = `${left - r.left}px`;
+    };
+    pick.addEventListener("toggle", () => {
+      place();
+      if (pick.open && !matchMedia("(pointer: coarse)").matches) filter.focus({ preventScroll: true });
+    });
+    addEventListener("resize", place);
+    onCleanup(() => removeEventListener("resize", place));
+    pick.querySelector("#cmp-done").onclick = () => { pick.open = false; };
+    const onKey = (ev) => { if (ev.key === "Escape" && pick.open) pick.open = false; };
+    pick.addEventListener("keydown", onKey);
+    folds.forEach((d) => d.addEventListener("toggle", () => {
+      if (filter.value) return;
+      d.open ? userOpen.add(d.dataset.group) : userOpen.delete(d.dataset.group);
+    }));
+    // Filter: the matching runs, their groups opened; cleared, the groups fold back as they were
+    filter.oninput = () => {
+      const f = filter.value.toLowerCase();
+      folds.forEach((d) => {
+        let any = false;
+        d.querySelectorAll("label").forEach((l) => { l.hidden = !!f && !l.dataset.name.toLowerCase().includes(f); any ||= !l.hidden; });
+        d.hidden = !any;
+        d.open = f ? true : userOpen.has(d.dataset.group);
+      });
+    };
     const sync = () => {
       // In the order of selection: runs selected earlier keep their colour/position
       const checked = boxes().filter((x) => x.checked).map((x) => x.value);
       const prev = comparedWith(name).filter((n) => checked.includes(n));
-      const sel = [...prev, ...checked.filter((n) => !prev.includes(n))].slice(0, 7);
+      const sel = [...prev, ...checked.filter((n) => !prev.includes(n))].slice(0, COMPARE_MAX);
+      boxes().forEach((x) => (x.checked = sel.includes(x.value)));
       setComparedWith(name, sel);
-      root.querySelector("#cmp-n").textContent = sel.length ? `(${sel.length})` : "";
+      counts();
       const cb = root.querySelector("#cmp-base");
       if (cb) cb.checked = sel.includes(baseline);
       onChange(sel);
@@ -1455,8 +1512,11 @@
     const cbBase = root.querySelector("#cmp-base");
     if (cbBase) cbBase.onchange = () => {
       const box = boxes().find((x) => x.value === baseline);
-      if (box) { box.checked = cbBase.checked; sync(); }
+      if (!box) return;
+      if (cbBase.checked && !box.checked && comparedWith(name).length >= COMPARE_MAX) { cbBase.checked = false; toast(`At most ${COMPARE_MAX} runs`); return; }
+      box.checked = cbBase.checked; sync();
     };
+    counts();
   }
 
   async function metricsTab(el, e) {
@@ -1478,7 +1538,7 @@
         <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
         <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
         <span class="grow"></span>
-        ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare)}
+        ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare, e.group)}
       </div>
       <div class="charts" id="key"></div>
       ${g.classes.length ? `<details class="group" id="perclass"><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
@@ -1505,7 +1565,7 @@
 
     const keyEl = $("#key");
     await fill(keyEl, g.key);
-    el.querySelectorAll("details[data-group]").forEach((det) => det.addEventListener("toggle", () => {
+    el.querySelectorAll("details.group[data-group]").forEach((det) => det.addEventListener("toggle", () => {
       if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
     }));
     const pc = $("#perclass");
@@ -1694,7 +1754,7 @@
         <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
         <button id="img-next" aria-label="Next image">›</button>
       </div>
-      <div class="row section"><span class="grow"></span>${compareControlsHtml(all, baseline !== e.name ? baseline : null, selected)}</div>
+      <div class="row section"><span class="grow"></span>${compareControlsHtml(all, baseline !== e.name ? baseline : null, selected, e.group)}</div>
       <div class="gal-panels" id="gal-panels"></div></div>`;
     const sel = $("#img-tag"), slider = $("#img-slider");
     const panels = [{ name: e.name, list, spe: e.progress?.steps_per_epoch }];
