@@ -26,7 +26,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   `run/metrics.db`. Both can be listed in the config (`trainer.logger`, `trainer.callbacks`); the launcher appends each
   one the config lacks (TensorBoard keeps working). Both are generic: frames are pushed by the project through the
   logger's media API (point-frustums: `point_frustums.logging.LogFrames`); without such a callback a run shows
-  progress and scalars only.
+  progress and scalars only. Under DDP only the global rank 0 writes (launcher records, logger, callback). Meta
+  `configs` holds every `--config` of the launch in order, `config` the first one (the experiment's).
 - **TensorBoard import (core).** `importer.py` turns TensorBoard event files (scalars, images, merged resumed versions)
   into a metrics store: for runs from before expmgr and for runs that only logged to TensorBoard. Runs found in
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
@@ -372,7 +373,8 @@ tools/expmgr/
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),
               pointcloud.py (frame encoding), render.py (frames from a checkpoint), ledger.py (object ledgers),
-              configdocs.py (parameter descriptions), job.py (progress and result of a job)
+              configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
+              on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)

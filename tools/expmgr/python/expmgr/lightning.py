@@ -8,6 +8,7 @@ that wants frames in the viewer pushes them through the logger's media API (`log
 callback of its own; without one the UI shows progress and scalars only.
 """
 
+import functools
 import os
 import time
 import traceback
@@ -228,6 +229,19 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
     return str(value)
 
 
+def _global_zero_only(hook):
+    """A callback hook that runs on the global rank 0 only: the store is rank 0's (the logger's `experiment` is None on
+    the other ranks, and a store given explicitly must not be written by every rank)"""
+
+    @functools.wraps(hook)
+    def wrapped(self, trainer: Trainer, *args, **kwargs):
+        if trainer.is_global_zero:
+            return hook(self, trainer, *args, **kwargs)
+        return None
+
+    return wrapped
+
+
 class ExpmgrCallback(Callback):
     """
     Progress heartbeats, fit/epoch/validation events and the schedule for the ETA; generic, it reads nothing of the
@@ -235,7 +249,7 @@ class ExpmgrCallback(Callback):
     `ExpmgrLogger.log_pointcloud` / `log_image` (point-frustums: `point_frustums.logging.LogFrames`).
 
     Usable from a config (`trainer.callbacks`): without a store it writes into the store of the first ExpmgrLogger of
-    the trainer.
+    the trainer. Under DDP only the global rank 0 writes.
 
     :param store: the run's MetricsStore (shared with the ExpmgrLogger), default the store of the first ExpmgrLogger
     :param heartbeat_secs: minimum interval between two progress heartbeats
@@ -262,12 +276,14 @@ class ExpmgrCallback(Callback):
                 raise RuntimeError("ExpmgrCallback: no store given and no ExpmgrLogger among the trainer's loggers")
 
     # --- schedule and events ----------------------------------------------------------------------------------------
+    @_global_zero_only
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule):
         self.store.set_meta("status", "running")
         self.store.set_meta("pid", os.getpid())
         self.store.set_meta("started", time.time())
         self.store.add_event("fit_start", trainer.global_step, trainer.current_epoch)
 
+    @_global_zero_only
     def on_train_start(self, trainer: Trainer, pl_module: LightningModule):
         # The dataloaders (and with them num_training_batches) are set up only now
         self.store.set_meta(
@@ -286,29 +302,35 @@ class ExpmgrCallback(Callback):
             },
         )
 
+    @_global_zero_only
     def on_train_epoch_start(self, trainer: Trainer, pl_module: LightningModule):
         self.store.add_event("train_epoch_start", trainer.global_step, trainer.current_epoch)
 
+    @_global_zero_only
     def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule):
         self.store.add_event("train_epoch_end", trainer.global_step, trainer.current_epoch)
 
+    @_global_zero_only
     def on_validation_epoch_start(self, trainer: Trainer, pl_module: LightningModule):
         if trainer.sanity_checking:
             return
         batches = sum(_finite_int(n) or 0 for n in trainer.num_val_batches)
         self.store.add_event("val_start", trainer.global_step, trainer.current_epoch, {"batches": batches})
 
+    @_global_zero_only
     def on_validation_epoch_end(self, trainer: Trainer, pl_module: LightningModule):
         if trainer.sanity_checking:
             return
         self.store.add_event("val_end", trainer.global_step, trainer.current_epoch)
 
+    @_global_zero_only
     def on_fit_end(self, trainer: Trainer, pl_module: LightningModule):
         status = "interrupted" if trainer.interrupted else "finished"
         self.store.add_event("fit_end", trainer.global_step, trainer.current_epoch, {"status": status})
         self.store.set_meta("status", status)
         self.store.set_meta("ended", time.time())
 
+    @_global_zero_only
     def on_exception(self, trainer: Trainer, pl_module: LightningModule, exception: BaseException):
         status = "interrupted" if isinstance(exception, KeyboardInterrupt) else "failed"
         self.store.add_event("exception", trainer.global_step, trainer.current_epoch,
@@ -324,9 +346,11 @@ class ExpmgrCallback(Callback):
             self._last_beat = now
             self.store.add_progress(trainer.global_step, trainer.current_epoch, phase, batch_idx, batches, now)
 
+    @_global_zero_only
     def on_train_batch_end(self, trainer: Trainer, pl_module: LightningModule, outputs, batch, batch_idx: int):
         self._beat(trainer, "train", batch_idx + 1, _finite_int(trainer.num_training_batches))
 
+    @_global_zero_only
     def on_validation_batch_end(self, trainer: Trainer, pl_module: LightningModule, outputs, batch, batch_idx: int,
                                 dataloader_idx: int = 0):  # fmt: skip
         if trainer.sanity_checking:
