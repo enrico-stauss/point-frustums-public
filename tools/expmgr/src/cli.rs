@@ -168,6 +168,15 @@ pub enum ClientCommand {
         /// `<family>/<version>`
         id: Option<String>,
     },
+    /// Run the project's describe command ([datasets].describe) to refresh the descriptors
+    DatasetsRefresh {
+        /// Also the slow statistics (with [datasets].describe_full)
+        #[arg(long)]
+        full: bool,
+        /// Wait until it has ended
+        #[arg(long)]
+        wait: bool,
+    },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
     /// Read expmgr.toml again ([project] paths need a restart of the server)
@@ -529,6 +538,11 @@ impl ClientCommand {
                 Some(id) => print(&c.get(&format!("/api/datasets/{}", id_path(&id)))?),
                 None => print(&c.get("/api/datasets")?),
             },
+            ClientCommand::DatasetsRefresh { full, wait } => {
+                let r = c.send("POST", &format!("/api/datasets/refresh{}", if full { "?full=1" } else { "" }), None)?;
+                let id = r["job"].as_i64().context("no job")?;
+                if wait { print(&c.wait_job(id)?) } else { print(&r) }
+            }
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),
             ClientCommand::Groups => print(&c.get("/api/groups")?),

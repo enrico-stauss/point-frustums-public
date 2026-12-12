@@ -47,9 +47,9 @@ dashboard becomes unreachable.
 What expmgr knows about the project lives in `expmgr.toml` at the root of the main checkout: the interpreter and
 state paths (`[project]`), the LightningCLI module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
-(`[external]`), an optional environment allowlist for child processes (`[env]`) and the key metrics listed per
-experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits). Every key is optional; the
-defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
+(`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
+experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
+Datasets). Every key is optional; the defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
 ### Jobs
@@ -101,6 +101,15 @@ The Data page (`#/data`) shows per dataset what is built of each split (locally,
 a remote copy is unreachable), and per dataset the splits, parts, objects per class, sizes, panels (stale once the
 stream moved past the fingerprint they were computed for) and snapshots; jobs of the manifest with `group = "<id>"`
 appear there as actions.
+
+`[datasets].describe` (an argv with `{python}` and `{repo}`; `describe_full`: arguments appended for a full refresh)
+runs as the built-in job `datasets.describe` in the slot `meta`, so a refresh never waits behind a build: on Refresh
+(POST `/datasets/refresh[?full=1]`, `expmgr datasets-refresh [--full]`) and after any job whose `writes` touch a copy
+a descriptor names (one waiting refresh at a time). It declares no reads or writes (the descriptor is informational,
+and locks would hold it behind the build it reports on). It prints the paths of the descriptors it wrote (or returns
+`{"descriptors": [...]}`), which are read at once, also outside `descriptors`. If the descriptors name one profile
+for their remote copies, it gets that as `AWS_PROFILE` (a name; credentials come from the AWS configuration). A copy
+that a job writes, or waits to write, shows that job; the page warns while it runs, the locks decide.
 
 ### Access and devices
 
@@ -226,6 +235,7 @@ expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indi
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
+expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
@@ -283,7 +293,8 @@ All under `/api`, JSON unless noted:
 | POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) with `blocked_by` (the locks it would wait for) and `disk_check` |
 | POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
-| GET | `/datasets`, `/datasets/{family}/{version}` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; invalid ones with `error`) / one with its `descriptor` and `snapshots` |
+| GET | `/datasets`, `/datasets/{family}/{version}` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) / one with its `descriptor` and `snapshots` |
+| POST | `/datasets/refresh[?full=1]` | run `[datasets].describe` (job `datasets.describe`) → `{job}` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
 | POST | `/reload` | read `expmgr.toml` again |
 
