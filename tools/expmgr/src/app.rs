@@ -25,8 +25,8 @@ pub struct App {
     manifest: RwLock<Arc<Manifest>>,
     pub db: Mutex<Db>,
     pub auth: crate::auth::Auth,
-    /// Where trainings run (this machine)
-    executor: Arc<dyn Executor>,
+    /// Where trainings and jobs run (this machine)
+    pub(crate) executor: Arc<dyn Executor>,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
     /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
@@ -41,14 +41,12 @@ pub struct App {
     import_lock: tokio::sync::Mutex<()>,
     /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
-    /// Cancellable jobs (render, ledger) in flight: the pid of their process group once it runs
-    job_procs: Mutex<HashMap<i64, Option<i64>>>,
-    /// Jobs cancelled while in flight
-    cancelled_jobs: Mutex<HashSet<i64>>,
-    /// Jobs in flight: when they got their slot and started running (a job may wait for its slot first)
-    job_started: Mutex<HashMap<i64, f64>>,
-    /// Jobs whose progress is the number of frames in a partial ledger: (the .partial file, the frames in total)
-    job_frames: Mutex<HashMap<i64, (PathBuf, u32)>>,
+    /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
+    pub(crate) job_starting: Mutex<HashSet<i64>>,
+    /// Jobs whose slot is free but the pre-start hook said wait: the reason
+    pub(crate) job_waiting: Mutex<HashMap<i64, String>>,
+    pub(crate) pre_start: RwLock<Vec<crate::jobs::PreStartHook>>,
+    pub(crate) job_wake: tokio::sync::Notify,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -194,10 +192,10 @@ impl App {
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
-            job_procs: Mutex::new(HashMap::new()),
-            cancelled_jobs: Mutex::new(HashSet::new()),
-            job_started: Mutex::new(HashMap::new()),
-            job_frames: Mutex::new(HashMap::new()),
+            job_starting: Mutex::new(HashSet::new()),
+            job_waiting: Mutex::new(HashMap::new()),
+            pre_start: RwLock::new(vec![]),
+            job_wake: tokio::sync::Notify::new(),
         }))
     }
 
@@ -269,12 +267,12 @@ impl App {
     }
 
     /// The variables of the server's environment that child processes get: all, or BASE_ENV and `[env].pass`
-    fn env_pass(&self) -> Option<Vec<String>> {
+    pub(crate) fn env_pass(&self) -> Option<Vec<String>> {
         let pass = self.manifest().env.pass.clone()?;
         Some(crate::manifest::BASE_ENV.iter().map(|s| s.to_string()).chain(pass).collect())
     }
 
-    fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
+    pub(crate) fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
         let mut env = vec![
             ("PYTHONPATH", format!("{}:{}", worktree.display(), self.settings.pylib.display())),
             ("PYTHONUNBUFFERED", "1".to_string()),
@@ -293,121 +291,6 @@ impl App {
         let mut all = vec!["-P"];
         all.extend_from_slice(args);
         procs::run_with(&python, &all, worktree, &env, self.env_pass().as_deref()).await
-    }
-
-    // --- cancellable jobs ----------------------------------------------------------------------------------------------
-    /// Run a Python helper (`python -P <args>` in the worktree) as a cancellable job in the background, after waiting
-    /// for a slot if given; `on_cancel` is a file to remove if the job is cancelled, `result` what a finished job
-    /// records. Returns the job id.
-    pub fn spawn_python_job(
-        self: &Arc<Self>,
-        experiment: Option<&str>,
-        kind: &str,
-        worktree: PathBuf,
-        args: &[&str],
-        slot: Option<&'static tokio::sync::Semaphore>,
-        on_cancel: Option<PathBuf>,
-        result: Option<Value>,
-    ) -> Result<i64> {
-        let job = self.db().job_start(experiment, kind)?;
-        self.job_procs.lock().unwrap().insert(job, None);
-        let app = self.clone();
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        tokio::spawn(async move {
-            let _slot = match slot {
-                Some(s) => Some(s.acquire().await),
-                None => None,
-            };
-            app.job_started.lock().unwrap().insert(job, now());
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let (ok, log) = match app.python_job(job, &worktree, &args).await {
-                Ok(o) => (o.ok, format!("code: {}\n{}", worktree.display(), o.log())),
-                Err(e) => (false, format!("{e:#}")),
-            };
-            if let Some(path) = on_cancel.filter(|_| app.job_is_cancelled(job)) {
-                let _ = std::fs::remove_file(path);
-            }
-            app.job_finish(job, ok, &log, result.as_ref());
-        });
-        Ok(job)
-    }
-
-    /// The progress of a running job: {started} once it runs (null while it waits for its slot), and for a ledger
-    /// {done, total, seconds_per_frame, eta} from the frames already in its partial file
-    pub fn job_progress(&self, job: i64) -> Option<Value> {
-        let started = self.job_started.lock().unwrap().get(&job).copied();
-        let frames = self.job_frames.lock().unwrap().get(&job).cloned();
-        if started.is_none() && frames.is_none() {
-            return None;
-        }
-        let mut v = json!({ "started": started });
-        if let Some((partial, total)) = frames {
-            let done = crate::ledger::partial_frames(&partial).unwrap_or(0);
-            v["done"] = json!(done);
-            v["total"] = json!(total);
-            if let (Some(t0), true) = (started, done > 0) {
-                let rate = (now() - t0) / done as f64;
-                v["seconds_per_frame"] = json!((rate * 100.0).round() / 100.0);
-                v["eta"] = json!((rate * total.saturating_sub(done as u32) as f64).round());
-            }
-        }
-        Some(v)
-    }
-
-    fn job_is_cancelled(&self, job: i64) -> bool {
-        self.cancelled_jobs.lock().unwrap().contains(&job)
-    }
-
-    /// Run a job's Python helper in its own process group, unless the job was cancelled before it got to run
-    async fn python_job(&self, job: i64, worktree: &Path, args: &[&str]) -> Result<procs::Output> {
-        if self.job_is_cancelled(job) {
-            bail!("cancelled before it started");
-        }
-        let env = self.python_env(worktree, None);
-        let python = self.settings.python.to_string_lossy().to_string();
-        let mut all = vec!["-P"];
-        all.extend_from_slice(args);
-        let out = procs::run_in_group(&python, &all, worktree, &env, self.env_pass().as_deref(), |pid| {
-            self.job_procs.lock().unwrap().insert(job, Some(pid));
-        })
-        .await;
-        self.job_procs.lock().unwrap().remove(&job);
-        out
-    }
-
-    /// End a job: done/failed, or cancelled if it was
-    fn job_finish(&self, job: i64, ok: bool, log: &str, result: Option<&serde_json::Value>) {
-        self.job_procs.lock().unwrap().remove(&job);
-        self.job_started.lock().unwrap().remove(&job);
-        self.job_frames.lock().unwrap().remove(&job);
-        let cancelled = self.cancelled_jobs.lock().unwrap().remove(&job);
-        let _ = if cancelled {
-            self.db().job_cancelled(job, Some(&format!("cancelled\n{}", procs::tail(log, 6000))))
-        } else {
-            self.db().job_end(job, ok, &procs::tail(log, 6000), result)
-        };
-    }
-
-    /// Cancel a render or ledger job: one still waiting for its turn ends now, a running one gets SIGTERM (its whole
-    /// process group), SIGKILL 5 s later if it is still there
-    pub fn cancel_job(self: &Arc<Self>, job: i64) -> Result<String> {
-        let pid = match self.job_procs.lock().unwrap().get(&job) {
-            None => bail!("job {job} is not a running render or ledger job"),
-            Some(pid) => *pid,
-        };
-        self.cancelled_jobs.lock().unwrap().insert(job);
-        let Some(pid) = pid else {
-            self.db().job_cancelled(job, Some("cancelled before it started"))?;
-            return Ok("cancelled".into());
-        };
-        procs::signal_group(pid, libc::SIGTERM);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if procs::alive(pid) {
-                procs::signal_group(pid, libc::SIGKILL);
-            }
-        });
-        Ok("stopping".into())
     }
 
     // --- create --------------------------------------------------------------------------------------------------------
@@ -1223,6 +1106,8 @@ impl App {
 
     // --- scheduler -----------------------------------------------------------------------------------------------------
     pub async fn scheduler(self: Arc<Self>) {
+        // Detached jobs: adopted from a previous server process, and started as their slots free up
+        tokio::spawn(self.clone().job_runner());
         if let Err(e) = self.recover().await {
             tracing::error!("recover: {e:#}");
         }
@@ -1631,13 +1516,6 @@ impl App {
     /// whitespace; empty or `random`: a random sample. `code`: the worktree to run with (imported runs; default: the
     /// one the queue scripts name)
     pub async fn render_job(self: &Arc<Self>, name: &str, ckpt: &str, samples: &str, split: &str, code: Option<&str>) -> Result<i64> {
-        let e = self.get(name)?;
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
-        let ckpt_path = run_dir.join(ckpt);
-        let ckpt_path = ckpt_path.canonicalize().with_context(|| format!("checkpoint {ckpt}"))?;
-        if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
-            bail!("the checkpoint must be a .ckpt file inside the run directory");
-        }
         // Dataset indices, nuScenes sample tokens (32 hex digits) or `random`
         let valid = |i: &str| {
             i == "random" || i.parse::<u32>().is_ok() || (i.len() == 32 && i.chars().all(|c| c.is_ascii_hexdigit()))
@@ -1652,104 +1530,86 @@ impl App {
         if !matches!(split, "val" | "train") {
             bail!("split must be val or train");
         }
-        let (worktree, config) = match e.kind.as_str() {
-            "managed" => {
-                if code.is_some_and(|c| !c.is_empty()) {
-                    bail!("a managed experiment renders with its own worktree");
-                }
-                (PathBuf::from(e.worktree.as_deref().context("no worktree")?), self.config_path(&e)?)
-            }
-            _ => {
-                // The config LightningCLI saved next to the checkpoints of this version
-                let config = ckpt_path.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file());
-                let config = config.context("no config.yaml next to the checkpoint")?;
-                let worktree = match code.filter(|c| !c.is_empty()) {
-                    Some(c) => {
-                        let c = PathBuf::from(c);
-                        if !self.worktrees().await.contains(&c) {
-                            bail!("{} is not a worktree of the repository", c.display());
-                        }
-                        // Remembered as the code of this run
-                        self.db().update(name, &[("worktree", s(c.display().to_string()))])?;
-                        c
-                    }
-                    None => self.legacy_code_dir(&e).context("unknown code of this run: choose its worktree")?,
-                };
-                (worktree, config)
-            }
-        };
-        let config = config.display().to_string();
-        let db_path = e.metrics_db.clone().context("no metrics store")?;
-        let (ckpt, samples) = (ckpt_path.display().to_string(), items.join(","));
+        let t = self.analysis_target(name, ckpt, code, true).await?;
+        let db_path = t.experiment.as_ref().and_then(|e| e.metrics_db.clone()).context("no metrics store")?;
+        let (config, ckpt) = (t.config.context("no config.yaml next to the checkpoint")?, t.ckpt.context("no checkpoint")?);
         let args = [
-            "-m", "expmgr.render", "--config", &config, "--ckpt", &ckpt, "--db", &db_path, "--indices", &samples,
-            "--split", split,
-        ];
-        self.spawn_python_job(Some(name), "render", worktree, &args, None, None, None)
+            "-m", "expmgr.render", "--config", &config.display().to_string(), "--ckpt", &ckpt.display().to_string(), "--db", &db_path,
+            "--indices", &items.join(","), "--split", split,
+        ]
+        .map(String::from);
+        self.submit_analysis("render", name, t.worktree.context("no worktree")?, &args, None, None)
     }
-}
 
-/// One ledger at a time (each uses a few CPU threads next to a training); later requests wait in line
-static LEDGER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-
-impl App {
-    /// Build the object ledger of a checkpoint (`python -m expmgr.ledger`) into `<run dir>/ledgers/`
-    pub async fn ledger_job(self: &Arc<Self>, name: &str, ckpt: &str, split: &str, frames: u32, probes: bool, code: Option<&str>) -> Result<i64> {
-        let e = self.get(name)?;
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
-        let ckpt_path = run_dir.join(ckpt).canonicalize().with_context(|| format!("checkpoint {ckpt}"))?;
-        if !ckpt_path.starts_with(run_dir.canonicalize()?) || !ckpt.ends_with(".ckpt") {
-            bail!("the checkpoint must be a .ckpt file inside the run directory");
+    /// The target of a render or ledger (see job_target); an imported run remembers the code chosen for a render
+    async fn analysis_target(&self, name: &str, ckpt: &str, code: Option<&str>, remember: bool) -> Result<crate::jobs::Target> {
+        let imported = self.get(name)?.kind != "managed";
+        // A ledger of a managed experiment ignores a code choice (a render refuses it, see job_target)
+        let code = if imported || remember { code } else { None };
+        let t = self.job_target(Some(name), Some(ckpt), code).await?;
+        if imported {
+            let c = code.filter(|c| !c.is_empty());
+            if let (Some(c), true) = (c, remember) {
+                self.db().update(name, &[("worktree", s(c.to_string()))])?;
+            }
+            t.config.as_ref().context("no config.yaml next to the checkpoint")?;
+            if c.is_none() && t.worktree.is_none() {
+                bail!("unknown code of this run: choose its worktree");
+            }
         }
+        Ok(t)
+    }
+
+    /// Queue `python -P <args>` in the worktree as a detached job
+    fn submit_analysis(&self, kind: &str, name: &str, worktree: PathBuf, args: &[String], slot: Option<&str>, out: Option<PathBuf>) -> Result<i64> {
+        let run_dir = self.get(name)?.run_dir.map(PathBuf::from);
+        let mut argv = vec![self.settings.python.display().to_string(), "-P".into()];
+        argv.extend(args.iter().cloned());
+        let env = self.python_env(&worktree, run_dir.as_deref()).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        self.submit_job(crate::jobs::JobSpec {
+            kind: kind.into(),
+            experiment: Some(name.into()),
+            slot: slot.map(String::from),
+            argv,
+            cwd: worktree,
+            env,
+            out,
+            kill_after_s: 5,
+            ..Default::default()
+        })
+    }
+
+    /// Build the object ledger of a checkpoint (`python -m expmgr.ledger`) into `<run dir>/ledgers/`, one at a time
+    /// (slot `analysis`: each uses a few CPU threads next to a training; later requests wait in line)
+    pub async fn ledger_job(self: &Arc<Self>, name: &str, ckpt: &str, split: &str, frames: u32, probes: bool, code: Option<&str>) -> Result<i64> {
         if !matches!(split, "val" | "train") {
             bail!("split must be val or train");
         }
         if !(10..=6100).contains(&frames) {
             bail!("frames: 10 to 6100");
         }
-        let (worktree, config) = match e.kind.as_str() {
-            "managed" => (PathBuf::from(e.worktree.as_deref().context("no worktree")?), self.config_path(&e)?),
-            _ => {
-                let config = ckpt_path.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file());
-                let config = config.context("no config.yaml next to the checkpoint")?;
-                // The code: given (a worktree of the repository; not remembered) or the guess of the run's worktree
-                let worktree = match code.filter(|c| !c.is_empty()) {
-                    Some(c) => {
-                        let c = PathBuf::from(c);
-                        if !self.worktrees().await.contains(&c) {
-                            bail!("{} is not a worktree of the repository", c.display());
-                        }
-                        c
-                    }
-                    None => self.legacy_code_dir(&e).context("unknown code of this run: choose its worktree")?,
-                };
-                (worktree, config)
-            }
-        };
-        let stem = ckpt_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let t = self.analysis_target(name, ckpt, code, false).await?;
+        let ckpt_path = t.ckpt.clone().context("no checkpoint")?;
+        let run_dir = t.run_dir.clone().context("no run dir")?;
+        let stem = crate::jobs::ckpt_stem(&ckpt_path);
         let mtime = std::fs::metadata(&ckpt_path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let dir = crate::ledger::dir(&run_dir);
         std::fs::create_dir_all(&dir)?;
         let out = dir.join(format!("{stem}-{split}-{frames}-{mtime}.db"));
         let split = split_static(split);
-        let (config, ckpt, out) = (config.display().to_string(), ckpt_path.display().to_string(), out.display().to_string());
-        let frames = frames.to_string();
         let mut args = vec![
-            "-m", "expmgr.ledger", "--config", &config, "--ckpt", &ckpt, "--out", &out, "--split", split,
-            "--frames", &frames, "--experiment", name,
+            "-m".to_string(), "expmgr.ledger".into(), "--config".into(), t.config.clone().context("no config")?.display().to_string(),
+            "--ckpt".into(), ckpt_path.display().to_string(), "--out".into(), out.display().to_string(), "--split".into(), split.into(),
+            "--frames".into(), frames.to_string(), "--experiment".into(), name.into(),
         ];
         if !probes {
-            args.push("--no-probes");
+            args.push("--no-probes".into());
         }
-        // A cancelled ledger leaves no partial file behind
-        let partial = PathBuf::from(format!("{out}.partial"));
-        let result = json!({"ledger": out});
-        let total: u32 = frames.parse().unwrap_or(0);
-        let job = self.spawn_python_job(Some(name), "ledger", worktree, &args, Some(&LEDGER_SLOT), Some(partial.clone()), Some(result))?;
-        self.job_frames.lock().unwrap().insert(job, (partial, total));
-        if !self.job_procs.lock().unwrap().contains_key(&job) {
-            self.job_frames.lock().unwrap().remove(&job); // it ended already
+        // A cancelled ledger leaves no partial file behind (the runner removes out and out.partial)
+        let job = self.submit_analysis("ledger", name, t.worktree.context("no worktree")?, &args, Some("analysis"), Some(out))?;
+        // Its size is known before the model loads
+        if let Some(spec) = self.db().job(job)?.as_ref().and_then(App::job_spec) {
+            let _ = std::fs::write(&spec.progress, json!({"done": 0, "total": frames, "unit": "frames"}).to_string());
         }
         Ok(job)
     }

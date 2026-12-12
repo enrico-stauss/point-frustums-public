@@ -92,9 +92,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/queue", put(reorder))
         .route("/queue/hold", post(queue_hold).delete(queue_release))
         .route("/experiments/{group}/{name}/resume", post(resume))
-        .route("/jobs", get(jobs))
+        .route("/jobs", get(jobs).post(job_run))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/cancel", post(job_cancel))
+        .route("/jobs/{id}/log", get(job_log))
+        .route("/job-kinds", get(job_kinds))
+        .route("/job-kinds/{kind}/check", post(job_check))
         .route("/import", post(import))
         .route("/system", get(system))
         .route("/reload", post(reload))
@@ -918,13 +921,14 @@ fn jobs_json(app: &App, jobs: Vec<crate::db::Job>) -> Value {
     Value::Array(
         jobs.into_iter()
             .map(|j| {
-                let running = j.status == "running";
                 let mut v = serde_json::to_value(&j).unwrap();
-                if running {
-                    if let Some(p) = app.job_progress(j.id) {
+                if j.status == "running" {
+                    if let Some(p) = app.job_progress(&j) {
                         v["progress"] = p;
                     }
                 }
+                // Detached jobs can be cancelled, and their log read while they run
+                v["detached"] = json!(j.spec.is_some());
                 v
             })
             .collect(),
@@ -936,14 +940,39 @@ async fn jobs(State(app): S, Query(q): Query<JobsQuery>) -> ApiResult<Json<Value
 }
 
 async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
-    let jobs = app.db().jobs(None, 500)?;
-    let job = jobs.into_iter().find(|j| j.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
-    Ok(Json(jobs_json(&app, vec![job])[0].take()))
+    let job = app.db().job(id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
+    let spec = job.spec.clone();
+    let mut v = jobs_json(&app, vec![job])[0].take();
+    v["spec"] = spec.unwrap_or(Value::Null);
+    Ok(Json(v))
 }
 
 async fn job_cancel(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
-    let status = app.cancel_job(id).map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let status = app.cancel_job(id).await.map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "status": status })))
+}
+
+#[derive(Deserialize)]
+struct JobLogQuery {
+    tail: Option<u64>,
+}
+
+async fn job_log(State(app): S, UrlPath(id): UrlPath<i64>, Query(q): Query<JobLogQuery>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.job_log(id, q.tail.unwrap_or(60_000).min(2_000_000))?))
+}
+
+/// The jobs of the manifest (`[[jobs]]`), with their parameters, scope, slot and the data type they produce
+async fn job_kinds(State(app): S) -> Json<Value> {
+    Json(json!(app.manifest().jobs))
+}
+
+async fn job_check(State(app): S, UrlPath(kind): UrlPath<String>, Json(mut req): Json<crate::jobs::JobRequest>) -> ApiResult<Json<Value>> {
+    req.kind = kind;
+    Ok(Json(json!(app.check_job(&req).await?)))
+}
+
+async fn job_run(State(app): S, Json(req): Json<crate::jobs::JobRequest>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"job": app.run_job(&req).await?})))
 }
 
 #[derive(Deserialize, Default)]
@@ -1005,6 +1034,8 @@ fn project(app: &App) -> Value {
         "external": m.external,
         "env": m.env,
         "summary": m.summary,
+        "jobs": m.jobs,
+        "slots": m.slots(),
     })
 }
 
