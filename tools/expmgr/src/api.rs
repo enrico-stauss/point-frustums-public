@@ -968,11 +968,18 @@ async fn job_kinds(State(app): S) -> Json<Value> {
 
 async fn job_check(State(app): S, UrlPath(kind): UrlPath<String>, Json(mut req): Json<crate::jobs::JobRequest>) -> ApiResult<Json<Value>> {
     req.kind = kind;
-    Ok(Json(json!(app.check_job(&req).await?)))
+    Ok(Json(app.check_with_locks(app.check_job(&req).await?)?))
 }
 
-async fn job_run(State(app): S, Json(req): Json<crate::jobs::JobRequest>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"job": app.run_job(&req).await?})))
+async fn job_run(State(app): S, Json(req): Json<crate::jobs::JobRequest>) -> Result<Json<Value>, Response> {
+    match app.run_job(&req).await {
+        Ok(id) => Ok(Json(json!({"job": id}))),
+        // Not enough disk space: 409 with the numbers
+        Err(e) => Err(match e.downcast_ref::<crate::locks::Refused>() {
+            Some(r) => (StatusCode::CONFLICT, Json(json!({"error": r.message, "disk_check": r.disk}))).into_response(),
+            None => ApiError::from(e).into_response(),
+        }),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1004,6 +1011,8 @@ async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "queue": queue,
         "active": active,
         "queue_hold": app.queue_hold()?,
+        // The queue head waits for a job that writes what it reads (locks)
+        "queue_waiting": app.queue_waiting().map(|(name, reason)| json!({"experiment": name, "reason": reason})),
         // Interrupted trainings (resumable) with their newest checkpoint
         "interrupted": app.db().with_status(Status::Interrupted)?.into_iter().filter(|e| !e.archived).map(|e| {
             let ckpt = e.run_dir.as_deref().and_then(|d| crate::app::newest_checkpoint(Path::new(d)));
