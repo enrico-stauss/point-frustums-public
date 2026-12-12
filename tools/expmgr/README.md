@@ -86,6 +86,22 @@ again; `[project]` paths need a restart. `GET /system` returns it under `project
 Renders and ledgers are built-in jobs of this kind (render without a slot, ledgers in `analysis`). The UI offers a form
 per job: global ones on the System page, the others on an experiment's overview.
 
+### Datasets (the Data page)
+
+The project describes its datasets in descriptors (`expmgr.dataset/1`, schema `schema/dataset-1.json`, one JSON file
+per dataset version, written by the project's describe command, e.g. `point_frustums.dataloaders.describe`): the whole
+splits, the parts, and per copy of a stream (a local directory, an `s3://` prefix) its state, the parts that are done
+and per split the items, chunks, bytes, objects per class and the fingerprint (the sha1 of its `index.json`), plus
+panels (`value`, `table`, `histogram`, `quantiles`). expmgr only reads them: `[datasets].descriptors` names where
+(default `litdata/*/dataset.json`; relative to the repository or absolute, `*` and `?` within a component). A file is
+read again when its mtime or size changed, when the API is asked; one with another major version is listed with the
+reason, and a file that broke or vanished keeps its last valid content. Every split of a copy that a descriptor reports
+as read becomes a snapshot (fingerprint, frames, parts, first and last seen); the history stays as the stream grows.
+The Data page (`#/data`) shows per dataset what is built of each split (locally, only remotely, missing; hatched while
+a remote copy is unreachable), and per dataset the splits, parts, objects per class, sizes, panels (stale once the
+stream moved past the fingerprint they were computed for) and snapshots; jobs of the manifest with `group = "<id>"`
+appear there as actions.
+
 ### Access and devices
 
 - **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
@@ -209,6 +225,7 @@ expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
+expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
@@ -266,6 +283,7 @@ All under `/api`, JSON unless noted:
 | POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) with `blocked_by` (the locks it would wait for) and `disk_check` |
 | POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
+| GET | `/datasets`, `/datasets/{family}/{version}` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; invalid ones with `error`) / one with its `descriptor` and `snapshots` |
 | GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
 | POST | `/reload` | read `expmgr.toml` again |
 
@@ -273,8 +291,9 @@ All under `/api`, JSON unless noted:
 
 ```
 tools/expmgr/
-  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), jobs.rs (detached jobs), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
+  schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
               ledger.py (object ledgers), configdocs.py (parameter descriptions), job.py (progress and result of a job)
