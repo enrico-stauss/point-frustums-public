@@ -171,6 +171,30 @@ def test_importer_merges_resumed_versions(tmp_path):
     assert rows(db, "PRAGMA journal_mode")[0][0] == "delete"
 
 
+def test_importer_marks_validation_ends_by_the_given_tags(tmp_path):
+    from torch.utils.tensorboard import SummaryWriter
+
+    from expmgr.importer import main
+
+    logs = tmp_path / "training_logs"
+    directory = logs / "runB" / "lightning_logs" / "version_0"
+    writer = SummaryWriter(str(directory))
+    for step in range(0, 100, 10):
+        writer.add_scalar("loss", step, step)
+        if step % 40 == 30:
+            writer.add_scalar("val/acc", 0.5, step)
+    writer.close()
+    out = tmp_path / "imported"
+    db = str(out / "runB" / "metrics.db")
+    ends = lambda: [s for (s,) in rows(db, "SELECT step FROM events WHERE kind = 'val_end' ORDER BY step")]  # noqa: E731
+    # None of the default tags: no validation ends
+    assert main(["--logs", str(logs), "--out", str(out)]) == 0
+    assert ends() == []
+    # The first of the given tags the run has
+    assert main(["--logs", str(logs), "--out", str(out), "--val-tag", "Metric/NDS/val", "--val-tag", "val/acc"]) == 0
+    assert ends() == [30, 70]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
 

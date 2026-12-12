@@ -22,7 +22,7 @@ fn sh(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The toy project's manifest: its own module, base config and overlay directories, a linked machine-local file, no
-/// extension to build
+/// extension to build, its own key metrics
 const TOY_MANIFEST: &str = r#"
 [project]
 name = "toy"
@@ -36,6 +36,15 @@ link = [".local.yaml"]
 key_paths = []
 [external]
 patterns = ["toy_project fit"]
+[[summary]]
+key = "loss"
+tag = "Loss/sum/val"
+better = "min"
+digits = 3
+[[summary]]
+key = "score"
+tag = "Metric/NDS/val"
+label = "Score"
 "#;
 
 fn project() -> tempfile::TempDir {
@@ -199,7 +208,13 @@ async fn experiment_lifecycle() {
     assert_eq!(a["status"], "finished", "{a}");
     assert_eq!(a["progress"]["phase"], "finished");
     assert_eq!(a["progress"]["fraction"], 1.0);
-    assert!(a["summary"]["nds"]["last"].as_f64().is_some());
+    // The key metrics of the toy's manifest, in its order: the best is the minimum or the maximum
+    let summary = a["summary"].as_object().unwrap();
+    assert_eq!(summary.keys().collect::<Vec<_>>(), ["loss", "score"]);
+    let (loss, score) = (&summary["loss"], &summary["score"]);
+    assert!(loss["best"].as_f64().unwrap() <= loss["last"].as_f64().unwrap());
+    assert!(score["best"].as_f64().unwrap() >= score["last"].as_f64().unwrap());
+    assert_eq!(loss["n"], 2);
     let tags = h.get("/api/experiments/g/a/tags").await;
     let names: Vec<&str> = tags.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"Loss/sum/train") && names.contains(&"Metric/NDS/val"), "{names:?}");
@@ -637,6 +652,8 @@ async fn manifest_is_exposed_and_reloaded() {
     assert_eq!(p["train"]["base_config"], "configs/toy.yaml");
     assert_eq!(p["experiments"], "training_logs/experiments");
     assert_eq!(p["build"]["key_paths"], json!([]));
+    assert_eq!(p["summary"][0], json!({"key": "loss", "tag": "Loss/sum/val", "label": null, "better": "min", "digits": 3}));
+    assert_eq!(p["summary"][1]["label"], "Score");
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml", "overlays-a/longer.yaml"]));
 
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"")).unwrap();

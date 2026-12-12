@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "expmgr.toml";
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Manifest {
     pub project: Project,
@@ -19,17 +19,34 @@ pub struct Manifest {
     pub build: Build,
     pub external: External,
     pub env: Env,
+    pub summary: Vec<Summary>,
     // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
     #[serde(skip_serializing)]
     pub jobs: Option<toml::Value>,
     #[serde(skip_serializing)]
     pub slots: Option<toml::Value>,
     #[serde(skip_serializing)]
-    pub summary: Option<toml::Value>,
-    #[serde(skip_serializing)]
     pub file_roots: Option<toml::Value>,
     #[serde(skip_serializing)]
     pub datasets: Option<toml::Value>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            project: Project::default(),
+            train: Train::default(),
+            worktree: Worktree::default(),
+            build: Build::default(),
+            external: External::default(),
+            env: Env::default(),
+            summary: Summary::defaults(),
+            jobs: None,
+            slots: None,
+            file_roots: None,
+            datasets: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -138,6 +155,53 @@ pub struct Env {
     pub pass: Option<Vec<String>>,
 }
 
+/// A key metric of a run (`[[summary]]`): its last and best value are listed per experiment, in the order of the
+/// manifest. A manifest that has the section replaces the whole default list
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    /// The name in the API (`summary.<key>`) and in sort keys
+    pub key: String,
+    /// The scalar tag in the run's metrics store
+    pub tag: String,
+    /// The column heading (default: the key)
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Which direction is better: decides the best value and the colour of differences
+    #[serde(default)]
+    pub better: Better,
+    /// Decimal places shown
+    #[serde(default = "Summary::default_digits")]
+    pub digits: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Better {
+    #[default]
+    Max,
+    Min,
+}
+
+impl Summary {
+    fn default_digits() -> u8 {
+        4
+    }
+
+    fn defaults() -> Vec<Self> {
+        let s = |key: &str, tag: &str, label: &str, better, digits| Self { key: key.into(), tag: tag.into(), label: Some(label.into()), better, digits };
+        vec![
+            s("nds", "Metric/NDS/val", "NDS", Better::Max, 4),
+            s("map", "Metric/mAP/val", "mAP", Better::Max, 4),
+            s("val_loss", "Loss/sum/val", "Val loss", Better::Min, 3),
+        ]
+    }
+
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.key)
+    }
+}
+
 /// What every child process keeps when `[env].pass` restricts the environment
 pub const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
 
@@ -181,6 +245,17 @@ impl Manifest {
         }
         for p in &self.external.patterns {
             ensure!(!p.trim().is_empty(), "external.patterns: empty pattern");
+        }
+        let mut keys = std::collections::HashSet::new();
+        for m in &self.summary {
+            ensure!(
+                !m.key.is_empty() && m.key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "summary.key: letters, digits and _ only ({:?})",
+                m.key
+            );
+            ensure!(keys.insert(&m.key), "summary.key {:?} appears twice", m.key);
+            ensure!(!m.tag.is_empty(), "summary.tag of {:?} is empty", m.key);
+            ensure!(m.digits <= 12, "summary.digits of {:?}: at most 12", m.key);
         }
         if let Some(h) = &self.train.frame_hook {
             ensure!(h.contains(':'), "train.frame_hook is module:function ({h:?})");
@@ -288,6 +363,7 @@ mod tests {
         assert_eq!(m.build, Build::default());
         assert_eq!(m.external, External::default());
         assert_eq!(m.env, Env::default());
+        assert_eq!(m.summary, Summary::defaults());
         let d = Project::default();
         assert_eq!((&m.project.python, &m.project.state, &m.project.experiments), (&d.python, &d.state, &d.experiments));
     }
@@ -303,7 +379,7 @@ mod tests {
 
     #[test]
     fn later_sections_are_accepted_and_typos_are_not() {
-        assert!(Manifest::parse("[slots]\nanalysis = 1\n[[summary]]\nkey = \"nds\"\n[[jobs]]\nkind = \"x\"\n").is_ok());
+        assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\n").is_ok());
         assert!(Manifest::parse("[trian]\nmodule = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodul = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodule = 3\n").is_err());
@@ -321,6 +397,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), "[train\n").unwrap();
         assert!(format!("{:#}", Manifest::load(dir.path()).unwrap_err()).contains(FILE));
+    }
+
+    #[test]
+    fn summary_replaces_the_defaults() {
+        let m = Manifest::parse("[[summary]]\nkey = \"acc\"\ntag = \"val/acc\"\n[[summary]]\nkey = \"loss\"\ntag = \"val/loss\"\nbetter = \"min\"\ndigits = 3\n").unwrap();
+        assert_eq!(m.summary.len(), 2);
+        assert_eq!((m.summary[0].label(), m.summary[0].better, m.summary[0].digits), ("acc", Better::Max, 4));
+        assert_eq!((m.summary[1].better, m.summary[1].digits), (Better::Min, 3));
+        assert_eq!(Manifest::default().summary[2].label(), "Val loss");
+        assert!(Manifest::parse("summary = []\n").unwrap().summary.is_empty());
+        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\n").is_err(), "the tag is required");
+        assert!(Manifest::parse("[[summary]]\nkey = \"a b\"\ntag = \"t\"\n").is_err());
+        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\n[[summary]]\nkey = \"a\"\ntag = \"u\"\n").is_err());
+        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\nbetter = \"up\"\n").is_err());
     }
 
     #[test]

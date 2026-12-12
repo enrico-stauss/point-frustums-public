@@ -338,21 +338,20 @@ mod tests {
 }
 
 // --- experiments ---------------------------------------------------------------------------------------------------------
-/// Key metrics of a run: last and best of the validation NDS/mAP and the last validation loss
-fn summary(e: &Experiment) -> Value {
+/// Key metrics of a run (the manifest's `[[summary]]`): the last and the best value of each
+fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> Value {
     let Some(path) = e.metrics_db.as_deref() else { return Value::Null };
     let Ok(conn) = metrics::open(Path::new(path)) else { return Value::Null };
     let mut out = serde_json::Map::new();
-    for (key, tag) in [("nds", "Metric/NDS/val"), ("map", "Metric/mAP/val"), ("val_loss", "Loss/sum/val")] {
-        if let Ok(series) = metrics::scalars(&conn, tag) {
+    for def in defs {
+        if let Ok(series) = metrics::scalars(&conn, &def.tag) {
             let values: Vec<f64> = series.iter().filter_map(|p| p.2).collect();
             if let Some(last) = values.last() {
-                let best = if key == "val_loss" {
-                    values.iter().cloned().fold(f64::INFINITY, f64::min)
-                } else {
-                    values.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                let best = match def.better {
+                    crate::manifest::Better::Min => values.iter().cloned().fold(f64::INFINITY, f64::min),
+                    crate::manifest::Better::Max => values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
                 };
-                out.insert(key.into(), json!({"last": last, "best": best, "n": values.len()}));
+                out.insert(def.key.clone(), json!({"last": last, "best": best, "n": values.len()}));
             }
         }
     }
@@ -367,7 +366,7 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     v["busy"] = json!(app.is_busy(&e.name));
     v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
     if with_summary {
-        v["summary"] = summary(e);
+        v["summary"] = summary(&app.manifest().summary, e);
     }
     v
 }
@@ -1005,6 +1004,7 @@ fn project(app: &App) -> Value {
         "build": m.build,
         "external": m.external,
         "env": m.env,
+        "summary": m.summary,
     })
 }
 
