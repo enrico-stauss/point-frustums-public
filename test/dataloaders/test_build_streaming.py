@@ -13,7 +13,7 @@ from litdata import StreamingDataset
 
 from point_frustums import ROOT_DIR
 from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig, Sensor
-from point_frustums.dataloaders import build_streaming
+from point_frustums.dataloaders import build_streaming, describe
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.dataloaders.nuscenes import NuScenesStreamingDataset, compact_lidar, expand_lidar
 from point_frustums.utils import storage, stream_sync
@@ -573,6 +573,15 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
         state = json.load(f)
     assert state["parts_done"] == [1, 2] and state["in_progress"] is None and list(state["parts"]) == ["1", "2"]
+    # The expmgr descriptor is refreshed after the part and mirrors the per-part bookkeeping
+    with open(os.path.join(output, stream_sync.DESCRIPTOR_FILE), encoding="utf-8") as f:
+        descriptor = json.load(f)
+    (local,) = descriptor["streams"][0]["locations"]
+    assert descriptor["id"] == "nuscenes/v1.0-mini" and descriptor["generated"]["mode"] == "quick"
+    assert local["parts"] == ["1", "2"] and local["part_entries"] == state["parts"]
+    assert {split: local["splits"][split]["items"] for split in local["splits"]} == {
+        split: totals["items"] for split, totals in state["totals"].items() if totals["items"]
+    }
     assert state["totals"] == build_streaming.stream_totals(output)
     assert build_streaming._unaccounted(state["totals"], state["parts"].values()) == {
         split: {"items": 0, "chunks": 0, "bytes": 0} for split in state["totals"]
@@ -646,9 +655,29 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
     assert not storage.exists(storage.join(mirror, build_streaming.STATE_FILE))
     build_streaming.build(datamodule, output, parts=[1], mirror=mirror, **kwargs)
     assert remote_tree(mirror) == local_tree("local")
+
+    # A describe that fails does not fail the build
+    def fail(*args, **kwargs):
+        raise RuntimeError("describe failed")
+
+    describe_ok = describe.describe
+    monkeypatch.setattr(describe, "describe", fail)
     build_streaming.build(datamodule, output, parts=[1, 2], mirror=mirror, **kwargs)
     assert json.loads(storage.read_bytes(storage.join(mirror, build_streaming.STATE_FILE)))["parts_done"] == [1, 2]
     assert remote_tree(mirror) == local_tree("local")
+    assert not os.path.exists(os.path.join(output, stream_sync.DESCRIPTOR_FILE))
+    monkeypatch.setattr(describe, "describe", describe_ok)
+    # What the hook writes after a part with a mirror
+    build_streaming.refresh_descriptor(output, mirror, datamodule)
+    with open(os.path.join(output, stream_sync.DESCRIPTOR_FILE), encoding="utf-8") as f:
+        descriptor = json.load(f)
+    state = json.loads((tmp_path / "local" / build_streaming.STATE_FILE).read_text())
+    local, remote = descriptor["streams"][0]["locations"]
+    assert local["prefix_of"] == "remote" and remote["uri"] == mirror and remote["status"] == "ok"
+    assert local["part_entries"] == remote["part_entries"] == state["parts"]
+    # The descriptor describes the local copy only and is never copied to the mirror
+    stream_sync.sync(output, mirror)
+    assert not storage.exists(storage.join(mirror, stream_sync.DESCRIPTOR_FILE))
 
     # A local stream behind its mirror refuses to build, the mirror is not touched
     behind = str(tmp_path / "behind")

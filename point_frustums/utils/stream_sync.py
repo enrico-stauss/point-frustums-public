@@ -53,6 +53,8 @@ INDEX_FILE = "index.json"
 COUNTS_FILE = "target_counts.pt"
 STATE_FILE = "build_state.json"
 MANIFEST_FILE = "stream_manifest.json"
+# The expmgr descriptor of a local copy (point_frustums.dataloaders.describe) describes that copy only
+DESCRIPTOR_FILE = "dataset.json"
 # Leftovers of interrupted writes (ours and litdata's) are never part of a stream
 TEMP_SUFFIXES = (".tmp", ".part", ".lock", ".cnt")
 SNAPSHOT_RETRIES, SNAPSHOT_RETRY_DELAY_S = 3, 10.0
@@ -156,7 +158,9 @@ class Snapshot:
 
 def _is_metadata(rel: str) -> bool:
     name = posixpath.basename(rel)
-    return not (name in (INDEX_FILE, MANIFEST_FILE) or name.endswith(".bin") or name.endswith(TEMP_SUFFIXES))
+    return not (
+        name in (INDEX_FILE, MANIFEST_FILE, DESCRIPTOR_FILE) or name.endswith(".bin") or name.endswith(TEMP_SUFFIXES)
+    )
 
 
 def take_snapshot(src: _Location) -> Snapshot:
