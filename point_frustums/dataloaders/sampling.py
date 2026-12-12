@@ -139,6 +139,11 @@ def num_streaming_items(input_dir: str) -> int:
     return sum(chunk["chunk_size"] for chunk in json.loads(_read_index(input_dir))["chunks"])
 
 
+def streaming_bytes(input_dir: str) -> int:
+    """Total size of the chunks of an optimized litdata directory (local or remote)."""
+    return sum(chunk["chunk_bytes"] for chunk in json.loads(_read_index(input_dir))["chunks"])
+
+
 def write_target_counts(
     input_dir: str,
     counts: torch.Tensor,
