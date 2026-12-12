@@ -6,6 +6,11 @@
 //!   (or that is no JSON, or gone) is listed with the reason; its last valid content stays.
 //! - Every split of a stream copy that a descriptor reports as read (`status: ok`) is a snapshot (its fingerprint, the
 //!   sha1 of the split's index.json). The history is kept, so that a run stays resolvable after the stream grew.
+//! - Refresh: `[datasets].describe` runs as the built-in job `datasets.describe` in the slot `meta` (a refresh never
+//!   waits behind a build in `data`), on request and after any job whose `writes` touch a copy a descriptor names.
+//!   It declares no reads or writes: the descriptor is informational, and locks would make it wait for the very build
+//!   whose progress it shows. The files it reports are read at once.
+//! - Locks: a copy that a job writes (or waits to write) shows that job; the page warns, the locks decide (locks.rs).
 
 use std::path::{Path, PathBuf};
 
@@ -14,8 +19,12 @@ use serde_json::{Map, Value, json};
 
 use crate::app::App;
 use crate::db::{DatasetRow, DatasetSnapshot, now};
+use crate::jobs::{JobSpec, Target};
+use crate::locks::Location;
 
 pub const SCHEMA: &str = "expmgr.dataset/1";
+/// The kind of the built-in job that runs `[datasets].describe`
+pub const DESCRIBE: &str = "datasets.describe";
 
 /// The content of a descriptor if this expmgr can show it, else why not. Unknown fields are ignored (minor versions)
 pub fn parse(bytes: &[u8]) -> Result<Value, String> {
@@ -103,6 +112,29 @@ pub fn summary(d: &Value) -> Value {
     })
 }
 
+/// The descriptors a describe job wrote: `descriptors` of its result, else the lines of its output that are absolute
+/// paths of JSON files
+pub fn described_paths(log: &str, result: Option<&Value>) -> Vec<PathBuf> {
+    if let Some(xs) = result.and_then(|r| r["descriptors"].as_array()) {
+        return xs.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect();
+    }
+    log.lines().map(str::trim).filter(|l| l.starts_with('/') && l.ends_with(".json")).map(PathBuf::from).collect()
+}
+
+/// The copies (`uri`) every location of a descriptor names
+fn uris(d: &Value) -> Vec<String> {
+    let locations = d["streams"].as_array().into_iter().flatten().flat_map(|s| s["locations"].as_array().into_iter().flatten());
+    locations.filter_map(|l| l["uri"].as_str().map(String::from)).collect()
+}
+
+/// A job that writes, or waits to write, somewhere
+struct Writer {
+    id: i64,
+    kind: String,
+    started: bool,
+    writes: Vec<Location>,
+}
+
 /// The files a pattern names: relative to the repository or absolute
 fn expand(repo: &Path, pattern: &str) -> Vec<PathBuf> {
     match pattern.strip_prefix('/') {
@@ -124,6 +156,20 @@ fn listed(row: &DatasetRow) -> Value {
     v["path"] = json!(row.path);
     v["error"] = json!(row.error);
     v["ingested"] = json!(row.ingested);
+    v
+}
+
+/// Each copy with the jobs that write it (`locks`: job, kind, started)
+fn with_locks(mut v: Value, writers: &[Writer]) -> Value {
+    for l in v["locations"].as_array_mut().into_iter().flatten() {
+        let Some(uri) = l["uri"].as_str().and_then(Location::parse) else { continue };
+        let locks: Vec<Value> = writers
+            .iter()
+            .filter(|w| w.writes.iter().any(|x| x.overlaps(&uri)))
+            .map(|w| json!({"job": w.id, "kind": w.kind, "started": w.started}))
+            .collect();
+        l["locks"] = json!(locks);
+    }
     v
 }
 
@@ -173,7 +219,84 @@ impl App {
     /// The descriptors (summaries), changed files read again first
     pub fn datasets_list(&self) -> Result<Value> {
         self.datasets_scan(&[])?;
-        Ok(Value::Array(self.db().datasets()?.iter().map(listed).collect()))
+        let writers = self.writers()?;
+        Ok(Value::Array(self.db().datasets()?.iter().map(|r| with_locks(listed(r), &writers)).collect()))
+    }
+
+    /// The detached jobs that write (started or waiting)
+    fn writers(&self) -> Result<Vec<Writer>> {
+        Ok(self
+            .db()
+            .detached_jobs()?
+            .into_iter()
+            .filter_map(|j| {
+                let spec = App::job_spec(&j)?;
+                let writes: Vec<Location> = spec.writes.iter().filter_map(|w| Location::parse(w)).collect();
+                (!writes.is_empty()).then(|| Writer { id: j.id, kind: j.kind.clone(), started: j.executor_state.is_some(), writes })
+            })
+            .collect())
+    }
+
+    /// Queue a describe (`full`: with `[datasets].describe_full`); one that is queued alike and has not started yet
+    /// is the answer
+    pub fn refresh_datasets(&self, full: bool) -> Result<i64> {
+        let m = self.manifest();
+        let describe = m.datasets.describe.clone().ok_or_else(|| anyhow::anyhow!("no [datasets].describe in {}", crate::manifest::FILE))?;
+        let vars = [("python", &self.settings.python), ("repo", &self.settings.repo)].map(|(k, v)| (k.to_string(), v.display().to_string())).into();
+        let mut argv = describe.iter().map(|a| crate::jobs::expand(a, &vars)).collect::<Result<Vec<_>>>()?;
+        if full {
+            argv.extend(m.datasets.describe_full.iter().map(|a| crate::jobs::expand(a, &vars)).collect::<Result<Vec<_>>>()?);
+        }
+        let starting = self.job_starting.lock().unwrap().clone();
+        for j in self.db().detached_jobs()? {
+            if j.kind == DESCRIBE && j.executor_state.is_none() && !starting.contains(&j.id) && App::job_spec(&j).is_some_and(|s| s.argv == argv) {
+                return Ok(j.id);
+            }
+        }
+        let mut env = self.job_base_env(&Target::default());
+        // The profile a remote copy is read with (a name, never a secret), if the descriptors agree on one
+        let rows = self.db().datasets()?;
+        let mut profiles: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.descriptor.as_ref())
+            .flat_map(|d| d["streams"].as_array().into_iter().flatten().flat_map(|s| s["locations"].as_array().into_iter().flatten()))
+            .filter_map(|l| l["profile"].as_str())
+            .collect();
+        profiles.sort();
+        profiles.dedup();
+        if let [profile] = profiles[..] {
+            env.push(("AWS_PROFILE".into(), profile.into()));
+        }
+        self.submit_job(JobSpec {
+            kind: DESCRIBE.into(),
+            slot: Some("meta".into()),
+            argv,
+            cwd: self.settings.repo.clone(),
+            env,
+            kill_after_s: 5,
+            ..Default::default()
+        })
+    }
+
+    /// After a job ended: a describe's descriptors are read; a job that wrote a known copy is followed by a describe
+    pub fn datasets_after_job(&self, spec: &JobSpec, status: &str, log: &str, result: Option<&Value>) -> Result<()> {
+        if spec.kind == DESCRIBE {
+            if status == "done" {
+                self.datasets_scan(&described_paths(log, result))?;
+            }
+            return Ok(());
+        }
+        if spec.writes.is_empty() || self.manifest().datasets.describe.is_none() {
+            return Ok(());
+        }
+        let writes: Vec<Location> = spec.writes.iter().filter_map(|w| Location::parse(w)).collect();
+        let rows = self.db().datasets()?;
+        let touched = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(uris).filter_map(|u| Location::parse(&u)).any(|u| writes.iter().any(|w| w.overlaps(&u)));
+        if touched {
+            let id = self.refresh_datasets(false)?;
+            tracing::info!("job {} wrote a dataset: describe queued (job {id})", spec.kind);
+        }
+        Ok(())
     }
 
     /// One dataset: the newest descriptor with this id, its content and the history of its snapshots
@@ -184,7 +307,7 @@ impl App {
         let Some(row) = rows.iter().filter(|r| r.id.as_deref() == Some(id) && r.descriptor.is_some()).max_by_key(|r| generated(r)) else {
             return Ok(None);
         };
-        let mut v = listed(row);
+        let mut v = with_locks(listed(row), &self.writers()?);
         v["descriptor"] = row.descriptor.clone().unwrap_or_default();
         v["snapshots"] = serde_json::to_value(self.db().dataset_snapshots(id)?)?;
         // Other files with the same id (a copy, an old output path)
@@ -196,6 +319,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_describe_names_its_descriptors() {
+        let log = "cwd: /r\n$ python -m describe\nloading\n/r/litdata/a/dataset.json\n  /x/b.json \nrelative.json\n";
+        assert_eq!(described_paths(log, None), [PathBuf::from("/r/litdata/a/dataset.json"), PathBuf::from("/x/b.json")]);
+        assert_eq!(described_paths(log, Some(&json!({"descriptors": ["/c.json"]}))), [PathBuf::from("/c.json")]);
+    }
 
     #[test]
     fn only_major_version_1_is_read() {
