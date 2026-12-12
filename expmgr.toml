@@ -32,3 +32,66 @@ patterns = ["point_frustums fit"]
 # [env]
 # pass = ["AWS_PROFILE"]  # if set, child processes get only these variables (and PATH, HOME, ...) of the server's
 #                         # environment; without it they inherit all of it
+
+# The nuScenes dataset jobs
+# Build trainval parts into a stream (point_frustums.dataloaders.build_streaming). The check refuses parts that are
+# done and names the space the build needs; the build runs as the check's argv (niced), so argv here is only what the
+# check would return for a local stream. A cancel stops a download at once and an optimize after the part (~7 min),
+# hence kill_after_s.
+[[jobs]]
+kind = "nuscenes.build"
+title = "Build nuScenes trainval parts"
+scope = "global"
+slot = "data"
+kill_after_s = 900
+check = ["{python}", "-m", "point_frustums.dataloaders.build_jobs", "check-build", "--local-streams", "litdata"]
+argv = ["nice", "-n", "10", "{python}", "-m", "point_frustums.dataloaders.build_streaming", "--output", "{param.output}",
+    "--parts", "{param.parts}", "--num-workers", "{param.num_workers}", "--config", "configs/point_frustums.yaml",
+    "--data.dataset.version=v1.0-trainval"]
+
+[[jobs.params]]
+name = "parts"
+type = "multi"
+choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+help = "The trainval parts to build (~23 min and ~13.5 GB each)"
+
+[[jobs.params]]
+name = "output"
+type = "string"
+default = "litdata/nuscenes-trainval-lidar"
+help = "The stream: a directory (relative to the repository) or s3://bucket/prefix"
+
+[[jobs.params]]
+name = "source_dir"
+type = "string"
+default = ""
+help = "A directory with downloaded archives, used instead of the mirror where present"
+
+[[jobs.params]]
+name = "num_workers"
+type = "int"
+min = 1
+max = 8
+default = 2
+help = "Optimize workers (each holds the metadata in memory)"
+
+# Check that the files of a stream agree; fix deletes the chunks an interrupted part left in a local stream
+[[jobs]]
+kind = "nuscenes.verify"
+title = "Verify a stream"
+scope = "global"
+slot = "data"
+check = ["{python}", "-m", "point_frustums.dataloaders.build_jobs", "check-verify"]
+argv = ["{python}", "-m", "point_frustums.dataloaders.build_jobs", "verify", "--output", "{param.output}"]
+
+[[jobs.params]]
+name = "output"
+type = "string"
+default = "litdata/nuscenes-trainval-lidar"
+help = "The stream: a directory (relative to the repository) or s3://bucket/prefix"
+
+[[jobs.params]]
+name = "fix"
+type = "bool"
+default = false
+help = "Delete the chunks that the index does not reference (local streams only)"

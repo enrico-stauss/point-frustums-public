@@ -38,6 +38,9 @@ stream_sync). The local stream must stay a prefix of the mirror: the build refus
 that the local stream does not (then build the next parts straight into the bucket with --output s3://...), and first
 copies what an earlier run failed to copy.
 
+Started as an expmgr job (EXPMGR_PROGRESS set), the build reports its progress there: the archive bytes read, the
+phase ("part 4: download|optimize|cleanup|mirror") and whether a cancel stops it at once (safe_to_cancel).
+
 After each part of a local build, the expmgr descriptor <output>/dataset.json is refreshed (point_frustums.dataloaders.
 describe, quick mode; with --mirror including the mirror). It is never copied to the mirror, and a failure to write it
 only logs a warning.
@@ -166,13 +169,42 @@ def read_file_list(path: str) -> list[str]:
         return [line for line in f.read().splitlines() if line]
 
 
-def download_and_extract(url: str, dest_dir: str, retries: int = 3, file_list: Optional[str] = None) -> list[str]:
+class _CountingReader:
+    """A response that reports the bytes read from it and its Content-Length: the compressed bytes of an archive."""
+
+    def __init__(self, response, on_progress: Callable[[int, Optional[int]], None]):
+        self.response = response
+        self.on_progress = on_progress
+        length = response.headers.get("Content-Length")
+        self.total = int(length) if length is not None else None
+        self.n_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.response.read(size)
+        self.n_bytes += len(data)
+        self.on_progress(self.n_bytes, self.total)
+        return data
+
+
+def _counted(response, on_progress: Optional[Callable[[int, Optional[int]], None]]):
+    return response if on_progress is None else _CountingReader(response, on_progress)
+
+
+def download_and_extract(
+    url: str,
+    dest_dir: str,
+    retries: int = 3,
+    file_list: Optional[str] = None,
+    on_progress: Optional[Callable[[int, Optional[int]], None]] = None,
+) -> list[str]:
     """
     Download a .tgz archive and extract it on the fly into dest_dir (the archive is not stored). Files that already
     exist in dest_dir and were not extracted by this call are skipped and not returned, so that removing the returned
     files later does not delete data that was there before (e.g. v1.0-mini, whose scenes are part of v1.0-trainval).
     :param file_list: Append the path of every file to this file before it is extracted; the files listed there by an
         interrupted call count as extracted by this call (they are overwritten, as they may be truncated, and returned)
+    :param on_progress: Called with the bytes of the archive read so far (from 0 again in a retry) and its
+        Content-Length (None if unknown)
     :return: The paths of the extracted files
     """
     # Across attempts: files of an interrupted attempt are overwritten and still returned
@@ -180,7 +212,10 @@ def download_and_extract(url: str, dest_dir: str, retries: int = 3, file_list: O
     for attempt in range(1, retries + 1):
         n_bytes, t_start, t_log = 0, time.time(), time.time()
         try:
-            with urllib.request.urlopen(url) as response, tarfile.open(fileobj=response, mode="r|gz") as archive:
+            with (
+                urllib.request.urlopen(url) as response,
+                tarfile.open(fileobj=_counted(response, on_progress), mode="r|gz") as archive,
+            ):
                 for member in archive:
                     path = os.path.join(dest_dir, member.name)
                     if member.isfile():
@@ -468,6 +503,70 @@ def refresh_descriptor(output_dir: str, mirror: Optional[str], datamodule) -> No
         logger.warning(f"Could not refresh {path}: {type(err).__name__}: {err}")
 
 
+class JobProgress:
+    """
+    The progress of a build started as an expmgr job, written to the file named by EXPMGR_PROGRESS (if set) in the
+    format of expmgr.job.progress (not imported: point_frustums does not depend on expmgr). The unit is the archive
+    bytes read over all parts of this run, so that expmgr's rate (time since the start / done) includes the optimize
+    time and its ETA holds across parts. The total assumes that the parts still to fetch are as large as the current one
+    (the nuScenes parts are similar), so it is exact during the last part.
+    """
+
+    def __init__(self, n_parts: int, min_interval_s: float = 2.0):
+        self.path = os.environ.get("EXPMGR_PROGRESS")
+        self.parts_left = n_parts
+        self.min_interval_s = min_interval_s
+        self.finished_bytes = 0  # Of the parts fetched before the current one
+        self.current_bytes, self.current_total = 0, None
+        self.phase, self.safe_to_cancel = None, True
+        self.t_written = 0.0
+
+    def start(self, part: int) -> None:
+        self.current_bytes, self.current_total = 0, None
+        self.update(f"part {part}: download", safe_to_cancel=True)
+
+    def fetched(self, n_bytes: int, total: Optional[int]) -> None:
+        self.current_bytes, self.current_total = n_bytes, total
+        if time.time() - self.t_written >= self.min_interval_s:
+            self.write()
+
+    def part_done(self) -> None:
+        self.finished_bytes += self.current_total or self.current_bytes
+        self.current_bytes, self.current_total = 0, None
+        self.parts_left -= 1
+
+    def update(self, phase: str, safe_to_cancel: bool) -> None:
+        self.phase, self.safe_to_cancel = phase, safe_to_cancel
+        self.write()
+
+    def value(self) -> dict:
+        total = None
+        if self.current_total is not None:
+            total = self.finished_bytes + self.current_total * max(self.parts_left, 1)
+        elif self.parts_left <= 0:
+            total = self.finished_bytes
+        return {
+            "done": self.finished_bytes + self.current_bytes,
+            "total": total,
+            "unit": "bytes",
+            "phase": self.phase,
+            "safe_to_cancel": self.safe_to_cancel,
+        }
+
+    def write(self) -> None:
+        if not self.path:
+            return
+        self.t_written = time.time()
+        # Atomic, the server never reads half a file; a failure must not stop the build
+        try:
+            tmp = f"{self.path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.value(), f)
+            os.replace(tmp, self.path)
+        except OSError as err:
+            logger.warning(f"Could not write the progress to {self.path}: {err}")
+
+
 class Termination:
     """
     The SIGTERM handler of a build: exit at once (EXIT_TERMINATED) unless deferred, then exit when the deferred block
@@ -684,6 +783,8 @@ def build(
         if state.totals:
             mirror_stream(output_dir, mirror)  # Catch up on a copy that failed or was interrupted
 
+    progress = JobProgress(n_parts=sum(not state.is_done(part) for part in parts))
+
     def file_list(part: int) -> str:
         return os.path.join(data_root, f".build-part-{part:02d}.files")
 
@@ -696,7 +797,7 @@ def build(
     def fetch_part_listed(part: int) -> list[str]:
         url = part_url(dataset_config.version, part, source_url, source_dir)
         logger.info(f"Downloading and extracting {url} into {data_root}")
-        return download_and_extract(url, data_root, file_list=file_list(part))
+        return download_and_extract(url, data_root, file_list=file_list(part), on_progress=progress.fetched)
 
     def clean_up(part: int, files: Sequence[str] = ()) -> None:
         if not keep_raw:
@@ -714,24 +815,31 @@ def build(
                 continue
             t_start = time.time()
             state.start_part(part)
+            progress.start(part)
             if fetch_part is None:
                 files = fetch_part_listed(part)
             else:
                 files = fetch_part(part)
                 with open(file_list(part), "a", encoding="utf-8") as f:
                     f.writelines(file + "\n" for file in files)
+            # A cancel now waits until the part is done (see Termination)
+            progress.update(f"part {part}: optimize", safe_to_cancel=False)
             with termination:
                 added = state.add_available_samples()
                 state.mark_done(part, source=part_source(part))
+                progress.update(f"part {part}: cleanup", safe_to_cancel=False)
                 clean_up(part, files)
+            progress.part_done()
             logger.info(
                 f"Part {part}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in "
                 f"total { {split: len(state.tokens[split]) for split in SPLITS} }"
             )
             if mirror is not None:
+                progress.update(f"part {part}: mirror", safe_to_cancel=True)
                 mirror_stream(output_dir, mirror)
             if not storage.is_remote(output_dir):  # After the copy, so that the mirror is read with the part
                 refresh_descriptor(output_dir, mirror, datamodule)
+        progress.update("done", safe_to_cancel=True)
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
         if state.in_progress is not None:  # Stopped while fetching or optimizing a part

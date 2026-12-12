@@ -509,6 +509,8 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
         return referenced, {name for name in os.listdir(split_dir) if name.startswith("chunk-")}
 
     output = str(tmp_path / "optimized")
+    progress = tmp_path / "progress.json"
+    monkeypatch.setenv("EXPMGR_PROGRESS", str(progress))
     # SIGTERM while the part is optimized: the part is finished and the build exits after it
     optimize_split = datamodule.optimize_split
 
@@ -522,6 +524,8 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
             datamodule, output, parts=[1, 2], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part
         )
     assert exit_info.value.code == build_streaming.EXIT_TERMINATED
+    # A cancel waited for the part (expmgr shows that it does not stop at once)
+    assert json.loads(progress.read_text())["safe_to_cancel"] is False
     monkeypatch.setattr(datamodule, "optimize_split", optimize_split)
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
         state = json.load(f)
@@ -571,6 +575,9 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
         datamodule, output, parts=[1, 2], num_workers=2, chunk_bytes="16MB", fetch_part=lambda p: fetched.append(p) or fetch_part(p)
     )  # fmt: skip
     assert fetched == [2]
+    assert json.loads(progress.read_text()) == {
+        "done": 0, "total": 0, "unit": "bytes", "phase": "done", "safe_to_cancel": True
+    }  # fmt: skip
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
         state = json.load(f)
     assert state["parts_done"] == [1, 2] and state["in_progress"] is None and list(state["parts"]) == ["1", "2"]
