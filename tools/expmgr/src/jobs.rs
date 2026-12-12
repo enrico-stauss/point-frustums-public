@@ -67,7 +67,17 @@ pub struct JobSpec {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiskNeed {
     pub path: String,
+    /// Checks written in Python may print a float (2.2e10)
+    #[serde(deserialize_with = "bytes_from_number")]
     pub bytes: u64,
+}
+
+fn bytes_from_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = f64::deserialize(d)?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(serde::de::Error::custom(format!("bytes: a number of bytes, not {v}")));
+    }
+    Ok(v.round() as u64)
 }
 
 /// What a check prints: whether the job may run, and what it would run and touch
@@ -99,8 +109,8 @@ pub enum Gate {
     Fail(String),
 }
 
-/// Called with the job about to start and the jobs that hold a slot or run (on any slot)
-pub type PreStartHook = Arc<dyn Fn(&JobSpec, &[JobSpec]) -> Gate + Send + Sync>;
+/// Called with the job about to start and the jobs (id, spec) that hold a slot or run (on any slot)
+pub type PreStartHook = Arc<dyn Fn(&JobSpec, &[(i64, JobSpec)]) -> Gate + Send + Sync>;
 
 /// A job of the manifest to check or run
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -346,6 +356,8 @@ impl App {
                 let _ = std::fs::remove_file(&file);
                 let r = r?;
                 ensure!(r.ok, "the check refused: {}", r.errors.join("; "));
+                // Locations that are none, or space that is missing now, refuse it; locks only make it wait
+                self.refuse_job(&JobSpec { reads: r.reads.clone(), writes: r.writes.clone(), disk: r.disk.clone(), ..Default::default() })?;
                 Some(r)
             }
             None => None,
@@ -380,6 +392,8 @@ impl App {
             if let Some(r) = checked.clone() {
                 apply_check(&mut spec, r);
             }
+            let invalid: Vec<String> = spec.reads.iter().chain(&spec.writes).flat_map(|l| crate::locks::invalid(std::slice::from_ref(l))).collect();
+            ensure!(invalid.is_empty(), "{}", invalid.join("; "));
             Ok(spec)
         })();
         self.register_job(id, spec)
@@ -494,20 +508,20 @@ impl App {
         Ok(())
     }
 
-    /// The specs of the other jobs that hold a slot or run
-    fn active_specs(&self, except: i64) -> Result<Vec<JobSpec>> {
+    /// The other jobs (id and spec) that hold a slot or run
+    pub(crate) fn active_jobs(&self, except: i64) -> Result<Vec<(i64, JobSpec)>> {
         let starting = self.job_starting.lock().unwrap().clone();
         Ok(self
             .db()
             .detached_jobs()?
             .iter()
             .filter(|j| j.id != except && (j.executor_state.is_some() || starting.contains(&j.id)))
-            .filter_map(Self::job_spec)
+            .filter_map(|j| Some((j.id, Self::job_spec(j)?)))
             .collect())
     }
 
     fn gate(&self, id: i64, spec: &JobSpec) -> Result<Option<String>> {
-        let others = self.active_specs(id)?;
+        let others = self.active_jobs(id)?;
         for hook in self.pre_start.read().unwrap_or_else(|e| e.into_inner()).iter() {
             match hook(spec, &others) {
                 Gate::Go => {}

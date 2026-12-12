@@ -104,13 +104,19 @@
       return b;
     };
     const msg = $("#jf-msg", d);
+    $("#jf", d).addEventListener("input", () => { $("#jf-run", d).disabled = false; });
     $("#jf-check", d).onclick = async () => {
       msg.innerHTML = `<div class="msg info">Checking…</div>`;
       try {
         const r = await api(`/job-kinds/${encodeURIComponent(kind.kind)}/check`, { method: "POST", json: body() });
         const list = (xs) => xs.map((x) => `<div>${esc(x)}</div>`).join("");
+        const gb = (b) => `${(b / 1e9).toFixed(1)} GB`;
+        // The locks only make it wait; missing disk space refuses it (then Run is off until the next change)
+        const waits = (r.blocked_by || []).length ? `<div class="small">will wait for: ${r.blocked_by.map((b) => esc(b.reason)).join("; ")}</div>` : "";
+        const disk = (r.disk_check || []).map((c) => `<div class="small">disk ${esc(c.path)}: ${gb(c.need)} + ${gb(c.reserved)} reserved + ${gb(c.margin)} margin of ${c.free === null ? "?" : gb(c.free)} free ${c.ok ? "✓" : "✗"}</div>`).join("");
         msg.innerHTML = `<div class="msg ${r.ok ? "ok" : "err"}">${r.ok ? "OK" : "Refused"}${list(r.errors || [])}${list(r.warnings || [])}
-          ${r.argv ? `<pre class="small">${esc(r.argv.join(" "))}</pre>` : ""}${(r.writes || []).length ? `<div class="small">writes ${r.writes.map(esc).join(", ")}</div>` : ""}</div>`;
+          ${r.argv ? `<pre class="small">${esc(r.argv.join(" "))}</pre>` : ""}${(r.reads || []).length ? `<div class="small">reads ${r.reads.map(esc).join(", ")}</div>` : ""}${(r.writes || []).length ? `<div class="small">writes ${r.writes.map(esc).join(", ")}</div>` : ""}${waits}${disk}</div>`;
+        $("#jf-run", d).disabled = !r.ok;
       } catch (e) { msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
     };
     $("#jf", d).onsubmit = async (ev) => {
@@ -233,6 +239,7 @@
       if (s.queue_hold && !s.active.length) morph(el, `<span class="badge stalled">on hold</span>${s.queue.length ? ` · ${s.queue.length} queued` : ""}${s.interrupted.length ? ` · <a href="#/">${s.interrupted.length} interrupted</a>` : ""}`);
       else if (s.active.length) morph(el, `${badge("running")} <a href="#/exp/${ep(s.active[0])}">${esc(s.active[0])}</a>${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
       else if (s.blocked_by_external) morph(el, `<span class="badge stalled">waiting</span> for an external training to finish${s.queue.length ? ` · ${s.queue.length} queued` : ""}`);
+      else if (s.queue_waiting) morph(el, `<span class="badge stalled">waiting</span> <span title="${esc(s.queue_waiting.reason)}">for a job that writes its data</span> · ${s.queue.length} queued`);
       else morph(el, `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`);
       if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
     } catch (e) { /* offline */ }
@@ -293,6 +300,7 @@
     if (sys.queue_hold) return "On hold: nothing new starts until you continue. Drag to reorder.";
     if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
     if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
+    if (sys.queue_waiting) return `${esc(sys.queue_waiting.experiment)}: ${esc(sys.queue_waiting.reason)}. Drag to reorder.`;
     return "Starting… Drag to reorder.";
   }
 
