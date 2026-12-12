@@ -1,0 +1,94 @@
+"""
+Build a Frame from one sample of a batch: the points are de-normalized once here (with the Normalize augmentation's
+parameters from the sample's metadata), all loggers then share the same frame.
+"""
+
+from collections.abc import Mapping, Sequence
+
+import torch
+
+from .media import Frame
+
+
+def denormalized_points(points: torch.Tensor, metadata: Mapping) -> torch.Tensor:
+    """The points of a sample on the CPU, in float32 and de-normalized (in the frame of the annotations)"""
+    points = points.detach().float().cpu().clone()
+    normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
+    if normalization is not None:
+        channels = list(normalization["channels"])
+        # The metadata tensors follow the batch to its device
+        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
+        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)
+        points[:, channels] = points[:, channels] * std + mean
+    return points
+
+
+def lower_z_threshold(coos: str | None, metadata: Mapping) -> float:
+    """Roughly the height of the ground: 0.1 m above the EGO frame's origin, which lies on the ground"""
+    if coos == "EGO":
+        return 0.1
+    if coos == "LIDAR_TOP":
+        return 0.1 - float(metadata["LIDAR_TOP"]["translation"][-1])
+    return 0.0
+
+
+def boxes_to_cpu(boxes: Mapping | None) -> dict[str, torch.Tensor] | None:
+    if boxes is None:
+        return None
+    return {k: v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu()
+            for k, v in boxes.items() if isinstance(v, torch.Tensor)}  # fmt: skip
+
+
+def top_detections(detections: Mapping | None, max_detections: int = 300, min_score: float = 0.05) -> dict | None:
+    """The detections on the CPU with a score of at least min_score, at most the max_detections best ones"""
+    d = boxes_to_cpu(detections)
+    if d is None or "score" not in d or not d["score"].numel():
+        return d
+    order = torch.argsort(d["score"], descending=True)
+    order = order[d["score"][order] >= min_score][:max_detections]
+    return {k: v[order] if v.shape[:1] == d["score"].shape else v for k, v in d.items()}
+
+
+def subsample(points: torch.Tensor, max_points: int | None, seed: int = 0) -> torch.Tensor:
+    """At most max_points points, drawn uniformly with a fixed seed (the same points for the same sample)"""
+    if max_points is None or len(points) <= max_points:
+        return points
+    g = torch.Generator().manual_seed(seed)
+    keep = torch.randperm(len(points), generator=g)[:max_points].sort().values
+    return points[keep]
+
+
+def build_frame(
+    points: torch.Tensor,
+    targets: Mapping | None,
+    detections: Mapping | None,
+    metadata: Mapping,
+    *,
+    source: str,
+    class_names: Sequence[str] = (),
+    coos: str | None = None,
+    index: int | None = None,
+    epoch: int | None = None,
+    max_points: int | None = None,
+    max_detections: int = 300,
+    min_score: float = 0.05,
+) -> Frame:
+    """
+    :param points: the (normalized) points of the sample as the model received them
+    :param metadata: the sample's metadata (sample token, scene, augmentations log, sensor calibration)
+    :param coos: the frame of the annotations ("EGO", "LIDAR_TOP"), for the ground height
+    """
+    points = denormalized_points(points, metadata)
+    return Frame(
+        points=subsample(points, max_points),
+        targets=boxes_to_cpu(targets),
+        detections=top_detections(detections, max_detections, min_score),
+        class_names=list(class_names),
+        source=source,
+        sample=metadata.get("sample_token"),
+        scene=metadata.get("scene_name"),
+        index=index,
+        epoch=epoch,
+        lower_z_threshold=lower_z_threshold(coos, metadata),
+        n_points_raw=len(points),
+    )

@@ -1,0 +1,76 @@
+"""
+Logger-neutral payloads: what the models and the logging callbacks produce, independent of the logger that writes it.
+Scalars are not among them, they go through `LightningModule.log` to every logger.
+"""
+
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+
+
+@dataclass
+class Frame:
+    """
+    One sample of a batch as it is logged: the de-normalized points and the boxes on the CPU.
+    :param points: [N, C] (x, y, z, intensity, ...) in the frame of the annotations
+    :param targets: the target boxes (class, center, wlh, orientation, velocity, ...) or None
+    :param detections: the detections with their scores, at most the top-k, or None
+    :param class_names: the class name of each class index
+    :param source: "train" or "val"
+    :param index: the index of the sample in the validation split (None for training frames)
+    :param epoch: the training epoch the frame was logged in
+    :param lower_z_threshold: points below this height are the ground (hidden by the 3D viewers)
+    :param n_points_raw: the number of points before the subsampling to max_points
+    """
+
+    points: torch.Tensor
+    targets: dict[str, torch.Tensor] | None
+    detections: dict[str, torch.Tensor] | None
+    class_names: list[str]
+    source: Literal["train", "val"]
+    sample: str | None = None
+    scene: str | None = None
+    index: int | None = None
+    epoch: int | None = None
+    lower_z_threshold: float = 0.0
+    n_points_raw: int = 0
+
+    kind = "frame"
+
+    @property
+    def tag(self) -> str:
+        return f"{'Train' if self.source == 'train' else 'Val'} Sample: {self.sample}"
+
+
+@dataclass
+class Layout:
+    """
+    Groups of scalar tags that belong in one chart: {category: {chart: [tag, ...]}}, e.g.
+    {"Losses": {"Loss/sum": ["Loss/sum/train", "Loss/sum/val"]}}
+    """
+
+    groups: dict[str, dict[str, list[str]]]
+
+    kind = "layout"
+
+
+@dataclass
+class Watch:
+    """The model whose gradients and parameters the logger tracks"""
+
+    module: torch.nn.Module
+    log_freq: int = 100
+
+    kind = "watch"
+
+
+@dataclass
+class TargetAssignment3D:
+    """The target boxes and the boxes of the feature vectors assigned to them (corners [M, 8, 3])"""
+
+    target_corners: torch.Tensor
+    assigned_corners: torch.Tensor
+    target_index: torch.Tensor
+
+    kind = "target_assignment"

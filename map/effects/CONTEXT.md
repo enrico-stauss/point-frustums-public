@@ -12,6 +12,7 @@ A catalog: if you are changing X, open these cards before you start. First-order
 | FPN levels, head sharing | [fpn-neck-head](../objects/model/fpn-neck-head.md), [target-assignment](../objects/model/target-assignment.md) | level eligibility set by RF bounds, not learned |
 | dataset, streaming format, sampling | [nuscenes-data](../objects/data/nuscenes-data.md), [augmentations](../objects/data/augmentations.md) | re-export of the stream needs raw data that is not on disk |
 | normalization stats | [augmentations](../objects/data/augmentations.md), [configs](../objects/data/configs.md) | input distribution of every model; comparability |
+| loggers, logged frames or chart layout | [logging](../objects/tooling/logging.md), [point-frustums-runtime](../objects/model/point-frustums-runtime.md) | image and point cloud tags the dashboards and expmgr read; `frame_inputs` of both models |
 | repo configs | [configs](../objects/data/configs.md), [expmgr](../objects/tooling/expmgr.md) | the baseline of every new group; expmgr resolves overlays against the base commit |
 | expmgr statuses, scheduler, recovery | [expmgr-lifecycle](../objects/tooling/expmgr-lifecycle.md) | a new step between two writes needs its restart story and a test that restarts inside it |
 | expmgr executor trait, process handles | [expmgr-executor](../objects/tooling/expmgr-executor.md), [expmgr-lifecycle](../objects/tooling/expmgr-lifecycle.md) | adoption of running trainings and jobs after a restart; the planned remote executor |

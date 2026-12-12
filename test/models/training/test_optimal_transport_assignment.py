@@ -243,3 +243,26 @@ def test_assignment_of_poorly_and_well_trained_predictions(state: str, dynamic: 
     if device.type != "cpu":
         # The GPU kernels (IoU, Sinkhorn) yield the same assignment as the CPU implementation
         assert torch.equal(index, evaluate(state, torch.device("cpu"), assignment)["index"])
+
+
+def test_render_target_assignment_without_a_3d_logger(monkeypatch):
+    """render_target_assignment hands the boxes to the loggers with a 3D viewer (wandb) and skips the others"""
+    # pylint: disable=import-outside-toplevel
+    from point_frustums.logging import WRITERS, Writer
+
+    rendered = []
+
+    class SpyWriter(Writer):
+        def write_target_assignment(self, payload, step):
+            rendered.append(payload)
+
+    monkeypatch.setitem(WRITERS, "Spy3DLogger", SpyWriter)
+    m = module(torch.device("cpu"))
+    m.logging.render_target_assignment = True
+    m.global_step = 0
+    targets, predictions = scene(m, "well_trained")
+    m.loggers = []
+    index = assign(m, targets, predictions, torch.device("cpu"))
+    m.loggers = [object(), type("Spy3DLogger", (), {})()]
+    assert torch.equal(assign(m, targets, predictions, torch.device("cpu")), index)
+    assert len(rendered) == 1 and len(rendered[0].target_corners) == targets["class"].numel()

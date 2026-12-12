@@ -317,22 +317,19 @@ class NuScenesDetectionScore(Metric):
 
         return collection
 
-    @property
-    def tensorboard_custom_scalars(self) -> dict:
-        layout = {"Metrics": {}}
+    def metric_groups(self) -> dict[str, dict[str, list[str]]]:
+        """The logged metric tags grouped into charts, {category: {chart: [tag, ...]}} (point_frustums.logging.Layout)"""
+        groups = {"Metrics": {}}
 
         for m in self.log_metrics:
-            layout["Metrics"][f"Metric/{m}"] = [
-                "Multiline",
-                [f"Metric/{m}/train", f"Metric/{m}/val", f"Metric/{m}/test"],
-            ]
+            groups["Metrics"][f"Metric/{m}"] = [f"Metric/{m}/train", f"Metric/{m}/val", f"Metric/{m}/test"]
 
         class_names = [self.annotations.classes.from_index(i).name for i in range(self.n_classes)]
         for m in self.log_per_class_metrics:
             for c in class_names:
-                layout["Metrics"][f"Metric/{m}"] = ["Multiline", [f"Metric/{m}/{c}", f"Metric/{m}/{c}"]]
+                groups["Metrics"][f"Metric/{m}"] = [f"Metric/{m}/{c}", f"Metric/{m}/{c}"]
 
-        return layout
+        return groups
 
     def log_dict(self, results_dict, mode: Literal["train", "test", "val"]):
         """
