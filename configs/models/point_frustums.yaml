@@ -113,5 +113,4 @@ init_args:
     score_threshold: 0.05
     nms_threshold: 0.4
   logging:
-    frequency_log_train_sample: 10000
-    frequency_log_val_sample: null
+    render_target_assignment: false

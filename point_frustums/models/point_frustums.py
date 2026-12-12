@@ -1,18 +1,16 @@
 # pylint: disable=too-many-lines
-import os
-import random
 from copy import deepcopy
 from functools import cached_property
 from math import exp, isclose, prod
 from typing import Any, Literal
 
-import pytorch_lightning.loggers
 import torch
 from torch import nn, optim
 from torch.nn import functional as F
 from torchvision.ops import sigmoid_focal_loss
 
 from point_frustums.config_dataclasses.dataset import Annotations
+from point_frustums.logging import TargetAssignment3D, log_media
 from point_frustums.config_dataclasses.point_frustums import (
     Logging,
     Losses,
@@ -42,8 +40,6 @@ from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenes
 from point_frustums.ops.nms import nms_3d
 from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti
 from point_frustums.utils.custom_types import Targets
-from point_frustums.utils.logging import log_pointcloud
-from point_frustums.utils.plotting import render_target_assignment
 
 from .backbones import PointFrustumsBackbone
 from .base_models import Detection3DModel
@@ -136,8 +132,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.annotations, class_ranges=NUSCENES_CLASS_RANGES, tag="MetricRange"
         )
         self.nds_train = NuScenesDetectionScore(self.annotations)
-        if bool(self.trainer.fast_dev_run) is False:
-            self._setup_logger()
 
     @property
     def annotations(self) -> Annotations:
@@ -149,22 +143,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self._annotations = self.trainer.datamodule.dataset.annotations  # NOQA: Unresolved attribute reference...
         return self._annotations
 
-    def _setup_logger(self):
-        for logger in self.loggers:
-            if isinstance(logger, pytorch_lightning.loggers.TensorBoardLogger):
-                losses_ids = self.losses.losses + ["sum"]
-                layout = {
-                    "Losses": {
-                        f"Loss/{loss}": ["Multiline", [f"Loss/{loss}/train", f"Loss/{loss}/val"]] for loss in losses_ids
-                    }
-                }
-                layout.update(self.nds_train.tensorboard_custom_scalars)
-                logger.experiment.add_custom_scalars(layout)
-            elif isinstance(logger, pytorch_lightning.loggers.WandbLogger):
-                logger.experiment.watch(self.model, log_freq=100, log="all")
-                logger.experiment.log_code(
-                    ".", include_fn=lambda p: os.path.relpath(p).split("/")[0] in ("configs", "point_frustums")
-                )
+    def loss_ids(self) -> list[str]:
+        """The ids of the logged losses (`Loss/<id>/<mode>`)"""
+        return self.losses.losses + ["sum"]
 
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         checkpoint["Annotations"] = self.annotations.serialize()
@@ -628,11 +609,15 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.missed_targets(binary_pre_mapping.shape[1] - (match_index.unique().numel() - 1))
 
         if self.logging.render_target_assignment:
-            render_target_assignment(
-                target_corners=target_corners,
-                assigned_corners=feat_corners[foreground_index, ...],
-                target_index=match_index[foreground_index],
-                wandb_logger=[lg for lg in self.loggers if isinstance(lg, pytorch_lightning.loggers.WandbLogger)][0],
+            # Only loggers with a 3D viewer (wandb) take it, the others skip it
+            log_media(
+                self.loggers,
+                TargetAssignment3D(
+                    target_corners=target_corners,
+                    assigned_corners=feat_corners[foreground_index, ...],
+                    target_index=match_index[foreground_index],
+                ),
+                self.global_step,
             )
 
         return match_index
@@ -1105,40 +1090,23 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.log(f"Loss/{key}/train", torch.stack(values).mean(), batch_size=n_steps * len(batch["metadata"]))
         self._train_losses = {}
 
-    def _post_pointcloud(self, batch, detections, logging_frequency: int = 1, prefix: str | None = None):
-        if logging_frequency is None:
-            return
-
-        if isinstance(prefix, str):
-            prefix = prefix + " "
-        else:
-            prefix = ""
-
-        lower_z_threshold = 0.0
-        if self.annotations.coos == "EGO":
-            lower_z_threshold = 0.1
-
-        batch_size = len(batch["metadata"])
-        for i in range(batch_size):
-            if random.random() > (1 / logging_frequency):
-                continue
-
-            if self.annotations.coos == "LIDAR_TOP":
-                lower_z_threshold = 0.1 - batch["metadata"][i]["LIDAR_TOP"]["translation"][-1]
-
-            tag = prefix + "Sample: " + batch["metadata"][i]["sample_token"]
-            for logger in self.loggers:
-                log_pointcloud(
-                    logger,
-                    data=batch.get("lidar")["LIDAR_TOP"][i],
-                    augmentations_log=batch["metadata"][i].get("augmentations", {}),
-                    targets=batch.get("targets")[i],
-                    detections=detections[i],
-                    label_enum=self.annotations.classes,
-                    tag=tag,
-                    step=self.global_step,
-                    lower_z_threshold=lower_z_threshold,
-                )
+    @torch.no_grad()
+    def frame_inputs(self, batch, i: int, outputs) -> tuple[torch.Tensor, Targets | None, dict | None]:
+        """
+        The (normalized) points, the targets and the detections of sample i of a batch, for the logging of frames
+        (point_frustums.logging.LogFrames). The training steps return no detections: decoded here from the network
+        output (for the whole batch, which is fine at the rate frames are logged).
+        """
+        detections = outputs.get("detections") if isinstance(outputs, dict) else None
+        if detections is None and isinstance(outputs, dict) and "network_output" in outputs:
+            ego_velocities = [sample["velocity"] for sample in batch["metadata"]]
+            detections = self.get_detections(output=outputs["network_output"], ego_velocities=ego_velocities)
+        targets = batch.get("targets")
+        return (
+            batch["lidar"]["LIDAR_TOP"][i],
+            targets[i] if targets is not None else None,
+            detections[i] if detections is not None else None,
+        )
 
     TRAIN_STEP_OUTPUT = dict[Literal["loss", "losses", "network_output"], Any]
 
@@ -1168,9 +1136,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.log_dict(self.nds_train.log_dict(nds, mode="train"), batch_size=len(batch["metadata"]))
             del nds
             self.nds_train.reset()
-        self._post_pointcloud(
-            batch, detections, logging_frequency=self.logging.frequency_log_train_sample, prefix="Train"
-        )
         # Release the MPS cache last (see BaseRuntime), after the detections of this batch were evaluated
         super().on_train_batch_end(outputs, batch, batch_idx)
 
@@ -1195,12 +1160,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_validation_batch_end(self, outputs: VAL_STEP_OUTPUT, batch: Any, batch_idx: int, dataloader_idx: int = 0):
         self._post_loss(step_output=outputs, batch=batch, mode="val")
-        self._post_pointcloud(
-            batch=batch,
-            detections=outputs["detections"],
-            logging_frequency=self.logging.frequency_log_val_sample,
-            prefix="Val",
-        )
         super().on_validation_batch_end(outputs, batch, batch_idx, dataloader_idx)
 
     def on_validation_epoch_end(self) -> None:

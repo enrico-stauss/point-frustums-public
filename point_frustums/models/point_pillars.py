@@ -17,7 +17,6 @@ The data pipeline, the NMS, the NDS metric and the logging are the same as for P
 from math import pi
 from typing import Any, Literal
 
-import pytorch_lightning.loggers
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -328,13 +327,13 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self.register_buffer("anchors", anchors, persistent=False)
         self.register_buffer("anchors_class", a_class.repeat(n_cells), persistent=False)
 
-    # Shared with PointFrustums: the annotations, checkpoint hooks, logging of the losses/point clouds, optimizers
+    # Shared with PointFrustums: the annotations, checkpoint hooks, logging of the losses, the frame inputs, optimizers
     annotations = PointFrustums.annotations
     on_save_checkpoint = PointFrustums.on_save_checkpoint
     on_load_checkpoint = PointFrustums.on_load_checkpoint
     _writes_logs = PointFrustums._writes_logs
     _post_loss = PointFrustums._post_loss
-    _post_pointcloud = PointFrustums._post_pointcloud
+    frame_inputs = PointFrustums.frame_inputs
     _warmup_factor = PointFrustums._warmup_factor
     configure_optimizers = PointFrustums.configure_optimizers
 
@@ -356,15 +355,10 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.annotations, class_ranges=NUSCENES_CLASS_RANGES, tag="MetricRange"
         )
         self.nds_train = NuScenesDetectionScore(self.annotations)
-        if bool(self.trainer.fast_dev_run) is False:
-            for logger in self.loggers:
-                if isinstance(logger, pytorch_lightning.loggers.TensorBoardLogger):
-                    keys = list(self.LOSSES) + ["sum"]
-                    layout = {
-                        "Losses": {f"Loss/{k}": ["Multiline", [f"Loss/{k}/train", f"Loss/{k}/val"]] for k in keys}
-                    }
-                    layout.update(self.nds_train.tensorboard_custom_scalars)
-                    logger.experiment.add_custom_scalars(layout)
+
+    def loss_ids(self) -> list[str]:
+        """The ids of the logged losses (`Loss/<id>/<mode>`)"""
+        return list(self.LOSSES) + ["sum"]
 
     # --- Anchors: matching, encoding, decoding ---
 
@@ -595,9 +589,6 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             self.log_dict(self.nds_train.log_dict(nds, mode="train"), batch_size=len(batch["metadata"]))
             del nds
             self.nds_train.reset()
-        self._post_pointcloud(
-            batch, detections, logging_frequency=self.logging.frequency_log_train_sample, prefix="Train"
-        )
         super().on_train_batch_end(outputs, batch, batch_idx)
 
     def validation_step(self, batch, batch_idx) -> dict[str, Any]:
@@ -609,12 +600,6 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_validation_batch_end(self, outputs, batch: Any, batch_idx: int, dataloader_idx: int = 0):
         self._post_loss(step_output=outputs, batch=batch, mode="val")
-        self._post_pointcloud(
-            batch=batch,
-            detections=outputs["detections"],
-            logging_frequency=self.logging.frequency_log_val_sample,
-            prefix="Val",
-        )
         super().on_validation_batch_end(outputs, batch, batch_idx, dataloader_idx)
 
     def on_validation_epoch_end(self) -> None:

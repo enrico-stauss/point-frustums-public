@@ -2,13 +2,10 @@ from typing import Optional
 
 import numpy as np
 import torch
-import wandb
-from matplotlib import figure, pyplot, colormaps
+from matplotlib import figure, pyplot
 from matplotlib.collections import PatchCollection
 from matplotlib.patches import Polygon, Arrow
-from pytorch_lightning.loggers.wandb import WandbLogger
 
-from point_frustums.config_dataclasses.dataset import Labels
 from point_frustums.geometry.utils import get_corners_3d
 from point_frustums.utils.custom_types import Boxes, Targets
 
@@ -150,66 +147,3 @@ def create_boxes_log(boxes: Boxes, color: tuple[int, int, int]) -> tuple[list[di
         box_list.append(box)
         velocity_list.append({"start": centers[i], "end": vel_end[i]})
     return box_list, velocity_list
-
-
-def plot_pointcloud_wandb(
-    wandb_logger: WandbLogger,
-    points: torch.Tensor,
-    targets: Targets,
-    tag: str = "Pointcloud",
-    step: Optional[int] = None,
-    ego_velocity: Optional[torch.Tensor] = None,
-    detections: Optional[dict[str, torch.Tensor]] = None,
-    label_enum: Optional[Labels] = None,
-    lower_z_threshold: float = 0.1,
-):
-    boxes = []
-    velocities = []
-    if targets is not None:
-        gt_boxes, gt_velocities = create_boxes_log(targets, COLORS["MintGreen"].tolist())
-        boxes.extend(gt_boxes)
-        velocities.extend(gt_velocities)
-
-    if detections is not None:
-        det_boxes, det_velocities = create_boxes_log(detections, (COLORS["Red"]).tolist())
-        boxes.extend(det_boxes)
-        velocities.extend(det_velocities)
-
-    if label_enum is not None:
-        for box in boxes:
-            box["label"] = label_enum.from_index(box["label"]).name
-    else:
-        for box in boxes:
-            box["label"] = str(box["label"])
-
-    if ego_velocity is not None:
-        velocities.append({"start": [0, 0, 0], "end": ego_velocity.tolist()})
-
-    boxes = np.array(boxes)
-    velocities = np.array(velocities)
-    mask = points[:, 2] >= lower_z_threshold
-    points = points[mask, :]
-    intensity_rgb = colormaps["plasma"](points[:, 3].numpy() / 255)[:, :3] * 255
-    points = np.concatenate((points[:, :3].numpy(), intensity_rgb), axis=1)
-
-    pointcloud = wandb.Object3D.from_point_cloud(
-        point_cloud_type="lidar/beta", points=points, boxes=boxes, vectors=velocities
-    )
-    wandb_logger.experiment.log({tag: pointcloud, "trainer/global_step": step}, commit=False)
-
-
-def render_target_assignment(
-    target_corners: torch.Tensor, assigned_corners: torch.Tensor, target_index: torch.Tensor, wandb_logger
-):
-    targets_list = []
-    for i, target in enumerate(target_corners.cpu().tolist()):
-        targets_list.append({"corners": target, "label": i, "color": COLORS["MintGreen"].tolist()})
-
-    assignment_list = []
-    target_index = target_index.cpu().tolist()
-    for i, assignment in enumerate(assigned_corners.cpu().tolist()):
-        assignment_list.append({"corners": assignment, "label": str(target_index[i]), "color": COLORS["Red"].tolist()})
-    pointcloud = wandb.Object3D(
-        {"type": "lidar/beta", "points": np.array([[0.0, 0.0, 0.0]]), "boxes": np.array(targets_list + assignment_list)}
-    )
-    wandb_logger.experiment.log({"Pointcloud": pointcloud}, commit=True)

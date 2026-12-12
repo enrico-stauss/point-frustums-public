@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
@@ -24,9 +25,25 @@ class Predictions:
 
 @dataclass(slots=True, frozen=True)
 class Logging:
+    """
+    :param frequency_log_train_sample: deprecated and ignored, the frames are logged by the callback
+        point_frustums.logging.LogFrames (train_every_n_steps); accepted for one release so old configs validate
+    :param frequency_log_val_sample: deprecated and ignored, see LogFrames (val_samples)
+    :param render_target_assignment: log the boxes of the target assignment to the loggers with a 3D viewer (wandb)
+    """
+
     frequency_log_train_sample: int | None = None
     frequency_log_val_sample: int | None = None
     render_target_assignment: bool = False
+
+    def __post_init__(self):
+        if self.frequency_log_train_sample is not None or self.frequency_log_val_sample is not None:
+            warnings.warn(
+                "Logging.frequency_log_train_sample/frequency_log_val_sample are deprecated and ignored: configure "
+                "the callback point_frustums.logging.LogFrames instead",
+                FutureWarning,
+                stacklevel=2,
+            )
 
 
 # No slots: Loss instances are used as defaults in Losses and jsonargparse (>=4.4x) converts dataclass defaults via vars()

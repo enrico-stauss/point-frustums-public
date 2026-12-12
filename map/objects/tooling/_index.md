@@ -6,4 +6,5 @@
 - [expmgr lifecycle](expmgr-lifecycle.md) - expmgr's experiment lifecycle, queue and restart recovery (statuses, transitions, intents reconciled at startup) (verified)
 - [expmgr store](expmgr-store.md) - expmgr's per-run metrics store (one SQLite file, one writer) and the Python side that writes it (launcher, logger, callback) (verified)
 - [expmgr](expmgr.md) - Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr (verified)
+- [Logging (frames, layout, writers)](logging.md) - point_frustums/logging - frames, chart layout and model watching as callbacks, one writer per logger type (TensorBoard, wandb, expmgr) (verified)
 - [training_logs and worktrees](training-logs.md) - training_logs/ - gitignored run outputs and the git worktrees of branches and experiments (verified)

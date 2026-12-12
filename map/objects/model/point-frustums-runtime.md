@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: PointFrustums LightningModule - box encoding in spherical coordinates, losses, detections, optimizer
-verified: 2026-12-08 @ 582357e
+verified: 2026-12-12 @ logging-callbacks
 entity: point_frustums/models/point_frustums.py
 ---
 
@@ -18,17 +18,19 @@ The thesis contribution is the output encoding in spherical coordinates: center,
 
 ## Shape
 
-- Encoding pairs: `_encode_center`/`_decode_center` (`:352`/`:379`), `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity` (`:435`).
-- Assignment: `_assign_target_index_to_features` (`:470`) calls the receptive-field pre-mapping (`:501`) and the Sinkhorn solver (`:574`); `points_in_box` alternative at `:608`.
-- Losses: `get_losses` (`:801`), vfl (`point_frustums/models/training/losses.py:5`). Detections: `get_detections` (`:945`), scored with `score_vfl_factor`, then 3D NMS.
-- Optimizer: AdamW (wd 0.01) with OneCycle or warmup (`:1138`). Muon exists only on branch `muon`. OneCycle spans `trainer.estimated_stepping_batches` (per-rank batches under DDP, `accumulate_grad_batches`, `limit_train_batches`, `max_steps`; `test/models/test_ddp_cpu.py`).
+- Encoding pairs: `_encode_center`/`_decode_center` (`:351`/`:378`), `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity` (`:434`).
+- Assignment: `_assign_target_index_to_features` (`:469`) calls the receptive-field pre-mapping (`:500`) and the Sinkhorn solver (`:583`); `points_in_box` alternative at `:625`.
+- Losses: `get_losses` (`:837`), vfl (`point_frustums/models/training/losses.py:5`). Detections: `get_detections` (`:986`), scored with `score_vfl_factor`, then 3D NMS.
+- Optimizer: AdamW (wd 0.01) or Muon for the hidden weight matrices (`optimizer`), with OneCycle or warmup (`:1194`). OneCycle spans `trainer.estimated_stepping_batches` (per-rank batches under DDP, `accumulate_grad_batches`, `limit_train_batches`, `max_steps`; `test/models/test_ddp_cpu.py`).
 - DDP logging: the validation losses use `sync_dist`; the per-step train logs are written by rank 0 only; the NDS and the assignment counters are torchmetrics, gathered in `compute()`.
 
-Citations: `point_frustums/models/point_frustums.py:62` (class), lines above.
+- Logging: no logger-specific code; frames and the chart layout come from the callbacks of [logging](../tooling/logging.md), which read `frame_inputs` (`:1094`) and `loss_ids` (`:146`).
+
+Citations: `point_frustums/models/point_frustums.py:59` (class), lines above.
 
 ## Connected to
 
-- **owns:** encode/decode, losses, detection postprocessing, logging of assignment statistics.
+- **owns:** encode/decode, losses, detection postprocessing, logging of the scalars (losses, assignment statistics).
 - **owned-by:** the LightningCLI config `configs/models/point_frustums.yaml`.
 - **joins:** [target-assignment](target-assignment.md), [box-iou-nms](../ops/box-iou-nms.md), [nds-metric](nds-metric.md), [fpn-neck-head](fpn-neck-head.md).
 - **looks-like-but-is-not:** `get_detections` does not feed the losses; the losses use the full featuremap.
