@@ -10,6 +10,7 @@
   const ep = (id) => String(id).split("/").map(enc).join("/");
   const groupOf = (id) => String(id).split("/")[0];
   const shortOf = (id) => String(id).split("/").slice(1).join("/");
+  const behindText = (e) => (e.behind && e.behind.commits > 0 ? `base is ${e.behind.commits} commits behind ${e.behind.ref}` : "");
   const SERIES = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"];
   const color = (i) => getComputedStyle(document.documentElement).getPropertyValue(SERIES[i % SERIES.length]).trim();
 
@@ -302,6 +303,7 @@
       <span class="pos">${i + 1}</span>
       <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
       <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
+      ${behindText(e) ? `<span class="faint small hide-phone">${esc(behindText(e))}</span>` : ""}
       <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
       <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
       <button class="icon" data-act="unqueue" data-name="${esc(e.name)}" title="Back to drafts">Unqueue</button></li>`;
@@ -313,7 +315,7 @@
     return `<div class="card exp-card">
       <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a></div>
       ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
-      <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}</div>${err}
+      <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}${behindText(e) ? " · " + esc(behindText(e)) : ""}</div>${err}
       <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
         <button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Queue</button>
         <span class="grow"></span>
@@ -336,7 +338,7 @@
         <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
           ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
           ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}
-          <span class="grow"></span><button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
+          <span class="grow"></span>${all.some((e) => e.group === g && e.behind && e.behind.commits > 0) ? `<button class="icon" data-act="rebase-group" data-name="${esc(g)}" title="Rebase every draft and queued experiment of the group onto main (a report per experiment)">Rebase drafts onto main</button>` : ""}<button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
         ${historyTable(byGroup.get(g), state, baseline)}</details>`;
     }).join("");
   }
@@ -389,6 +391,14 @@
         const job = await waitJob(r.job);
         if (job.status === "done") toast(`${name} is queued`);
         else showError(`The config of ${name} is invalid — not started`, job.log);
+      } else if (act === "rebase" || act === "rebase-group") {
+        const what = act === "rebase" ? name : `the drafts and queued experiments of ${name}`;
+        if (!confirm(`Rebase ${what} onto main? Uncommitted code changes and the config are kept; on a conflict nothing changes.`)) return;
+        const r = await api(act === "rebase" ? `/experiments/${ep(name)}/rebase` : `/groups/${enc(name)}/rebase`, { method: "POST", json: { onto: "main" } });
+        toast(`Rebasing ${what} onto main…`);
+        if (after) after();
+        const job = await waitJob(r.job);
+        showError(job.status === "done" ? `Rebased ${what} onto main` : `Rebase of ${what}: not (all) done`, job.log);
       } else if (act === "stop") {
         if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
         const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
@@ -674,6 +684,7 @@
     const btns = [];
     if (managed && ["draft"].includes(e.status)) btns.push(`<button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Queue</button>`);
     if (e.status === "queued") btns.push(`<button title="Take it out of the queue (back to a draft)" data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
+    if (managed && ["draft", "queued"].includes(e.status) && !e.snapshot_commit) btns.push(`<button title="Move the base to the newest main, keeping the uncommitted code changes and the config${behindText(e) ? " (" + esc(behindText(e)) + ")" : ""}" data-act="rebase" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>Rebase onto main</button>`);
     if (managed && ["interrupted", "failed", "stopped"].includes(e.status)) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
     if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
     btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
@@ -723,7 +734,7 @@
           <div class="card"><h3>Details</h3><dl class="kv">
             <dt>Kind</dt><dd>${esc(e.kind)}</dd>
             ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${ep(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
-            ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span></dd>` : ""}
+            ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span>${behindText(e) ? ` <span class="small">· ${esc(behindText(e))}</span>` : ""}</dd>` : ""}
             ${e.snapshot_commit ? `<dt>Ran commit</dt><dd class="mono">${esc(e.snapshot_commit.slice(0, 10))}</dd>` : ""}
             ${e.worktree ? `<dt>Worktree</dt><dd class="mono small">${esc(e.worktree)}</dd>` : ""}
             ${e.run_dir ? `<dt>Run dir</dt><dd class="mono small">${esc(e.run_dir)}</dd>` : ""}

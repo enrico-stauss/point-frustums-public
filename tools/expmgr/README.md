@@ -105,6 +105,13 @@ own points suffice), *void* without any points (the learned prior).
    `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
 2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
    the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
+   **Rebase onto main** (experiment page, `expmgr rebase NAME [--onto REF]`, `--group GROUP` for all drafts and queued
+   experiments of a group; the history marks how many commits a base is behind): moves the base of a draft or queued
+   experiment to a newer commit. Uncommitted code changes stay uncommitted (a temporary commit is rebased along, no
+   stash), the config is not changed. On a conflict the rebase is aborted and nothing changes; else the report lists
+   the default config values that changed between the bases (`configs/point_frustums.yaml` resolved with the
+   experiment's code before and after) and the validation: a queued experiment keeps its place if its config is still
+   valid, else it goes back to draft.
 3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
@@ -147,6 +154,7 @@ expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
 expmgr start NAME [--no-validate] [--ignore-external] [--wait]
+expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
 expmgr stop NAME                            # running: SIGINT; queued: back to draft
 expmgr queue [NAME ...]                     # show / set the order
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val

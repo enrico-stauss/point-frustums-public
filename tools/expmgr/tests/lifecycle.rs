@@ -601,3 +601,93 @@ async fn jobs_are_cancelled() {
     let (status, _) = h.call(Method::POST, &format!("/api/jobs/{running}/cancel"), None, true).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
+
+/// Rebase a draft or queued experiment onto a newer main: without code changes, with uncommitted changes (kept
+/// uncommitted, the queue position too), with a conflict (aborted, nothing changed), refused while running
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebase_onto_main() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let commit_on_main = |file: &str, text: &str| {
+        std::fs::write(repo.path().join(file), text).unwrap();
+        sh(repo.path(), &["git", "add", file]);
+        sh(repo.path(), &["git", "commit", "-q", "-m", &format!("change {file}")]);
+        sh(repo.path(), &["git", "rev-parse", "HEAD"])
+    };
+    for name in ["a", "b"] {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "rb", "name": name})).await;
+        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    }
+    let a = h.get("/api/experiments/rb/a").await;
+    let wt_a = PathBuf::from(a["worktree"].as_str().unwrap());
+    let config_a = std::fs::read_to_string(wt_a.join("experiments/rb/a/config.yaml")).unwrap();
+
+    // main moves on, with a changed default
+    let base = std::fs::read_to_string(repo.path().join("configs/point_frustums.yaml")).unwrap();
+    let main1 = commit_on_main("configs/point_frustums.yaml", &base.replace("log_every_n_steps: 2", "log_every_n_steps: 3"));
+    let a = h.get("/api/experiments/rb/a").await;
+    assert_eq!((a["behind"]["commits"].as_u64(), a["behind"]["ref"].as_str()), (Some(1), Some("main")), "{a}");
+
+    // Without code changes
+    let r = h.send(Method::POST, "/api/experiments/rb/a/rebase", json!({})).await;
+    let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let report = &job["result"];
+    assert_eq!(report["new_base"], main1.as_str());
+    let changes = report["default_changes"].as_array().unwrap_or_else(|| panic!("{report}"));
+    assert!(changes.iter().any(|c| c["path"] == "trainer.log_every_n_steps" && c["old"] == 2 && c["new"] == 3), "{changes:?}");
+    assert_eq!(report["validation"]["valid"], true, "{report}");
+    let a = h.get("/api/experiments/rb/a").await;
+    assert_eq!((a["base_commit"].as_str(), a["base_ref"].as_str(), a["status"].as_str()), (Some(main1.as_str()), Some("main"), Some("draft")));
+    assert_eq!(a["behind"]["commits"], 0);
+    assert_eq!(sh(&wt_a, &["git", "rev-parse", "HEAD"]), main1);
+    assert_eq!(std::fs::read_to_string(wt_a.join("experiments/rb/a/config.yaml")).unwrap(), config_a, "config unchanged");
+
+    // With uncommitted changes (a modified tracked file, a new file), queued (the queue is held: it stays queued)
+    let wt_b = PathBuf::from(h.get("/api/experiments/rb/b").await["worktree"].as_str().unwrap());
+    let config_b = std::fs::read_to_string(wt_b.join("experiments/rb/b/config.yaml")).unwrap();
+    std::fs::write(wt_b.join("overlay.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
+    std::fs::write(wt_b.join("new_module.py"), "x = 1\n").unwrap();
+    let status_before = sh(&wt_b, &["git", "status", "--porcelain"]);
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    h.send(Method::POST, "/api/experiments/rb/b/start?validate=0", json!({})).await;
+    let pos = h.get("/api/experiments/rb/b").await["queue_pos"].clone();
+    let main2 = commit_on_main("notes.txt", "a note on main\n");
+    let r = h.send(Method::POST, "/api/experiments/rb/b/rebase", json!({"onto": "main"})).await;
+    let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let b = h.get("/api/experiments/rb/b").await;
+    assert_eq!((b["status"].as_str(), &b["queue_pos"], b["base_commit"].as_str()), (Some("queued"), &pos, Some(main2.as_str())), "{b}");
+    assert_eq!(sh(&wt_b, &["git", "rev-parse", "HEAD"]), main2);
+    assert_eq!(sh(&wt_b, &["git", "status", "--porcelain"]), status_before, "uncommitted changes kept uncommitted");
+    assert_eq!(std::fs::read_to_string(wt_b.join("overlay.yaml")).unwrap(), "trainer:\n  max_epochs: 3\n");
+    assert!(wt_b.join("notes.txt").exists() && wt_b.join("new_module.py").exists());
+    assert_eq!(std::fs::read_to_string(wt_b.join("experiments/rb/b/config.yaml")).unwrap(), config_b);
+
+    // A conflict: main changes the same file differently; aborted, nothing changed
+    commit_on_main("overlay.yaml", "trainer:\n  max_epochs: 5\n");
+    let r = h.send(Method::POST, "/api/experiments/rb/b/rebase", json!({})).await;
+    let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["result"]["conflicts"], json!(["overlay.yaml"]), "{job}");
+    let b2 = h.get("/api/experiments/rb/b").await;
+    assert_eq!((b2["status"].as_str(), &b2["queue_pos"], b2["base_commit"].as_str()), (Some("queued"), &pos, Some(main2.as_str())));
+    assert_eq!(b2["behind"]["commits"], 1);
+    assert_eq!(sh(&wt_b, &["git", "rev-parse", "HEAD"]), main2);
+    assert_eq!(sh(&wt_b, &["git", "status", "--porcelain"]), status_before);
+    assert_eq!(std::fs::read_to_string(wt_b.join("overlay.yaml")).unwrap(), "trainer:\n  max_epochs: 3\n");
+    assert_eq!(std::fs::read_to_string(wt_b.join("experiments/rb/b/config.yaml")).unwrap(), config_b);
+
+    // The group variant reports per experiment (a rebases, b conflicts again)
+    let r = h.send(Method::POST, "/api/groups/rb/rebase", json!({})).await;
+    let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+    let reports = job["result"]["experiments"].as_array().unwrap_or_else(|| panic!("{job}"));
+    let ok: Vec<(String, bool)> = reports.iter().map(|r| (r["name"].as_str().unwrap().to_string(), r["ok"] == true)).collect();
+    assert!(ok.contains(&("rb/a".into(), true)) && ok.contains(&("rb/b".into(), false)), "{job}");
+
+    // Refused unless draft or queued
+    h.app.db().update("rb/a", &[("status", "running".to_string().into())]).unwrap();
+    let (status, body) = h.call(Method::POST, "/api/experiments/rb/a/rebase", Some(json!({})), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("cannot be rebased"), "{body}");
+}
