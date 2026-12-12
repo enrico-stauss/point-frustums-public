@@ -1295,7 +1295,8 @@
   const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
 
   /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
-     added to `instances` (destroyed by the caller). st: {x: epoch|step, smooth, robust} */
+     added to `instances` (destroyed by the caller). st: {x: epoch|step, smooth, robust, log?: {chart key: true},
+     setLog?: (chart key, on) => … (keeps the log scale of a chart for other run sets and x axes)} */
   async function fillCharts(container, charts, names, st, instances) {
     const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
     const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
@@ -1327,6 +1328,7 @@
       card.innerHTML = `<div class="chart-title">${esc(title)}${help ? ` <button class="ci chart-info" data-help="${esc(help)}" title="${esc(help)}" aria-label="What this shows">i</button>` : ""}</div><div></div>`;
       return place(card);
     };
+    const logOf = (k) => (st.log ? { logY: !!st.log[k], onLog: (on) => st.setLog(k, on) } : {});
     const chartIn = (card, opts) => {
       if (card._chart) card._chart.set(opts);
       else {
@@ -1354,7 +1356,7 @@
         const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
         const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false, sync: key(`zoom|${st.x}`) };
         const show = (card, series) => {
-          chartIn(card, { ...opts, series, stateKey: key(`${c.key}|${card.dataset.title}`) });
+          chartIn(card, { ...opts, ...logOf(`${c.key}|${card.dataset.title}`), series, stateKey: key(`${c.key}|${card.dataset.title}`) });
         };
         if (names.length === 1) {
           // All levels of this run in one chart
@@ -1403,7 +1405,7 @@
       const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
       card.querySelector(".chart-title .sub")?.remove();
       if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
+      chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
     }
     for (const card of oldCards.values()) {
       const i = instances.indexOf(card._chart);
@@ -1414,21 +1416,46 @@
     return made;
   }
 
-  const COMPARE_MAX = 7;
-  /* The runs compared with an experiment, shared by its Metrics and Images tabs (kept for the browser session) */
-  const compareState = new Map();
-  function comparedWith(name) {
-    if (!compareState.has(name)) {
-      let v = [];
-      try { v = JSON.parse(sessionStorage.getItem(`expmgr-compare:${name}`) || "[]"); } catch (err) { /* no storage */ }
-      compareState.set(name, Array.isArray(v) ? v : []);
+  /* View settings of an experiment's tabs, kept by the server per experiment (GET/PUT …/view) so that they survive a
+     reload and are the same on every device: the compared runs (shared by the Metrics and Images tabs), the x axis,
+     smoothing, "Ignore outliers", the log axes and open groups of the Metrics tab, the point cloud display. The object
+     is sent whole (the last write wins) and keys this version does not know are kept. Without the server the compared
+     runs are kept for the browser session, as before. */
+  const views = new Map(); // name -> settings object
+  const viewSaves = new Map(); // name -> timer of a change not sent yet
+  async function loadView(name) {
+    // A change not sent yet is newer than what the server has
+    if (viewSaves.has(name) && views.has(name)) return views.get(name);
+    let v = null;
+    try { v = await api(`/experiments/${ep(name)}/view`); } catch (err) { /* the server's view is unavailable */ }
+    if (!v || typeof v !== "object" || Array.isArray(v)) v = views.get(name) || {};
+    if (!Array.isArray(v.compare)) {
+      try { const c = JSON.parse(sessionStorage.getItem(`expmgr-compare:${name}`) || "null"); if (Array.isArray(c)) v.compare = c; } catch (err) { /* no storage */ }
     }
-    return compareState.get(name);
+    views.set(name, v);
+    return v;
   }
-  function setComparedWith(name, list) {
-    compareState.set(name, list);
-    try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(list)); } catch (err) { /* no storage */ }
+  const viewOf = (name) => { if (!views.has(name)) views.set(name, {}); return views.get(name); };
+  function sendView(name) {
+    clearTimeout(viewSaves.get(name));
+    viewSaves.delete(name);
+    return fetch(`/api/experiments/${ep(name)}/view`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(viewOf(name)), keepalive: true })
+      .catch(() => { /* kept in this page (and the compared runs for the session) */ });
   }
+  /* Change settings of `name` (an object of keys, merged) and send them after a pause */
+  function setView(name, changes) {
+    const v = Object.assign(viewOf(name), changes);
+    if (changes.compare) {
+      try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(v.compare)); } catch (err) { /* no storage */ }
+    }
+    clearTimeout(viewSaves.get(name));
+    viewSaves.set(name, setTimeout(() => sendView(name), 500));
+  }
+  // Leaving the page (reload, closing the tab) sends what is still waiting
+  addEventListener("pagehide", () => [...viewSaves.keys()].forEach(sendView));
+
+  const COMPARE_MAX = 7;
+  const comparedWith = (name) => (Array.isArray(viewOf(name).compare) ? viewOf(name).compare : []);
 
   /* "Compare with…": the runs with metrics, per group (the experiment's own group first, then by their latest run),
      collapsible: only the experiment's group is open at first, a folded group says how many of its runs are selected,
@@ -1502,7 +1529,7 @@
       const prev = comparedWith(name).filter((n) => checked.includes(n));
       const sel = [...prev, ...checked.filter((n) => !prev.includes(n))].slice(0, COMPARE_MAX);
       boxes().forEach((x) => (x.checked = sel.includes(x.value)));
-      setComparedWith(name, sel);
+      setView(name, { compare: sel });
       counts();
       const cb = root.querySelector("#cmp-base");
       if (cb) cb.checked = sel.includes(baseline);
@@ -1528,26 +1555,35 @@
     const own = new Set(tags.map((t) => t.name));
     const siblings = tags.flatMap((t) => { const m = t.name.match(/^(.*)\/(train|val)$/); return m ? [`${m[1]}/${m[2] === "train" ? "val" : "train"}`] : []; });
     const g = groupTags([...tags, ...[...new Set(siblings)].filter((n) => !own.has(n)).map((name) => ({ name }))]);
-    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const [allList, groups, vs] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
     const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
     const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
-    const st = { x: "epoch", smooth: 0.6, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: true };
+    const smooth = typeof vs.smooth === "number" && vs.smooth >= 0 && vs.smooth <= 0.95 ? vs.smooth : 0.6;
+    const log = vs.log && typeof vs.log === "object" ? { ...vs.log } : {};
+    const st = {
+      x: vs.x === "step" ? "step" : "epoch", smooth, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: vs.robust !== false,
+      // The log scale of a chart (by its key), for every run set and x axis
+      log, setLog: (k, on) => { on ? (log[k] = true) : delete log[k]; setView(e.name, { log: { ...log } }); },
+    };
+    const open = new Set(Array.isArray(vs.open) ? vs.open : []);
     el.innerHTML = `
       <div class="row section">
-        <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
-        <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
-        <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
+        <div class="seg" id="xaxis"><button data-x="epoch" class="${st.x === "epoch" ? "on" : ""}">Epochs</button><button data-x="step" class="${st.x === "step" ? "on" : ""}">Steps</button></div>
+        <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="${st.smooth}" style="width:110px"></label>
+        <label class="check small"><input type="checkbox" id="robust" ${st.robust ? "checked" : ""}> Ignore outliers</label>
         <span class="grow"></span>
         ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare, e.group)}
       </div>
       <div class="charts" id="key"></div>
-      ${g.classes.length ? `<details class="group" id="perclass"><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
-      ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
+      ${g.classes.length ? `<details class="group" id="perclass" ${open.has("Per class") ? "open" : ""}><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
+      ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}" ${open.has(name) ? "open" : ""}><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
     const instances = [];
     onCleanup(() => instances.forEach((c) => c.destroy()));
     const loaded = new Map(); // container -> charts
 
     async function fill(container, charts) {
+      // Marked first: a group opened again while its charts load is not filled twice
+      loaded.set(container, { charts, made: [] });
       const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances);
       loaded.set(container, { charts, made });
     }
@@ -1565,11 +1601,22 @@
 
     const keyEl = $("#key");
     await fill(keyEl, g.key);
-    el.querySelectorAll("details.group[data-group]").forEach((det) => det.addEventListener("toggle", () => {
-      if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
-    }));
+    // The open groups are kept (by name) with the view settings
+    const keepOpen = (key, isOpen) => {
+      if (isOpen === open.has(key)) return;
+      isOpen ? open.add(key) : open.delete(key);
+      setView(e.name, { open: [...open] });
+    };
+    const fillGroup = (det) => { if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group)); };
+    el.querySelectorAll("details.group[data-group]").forEach((det) => {
+      det.addEventListener("toggle", () => { keepOpen(det.dataset.group, det.open); fillGroup(det); });
+      fillGroup(det);
+    });
     const pc = $("#perclass");
-    if (pc) pc.addEventListener("toggle", () => { if (pc.open) perClass(); });
+    if (pc) {
+      pc.addEventListener("toggle", () => { keepOpen("Per class", pc.open); if (pc.open) perClass(); });
+      if (pc.open) perClass();
+    }
 
     const refill = async () => {
       const containers = [...loaded.keys()];
@@ -1580,11 +1627,12 @@
       }
     };
     el.querySelectorAll("#xaxis button").forEach((b) => (b.onclick = () => {
-      st.x = b.dataset.x; el.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b)); refill();
+      st.x = b.dataset.x; el.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b));
+      setView(e.name, { x: st.x }); refill();
     }));
     let t = null;
-    $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
-    $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
+    $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; setView(e.name, { smooth: st.smooth }); clearTimeout(t); t = setTimeout(refill, 150); };
+    $("#robust").onchange = (ev) => { st.robust = ev.target.checked; setView(e.name, { robust: st.robust }); refill(); };
     bindCompareControls(el, e.name, baseline, (names) => { st.compare = names; refill(); });
     if (e.alive) every(30000, refill);
   }
@@ -1609,10 +1657,16 @@
     const byTag = new Map();
     for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
     const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    const [ckpts, info] = await Promise.all([
+    const [ckpts, info, vs] = await Promise.all([
       api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
       api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
+      loadView(e.name),
     ]);
+    // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
+    const PC = { mode: 1, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
+    const pcSaved = vs.pc && typeof vs.pc === "object" ? vs.pc : {};
+    const pc = Object.fromEntries(Object.entries(PC).map(([k, d]) => [k, typeof pcSaved[k] === typeof d ? pcSaved[k] : d]));
+    const keepPc = (changes) => setView(e.name, { pc: { ...pcSaved, ...Object.assign(pc, changes) } });
     ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
     const canRender = ckpts.length > 0;
     const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
@@ -1633,12 +1687,12 @@
             <div class="small faint" id="pc-info" style="margin-top:6px"></div>
             ${list.length ? `<div class="row" style="margin-top:8px"><button class="icon" id="pc-del" title="Delete this frame">Delete frame</button><button class="icon" id="pc-del-tag" title="Delete every frame of this tag">Delete all of this tag</button></div>` : ""}</div>
           <div class="card"><h3>Display</h3>
-            <label class="field">Color by <select id="pc-mode"><option value="1">Intensity</option><option value="0">Height</option><option value="2">Range</option><option value="3">Gray</option></select></label>
-            <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="2"></label>
-            <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" checked><span class="swatch" style="background:#2fd65a"></span>Targets</label>
-              <label class="check"><input type="checkbox" id="pc-det" checked><span class="swatch" style="background:#ff8a3d"></span>Detections</label>
-              <label class="check" title="An arrow per box from its centre to where it is in 1 s (from 0.2 m/s; frames logged before the velocities were stored have none)"><input type="checkbox" id="pc-vel" checked>Velocity</label></div>
-            <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">0.30</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="0.3"></label>
+            <label class="field">Color by <select id="pc-mode">${[[1, "Intensity"], [0, "Height"], [2, "Range"], [3, "Gray"]].map(([v, l]) => `<option value="${v}" ${pc.mode === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+            <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="${pc.size}"></label>
+            <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" ${pc.gt ? "checked" : ""}><span class="swatch" style="background:#2fd65a"></span>Targets</label>
+              <label class="check"><input type="checkbox" id="pc-det" ${pc.det ? "checked" : ""}><span class="swatch" style="background:#ff8a3d"></span>Detections</label>
+              <label class="check" title="An arrow per box from its centre to where it is in 1 s (from 0.2 m/s; frames logged before the velocities were stored have none)"><input type="checkbox" id="pc-vel" ${pc.velocity ? "checked" : ""}>Velocity</label></div>
+            <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">${pc.minScore.toFixed(2)}</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="${pc.minScore}"></label>
             <div id="pc-classes" class="row small" style="margin-top:6px"></div>
             <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
           ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
@@ -1654,6 +1708,7 @@
     let viewer;
     try { viewer = new PointViewer($("#viewer")); } catch (err) { $("#viewer").innerHTML = `<div class="loading">${esc(err.message)}</div>`; return; }
     onCleanup(() => viewer.destroy());
+    viewer.update({ ...pc });
     // The camera images of the frame (if its sample's images are on disk) follow the viewer's box settings
     const cams = new CameraViews($("#pc-cams"));
     onCleanup(() => cams.destroy());
@@ -1690,7 +1745,7 @@
     };
     $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
     $("#pc-step").oninput = show;
-    $("#pc-mode").onchange = (ev) => viewer.update({ mode: +ev.target.value });
+    $("#pc-mode").onchange = (ev) => { viewer.update({ mode: +ev.target.value }); keepPc({ mode: +ev.target.value }); };
     const current = () => { const frames = byTag.get($("#pc-tag").value) || []; return frames[Math.min(+$("#pc-step").value, frames.length - 1)]; };
     if ($("#pc-del")) $("#pc-del").onclick = async () => {
       const f = current();
@@ -1704,11 +1759,11 @@
       await api(`/experiments/${ep(e.name)}/pointclouds?tag=${enc(tag)}`, { method: "DELETE" });
       toast(`${n} frames deleted`); route();
     };
-    $("#pc-size").oninput = (ev) => viewer.update({ size: +ev.target.value });
-    $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); counts(); };
-    $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); counts(); };
-    $("#pc-vel").onchange = (ev) => viewer.update({ velocity: ev.target.checked });
-    $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); counts(); };
+    $("#pc-size").oninput = (ev) => { viewer.update({ size: +ev.target.value }); keepPc({ size: +ev.target.value }); };
+    $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); keepPc({ gt: ev.target.checked }); counts(); };
+    $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); keepPc({ det: ev.target.checked }); counts(); };
+    $("#pc-vel").onchange = (ev) => { viewer.update({ velocity: ev.target.checked }); keepPc({ velocity: ev.target.checked }); };
+    $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); keepPc({ minScore: +ev.target.value }); counts(); };
     const go = $("#r-go");
     if (go) go.onclick = async () => {
       go.disabled = true;
@@ -1743,7 +1798,7 @@
     const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
     let list = await load(e.name);
     if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
-    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups")]);
+    const [allList, groups] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
     const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
     const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
     const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
