@@ -44,6 +44,7 @@ import numpy as np
 import torch
 import yaml
 
+from . import job
 from .cameras import camera_views, coos_of
 from .lightning import class_names
 from .pointcloud import encode_points
@@ -231,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     repo = os.environ.get("EXPMGR_REPO", os.getcwd())
     probe_failures: dict[str, int] = {}
+    job.progress(0, len(indices), unit="frames")
     t0 = time.time()
     with torch.no_grad():
         for n, index in enumerate(indices):
@@ -326,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
                 ],
             )
             if n % 5 == 0:
-                db.commit()  # the server shows the progress from the frames written so far
+                db.commit()
+            job.progress(n + 1, len(indices), unit="frames")
             if n % 25 == 0:
                 rate = (time.time() - t0) / (n + 1)
                 print(f"{n + 1}/{len(indices)} frames, {rate:.2f} s/frame", flush=True)
@@ -339,7 +342,9 @@ def main(argv: list[str] | None = None) -> int:
     db.commit()
     db.close()
     os.replace(tmp, args.out)
-    print(json.dumps({"ledger": args.out, "frames": len(indices), "seconds": meta["seconds"]}))
+    summary = {"ledger": args.out, "frames": len(indices), "seconds": meta["seconds"]}
+    job.result(summary)
+    print(json.dumps(summary))
     return 0
 
 

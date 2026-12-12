@@ -381,6 +381,7 @@ dependencies = [
  "libc",
  "qrcode",
  "rand",
+ "regex-automata",
  "rusqlite",
  "serde",
  "serde_json",

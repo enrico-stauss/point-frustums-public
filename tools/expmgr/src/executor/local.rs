@@ -13,8 +13,10 @@ use crate::procs;
 /// the exit code, which nobody else can (the process is not the server's child), and writes it atomically to
 /// `<log>.exit`. It ignores TERM and HUP only after the process started (the process keeps the dispositions it had
 /// before the waiter existed), so a TERM to the group stops the process but not the record of its end; KILL ends
-/// both, and the end is then unknown, as after a crash.
-const WRAPPER: &str = r#"( "$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & p=$!; trap '' TERM HUP; wait "$p"; c=$?; echo "$c" >"$EXPMGR_LOG.exit.tmp" && /bin/mv -f "$EXPMGR_LOG.exit.tmp" "$EXPMGR_LOG.exit" ) </dev/null >/dev/null 2>&1 &
+/// both, and the end is then unknown, as after a crash. The waiter also records the pid of the process and of the
+/// process group (the outer shell's, `$$`) in `<log>.pid`: a cancel signals the process alone first, and the group
+/// can still be signalled after the waiter ended.
+const WRAPPER: &str = r#"( "$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & p=$!; echo "$p $$" >"$EXPMGR_LOG.pid"; trap '' TERM HUP; wait "$p"; c=$?; echo "$c" >"$EXPMGR_LOG.exit.tmp" && /bin/mv -f "$EXPMGR_LOG.exit.tmp" "$EXPMGR_LOG.exit" ) </dev/null >/dev/null 2>&1 &
 echo $!"#;
 
 pub struct LocalExecutor {
@@ -38,6 +40,19 @@ pub fn read_exit(log: &Path) -> Option<i32> {
     std::fs::read_to_string(exit_path(log)).ok()?.trim().parse().ok()
 }
 
+fn pid_path(log: &Path) -> std::path::PathBuf {
+    let mut p = log.as_os_str().to_owned();
+    p.push(".pid");
+    p.into()
+}
+
+/// The pids a waiter recorded: (the process, its process group)
+fn read_pids(log: &Path) -> Option<(i64, i64)> {
+    let text = std::fs::read_to_string(pid_path(log)).ok()?;
+    let mut it = text.split_whitespace().map(|x| x.parse::<i64>().ok());
+    Some((it.next()??, it.next()??))
+}
+
 impl Executor for LocalExecutor {
     fn id(&self) -> &str {
         "local"
@@ -48,6 +63,7 @@ impl Executor for LocalExecutor {
             anyhow::ensure!(!p.argv.is_empty(), "nothing to run");
             // A record of an earlier run with the same log (a resume appends to it)
             let _ = std::fs::remove_file(exit_path(&p.log));
+            let _ = std::fs::remove_file(pid_path(&p.log));
             let mut argv: Vec<String> = vec![];
             if p.keep_awake && self.caffeinate {
                 argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
@@ -103,7 +119,23 @@ impl Executor for LocalExecutor {
     }
 
     fn signal<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { Ok(procs::signal_tree(h.pid, sig)) })
+        Box::pin(async move {
+            if procs::alive(h.pid) {
+                return Ok(procs::signal_tree(h.pid, sig));
+            }
+            // The waiter ended: what is left of the group (e.g. workers that outlived the process)
+            Ok(read_pids(Path::new(&h.log)).is_some_and(|(_, group)| group > 1 && procs::signal_group(group, sig)))
+        })
+    }
+
+    fn signal_main<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            match read_pids(Path::new(&h.log)) {
+                // SAFETY: plain kill(2) on the recorded pid, which the waiter still holds (no reuse while it waits)
+                Some((main, _)) if procs::alive(h.pid) => Ok(unsafe { libc::kill(main as libc::pid_t, sig) } == 0),
+                _ => self.signal(h, sig).await,
+            }
+        })
     }
 
     fn checkpoints<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
