@@ -134,6 +134,11 @@
     return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), query: new URLSearchParams(query || "") };
   }
 
+  /* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) */
+  let project = null;
+  const summaryDefs = () => (project && project.summary) || [];
+  const summaryLabel = (d) => d.label || d.key;
+
   let lastHash = location.hash;
   async function route() {
     if (dirtyCheck && dirtyCheck() && !confirm("Discard unsaved changes to the config?")) {
@@ -146,6 +151,7 @@
     cleanups = [];
     const { parts, query } = parseHash();
     const main = $("#main");
+    if (!project) try { project = (await api("/system")).project; } catch (e) { /* the page reports it */ }
     document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
       a.dataset.nav === (["compare", "system", "duel"].includes(parts[0]) ? parts[0] : "experiments")));
     try {
@@ -282,10 +288,7 @@
 
   function metricLine(e) {
     const s = e.summary || {};
-    const parts = [];
-    if (s.nds) parts.push(`NDS <b class="num">${num(s.nds.last)}</b>`);
-    if (s.map) parts.push(`mAP <b class="num">${num(s.map.last)}</b>`);
-    if (s.val_loss) parts.push(`val loss <b class="num">${num(s.val_loss.last, 3)}</b>`);
+    const parts = summaryDefs().filter((d) => s[d.key]).map((d) => `${esc(summaryLabel(d))} <b class="num">${num(s[d.key].last, d.digits)}</b>`);
     return parts.length ? `<div class="small muted">${parts.join(" · ")}</div>` : "";
   }
 
@@ -354,20 +357,21 @@
 
   function historyTable(list, state, baseline) {
     const rows = list.slice();
-    const key = {
+    const defs = summaryDefs();
+    const keys = {
       name: (e) => e.name,
       ended: (e) => e.ended || (e.progress && e.progress.last_beat) || e.created,
-      nds: (e) => e.summary?.nds?.last ?? -1,
-      map: (e) => e.summary?.map?.last ?? -1,
-      loss: (e) => e.summary?.val_loss?.last ?? 1e9,
       epochs: (e) => e.progress?.epoch ?? -1,
-    }[state.sort];
+    };
+    // Summary columns sort as s:<key>; runs without the metric go last when sorted best first
+    for (const d of defs) keys["s:" + d.key] = (e) => e.summary?.[d.key]?.last ?? (d.better === "min" ? Infinity : -Infinity);
+    const key = keys[state.sort] || keys.ended;
     rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
     if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
     const b = baseline ? baseline.summary || {} : {};
     const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
     return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
-      ${th("nds", "NDS", "n")}${th("map", "mAP", "n")}${th("loss", "Val loss", "n")}</tr></thead><tbody>
+      ${defs.map((d) => th("s:" + d.key, esc(summaryLabel(d)), "n")).join("")}</tr></thead><tbody>
       ${rows.map((e) => {
         const s = e.summary || {}, p = e.progress || {};
         const isBase = baseline && e.name === baseline.name;
@@ -376,9 +380,7 @@
           <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
           <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
           <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
-          <td class="n">${num(s.nds?.last)} ${d(s.nds?.last, b.nds?.last, true, 4)}</td>
-          <td class="n">${num(s.map?.last)} ${d(s.map?.last, b.map?.last, true, 4)}</td>
-          <td class="n">${num(s.val_loss?.last, 3)} ${d(s.val_loss?.last, b.val_loss?.last, false, 3)}</td></tr>`;
+          ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${d(s[m.key]?.last, b[m.key]?.last, m.better !== "min", m.digits)}</td>`).join("")}</tr>`;
       }).join("")}</tbody></table></div>`;
   }
 
@@ -1153,7 +1155,8 @@
     }
     for (const c of charts.values()) if (c.kind === "levels") c.tags.sort((a, b) => parseInt(a.split.slice(6)) - parseInt(b.split.slice(6)));
     const key = [];
-    for (const k of ["Metric/NDS", "Metric/mAP", "Loss/sum"]) if (charts.has(k)) key.push(charts.get(k));
+    // The charts of the key metrics first, in the order of the manifest
+    for (const d of summaryDefs()) for (const c of charts.values()) if (!key.includes(c) && c.tags.some((t) => t.tag === d.tag)) key.push(c);
     if (charts.has("lr")) key.push(charts.get("lr"));
     const used = new Set(key.map((c) => c.key));
     const groups = new Map();
@@ -1357,7 +1360,7 @@
         <details style="position:relative"><summary class="btn" style="list-style:none">Compare with… <span id="cmp-n" class="faint">${selected.length ? `(${selected.length})` : ""}</span></summary>
           <div class="card" style="position:absolute; right:0; z-index:10; width:min(360px, 90vw); margin-top:4px">
             <input id="cmp-filter" placeholder="Filter…" style="width:100%; margin-bottom:6px">
-            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}> ${esc(x.name)} <span class="faint small">${x.summary?.nds ? "NDS " + num(x.summary.nds.last) : ""}</span></label>`).join("")}</div></div></details>`;
+            <div class="multi" id="cmp-list" style="max-height:300px">${all.map((x) => `<label class="check"><input type="checkbox" value="${esc(x.name)}" ${selected.includes(x.name) ? "checked" : ""}> ${esc(x.name)} <span class="faint small">${(() => { const d = summaryDefs()[0], v = d && x.summary?.[d.key]; return v ? `${esc(summaryLabel(d))} ${num(v.last, d.digits)}` : ""; })()}</span></label>`).join("")}</div></div></details>`;
   }
   function bindCompareControls(root, name, baseline, onChange) {
     const boxes = () => [...root.querySelectorAll("#cmp-list input")];
@@ -1788,10 +1791,10 @@
       const box = $("#c-charts");
       box.innerHTML = "";
       const sel = names.map((n) => all.find((x) => x.name === n)).filter(Boolean);
-      $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th><th class="n">NDS</th><th class="n">best</th><th class="n">mAP</th><th class="n">Val loss</th></tr></thead><tbody>
+      $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th>${summaryDefs().map((d, k) => `<th class="n">${esc(summaryLabel(d))}</th>${k ? "" : `<th class="n">best</th>`}`).join("")}</tr></thead><tbody>
         ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
           <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
-          <td class="n">${num(x.summary?.nds?.last)}</td><td class="n muted">${num(x.summary?.nds?.best)}</td><td class="n">${num(x.summary?.map?.last)}</td><td class="n">${num(x.summary?.val_loss?.last, 3)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
+          ${summaryDefs().map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
       if (!sel.length) return;
       // Every chart of any of the runs (the tags differ, e.g. the learning rate of other optimizers)
       const tagLists = await Promise.all(sel.map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
