@@ -18,7 +18,6 @@ from point_frustums.config_dataclasses.point_frustums import (
 from point_frustums.ops.segment_attention import segment_attention, segment_softmax_pooling
 
 
-@torch.jit.script
 def symmetrize_max(  # pylint: disable=too-many-arguments
     pc: torch.Tensor,
     n_frustums: int,
@@ -50,7 +49,6 @@ def symmetrize_max(  # pylint: disable=too-many-arguments
     return frustum_max, context
 
 
-@torch.jit.script
 def symmetrize_mean(  # pylint: disable=too-many-arguments
     pc: torch.Tensor,
     n_frustums: int,
@@ -85,7 +83,6 @@ def symmetrize_mean(  # pylint: disable=too-many-arguments
     return mean, context
 
 
-@torch.jit.script
 def symmetrize_std(  # pylint: disable=too-many-arguments
     pc: torch.Tensor,
     n_frustums: int,
@@ -134,7 +131,6 @@ def symmetrize_std(  # pylint: disable=too-many-arguments
     return std, context
 
 
-@torch.jit.script
 def symmetrize_skew(  # pylint: disable=too-many-arguments
     pc: torch.Tensor,
     n_frustums: int,

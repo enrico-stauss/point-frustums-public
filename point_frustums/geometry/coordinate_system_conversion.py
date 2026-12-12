@@ -1,7 +1,6 @@
 import torch
 
 
-@torch.jit.script
 def cart_to_sph_torch(points: torch.Tensor) -> torch.Tensor:
     """
     Transforms a set of input points in cartesian coordinated to spherical coordinates
@@ -16,7 +15,6 @@ def cart_to_sph_torch(points: torch.Tensor) -> torch.Tensor:
     return points_sph
 
 
-@torch.jit.script
 def sph_to_cart_torch(points: torch.Tensor) -> torch.Tensor:
     """
     Transforms a set of input points in spherical coordinated to cartesian coordinates

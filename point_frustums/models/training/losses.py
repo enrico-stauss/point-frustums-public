@@ -1,7 +1,6 @@
 import torch
 
 
-@torch.jit.script
 def vfl(
     predictions: torch.Tensor, targets: torch.Tensor, alpha: float = 0.75, gamma: float = 2.0, reduction: str = "none"
 ) -> torch.Tensor:

@@ -35,7 +35,6 @@ def cart_to_sph_numpy(points: np.ndarray) -> np.ndarray:
     return coos_sph
 
 
-@torch.jit.script
 def filter_fov_spherical(
     points: torch.Tensor,
     index_mapping: dict[str, int],
@@ -63,7 +62,6 @@ def angle_to_neg_pi_to_pi(angle: torch.Tensor):
     return angle - shift * 2 * torch.pi
 
 
-@torch.jit.script
 def get_corners_3d(centers: torch.Tensor, wlh: torch.Tensor, orientation: torch.Tensor) -> torch.Tensor:
     """
     The corner ordering is/has to be compliant with the specification in pytorch3d.ops.box3d_overlap
@@ -104,7 +102,6 @@ def get_corners_3d(centers: torch.Tensor, wlh: torch.Tensor, orientation: torch.
     return torch.einsum("...jk,...lk->...lj", orientation, corners) + centers[..., None, :]
 
 
-@torch.jit.script
 def get_featuremap_projection_boundaries(
     centers: torch.Tensor,
     wlh: torch.Tensor,
@@ -170,7 +167,6 @@ def get_featuremap_projection_boundaries(
     return boundaries
 
 
-# @torch.jit.script
 def iou_vol_3d(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Calculate the 3D IoU between 2 sets of input boxes defined by 8 corner points. If the input is of shape
