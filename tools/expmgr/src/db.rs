@@ -52,6 +52,29 @@ CREATE TABLE IF NOT EXISTS jobs (
     log TEXT NOT NULL DEFAULT '',
     result TEXT
 );
+-- Dataset descriptors (datasets.rs): the last valid content of each file, and why the current one is not read
+CREATE TABLE IF NOT EXISTS datasets (
+    path TEXT PRIMARY KEY,
+    id TEXT,                            -- <family>/<version> of the last valid content
+    descriptor TEXT,                    -- the last valid content (JSON)
+    mtime INTEGER,                      -- of the file when it was read (ns), with its size: re-read when either changes
+    size INTEGER,
+    ingested REAL NOT NULL,
+    error TEXT                          -- unknown major, not JSON, gone, ...
+);
+-- Every split of a stream copy a descriptor reported (kept after the stream grew, so that old runs stay resolvable)
+CREATE TABLE IF NOT EXISTS dataset_snapshots (
+    dataset TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    location TEXT NOT NULL,
+    split TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,          -- sha1:<hex> of the split's index.json
+    items INTEGER,
+    parts TEXT NOT NULL DEFAULT '[]',   -- JSON: the parts done at that fingerprint
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    PRIMARY KEY (dataset, stream, location, split, fingerprint)
+);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +296,32 @@ fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
         log_path: r.get(15)?,
         progress_path: r.get(16)?,
     })
+}
+
+/// A row of `datasets`
+#[derive(Clone, Debug)]
+pub struct DatasetRow {
+    pub path: String,
+    pub id: Option<String>,
+    pub descriptor: Option<serde_json::Value>,
+    pub mtime: Option<i64>,
+    pub size: Option<i64>,
+    pub ingested: f64,
+    pub error: Option<String>,
+}
+
+/// A row of `dataset_snapshots`
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DatasetSnapshot {
+    pub dataset: String,
+    pub stream: String,
+    pub location: String,
+    pub split: String,
+    pub fingerprint: String,
+    pub items: Option<i64>,
+    pub parts: Vec<String>,
+    pub first_seen: f64,
+    pub last_seen: f64,
 }
 
 pub fn now() -> f64 {
@@ -673,6 +722,69 @@ impl Db {
             params![spec.to_string(), handle.to_string(), started, id],
         )?;
         Ok(())
+    }
+
+    // --- datasets ---------------------------------------------------------------------------------------------------------
+    pub fn datasets(&self) -> Result<Vec<DatasetRow>> {
+        let mut stmt = self.conn.prepare("SELECT path, id, descriptor, mtime, size, ingested, error FROM datasets ORDER BY path")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DatasetRow {
+                path: r.get(0)?,
+                id: r.get(1)?,
+                descriptor: r.get::<_, Option<String>>(2)?.and_then(|t| serde_json::from_str(&t).ok()),
+                mtime: r.get(3)?,
+                size: r.get(4)?,
+                ingested: r.get(5)?,
+                error: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A file read: its valid content (None keeps the last valid one) or why it is not read
+    pub fn dataset_read(&self, path: &str, descriptor: Option<&serde_json::Value>, stamp: Option<(i64, i64)>, error: Option<&str>) -> Result<()> {
+        let id = descriptor.and_then(|d| d["id"].as_str());
+        self.conn.execute(
+            "INSERT INTO datasets (path, id, descriptor, mtime, size, ingested, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET id = COALESCE(?2, id), descriptor = COALESCE(?3, descriptor), mtime = ?4, size = ?5,
+             ingested = ?6, error = ?7",
+            params![path, id, descriptor.map(|d| d.to_string()), stamp.map(|s| s.0), stamp.map(|s| s.1), now(), error],
+        )?;
+        Ok(())
+    }
+
+    /// Record that a descriptor reported a split at a fingerprint (now)
+    pub fn dataset_snapshot_seen(&self, s: &DatasetSnapshot) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO dataset_snapshots (dataset, stream, location, split, fingerprint, items, parts, first_seen, last_seen)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(dataset, stream, location, split, fingerprint) DO UPDATE SET items = excluded.items,
+             parts = excluded.parts, last_seen = excluded.last_seen",
+            params![s.dataset, s.stream, s.location, s.split, s.fingerprint, s.items, serde_json::to_string(&s.parts)?, s.first_seen, s.last_seen],
+        )?;
+        Ok(())
+    }
+
+    /// The snapshots of a dataset, newest first
+    pub fn dataset_snapshots(&self, dataset: &str) -> Result<Vec<DatasetSnapshot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT dataset, stream, location, split, fingerprint, items, parts, first_seen, last_seen FROM dataset_snapshots
+             WHERE dataset = ? ORDER BY first_seen DESC, stream, location, split",
+        )?;
+        let rows = stmt.query_map([dataset], |r| {
+            Ok(DatasetSnapshot {
+                dataset: r.get(0)?,
+                stream: r.get(1)?,
+                location: r.get(2)?,
+                split: r.get(3)?,
+                fingerprint: r.get(4)?,
+                items: r.get(5)?,
+                parts: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                first_seen: r.get(7)?,
+                last_seen: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Record a cancel request (the first one counts)
