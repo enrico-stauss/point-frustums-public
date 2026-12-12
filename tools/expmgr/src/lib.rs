@@ -10,6 +10,7 @@ pub mod executor;
 pub mod git;
 pub mod jobs;
 pub mod ledger;
+pub mod locks;
 pub mod manifest;
 pub mod metrics;
 pub mod procs;
