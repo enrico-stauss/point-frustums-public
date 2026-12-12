@@ -55,7 +55,24 @@ class ToyData(LightningDataModule):
         return DataLoader(self.data, batch_size=self.batch_size)
 
 
-def write_config(path: str, run_dir: str, max_epochs: int = 2, sleep: float = 0.0, fail_at_step: int = -1) -> str:
+TENSORBOARD = """  - class_path: pytorch_lightning.loggers.TensorBoardLogger
+    init_args:
+      save_dir: /nonexistent/should/be/redirected
+"""
+EXPMGR_LOGGER = """  - class_path: expmgr.lightning.ExpmgrLogger
+    init_args:
+      save_dir: /nonexistent/should/be/redirected
+"""
+EXPMGR_CALLBACK = """  callbacks:
+  - class_path: expmgr.lightning.ExpmgrCallback
+    init_args:
+      heartbeat_secs: 0
+"""
+
+
+def write_config(path: str, run_dir: str, max_epochs: int = 2, sleep: float = 0.0, fail_at_step: int = -1,
+                 loggers: str = TENSORBOARD, callbacks: str = "") -> str:  # fmt: skip
+    """:param loggers: the entries of trainer.logger (TENSORBOARD, EXPMGR_LOGGER), :param callbacks: trainer.callbacks"""
     with open(path, "w", encoding="utf-8") as fp:
         fp.write(f"""seed_everything: 0
 trainer:
@@ -66,10 +83,7 @@ trainer:
   enable_model_summary: false
   default_root_dir: /nonexistent/should/be/redirected
   logger:
-  - class_path: pytorch_lightning.loggers.TensorBoardLogger
-    init_args:
-      save_dir: /nonexistent/should/be/redirected
-model:
+{loggers}{callbacks}model:
   class_path: toy.ToyModel
   init_args:
     sleep: {sleep}

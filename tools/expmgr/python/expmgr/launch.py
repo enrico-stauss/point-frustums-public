@@ -1,9 +1,9 @@
 """
 Entry point of an expmgr experiment: the LightningCLI of point-frustums (`python -m point_frustums fit ...`) with
 - all output (trainer.default_root_dir and the save_dir of the configured loggers) redirected into EXPMGR_RUN_DIR,
-- the SQLiteLogger appended to the configured loggers (TensorBoard stays the first one, so checkpoints and the saved
-  config.yaml land where they always did),
-- the ExpmgrCallback appended to the callbacks.
+- the ExpmgrLogger appended to the configured loggers unless the config lists one (as appended, TensorBoard stays the
+  first logger, so checkpoints and the saved config.yaml land where they always did),
+- the ExpmgrCallback appended to the callbacks unless the config lists one.
 
     EXPMGR_RUN_DIR=<run dir> python -m expmgr.launch fit --config <worktree>/experiment.yaml
 
@@ -14,7 +14,8 @@ EXPMGR_MAX_POINTS (default 60000), EXPMGR_HEARTBEAT_SECS (default 5).
 Resume (EXPMGR_RESUME=<checkpoint>, set by the server's Resume): the newest checkpoint of the given one's directory that
 loads (a crash can leave the last one written half) is passed as `ckpt_path`; the loggers continue in the version
 directory of the checkpoint (so checkpoints keep replacing each other there and TensorBoard drops the events after it)
-and what the metrics store holds after the checkpoint's step is deleted, since those steps run again.
+and what the metrics store holds after the checkpoint's step is deleted, since those steps run again (the analogue of
+TensorBoard's purge_step; for an ExpmgrLogger configured with a store of its own path too).
 """
 
 import glob
@@ -25,7 +26,7 @@ import time
 
 from pytorch_lightning.cli import LightningCLI
 
-from .lightning import ExpmgrCallback, SQLiteLogger, parse_indices
+from .lightning import ExpmgrCallback, ExpmgrLogger, parse_indices
 from .store import MetricsStore
 
 
@@ -85,9 +86,17 @@ def continue_in(config, resume: dict) -> None:
         if init_args is None or "version" not in init_args:
             continue
         init_args.version = resume["version"]
-        if str(getattr(logger, "class_path", "")).endswith("TensorBoardLogger"):
+        class_path = str(getattr(logger, "class_path", ""))
+        if class_path.endswith("TensorBoardLogger"):
             # Events after the checkpoint are logged again (the checkpoint's own step keeps its validation)
             init_args.purge_step = resume["step"] + 1
+        elif class_path.endswith(("ExpmgrLogger", "SQLiteLogger")):
+            # main() truncates the run's store; a store elsewhere is truncated here
+            path = init_args.get("path")
+            if path and os.path.abspath(path) != os.path.abspath(db_path()):
+                store = MetricsStore(path)
+                store.truncate_after(resume["step"])
+                store.close()
 
 
 class ExpmgrCLI(LightningCLI):
@@ -101,18 +110,27 @@ class ExpmgrCLI(LightningCLI):
 
     def instantiate_trainer(self, **kwargs):
         trainer = super().instantiate_trainer(**kwargs)
-        logger = SQLiteLogger(db_path(), flush_secs=float(os.environ.get("EXPMGR_FLUSH_SECS", "5")))
-        trainer.loggers = [*trainer.loggers, logger]
-        trainer.callbacks.append(
-            ExpmgrCallback(
-                logger.experiment,
+        # A configured ExpmgrLogger (or any logger writing into the run's store) is the one: a second one would
+        # duplicate every scalar
+        if not any(isinstance(lg, ExpmgrLogger) or _same_path(getattr(lg, "path", None), db_path())
+                   for lg in trainer.loggers):  # fmt: skip
+            version = None if self.resume is None else self.resume["version"]
+            logger = ExpmgrLogger(db_path(), save_dir=run_dir(), version=version,
+                                  flush_secs=float(os.environ.get("EXPMGR_FLUSH_SECS", "5")))  # fmt: skip
+            trainer.loggers = [*trainer.loggers, logger]
+        if not any(isinstance(cb, ExpmgrCallback) for cb in trainer.callbacks):
+            # The store comes from the ExpmgrLogger (in setup)
+            trainer.callbacks.append(ExpmgrCallback(
                 heartbeat_secs=float(os.environ.get("EXPMGR_HEARTBEAT_SECS", "5")),
                 val_samples=parse_indices(os.environ.get("EXPMGR_VAL_SAMPLES"), (0, 1000, 2000)),
                 train_every_n_steps=int(os.environ.get("EXPMGR_TRAIN_PC_EVERY", "2000")),
                 max_points=int(os.environ.get("EXPMGR_MAX_POINTS", "60000")),
-            )
-        )
+            ))  # fmt: skip
         return trainer
+
+
+def _same_path(a: str | None, b: str) -> bool:
+    return isinstance(a, str) and os.path.abspath(a) == os.path.abspath(b)
 
 
 def main(args: list[str] | None = None) -> int:
