@@ -2,7 +2,7 @@ import json
 import os
 from collections.abc import Sequence
 from enum import Enum
-from functools import cached_property
+from functools import cache, cached_property
 from itertools import chain
 from math import isclose
 from typing import Optional
@@ -18,9 +18,10 @@ from pyquaternion import Quaternion
 
 from point_frustums import ROOT_DIR
 from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore, filter_by_class_range
-from point_frustums.utils.environment_helpers import data_root_getter
+from point_frustums.utils.environment_helpers import stored_data_root
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+MINI_ROOT = stored_data_root("NuScenes", "v1.0-mini", ROOT_DIR)
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -266,13 +267,22 @@ def prepare_boxes(
     return return_boxes
 
 
+@cache
+def mini_db() -> NuScDB:
+    """Loaded once for all cases, and only where the dataset is available (not at import)"""
+    return NuScDB("v1.0-mini", MINI_ROOT, verbose=False)
+
+
+@pytest.mark.skipif(MINI_ROOT is None, reason="NuScenes v1.0-mini is not available")
 @pytest.mark.parametrize("case", ["case_01", "case_02"])
 class TestNuScenesDetectionScore:
-    version = "v1.0-mini"
     eval_split = "mini_val"
-    nuscenes_db = NuScDB(version, data_root_getter("NuScenes", version, ROOT_DIR), verbose=False)
     annotations_config = Annotations()
     nuscenes_evaluator_config = config_factory("detection_cvpr_2019")
+
+    @property
+    def nuscenes_db(self) -> NuScDB:
+        return mini_db()
 
     def _preprocess_boxes(self, boxes):
         boxes = add_center_dist(self.nuscenes_db, boxes)

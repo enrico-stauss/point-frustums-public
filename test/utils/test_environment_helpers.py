@@ -3,7 +3,7 @@ import io
 import pytest
 import yaml
 
-from point_frustums.utils.environment_helpers import data_root_getter, require_data_root
+from point_frustums.utils.environment_helpers import data_root_getter, require_data_root, stored_data_root
 
 
 class Stdin(io.StringIO):
@@ -45,3 +45,16 @@ def test_stored_data_root_is_read_without_rewriting_the_file(tmp_path, monkeypat
     assert data_root_getter("NuScenes", "v1.0-mini", root_dir=str(tmp_path / "package")) == "/data/nuscenes"
     assert require_data_root("/data/nuscenes", "NuScenes", "v1.0-mini") == "/data/nuscenes"
     assert file.stat().st_mtime_ns == mtime
+
+
+def test_stored_data_root_needs_the_dataset_on_this_machine(tmp_path, monkeypatch):
+    """Tests that need the raw dataset skip on this: no file, no entry or no dataset is None, and nothing prompts"""
+    root_dir, data_root = str(tmp_path / "package"), tmp_path / "data"
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("input() called"))
+    assert stored_data_root("NuScenes", "v1.0-mini", root_dir) is None
+    (tmp_path / ".data-root.yaml").write_text(yaml.dump({"NuScenes": {"v1.0-mini": str(data_root)}}))
+    assert stored_data_root("NuScenes", "v1.0-trainval", root_dir) is None
+    assert stored_data_root("NuScenes", "v1.0-mini", root_dir) is None
+    (data_root / "v1.0-mini").mkdir(parents=True)
+    assert stored_data_root("NuScenes", "v1.0-mini", root_dir) == str(data_root)
+    assert not (tmp_path / "package").exists()
