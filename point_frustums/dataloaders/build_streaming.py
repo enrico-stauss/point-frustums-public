@@ -57,7 +57,6 @@ import datetime
 import io
 import json
 import os
-import platform
 import signal
 import subprocess
 import sys
@@ -532,7 +531,8 @@ class StreamingBuild:
         self.stored_state = self.state()
 
     def start_part(self, part: int) -> None:
-        self.in_progress = {"part": part, "since": _now(), "host": platform.node()}
+        # A label, not the hostname: the state is copied to the bucket, and hostnames often carry a person's name
+        self.in_progress = {"part": part, "since": _now(), "host": os.environ.get("BUILD_HOST_LABEL", "local")}
         self.write_state()
 
     def mark_done(self, part: int, source: Optional[str] = None) -> None:
