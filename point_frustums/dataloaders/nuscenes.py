@@ -21,6 +21,8 @@ from torch.utils.data import DataLoader, Dataset, default_collate
 from torchvision.io import read_image
 
 from litdata import StreamingDataset, StreamingDataLoader, optimize
+from litdata.utilities.dataset_utilities import get_default_cache_dir
+from litdata.utilities.format import _human_readable_bytes, _resolve_max_cache_size
 
 from point_frustums import ROOT_DIR
 from point_frustums.augmentations import Augmentation, RandomAugmentation
@@ -30,6 +32,7 @@ from point_frustums.dataloaders.sampling import (
     SamplingConfig,
     count_targets_streaming,
     num_streaming_items,
+    streaming_bytes,
     weighted_sampler,
 )
 from point_frustums.geometry.boxes import transform_boxes
@@ -773,6 +776,7 @@ class NuScenesDataModule(LightningDataModule):
         streaming_data_root: Optional[str] = None,
         streaming_chunk_size: int = 50,
         streaming_cache_size: int | str = "10GB",
+        streaming_cache_dir: Optional[str] = None,
         batch_size: int = 1,
         num_workers: int = 0,
         pin_memory: bool = False,
@@ -782,6 +786,9 @@ class NuScenesDataModule(LightningDataModule):
         **dataloader_kwargs,
     ):
         """
+        :param streaming_cache_size: The cache budget of each streamed split (litdata's max_cache_size)
+        :param streaming_cache_dir: Where the chunks of a remote streaming_data_root are cached; defaults to litdata's
+            cache directory. Unused for a local root.
         :param sampling: Weighted sampling of the training frames (see point_frustums.dataloaders.sampling); if None,
             the training frames are shuffled.
         """
@@ -796,6 +803,9 @@ class NuScenesDataModule(LightningDataModule):
         self.streaming_data_root = streaming_data_root
         self.streaming_chunk_size = streaming_chunk_size
         self.streaming_cache_size = streaming_cache_size
+        if streaming_cache_dir is not None:
+            streaming_cache_dir = os.path.abspath(os.path.expanduser(streaming_cache_dir))
+        self.streaming_cache_dir = streaming_cache_dir
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.pin_memory = pin_memory
@@ -993,15 +1003,35 @@ class NuScenesDataModule(LightningDataModule):
         )
         return dataloader
 
+    def warn_on_cache_thrash(self, input_dir: str) -> None:
+        """
+        Weighted sampling reads the items at random indices. From a remote root with a cache smaller than the split,
+        nearly every item then downloads another chunk and evicts one, so an epoch downloads many times the split.
+        Copy the stream to a local disk first (point_frustums.utils.stream_sync) or make the cache larger than it.
+        """
+        if not storage.is_remote(input_dir):
+            return
+        cache_dir = self.streaming_cache_dir or get_default_cache_dir()
+        cache_bytes = _resolve_max_cache_size(self.streaming_cache_size, cache_dir)
+        if cache_bytes < (split_bytes := streaming_bytes(input_dir)):
+            logger.warning(
+                f"Weighted sampling from the remote {input_dir} ({_human_readable_bytes(split_bytes)}) with a cache of "
+                f"{_human_readable_bytes(cache_bytes)} in {cache_dir}: nearly every item downloads a chunk. Copy the "
+                "stream to a local disk with point_frustums.utils.stream_sync, or set streaming_cache_size above the "
+                "size of the split and streaming_cache_dir to a disk that holds it."
+            )
+
     def train_dataloader_streaming(self) -> StreamingDataLoader | DataLoader:
         input_dir = storage.join(self.streaming_data_root, "train")
         dataset = NuScenesStreamingDataset(
             augmentations=self.augmentations.get("train"),
             input_dir=input_dir,
             max_cache_size=self.streaming_cache_size,
+            cache_dir=self.streaming_cache_dir,
         )
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=True)
         if self.sampling is not None:
+            self.warn_on_cache_thrash(input_dir)
             # The StreamingDataLoader does not support samplers; use random access through a map-style view instead.
             # The counts are in the order of the litdata indices (which differs from the order of the sample tokens).
             counts = count_targets_streaming(input_dir, n_classes=self.dataset.annotations.n_classes)
@@ -1034,6 +1064,7 @@ class NuScenesDataModule(LightningDataModule):
             augmentations=self.augmentations.get("val"),
             input_dir=storage.join(self.streaming_data_root, "val"),
             max_cache_size=self.streaming_cache_size,
+            cache_dir=self.streaming_cache_dir,
         )
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=True)
         dataloader = StreamingDataLoader(
@@ -1054,6 +1085,7 @@ class NuScenesDataModule(LightningDataModule):
             augmentations=self.augmentations.get("test"),
             input_dir=storage.join(self.streaming_data_root, "test"),
             max_cache_size=self.streaming_cache_size,
+            cache_dir=self.streaming_cache_dir,
         )
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=False)
         dataloader = StreamingDataLoader(
@@ -1074,6 +1106,7 @@ class NuScenesDataModule(LightningDataModule):
             augmentations=self.augmentations.get("val"),
             input_dir=storage.join(self.streaming_data_root, "val"),
             max_cache_size=self.streaming_cache_size,
+            cache_dir=self.streaming_cache_dir,
         )
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=False)
         dataloader = StreamingDataLoader(

@@ -9,6 +9,7 @@ import typing
 import pytest
 import torch
 import yaml
+from loguru import logger
 from litdata import StreamingDataset
 
 from point_frustums import ROOT_DIR
@@ -686,3 +687,43 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
     assert not os.path.exists(os.path.join(behind, "train"))
     with pytest.raises(ValueError):
         build_streaming.build(datamodule, mirror, parts=[1], mirror=mirror, **kwargs)
+
+
+@pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
+def test_train_from_bucket_on_mini(tmp_path, monkeypatch, bucket):
+    datamodule, fetch_part, _ = _mini_build(tmp_path, monkeypatch)
+    output = str(tmp_path / "local")
+    build_streaming.build(datamodule, output, parts=[1], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part)
+    stream_sync.sync(output, bucket)
+    assert datamodule.sampling is not None
+    # In the main process: litdata reads through obstore, which refuses the plain http of the local S3 server in workers
+    datamodule.num_workers, datamodule.persistent_workers, datamodule.pin_memory = 0, False, False
+    # Without the random augmentations: litdata's S3 client draws from Python's random generator (refresh jitter)
+    datamodule.augmentations = {"train": datamodule.augmentations["val"]}
+    warnings = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+
+    def first_batch(root: str, cache_size: str) -> dict:
+        datamodule.streaming_data_root, datamodule.streaming_cache_size = root, cache_size
+        datamodule.streaming_cache_dir = str(tmp_path / "cache")
+        torch.manual_seed(0)  # the sampler
+        return next(iter(datamodule.train_dataloader_streaming()))
+
+    try:
+        local = first_batch(output, "10GB")
+        remote = first_batch(bucket, "10GB")
+        assert not [w for w in warnings if "Weighted sampling from the remote" in w]
+        # The bucket is cached in streaming_cache_dir (litdata removes the read chunks again)
+        assert any(name == "index.json" for _, _, files in os.walk(tmp_path / "cache") for name in files)
+        # A cache smaller than the train split thrashes with weighted sampling
+        datamodule.streaming_cache_size = "1MB"
+        datamodule.train_dataloader_streaming()
+        assert len([w for w in warnings if "Weighted sampling from the remote" in w]) == 1
+    finally:
+        logger.remove(sink)
+
+    assert [m["sample_token"] for m in remote["metadata"]] == [m["sample_token"] for m in local["metadata"]]
+    for a, b in zip(local["lidar"]["LIDAR_TOP"], remote["lidar"]["LIDAR_TOP"]):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    for a, b in zip(local["targets"], remote["targets"]):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
