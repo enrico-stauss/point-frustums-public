@@ -57,6 +57,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments", get(list).post(create))
         .route("/experiments/{group}/{name}", get(show).patch(patch).delete(delete))
         .route("/experiments/{group}/{name}/config", get(get_config).put(put_config))
+        .route("/experiments/{group}/{name}/view", get(get_view).put(put_view))
         .route("/experiments/{group}/{name}/validate", post(validate))
         .route("/experiments/{group}/{name}/start", post(start))
         .route("/experiments/{group}/{name}/stop", post(stop))
@@ -473,6 +474,29 @@ async fn get_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -
 async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: String) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     app.write_config(&name, &body)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The view settings of the web UI for an experiment ({} before any were saved)
+async fn get_view(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    app.get(&name)?;
+    Ok(Json(app.db().view_settings(&name)?.unwrap_or_else(|| json!({}))))
+}
+
+/// Settings are small (a few run names and toggles); the limit keeps a broken client from filling the database
+const VIEW_SETTINGS_MAX: usize = 64 * 1024;
+
+async fn put_view(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    if !body.is_object() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "view settings must be an object".into()));
+    }
+    if body.to_string().len() > VIEW_SETTINGS_MAX {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("view settings larger than {VIEW_SETTINGS_MAX} bytes")));
+    }
+    app.get(&name)?;
+    app.db().set_view_settings(&name, &body)?;
     Ok(Json(json!({"ok": true})))
 }
 
