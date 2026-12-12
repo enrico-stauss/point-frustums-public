@@ -17,6 +17,12 @@ loads (a crash can leave the last one written half) is passed as `ckpt_path`; th
 directory of the checkpoint (so checkpoints keep replacing each other there and TensorBoard drops the events after it)
 and what the metrics store holds after the checkpoint's step is deleted, since those steps run again (the analogue of
 TensorBoard's purge_step; for an ExpmgrLogger configured with a store of its own path too).
+
+DDP: Lightning starts the ranks > 0 by running this module again (LOCAL_RANK set). Only the global rank 0 writes the
+run's records (launch meta, the resume truncation, the exit status); the other ranks only train.
+
+Meta `configs` holds every `--config` in order ({path, text}); meta `config` stays the text of the first one, the
+experiment's resolved config, so overlays passed after it (e.g. the hardware of a remote host) do not replace it.
 """
 
 import glob
@@ -43,6 +49,23 @@ def run_dir() -> str:
 
 def db_path() -> str:
     return os.environ.get("EXPMGR_DB") or os.path.join(run_dir(), "metrics.db")
+
+
+def is_global_zero() -> bool:
+    """Whether this process is the global rank 0, from the env of the launchers (Lightning's subprocess launcher sets
+    LOCAL_RANK and NODE_RANK for the ranks it starts, torchrun RANK); a process without them is a single one"""
+    return all(os.environ.get(key, "0") == "0" for key in ("RANK", "LOCAL_RANK", "NODE_RANK"))
+
+
+def config_args(argv: list[str]) -> list[str]:
+    """The paths of all `--config` arguments, in order"""
+    paths = []
+    for i, arg in enumerate(argv):
+        if arg == "--config" and i + 1 < len(argv):
+            paths.append(argv[i + 1])
+        elif arg.startswith("--config="):
+            paths.append(arg[len("--config=") :])
+    return paths
 
 
 def redirect_outputs(config, directory: str) -> None:
@@ -97,7 +120,7 @@ def continue_in(config, resume: dict) -> None:
         elif class_path.endswith(("ExpmgrLogger", "SQLiteLogger")):
             # main() truncates the run's store; a store elsewhere is truncated here
             path = init_args.get("path")
-            if path and os.path.abspath(path) != os.path.abspath(db_path()):
+            if path and is_global_zero() and os.path.abspath(path) != os.path.abspath(db_path()):
                 store = MetricsStore(path)
                 store.truncate_after(resume["step"])
                 store.close()
@@ -141,19 +164,29 @@ def warn_deprecated_env() -> None:
 
 
 def main(args: list[str] | None = None) -> int:
+    if not is_global_zero():
+        # A DDP rank > 0: the same checkpoint and version as rank 0, nothing written into the store
+        if os.environ.get("EXPMGR_RESUME"):
+            ExpmgrCLI.resume = resume_checkpoint(os.environ["EXPMGR_RESUME"])
+        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args,
+                  **({"save_config_kwargs": {"overwrite": True}} if ExpmgrCLI.resume else {}))  # fmt: skip
+        return 0
     warn_deprecated_env()
     directory = run_dir()
     os.makedirs(directory, exist_ok=True)
     store = MetricsStore(db_path())
     store.set_meta("launched", time.time())
     store.set_meta("command", sys.argv)
-    for i, arg in enumerate(sys.argv):
-        if arg == "--config" and i + 1 < len(sys.argv):
-            try:
-                with open(sys.argv[i + 1], encoding="utf-8") as fp:
-                    store.set_meta("config", fp.read())
-            except OSError:
-                pass
+    configs = []
+    for path in config_args(sys.argv):
+        try:
+            with open(path, encoding="utf-8") as fp:
+                configs.append({"path": path, "text": fp.read()})
+        except OSError:
+            configs.append({"path": path, "text": None})
+    store.set_meta("configs", configs)
+    if configs and configs[0]["text"] is not None:
+        store.set_meta("config", configs[0]["text"])
     # The record of an earlier launch of this run (a resume) must not describe this one
     store.delete_meta("exit_code")
     store.delete_meta("status")
