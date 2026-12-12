@@ -25,11 +25,10 @@ pub struct Manifest {
     /// Capacity per slot name (counted per executor); merged over DEFAULT_SLOTS
     pub slots: BTreeMap<String, u32>,
     pub locks: Locks,
+    pub datasets: Datasets,
     // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
     #[serde(skip_serializing)]
     pub file_roots: Option<toml::Value>,
-    #[serde(skip_serializing)]
-    pub datasets: Option<toml::Value>,
 }
 
 impl Default for Manifest {
@@ -45,8 +44,8 @@ impl Default for Manifest {
             jobs: vec![],
             slots: BTreeMap::new(),
             locks: Locks::default(),
+            datasets: Datasets::default(),
             file_roots: None,
-            datasets: None,
         }
     }
 }
@@ -160,6 +159,20 @@ pub struct Locks {
 impl Default for Locks {
     fn default() -> Self {
         Self { disk_margin_gb: 10.0 }
+    }
+}
+
+/// The dataset descriptors (`expmgr.dataset/1`) shown on the Data page (datasets.rs)
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Datasets {
+    /// Where the descriptors are: paths relative to the repository or absolute, `*` and `?` within a component
+    pub descriptors: Vec<String>,
+}
+
+impl Default for Datasets {
+    fn default() -> Self {
+        Self { descriptors: vec!["litdata/*/dataset.json".into()] }
     }
 }
 
@@ -578,6 +591,9 @@ impl Manifest {
             let (dir, name) = split_artifact(a);
             ensure!(!name.is_empty() && !has_wildcard(dir), "build.artifacts: wildcards in the file name only ({a:?})");
         }
+        for d in &self.datasets.descriptors {
+            ensure!(!d.trim().is_empty(), "datasets.descriptors: empty path");
+        }
         for name in self.env.pass.iter().flatten() {
             ensure!(!name.is_empty() && !name.contains('='), "env.pass holds names, not values ({name:?})");
         }
@@ -739,7 +755,8 @@ mod tests {
     #[test]
     fn later_sections_are_accepted_and_typos_are_not() {
         assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
-        assert!(Manifest::parse("[file_roots]\nx = 1\n[datasets]\ny = 2\n").is_ok());
+        assert!(Manifest::parse("[file_roots]\nx = 1\n").is_ok());
+        assert!(Manifest::parse("[datasets]\ny = 2\n").is_err());
         assert!(Manifest::parse("[trian]\nmodule = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodul = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodule = 3\n").is_err());
