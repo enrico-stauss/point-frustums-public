@@ -21,10 +21,17 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   server re-adopts it by pid at the next start. A waiter shell writes the exit code to `run/run.log.exit`, so it is
   known even if the training ended while no server ran. Trainings start, are polled and signalled through an executor
   (`src/executor/`; this machine: `local`), stored as `executor`/`executor_state` of the experiment.
-- **Metrics in SQLite.** The launcher adds a logger and a callback to the configured ones (TensorBoard keeps working):
-  scalars, progress heartbeats (for an exact ETA), events, and point cloud frames go into `run/metrics.db`. Runs logged
-  to TensorBoard before expmgr are imported read-only into the group of their name prefix (`cmp-max` → `cmp`; movable)
-  and re-imported every 5 min while their training runs.
+- **Metrics in SQLite.** `expmgr.lightning.ExpmgrLogger` (scalars, hyperparameters, and a media API `log_image` /
+  `log_pointcloud`) and `ExpmgrCallback` (progress heartbeats for an exact ETA, fit/epoch/validation events) write into
+  `run/metrics.db`. Both can be listed in the config (`trainer.logger`, `trainer.callbacks`); the launcher appends each
+  one the config lacks (TensorBoard keeps working). Both are generic: frames are pushed by the project through the
+  logger's media API (point-frustums: `point_frustums.logging.LogFrames`); without such a callback a run shows
+  progress and scalars only.
+- **TensorBoard import (core).** `importer.py` turns TensorBoard event files (scalars, images, merged resumed versions)
+  into a metrics store: for runs from before expmgr and for runs that only logged to TensorBoard. Runs found in
+  `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
+  movable) and re-imported every 5 min while their training runs; that discovery is specific to this repository, the
+  event import itself is not.
 - **Point clouds** are logged compactly (≤ 60k points, int16 cm + intensity, ~220 kB per frame compressed) and rendered
   with WebGL; the browser inflates and uploads them to the GPU without per-point JavaScript.
 
@@ -255,9 +262,9 @@ expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; ex
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 ```
 
-Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES` (validation sample indices logged as point clouds at
-every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training frame every n steps, default 2000, 0 = off),
-`EXPMGR_MAX_POINTS` (default 60000).
+Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
+deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
+`trainer.callbacks` → `point_frustums.logging.LogFrames` (`val_samples`, `train_every_n_steps`, `max_points`).
 
 `EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine. `--wait` waits until the
 job ends (a job held by a data lock can wait for hours); `--wait-timeout SECONDS` (or `EXPMGR_WAIT_TIMEOUT`) gives up
@@ -349,8 +356,9 @@ tools/expmgr/
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
-              ledger.py (object ledgers), configdocs.py (parameter descriptions), job.py (progress and result of a job)
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),
+              pointcloud.py (frame encoding), render.py (frames from a checkpoint), ledger.py (object ledgers),
+              configdocs.py (parameter descriptions), job.py (progress and result of a job)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)

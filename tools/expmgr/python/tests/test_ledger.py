@@ -57,7 +57,7 @@ def test_frames_of_batches_on_the_accelerator():
     import pytest
     import torch
 
-    from expmgr.lightning import frame_from_batch
+    from expmgr.render import frame_from_batch
     from expmgr.ledger import denormalize
 
     if not torch.backends.mps.is_available() and not torch.cuda.is_available():

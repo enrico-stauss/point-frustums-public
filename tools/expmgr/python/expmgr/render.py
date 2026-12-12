@@ -25,8 +25,82 @@ from pytorch_lightning.cli import LightningCLI
 
 from . import job
 from .cameras import camera_views, coos_of
-from .lightning import frame_from_batch
+from .pointcloud import encode_boxes, encode_points
 from .store import MetricsStore
+
+
+# --- point-frustums specific frame extraction (also used by the ledger; moves to point-frustums with these jobs) ------
+def class_names(pl_module) -> list[str]:
+    try:
+        return [label.name for label in pl_module.annotations.classes.labels]
+    except Exception:  # pylint: disable=broad-except
+        return []
+
+
+def denormalized_points(batch: dict, i: int) -> torch.Tensor:
+    """The lidar points of sample i on the CPU, de-normalized (the sensor frame)"""
+    points = batch["lidar"]["LIDAR_TOP"][i].detach().float().cpu().clone()
+    normalization = batch["metadata"][i].get("augmentations", {}).get("Normalize", {}).get("lidar")
+    if normalization is not None:
+        channels = list(normalization["channels"])
+        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
+        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)  # metadata tensors follow the batch device
+        points[:, channels] = points[:, channels] * std + mean
+    return points
+
+
+def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, max_points: int,
+                     max_detections: int = 300, min_score: float = 0.05) -> dict | None:  # fmt: skip
+    """
+    Extract a frame (sample i of a point-frustums batch): the de-normalized points (sensor frame), the targets and the
+    detections (as boxes with corners). Returns the keyword arguments of MetricsStore.add_pointcloud without tag/step.
+    """
+    from point_frustums.geometry.utils import get_corners_3d  # pylint: disable=import-outside-toplevel
+
+    lidar = batch.get("lidar")
+    if not lidar or "LIDAR_TOP" not in lidar:
+        return None
+    points = denormalized_points(batch, i)
+    metadata = batch["metadata"][i]
+    blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
+                                   max_points)  # fmt: skip
+
+    boxes = {"gt": [], "det": []}
+    targets = batch.get("targets")
+    if targets is not None and targets[i] is not None and targets[i]["center"].numel():
+        t = {k: v.detach().float().cpu() for k, v in targets[i].items() if isinstance(v, torch.Tensor)}
+        boxes["gt"] = encode_boxes(get_corners_3d(t["center"], t["wlh"], t["orientation"]).numpy(),
+                                   t["class"].long().tolist(), velocities=_velocities(t))  # fmt: skip
+    d = top_detections(detections, i, max_detections, min_score)
+    if d is not None and d["center"].numel():
+        boxes["det"] = encode_boxes(
+            get_corners_3d(d["center"], d["wlh"], d["orientation"]).numpy(),
+            d["class"].long().tolist(),
+            d["score"].tolist(),
+            velocities=_velocities(d),
+        )
+    meta = {"classes": class_names(pl_module), "corner_order": "pytorch3d", "quant": 100,
+            "n_points_raw": int(points.shape[0]), "sample_token": metadata.get("sample_token"),
+            "scene": metadata.get("scene_name")}  # fmt: skip
+    return {"sample": metadata.get("sample_token"), "n_points": n_points, "meta": meta, "points": blob,
+            "boxes": boxes}  # fmt: skip
+
+
+def _velocities(boxes: dict):
+    velocity = boxes.get("velocity")
+    return None if velocity is None else velocity.numpy()
+
+
+def top_detections(detections: list | None, i: int, max_detections: int = 300, min_score: float = 0.05) -> dict | None:
+    """The detections of sample i on the CPU, the max_detections highest scores of at least min_score"""
+    if detections is None or detections[i] is None:
+        return None
+    d = {k: v.detach().float().cpu() for k, v in detections[i].items() if isinstance(v, torch.Tensor)}
+    if not d.get("score", torch.empty(0)).numel():
+        return d
+    order = torch.argsort(d["score"], descending=True)
+    order = order[d["score"][order] >= min_score][:max_detections]
+    return {k: v[order] if v.shape[:1] == d["score"].shape else v for k, v in d.items()}
 
 
 class Indices(list):

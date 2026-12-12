@@ -1,12 +1,19 @@
 """
-Import TensorBoard runs (training_logs/<run>/lightning_logs/version_*) into metrics stores, so that runs from before
-expmgr (and runs started outside of it) can be shown and compared. The versions of a resumed run are merged: each
-version replaces what earlier versions logged from its first step onwards.
+Import TensorBoard runs (<logs>/<run>/lightning_logs/version_*) into metrics stores, so that runs from before expmgr
+and runs that only logged to TensorBoard (e.g. started outside of it) can be shown and compared. The versions of a
+resumed run are merged: each version replaces what earlier versions logged from its first step onwards.
 
     python -m expmgr.importer --logs training_logs --out training_logs/expmgr/imported [--run NAME ...] [--if-changed]
         [--val-tag TAG ...]
 
 Each run is written to a temporary file that atomically replaces <out>/<run>/metrics.db.
+
+This is a core, generic feature: TensorBoard events (scalars, images; heartbeats from Lightning's `epoch` scalar) of
+any Lightning run become a metrics store, also outside of this repository. Two lookups are point-frustums conventions
+and degrade to nothing elsewhere: the steps per epoch for the ETA (`steps_per_epoch`, from the litdata index of
+`data.init_args.streaming_data_root`; None without one) and the validation ends (the first of the tags `Loss/sum/val`,
+`Metric/NDS/val`). Separate from it is the server's legacy discovery, which is specific to this repository: which
+directories of training_logs it imports into which group, and the `code-*` worktrees and queue scripts of those runs.
 """
 
 import argparse
