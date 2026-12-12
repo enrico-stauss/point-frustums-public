@@ -30,11 +30,13 @@ def main() -> int:
 
     experiments = call("/experiments")
     kinds = call("/job-kinds")
+    datasets = [d["id"] for d in call("/datasets") if d.get("locations") is not None]
     names = [e["name"] for e in experiments]
     # Runs with a value of any key metric of the project
     with_metrics = [e["name"] for e in experiments if e.get("summary")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
     pages = [("list", "#/"), ("system", "#/system"), ("compare", "#/compare?names=" + ",".join(with_metrics[:3]))]
+    pages += [("data", "#/data")] + [(f"data-{i}", f"#/data/{d}") for i, d in enumerate(datasets)]
     if names:
         e = with_metrics[0] if with_metrics else names[0]
         pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
