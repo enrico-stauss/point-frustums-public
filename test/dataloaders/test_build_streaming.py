@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import tarfile
+import types
 import typing
 
 import pytest
@@ -15,6 +16,7 @@ from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig
 from point_frustums.dataloaders import build_streaming
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.dataloaders.nuscenes import NuScenesStreamingDataset, compact_lidar, expand_lidar
+from point_frustums.utils import storage, stream_sync
 from point_frustums.dataloaders.sampling import (
     count_targets_streaming,
     num_streaming_items,
@@ -163,13 +165,118 @@ def test_part_url_prefers_source_dir(tmp_path):
 
 def _write_split(split_dir, chunk_sizes: list[int], counts: bool = True):
     split_dir.mkdir(parents=True, exist_ok=True)
-    chunks = [{"filename": f"chunk-0-{i}.bin", "chunk_size": n} for i, n in enumerate(chunk_sizes)]
+    chunks = [
+        {"filename": f"chunk-0-{i}.bin", "chunk_size": n, "chunk_bytes": 10 * n} for i, n in enumerate(chunk_sizes)
+    ]
     for chunk in chunks:
         (split_dir / chunk["filename"]).write_bytes(b"")
     (split_dir / "index.json").write_text(json.dumps({"chunks": chunks, "config": {}}))
     if counts:
         n = sum(chunk_sizes)
         write_target_counts(str(split_dir), torch.ones((n, 3), dtype=torch.int64), [f"token-{i}" for i in range(n)])
+
+
+def _without_info(entry: dict) -> dict:
+    return {key: value for key, value in entry.items() if key in build_streaming.SPLITS}
+
+
+def test_format_parts():
+    assert build_streaming.format_parts([5, 1, 2, 3]) == "1-3,5"
+    assert build_streaming.format_parts([4]) == "4"
+    assert build_streaming.parse_parts(build_streaming.format_parts([1, 2, 4, 6, 7])) == [1, 2, 4, 6, 7]
+
+
+def _fake_datamodule(n_classes: int = 3):
+    return types.SimpleNamespace(
+        nuscenes_split=lambda split: None,
+        dataset=types.SimpleNamespace(annotations=types.SimpleNamespace(n_classes=n_classes)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored", "backfill"),
+    [
+        # Parts 1-5 of the local trainval stream were built with only parts_done
+        ({"parts_done": [1, 2, 3, 4, 5]}, "1-5"),
+        # Not contiguous, and before a part with an entry
+        ({"schema": 1, "parts_done": [1, 2, 3, 5], "parts": {"5": {"train": {"items": 3, "chunks": 1, "bytes": 30}}}}, "1-3"),
+    ],
+)  # fmt: skip
+def test_build_state_backfill_and_part_entries(tmp_path, stored, backfill):
+    _write_split(tmp_path / "train", [2, 4, 3])
+    _write_split(tmp_path / "val", [5])
+    (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps(stored))
+    totals = {"train": {"items": 9, "chunks": 3, "bytes": 90}, "val": {"items": 5, "chunks": 1, "bytes": 50}}
+
+    state = build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path))
+    assert state.totals == build_streaming.stream_totals(str(tmp_path)) == totals
+    assert list(state.parts)[0] == backfill and state.parts[backfill]["built_at"] is None
+    accounted = [_without_info(entry) for entry in state.parts.values()]
+    assert build_streaming._unaccounted(totals, accounted) == {
+        split: {"items": 0, "chunks": 0, "bytes": 0} for split in totals
+    }
+    state.write_state()
+    assert build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path)).state() == state.state()
+
+    # The next part: everything that the entries do not account for
+    state.start_part(6)
+    assert json.loads((tmp_path / build_streaming.STATE_FILE).read_text())["in_progress"]["part"] == 6
+    _write_split(tmp_path / "train", [2, 4, 3, 7])
+    state.mark_done(6, source="mirror")
+    written = json.loads((tmp_path / build_streaming.STATE_FILE).read_text())
+    assert written["schema"] == build_streaming.STATE_SCHEMA and written["in_progress"] is None
+    assert written["parts_done"] == sorted(stored["parts_done"] + [6]) and list(written["parts"])[-1] == "6"
+    assert _without_info(written["parts"]["6"]) == {
+        "train": {"items": 7, "chunks": 1, "bytes": 70},
+        "val": {"items": 0, "chunks": 0, "bytes": 0},
+    }
+    assert written["parts"]["6"]["source"] == "mirror" and "commit" in written["parts"]["6"]
+    # stream_sync accepts the totals as consistent with the indices
+    snapshot = stream_sync.take_snapshot(stream_sync._Location(str(tmp_path), None))
+    assert snapshot.state["totals"] == written["totals"]
+
+
+def test_build_state_of_remote_output(tmp_path, bucket):
+    # A stream built with --output s3:// before the bookkeeping. (Optimizing into the local S3 server is not tested:
+    # litdata uploads through obstore, which refuses its plain http in the spawned workers.)
+    local = tmp_path / "local"
+    _write_split(local / "train", [2, 4])
+    _write_split(local / "val", [5])
+    (local / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1, 2]}))
+    stream_sync.sync(str(local), bucket)
+
+    state = build_streaming.StreamingBuild(_fake_datamodule(), bucket)
+    assert state.totals == build_streaming.stream_totals(str(local))
+    assert list(state.parts) == ["1-2"] and _without_info(state.parts["1-2"]) == state.totals
+    state.start_part(3)
+    assert json.loads(storage.read_bytes(storage.join(bucket, build_streaming.STATE_FILE)))["in_progress"]["part"] == 3
+    state.mark_done(3)
+    reloaded = build_streaming.StreamingBuild(_fake_datamodule(), bucket)
+    assert reloaded.state() == state.state() and list(reloaded.parts) == ["1-2", "3"]
+    snapshot = stream_sync.take_snapshot(stream_sync._Location(bucket, storage.s3_client()))
+    assert snapshot.state["totals"] == state.totals
+
+
+def test_check_mirror(tmp_path, bucket):
+    local = tmp_path / "local"
+    _write_split(local / "train", [2, 4])
+    _write_split(local / "val", [5])
+    build_streaming.check_mirror(str(local), bucket)  # Empty mirror
+    stream_sync.sync(str(local), bucket)
+    _write_split(local / "train", [2, 4, 3])
+    build_streaming.check_mirror(str(local), bucket)  # Behind the local stream
+    # The mirror is ahead of an empty or shorter local stream
+    with pytest.raises(stream_sync.Refused, match="ahead"):
+        build_streaming.check_mirror(str(tmp_path / "empty"), bucket)
+    shorter = tmp_path / "shorter"
+    _write_split(shorter / "train", [2])
+    _write_split(shorter / "val", [5])
+    with pytest.raises(stream_sync.Refused, match="ahead"):
+        build_streaming.check_mirror(str(shorter), bucket)
+    other = tmp_path / "other"
+    _write_split(other / "train", [3, 4])
+    with pytest.raises(stream_sync.Refused, match="diverged"):
+        build_streaming.check_mirror(str(other), bucket)
 
 
 def test_restore_split_after_interrupted_part(tmp_path):
@@ -337,8 +444,12 @@ def test_build_config_is_pinned_for_existing_stream(tmp_path):
         build_streaming.check_build_config(str(tmp_path), _dataset_config(version="v1.0-mini"), "64MB")
 
 
-@pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
-def test_incremental_build_on_mini(tmp_path, monkeypatch):
+def _mini_build(tmp_path, monkeypatch):
+    """
+    A datamodule of v1.0-mini whose data root only holds the metadata, and fetch_part, which "downloads" (symlinks) the
+    lidar files of one of two parts.
+    :return: datamodule, fetch_part, data_root
+    """
     from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
 
     mini_root = _mini_root()
@@ -384,6 +495,13 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
             files.append(str(data_root / filename))
         return files
 
+    return datamodule, fetch_part, data_root
+
+
+@pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
+def test_incremental_build_on_mini(tmp_path, monkeypatch):
+    datamodule, fetch_part, data_root = _mini_build(tmp_path, monkeypatch)
+
     def chunks(split_dir: str) -> tuple[set[str], set[str]]:
         with open(os.path.join(split_dir, "index.json"), encoding="utf-8") as f:
             referenced = {chunk["filename"] for chunk in json.load(f)["chunks"]}
@@ -405,7 +523,10 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     assert exit_info.value.code == build_streaming.EXIT_TERMINATED
     monkeypatch.setattr(datamodule, "optimize_split", optimize_split)
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
-        assert json.load(f) == {"parts_done": [1]}
+        state = json.load(f)
+    assert state["parts_done"] == [1] and state["in_progress"] is None and list(state["parts"]) == ["1"]
+    assert state["totals"] == build_streaming.stream_totals(output) == _without_info(state["parts"]["1"])
+    assert state["parts"]["1"]["built_at"] is not None and "source" not in state["parts"]["1"]
     # The raw files of the part are removed again
     assert not (data_root / "samples").exists()
     assert not (data_root / ".build-part-01.files").exists()
@@ -429,6 +550,9 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="crash"):
         build_streaming.build(datamodule, output, parts=[2], num_workers=2, chunk_bytes="16MB", fetch_part=fetch_part)
     monkeypatch.setattr(build_streaming, "write_target_counts", write_target_counts)
+    # The part is not recorded and no longer in progress
+    with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
+        assert json.load(f) == state
     train_dir = os.path.join(output, "train")
     referenced, _ = chunks(train_dir)
     assert read_target_counts(train_dir) is None
@@ -447,7 +571,12 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     )  # fmt: skip
     assert fetched == [2]
     with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
-        assert json.load(f) == {"parts_done": [1, 2]}
+        state = json.load(f)
+    assert state["parts_done"] == [1, 2] and state["in_progress"] is None and list(state["parts"]) == ["1", "2"]
+    assert state["totals"] == build_streaming.stream_totals(output)
+    assert build_streaming._unaccounted(state["totals"], state["parts"].values()) == {
+        split: {"items": 0, "chunks": 0, "bytes": 0} for split in state["totals"]
+    }
     assert not (data_root / "samples").exists()
     for split in ("train", "val"):
         referenced, present = chunks(os.path.join(output, split))
@@ -484,3 +613,47 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
             torch.testing.assert_close(loaded[:, :4], original[:, :4], rtol=0, atol=0)
             torch.testing.assert_close(loaded[:, 4], original[:, 4], rtol=0, atol=5e-4)
             torch.testing.assert_close(loaded[:, 5:], original[:, 5:], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
+def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
+    datamodule, fetch_part, _ = _mini_build(tmp_path, monkeypatch)
+    kwargs = {"num_workers": 2, "chunk_bytes": "16MB", "fetch_part": fetch_part}
+
+    def remote_tree(url: str) -> dict[str, bytes]:
+        return {
+            rel: storage.read_bytes(storage.join(url, rel))
+            for rel in storage.list_files(url)
+            if rel.endswith((".json", ".pt", ".yaml")) and rel != stream_sync.MANIFEST_FILE
+        }
+
+    def local_tree(path: str) -> dict[str, bytes]:
+        return {rel: (tmp_path / path / rel).read_bytes() for rel in remote_tree(mirror)}
+
+    # A mirror: copied after each part; SIGTERM while copying exits, the next run copies the rest first
+    mirror, output = bucket, str(tmp_path / "local")
+    sync = stream_sync.sync
+
+    def sync_terminated(*args, **kwargs):
+        signal.raise_signal(signal.SIGTERM)
+        return sync(*args, **kwargs)
+
+    monkeypatch.setattr(stream_sync, "sync", sync_terminated)
+    with pytest.raises(SystemExit) as exit_info:
+        build_streaming.build(datamodule, output, parts=[1], mirror=mirror, **kwargs)
+    assert exit_info.value.code == build_streaming.EXIT_TERMINATED
+    monkeypatch.setattr(stream_sync, "sync", sync)
+    assert not storage.exists(storage.join(mirror, build_streaming.STATE_FILE))
+    build_streaming.build(datamodule, output, parts=[1], mirror=mirror, **kwargs)
+    assert remote_tree(mirror) == local_tree("local")
+    build_streaming.build(datamodule, output, parts=[1, 2], mirror=mirror, **kwargs)
+    assert json.loads(storage.read_bytes(storage.join(mirror, build_streaming.STATE_FILE)))["parts_done"] == [1, 2]
+    assert remote_tree(mirror) == local_tree("local")
+
+    # A local stream behind its mirror refuses to build, the mirror is not touched
+    behind = str(tmp_path / "behind")
+    with pytest.raises(RuntimeError, match="--output"):
+        build_streaming.build(datamodule, behind, parts=[1], mirror=mirror, **kwargs)
+    assert not os.path.exists(os.path.join(behind, "train"))
+    with pytest.raises(ValueError):
+        build_streaming.build(datamodule, mirror, parts=[1], mirror=mirror, **kwargs)

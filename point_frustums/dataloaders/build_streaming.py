@@ -13,6 +13,16 @@ order of the litdata indices) for weighted sampling and the sample tokens of the
 directory lists the parts that are done. Both are rewritten after each part, so an interrupted build resumes with the
 first part that is not done; samples that are already stored are skipped.
 
+build_state.json (schema 1) also holds per part the items, chunks and bytes it added per split, when, from which
+commit and source it was built, and the totals, which always equal the sums over the index.json of the splits:
+    {"schema": 1, "parts_done": [1, 2], "in_progress": {"part": 3, "since": "...", "host": "..."} | null,
+     "parts": {"1": {"train": {"items": .., "chunks": .., "bytes": ..}, "val": {..}, "built_at": "...",
+                     "commit": "...", "source": "mirror" | "folder"}, ...},
+     "totals": {"train": {..}, "val": {..}}}
+The keys of "parts" are in build order. Parts that are done but were built before this bookkeeping (a file with only
+"parts_done") get one combined entry (e.g. "1-5", built_at null) with what the other entries do not account for.
+"in_progress" is informational only (the build sets it before fetching a part and clears it when the part is done).
+
 An interrupted build is safe to resume:
 - The extracted raw files of a part are listed in <data_root>/.build-part-NN.files as they are written, so that they
   are overwritten and deleted after an interruption as well.
@@ -23,13 +33,17 @@ An interrupted build is safe to resume:
 - build_config.yaml in the output directory pins the dataset settings that change the stored samples
   (STORED_SAMPLE_FIELDS); an append with different settings is refused.
 
-Usage (the dataset, sensor and annotation settings are read from the regular training configs):
+With --mirror s3://..., a local build copies the stream to the bucket after each part (point_frustums.utils.
+stream_sync). The local stream must stay a prefix of the mirror: the build refuses to start if the mirror holds chunks
+that the local stream does not (then build the next parts straight into the bucket with --output s3://...), and first
+copies what an earlier run failed to copy.
 
-    # Cloudflare R2: create an API token with object read/write permissions and export
-    export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
-    export AWS_ENDPOINT_URL=https://<account_id>.r2.cloudflarestorage.com AWS_DEFAULT_REGION=auto
+Usage (the dataset, sensor and annotation settings are read from the regular training configs). Credentials and the
+endpoint come from an AWS profile (see point_frustums.utils.storage and scripts/aws_keychain_creds.py), e.g. one for
+Cloudflare R2 with an API token that may read and write the bucket:
 
-    python -m point_frustums.dataloaders.build_streaming --output s3://<bucket>/nuscenes-trainval --parts 1-10 \\
+    AWS_PROFILE=<profile> python -m point_frustums.dataloaders.build_streaming --output litdata/nuscenes-trainval \\
+        --mirror s3://<bucket>/nuscenes-trainval --parts 1-10 \\
         --config configs/point_frustums.yaml --data.dataset.version=v1.0-trainval
 
     # Training then reads the dataset from the bucket:
@@ -39,18 +53,21 @@ Without --parts, the samples whose files are already on disk are optimized once 
 """
 
 import argparse
+import datetime
 import io
 import json
 import os
+import platform
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Optional
 
@@ -65,13 +82,14 @@ from point_frustums.dataloaders.sampling import (
     read_target_counts,
     write_target_counts,
 )
-from point_frustums.utils import storage
+from point_frustums.utils import storage, stream_sync
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
 NUSCENES_URL = "https://d36yt3mvayqw5m.cloudfront.net/public/v1.0"
 N_TRAINVAL_PARTS = 10
 SPLITS = ("train", "val")
 STATE_FILE = "build_state.json"
+STATE_SCHEMA = 1
 BUILD_CONFIG_FILE = "build_config.yaml"
 INDEX_FILE = "index.json"
 PREV_SUFFIX = ".prev"
@@ -125,6 +143,17 @@ def parse_parts(spec: str) -> list[int]:
     if invalid := [p for p in parts if not 1 <= p <= N_TRAINVAL_PARTS]:
         raise ValueError(f"Invalid parts {invalid}, NuScenes trainval has the parts 1-{N_TRAINVAL_PARTS}")
     return sorted(set(parts))
+
+
+def format_parts(parts: Iterable[int]) -> str:
+    """Format e.g. [1, 2, 3, 5] as "1-3,5", the inverse of parse_parts."""
+    ranges: list[list[int]] = []
+    for part in sorted(parts):
+        if ranges and part == ranges[-1][1] + 1:
+            ranges[-1][1] = part
+        else:
+            ranges.append([part, part])
+    return ",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges)
 
 
 def read_file_list(path: str) -> list[str]:
@@ -343,6 +372,64 @@ def remove_orphaned_chunks(split_dir: str, allow_unindexed: bool = False) -> lis
     return orphaned
 
 
+def stream_totals(output_dir: str) -> dict[str, dict[str, int]]:
+    """The items, chunks and bytes per split, summed over the index.json of each split that has one."""
+    totals = {}
+    for split in SPLITS:
+        path = storage.join(output_dir, split, INDEX_FILE)
+        if storage.exists(path):
+            chunks = json.loads(storage.read_bytes(path))["chunks"]
+            totals[split] = {
+                "items": sum(chunk["chunk_size"] for chunk in chunks),
+                "chunks": len(chunks),
+                "bytes": sum(chunk["chunk_bytes"] for chunk in chunks),
+            }
+    return totals
+
+
+def _unaccounted(totals: dict[str, dict[str, int]], entries: Iterable[dict]) -> dict[str, dict[str, int]]:
+    """The totals minus the per-split counts of the part entries: what these do not account for."""
+    rest = {split: dict(counts) for split, counts in totals.items()}
+    for entry in entries:
+        for split, counts in rest.items():
+            for key in counts:
+                counts[key] -= entry.get(split, {}).get(key, 0)
+    return rest
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_mirror(output_dir: str, mirror: str) -> None:
+    """Raise stream_sync.Refused unless the chunks of every split of the mirror are a prefix of the local ones."""
+    for split in SPLITS:
+        remote = storage.join(mirror, split, INDEX_FILE)
+        if not storage.exists(remote):
+            continue
+        local = storage.join(output_dir, split, INDEX_FILE)
+        local_index = storage.read_bytes(local) if storage.exists(local) else b'{"chunks": []}'
+        stream_sync.check_prefix(local_index, storage.read_bytes(remote), name=remote)
+
+
+def mirror_stream(output_dir: str, mirror: str) -> None:
+    """
+    Copy the local stream to the mirror. SIGTERM stops the copy between files and exits (EXIT_TERMINATED); a later
+    build copies the rest.
+    """
+    stop = threading.Event()
+    previous_handler = signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
+    try:
+        logger.info(f"Copying {output_dir} to {mirror}")
+        stats = stream_sync.sync(output_dir, mirror, stop=stop)
+        logger.info(f"Copied {stats['files']} files ({stats['bytes'] / 1e9:.2f}GB) to {mirror}")
+    except stream_sync.Cancelled as err:
+        logger.warning(f"Terminated while copying to {mirror}: {err}")
+        raise SystemExit(EXIT_TERMINATED) from err
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+
+
 class Termination:
     """
     The SIGTERM handler of a build: exit at once (EXIT_TERMINATED) unless deferred, then exit when the deferred block
@@ -393,8 +480,8 @@ class StreamingBuild:
         n_classes = datamodule.dataset.annotations.n_classes
         self.counts, self.tokens = {}, {}
         state_file = storage.join(output_dir, STATE_FILE)
-        state = json.loads(storage.read_bytes(state_file)) if storage.exists(state_file) else {}
-        self.parts_done = set(state.get("parts_done", []))
+        self.stored_state = json.loads(storage.read_bytes(state_file)) if storage.exists(state_file) else {}
+        self.parts_done = set(self.stored_state.get("parts_done", []))
         for split in SPLITS:
             split_dir = storage.join(output_dir, split)
             has_index = storage.exists(storage.join(split_dir, INDEX_FILE))
@@ -413,17 +500,54 @@ class StreamingBuild:
             stored = stored or {}
             self.counts[split] = stored.get("counts", torch.zeros((0, n_classes), dtype=torch.int64))
             self.tokens[split] = list(stored.get("sample_tokens", []))
+        # After a restore, so that the totals are those of the last part that is done
+        self.totals = stream_totals(output_dir)
+        self.parts: dict[str, dict] = dict(self.stored_state.get("parts") or {})
+        covered = {part for key in self.parts for part in parse_parts(key)}
+        if uncovered := self.parts_done - covered:
+            # Built before the per-part bookkeeping, and before all parts that have an entry
+            backfill = {**_unaccounted(self.totals, self.parts.values()), "built_at": None}
+            self.parts = {format_parts(uncovered): backfill, **self.parts}
+        # Left by an interrupted build; informational only, the build that runs now holds the stream
+        self.in_progress: Optional[dict] = None
 
     def is_done(self, part: int) -> bool:
         return part in self.parts_done
 
-    def mark_done(self, part: int) -> None:
-        self.parts_done.add(part)
+    def state(self) -> dict:
+        return {
+            "schema": STATE_SCHEMA,
+            "parts_done": sorted(self.parts_done),
+            "in_progress": self.in_progress,
+            "parts": self.parts,
+            "totals": self.totals,
+        }
+
+    def write_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             local = os.path.join(tmp, STATE_FILE)
             with open(local, "w", encoding="utf-8") as f:
-                json.dump({"parts_done": sorted(self.parts_done)}, f)
+                json.dump(self.state(), f, indent=1)
             storage.write_file(local, storage.join(self.output_dir, STATE_FILE))
+        self.stored_state = self.state()
+
+    def start_part(self, part: int) -> None:
+        self.in_progress = {"part": part, "since": _now(), "host": platform.node()}
+        self.write_state()
+
+    def mark_done(self, part: int, source: Optional[str] = None) -> None:
+        """Record the part with what it added: all that the other entries do not account for (also samples of the part
+        that an interrupted run stored before the part was recorded)."""
+        self.totals = stream_totals(self.output_dir)
+        others = [entry for key, entry in self.parts.items() if key != str(part)]
+        entry = {**_unaccounted(self.totals, others), "built_at": _now(), "commit": git_commit()}
+        if source is not None:
+            entry["source"] = source
+        self.parts.pop(str(part), None)
+        self.parts[str(part)] = entry
+        self.parts_done.add(part)
+        self.in_progress = None
+        self.write_state()
 
     def add_available_samples(self) -> dict[str, int]:
         """
@@ -481,6 +605,7 @@ def build(
     source_url: str = NUSCENES_URL,
     source_dir: Optional[str] = None,
     fetch_part: Optional[Callable[[int], list[str]]] = None,
+    mirror: Optional[str] = None,
 ) -> None:
     """
     :param datamodule: A point_frustums.dataloaders.NuScenesDataModule
@@ -492,7 +617,10 @@ def build(
     :param source_url: Base URL of the nuScenes archives
     :param source_dir: A directory with (manually) downloaded archives, used instead of source_url where present
     :param fetch_part: Override how the raw files of a part are obtained (returns the paths of the files to delete)
+    :param mirror: An s3:// URL to copy the (local) stream to after each part; it must hold a prefix of the stream
     """
+    if mirror is not None and (storage.is_remote(output_dir) or not storage.is_remote(mirror)):
+        raise ValueError(f"A mirror needs a local output directory and an s3:// URL, not {output_dir} and {mirror}")
     dataset_config = datamodule.dataset
     data_root = datamodule.data_root
     check_build_config(output_dir, dataset_config, chunk_bytes)
@@ -504,9 +632,27 @@ def build(
         added = state.add_available_samples()
         logger.info(f"Added {added} samples to {output_dir}")
         return
+    if state.state() != state.stored_state:  # The backfill of a file from before schema 1, or a stale in_progress
+        state.write_state()
+    if mirror is not None:
+        try:
+            check_mirror(output_dir, mirror)
+        except stream_sync.Refused as err:
+            raise RuntimeError(
+                f"{err}: {mirror} holds chunks that {output_dir} does not, a local build would diverge from it. Build "
+                f"the next parts straight into it with --output {mirror} (without --mirror)."
+            ) from err
+        if state.totals:
+            mirror_stream(output_dir, mirror)  # Catch up on a copy that failed or was interrupted
 
     def file_list(part: int) -> str:
         return os.path.join(data_root, f".build-part-{part:02d}.files")
+
+    def part_source(part: int) -> Optional[str]:
+        if fetch_part is not None:
+            return None
+        url = part_url(dataset_config.version, part, source_url, source_dir)
+        return "folder" if url.startswith("file:") else "mirror"
 
     def fetch_part_listed(part: int) -> list[str]:
         url = part_url(dataset_config.version, part, source_url, source_dir)
@@ -528,6 +674,7 @@ def build(
                 clean_up(part)  # Terminated after the part was done but before its raw files were removed
                 continue
             t_start = time.time()
+            state.start_part(part)
             if fetch_part is None:
                 files = fetch_part_listed(part)
             else:
@@ -536,14 +683,22 @@ def build(
                     f.writelines(file + "\n" for file in files)
             with termination:
                 added = state.add_available_samples()
-                state.mark_done(part)
+                state.mark_done(part, source=part_source(part))
                 clean_up(part, files)
             logger.info(
                 f"Part {part}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in "
                 f"total { {split: len(state.tokens[split]) for split in SPLITS} }"
             )
+            if mirror is not None:
+                mirror_stream(output_dir, mirror)
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
+        if state.in_progress is not None:  # Stopped while fetching or optimizing a part
+            state.in_progress = None
+            try:
+                state.write_state()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                logger.warning(f"Could not clear in_progress in {STATE_FILE}: {err}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -559,6 +714,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--keep-raw", action="store_true", help="Keep the raw files of the parts")
     parser.add_argument("--source-url", default=NUSCENES_URL, help="Base URL of the nuScenes archives")
     parser.add_argument("--source-dir", default=None, help="Directory with downloaded archives, used where present")
+    parser.add_argument("--mirror", default=None, help="s3://bucket/prefix to copy the local output to after each part")
     args, cli_args = parser.parse_known_args(argv)
 
     from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
@@ -577,6 +733,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         keep_raw=args.keep_raw,
         source_url=args.source_url,
         source_dir=args.source_dir,
+        mirror=args.mirror,
     )
 
 

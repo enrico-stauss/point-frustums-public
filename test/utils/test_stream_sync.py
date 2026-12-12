@@ -2,44 +2,12 @@ import hashlib
 import json
 import logging
 import os
-import socket
 import threading
-import uuid
 
 import pytest
 import torch
 
 from point_frustums.utils import storage, stream_sync
-
-moto_server = pytest.importorskip("moto.server")
-
-SECRET = "pf-test-secret-3f9c1a"
-
-
-@pytest.fixture(scope="module")
-def endpoint():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = moto_server.ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
-    server.start()
-    yield f"http://127.0.0.1:{port}"
-    server.stop()
-
-
-@pytest.fixture
-def bucket(endpoint, monkeypatch, tmp_path):
-    # Only the environment configures boto3; the user's profiles are never read
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
-    monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    name = f"stream-{uuid.uuid4().hex[:12]}"
-    storage.s3_client().create_bucket(Bucket=name)
-    return f"s3://{name}/nuscenes"
 
 
 def _write_index(split_dir, chunks):
@@ -254,6 +222,7 @@ def test_verify_sha256_detects_corruption(tmp_path, bucket):
 
 
 def test_no_secret_in_logs(tmp_path, bucket, capsys, caplog, monkeypatch):
+    secret = os.environ["AWS_SECRET_ACCESS_KEY"]
     monkeypatch.setattr(stream_sync, "SNAPSHOT_RETRY_DELAY_S", 0.0)
     caplog.set_level(logging.DEBUG)
     src = make_stream(tmp_path / "src")
@@ -262,5 +231,5 @@ def test_no_secret_in_logs(tmp_path, bucket, capsys, caplog, monkeypatch):
     assert stream_sync.main([str(src), "s3://no-such-bucket/x"]) == stream_sync.EXIT_FAILED
     assert stream_sync.main([str(tmp_path / "missing"), bucket]) == stream_sync.EXIT_REFUSED
     out = capsys.readouterr()
-    assert caplog.text and SECRET not in caplog.text + out.out + out.err
-    assert SECRET not in json.dumps(json.loads(storage.read_bytes(storage.join(bucket, "stream_manifest.json"))))
+    assert caplog.text and secret not in caplog.text + out.out + out.err
+    assert secret not in json.dumps(json.loads(storage.read_bytes(storage.join(bucket, "stream_manifest.json"))))
