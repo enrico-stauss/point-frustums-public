@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
+use crate::executor::{Executor, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
@@ -24,6 +25,10 @@ pub struct App {
     manifest: RwLock<Arc<Manifest>>,
     pub db: Mutex<Db>,
     pub auth: crate::auth::Auth,
+    /// Where trainings run (this machine)
+    executor: Arc<dyn Executor>,
+    /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
+    run_states: Mutex<HashMap<String, RunState>>,
     /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
     owned: Mutex<HashSet<String>>,
     /// Experiments with a creation, validation or preparation in flight
@@ -158,31 +163,18 @@ pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
 
 impl App {
     pub fn new(settings: Settings) -> Result<Arc<Self>> {
+        let executor = Arc::new(LocalExecutor::new(settings.caffeinate));
+        Self::with_executor(settings, executor)
+    }
+
+    pub fn with_executor(settings: Settings, executor: Arc<dyn Executor>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&settings.state)?;
         std::fs::create_dir_all(&settings.experiments)?;
         let db = Db::open(&settings.db_path())?;
         db.fail_orphaned_jobs()?;
-        // Creations/validations/preparations of a previous server process will not finish
-        let mut interrupted = vec![];
-        for e in db.list(true)? {
-            match e.status {
-                Status::Creating => {
-                    db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
-                }
-                Status::Preparing if !procs::training_alive(e.pid, e.started) => db.set_status(&e.name, Status::Queued)?,
-                // Died while no server watched it (crash or reboot of the machine): finalized by the first tick
-                Status::Running | Status::Stopping
-                    if !e.stop_requested && !procs::training_alive(e.pid, e.started) && ended_unexpectedly(&e) =>
-                {
-                    interrupted.push(e.name.clone())
-                }
-                _ => {}
-            }
-        }
-        // ... then the queue waits for the user: resume the interrupted trainings first, or continue without them
-        if !interrupted.is_empty() {
-            db.set_state(QUEUE_HOLD, Some(&json!({"reason": "interrupted", "experiments": interrupted, "since": now()})))?;
-            tracing::warn!("trainings interrupted while the server was down: {interrupted:?}; the queue is on hold");
+        // Creations/validations of a previous server process will not finish (preparations: see recover)
+        for e in db.with_status(Status::Creating)? {
+            db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
@@ -193,6 +185,8 @@ impl App {
             settings,
             db: Mutex::new(db),
             auth,
+            executor,
+            run_states: Mutex::new(HashMap::new()),
             owned: Mutex::new(HashSet::new()),
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
@@ -205,6 +199,40 @@ impl App {
             job_started: Mutex::new(HashMap::new()),
             job_frames: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Before the first tick: the trainings of a previous server process. A preparation that did not get to start
+    /// its process is queued again; a training that died while no server watched it (crash or reboot of the machine)
+    /// holds the queue, so that the user resumes it first or continues without it (it is finalized by the first tick)
+    async fn recover(&self) -> Result<()> {
+        let mut interrupted = vec![];
+        let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+        for e in active {
+            let gone = !matches!(self.poll(&e).await, RunState::Alive | RunState::Unreachable { .. });
+            match e.status {
+                Status::Preparing if gone => self.db().set_status(&e.name, Status::Queued)?,
+                Status::Running | Status::Stopping if !e.stop_requested && gone && ended_unexpectedly(&e) => {
+                    interrupted.push(e.name.clone())
+                }
+                _ => {}
+            }
+        }
+        if !interrupted.is_empty() {
+            self.db()
+                .set_state(QUEUE_HOLD, Some(&json!({"reason": "interrupted", "experiments": interrupted, "since": now()})))?;
+            tracing::warn!("trainings interrupted while the server was down: {interrupted:?}; the queue is on hold");
+        }
+        Ok(())
+    }
+
+    /// The executor's state of an experiment's training (Gone without a process), remembered for `alive`
+    async fn poll(&self, e: &Experiment) -> RunState {
+        let state = match Handle::of(e) {
+            Some(h) => self.executor.poll(&h).await,
+            None => RunState::Gone { exit: None },
+        };
+        self.run_states.lock().unwrap().insert(e.name.clone(), state);
+        state
     }
 
     pub fn db(&self) -> std::sync::MutexGuard<'_, Db> {
@@ -892,20 +920,24 @@ impl App {
                 Ok("stop requested (preparing)".into())
             }
             Status::Running | Status::Stopping => {
-                let pid = e.pid.context("no pid")?;
+                let handle = Handle::of(&e).context("no process")?;
                 self.db().update(name, &[("stop_requested", 1.into()), ("status", s("stopping"))])?;
-                procs::signal_tree(pid, libc::SIGINT);
                 let app = self.clone();
                 let name = name.to_string();
                 tokio::spawn(async move {
+                    if let Err(err) = app.executor.signal(&handle, libc::SIGINT).await {
+                        tracing::error!("{name}: SIGINT: {err:#}");
+                    }
                     // Lightning shuts down gracefully on SIGINT; escalate if it does not exit
                     for (wait, signal) in [(120, libc::SIGTERM), (30, libc::SIGKILL)] {
                         tokio::time::sleep(Duration::from_secs(wait)).await;
-                        if !procs::alive(pid) {
+                        if matches!(app.executor.poll(&handle).await, RunState::Gone { .. }) {
                             break;
                         }
                         tracing::warn!("{name}: still running, sending signal {signal}");
-                        procs::signal_tree(pid, signal);
+                        if let Err(err) = app.executor.signal(&handle, signal).await {
+                            tracing::error!("{name}: signal {signal}: {err:#}");
+                        }
                     }
                     app.wake.notify_one();
                 });
@@ -1191,6 +1223,9 @@ impl App {
 
     // --- scheduler -----------------------------------------------------------------------------------------------------
     pub async fn scheduler(self: Arc<Self>) {
+        if let Err(e) = self.recover().await {
+            tracing::error!("recover: {e:#}");
+        }
         loop {
             if let Err(e) = self.tick().await {
                 tracing::error!("scheduler: {e:#}");
@@ -1221,8 +1256,10 @@ impl App {
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
         for e in &active {
             let owned = self.owned.lock().unwrap().contains(&e.name);
-            if !owned && e.status != Status::Preparing && !procs::training_alive(e.pid, e.started) {
-                self.finalize(&e.name, None)?;
+            if !owned && e.status != Status::Preparing {
+                if let RunState::Gone { exit } = self.poll(e).await {
+                    self.finalize(&e.name, exit)?;
+                }
             }
         }
         let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
@@ -1306,67 +1343,44 @@ impl App {
             return Ok(());
         }
 
-        // Spawn detached: a shell in a new session starts the training in the background and exits, so the training
-        // is re-parented to launchd. It keeps the session's process group (signalled as a group by Stop) and is not
-        // a descendant of the server: it survives the server, however the server is stopped.
+        // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
+        // adopted by the next one
         let log = run_dir.join("run.log");
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
         let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
         let python = self.settings.python.to_string_lossy().to_string();
         let config = self.config_path(&e)?.display().to_string();
-        let mut argv: Vec<String> = vec![];
-        if self.settings.caffeinate {
-            argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
-        }
-        argv.extend([python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config]);
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(r#""$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & echo $!"#)
-            .arg("sh")
-            .args(&argv)
-            .current_dir(&worktree)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .env("EXPMGR_LOG", &log);
-        procs::restrict_env(&mut cmd, self.env_pass().as_deref());
-        for (k, v) in self.python_env(&worktree, Some(&run_dir)) {
-            cmd.env(k, v);
-        }
+        let argv = vec![python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config];
+        let mut env: Vec<(String, String)> = self.python_env(&worktree, Some(&run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         if let Some(ckpt) = &resume {
-            cmd.env("EXPMGR_RESUME", ckpt);
+            env.push(("EXPMGR_RESUME".into(), ckpt.display().to_string()));
         }
         if let Some(options) = e.options.as_object() {
             for (k, v) in options {
                 if k.starts_with("EXPMGR_") {
-                    cmd.env(k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                    env.push((k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
                 }
             }
         }
-        // SAFETY: setsid in the child before exec
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let out = cmd.output().await.context("spawn the training process")?;
-        let pid: i64 = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .with_context(|| format!("no pid from the launcher shell: {}", String::from_utf8_lossy(&out.stderr)))?;
+        let proc = ProcSpec { argv, cwd: worktree.clone(), env, pass: self.env_pass(), log, keep_awake: true };
+        let spec = LaunchSpec { commit: commit.clone(), run_dir: run_dir.clone(), proc };
+        let handle = self.executor.launch(&e, &spec).await?;
+        let pid = handle.pid;
         self.db().update(
             name,
             &[
                 ("status", s("running")),
                 ("pid", pid.into()),
-                ("started", f(now())),
+                ("started", f(handle.started)),
                 ("ended", null()),
                 ("exit_code", null()),
                 ("error", null()),
                 ("stop_requested", 0.into()),
+                ("executor", s(handle.executor.clone())),
+                ("executor_state", s(serde_json::to_string(&handle)?)),
             ],
         )?;
+        self.run_states.lock().unwrap().insert(name.to_string(), RunState::Alive);
         if resume.is_some() {
             let mut options = self.get(name)?.options;
             if let Some(o) = options.as_object_mut() {
@@ -1377,12 +1391,15 @@ impl App {
         self.owned.lock().unwrap().insert(name.to_string());
         self.busy.lock().unwrap().remove(name);
         tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
-        // Not our child (no wait status): poll; the exit code is recorded by the launcher itself
-        while procs::alive(pid) {
+        // Not our child (no wait status): poll; an unreachable executor is not an end
+        let exit = loop {
+            if let RunState::Gone { exit } = self.poll(&self.get(name)?).await {
+                break exit;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        };
         self.owned.lock().unwrap().remove(name);
-        self.finalize(name, None)?;
+        self.finalize(name, exit)?;
         self.wake.notify_one();
         Ok(())
     }
@@ -1397,7 +1414,8 @@ impl App {
             .and_then(|c| metrics::meta(&c).ok())
             .unwrap_or_default();
         let run_status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
-        let code = code.map(i64::from).or_else(|| recorded.get("exit_code").and_then(Value::as_i64));
+        // The launcher's own record first (as before the executor), else the code the executor recorded
+        let code = recorded.get("exit_code").and_then(Value::as_i64).or(code.map(i64::from));
         let status = if e.stop_requested {
             Status::Stopped
         } else if run_status == "finished" && code.unwrap_or(0) == 0 {
@@ -1436,6 +1454,7 @@ impl App {
                 ("stop_requested", 0.into()),
             ],
         )?;
+        self.run_states.lock().unwrap().remove(name);
         tracing::info!("{name} ended: {} ({code:?})", status.as_str());
         Ok(())
     }
@@ -1449,7 +1468,15 @@ impl App {
                 let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
                 run.is_some_and(|r| legacy_running.contains(&r)).then_some(true)
             }
-            _ => Some(e.status.active() && procs::training_alive(e.pid, e.started)),
+            // The executor's last answer (the scheduler polls every active training); before the first one a running
+            // training counts as alive, a preparation not yet
+            _ if !e.status.active() => Some(false),
+            _ => match self.run_states.lock().unwrap().get(&e.name) {
+                Some(RunState::Alive) => Some(true),
+                Some(RunState::Gone { .. }) => Some(false),
+                Some(RunState::Unreachable { .. }) => None,
+                None => Some(e.status != Status::Preparing && e.pid.is_some()),
+            },
         }
     }
 

@@ -156,6 +156,11 @@ pub struct Experiment {
     pub group: String,
     /// The config file inside the worktree (`experiments/<group>/<name>/config.yaml`; `experiment.yaml` before groups)
     pub config_rel: String,
+    /// Where the training runs: `local`, or (later) a host alias
+    pub executor: String,
+    /// The executor's handle of the training process (executor::Handle as JSON); before it existed, `pid` and
+    /// `started` stand for it
+    pub executor_state: Option<serde_json::Value>,
 }
 
 impl Experiment {
@@ -175,7 +180,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel";
+    stop_requested, archived, grp, config_rel, executor, executor_state";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -207,6 +212,8 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         archived: row.get::<_, i64>(23)? != 0,
         group: row.get(24)?,
         config_rel: row.get(25)?,
+        executor: row.get(26)?,
+        executor_state: row.get::<_, Option<String>>(27)?.and_then(|t| serde_json::from_str(&t).ok()),
     })
 }
 
@@ -244,12 +251,32 @@ impl Db {
         Ok(db)
     }
 
+    /// Additive migrations of databases of earlier versions
+    fn migrate(&self) -> Result<()> {
+        // The executor of a training and its handle; rows from before ran locally. First: the group migration reads
+        // experiments with every column
+        if !self.has_column("experiments", "executor")? {
+            self.conn.execute_batch(
+                "ALTER TABLE experiments ADD COLUMN executor TEXT NOT NULL DEFAULT 'local';
+                 ALTER TABLE experiments ADD COLUMN executor_state TEXT;",
+            )?;
+        }
+        self.migrate_groups()
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"),
+            [column],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Experiments before groups: add the columns, move every experiment into a group (managed: `default`, imported:
     /// the prefix of the run name up to the first '-') and seed the known baselines
-    fn migrate(&self) -> Result<()> {
-        let has_group: bool =
-            self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('experiments') WHERE name = 'grp'", [], |r| r.get::<_, i64>(0))? > 0;
-        if has_group {
+    fn migrate_groups(&self) -> Result<()> {
+        if self.has_column("experiments", "grp")? {
             return Ok(());
         }
         self.conn.execute_batch(
@@ -678,6 +705,8 @@ mod tests {
         assert_eq!(db.must_get("default/demo").unwrap().config_rel, "experiment.yaml");
         assert_eq!(db.group("cmp").unwrap().unwrap().baseline.as_deref(), Some("cmp/cmp-max"));
         assert_eq!(db.group("ot").unwrap().unwrap().baseline.as_deref(), Some("ot/ot-baseline"));
+        let demo = db.must_get("default/demo").unwrap();
+        assert_eq!((demo.executor.as_str(), demo.executor_state), ("local", None));
         drop(db);
         Db::open(&path).unwrap(); // idempotent
     }
