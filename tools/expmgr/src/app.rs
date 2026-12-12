@@ -47,6 +47,8 @@ pub struct App {
     pub(crate) job_waiting: Mutex<HashMap<i64, String>>,
     pub(crate) pre_start: RwLock<Vec<crate::jobs::PreStartHook>>,
     pub(crate) job_wake: tokio::sync::Notify,
+    /// The queue head and why it waits (a job writes what it reads: locks.rs)
+    queue_waiting: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -178,7 +180,7 @@ impl App {
         auth.ensure_cli_key(&settings.cli_key_path())?;
         // The shared token of earlier versions is no longer accepted
         let _ = std::fs::remove_file(settings.legacy_token_path());
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             manifest: RwLock::new(Arc::new(settings.manifest.clone())),
             settings,
             db: Mutex::new(db),
@@ -196,7 +198,15 @@ impl App {
             job_waiting: Mutex::new(HashMap::new()),
             pre_start: RwLock::new(vec![]),
             job_wake: tokio::sync::Notify::new(),
-        }))
+            queue_waiting: Mutex::new(None),
+        });
+        app.add_pre_start_hook(crate::locks::hook(&app));
+        Ok(app)
+    }
+
+    /// The queue head and why it waits for a job, if it does
+    pub fn queue_waiting(&self) -> Option<(String, String)> {
+        self.queue_waiting.lock().unwrap().clone()
     }
 
     /// Before the first tick: the trainings of a previous server process. A preparation that did not get to start
@@ -1149,13 +1159,18 @@ impl App {
         }
         let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
         let held = self.db().state(QUEUE_HOLD)?.is_some();
+        let mut waiting = None;
         if !active && !held {
             // Trainings (or queue scripts) outside of expmgr block the queue, except for experiments marked to ignore
             // them (e.g. a small CPU debug run next to a GPU training)
             let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
             let ignores = |e: &Experiment| e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
             let next = self.db().with_status(Status::Queued)?.into_iter().find(|e| !blocked || ignores(e));
-            {
+            // The head waits while a job writes what it reads
+            let gate = next.as_ref().and_then(|e| Some((e.name.clone(), self.queue_gate(e)?)));
+            if gate.is_some() {
+                waiting = gate;
+            } else {
                 if let Some(next) = next {
                     if !self.is_busy(&next.name) {
                         self.db().update(&next.name, &[("status", s("preparing")), ("error", null())])?;
@@ -1174,6 +1189,7 @@ impl App {
                 }
             }
         }
+        *self.queue_waiting.lock().unwrap() = waiting;
         // Keep the imports of running legacy runs fresh
         let due = now() - *self.last_reimport.lock().unwrap() >= self.settings.reimport_every.as_secs_f64();
         if due {

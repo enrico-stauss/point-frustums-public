@@ -49,6 +49,9 @@ label = "Val loss"
 better = "min"
 digits = 3
 
+# [locks]
+# disk_margin_gb = 10   # space a job leaves free on a filesystem (besides what running jobs reserved)
+
 # [env]
 # pass = ["AWS_PROFILE"]  # if set, child processes get only these variables (and PATH, HOME, ...) of the server's
 #                         # environment; without it they inherit all of it
