@@ -55,6 +55,20 @@ def data_root_getter(dataloader, version, root_dir, data_root: Optional[str] = N
     return data_root
 
 
+def stored_data_root(dataloader, version, root_dir) -> Optional[str]:
+    """
+    The root of `dataloader/version` from `.data-root.yaml` if it holds the version's directory on this machine, else
+    None. Unlike `data_root_getter` it neither asks nor writes the file: tests that need the raw dataset skip without it
+    (CI, a fresh checkout).
+    """
+    filepath = os.path.abspath(f"{root_dir}/../.data-root.yaml")
+    if not os.path.exists(filepath):
+        return None
+    with open(filepath, "r", encoding="UTF-8") as data_root_file:
+        data_root = ((yaml.safe_load(data_root_file) or {}).get(dataloader) or {}).get(version)
+    return data_root if data_root is not None and os.path.isdir(os.path.join(data_root, version)) else None
+
+
 def require_data_root(data_root: Optional[str], dataloader, version) -> str:
     """The data root returned by `data_root_getter`, or a clear error where the raw dataset is read without one"""
     if data_root is None:
