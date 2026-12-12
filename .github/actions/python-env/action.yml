@@ -1,0 +1,26 @@
+name: Python environment
+description: >-
+  Python 3.14 in .venv (activated for later steps) with the locked dependencies of the dev and ndk groups, without the
+  project itself (the tests import it from the checkout). On Linux torch comes from PyTorch's CPU index.
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v10
+      with:
+        python-version: "3.14"
+        activate-environment: true
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+    # Not `uv run` later: it would sync again and swap the CPU torch for the locked PyPI build
+    - name: Install the locked dependencies
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then
+          uv sync --frozen --no-install-project --group dev --group ndk \
+            $(uv run --no-project .github/scripts/torch_cpu.py exclude)
+          uv pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+            $(uv run --no-project .github/scripts/torch_cpu.py pins)
+        else
+          uv sync --frozen --no-install-project --group dev --group ndk
+        fi
+        python -c "import torch; print('torch', torch.__version__, 'CUDA', torch.version.cuda)"

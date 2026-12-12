@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A new push to a pull request cancels its running checks; runs on main all finish
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # The device cases need a GPU (and MPS is not available on GitHub's macOS runners)
+  PYTEST_DESELECT: not mps and not metal and not accelerator
+
+jobs:
+  lint:
+    name: Lint (pre-commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          enable-cache: false
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+      # The changed files only, as before every local commit: main does not pass the hooks on all files yet
+      - name: Run the hooks on the changed files
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then BASE=HEAD~1; fi
+          uvx pre-commit run --show-diff-on-failure --color always --from-ref "$BASE" --to-ref HEAD
+
+  test:
+    name: CPU tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # Windows is not supported (yet): its job shows what breaks without failing the run
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-env
+      - name: Build the C++ extension
+        run: python setup.py build_ext --inplace
+      # No .data-root.yaml here: the cases that need nuScenes v1.0-mini skip
+      - name: Run the tests on CPU
+        run: python -m pytest test -k "$PYTEST_DESELECT" -rs
+
+  cuda-build:
+    name: CUDA extension build (compile only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The CUDA version of torch's PyPI build in uv.lock (cuda-toolkit 13.2)
+    container: nvidia/cuda:13.2.1-devel-ubuntu24.04
+    env:
+      FORCE_CUDA: "1"
+      # No GPU to detect the architecture from: the oldest one CUDA 13 supports and the newest
+      TORCH_CUDA_ARCH_LIST: "7.5;12.0"
+    steps:
+      - name: Install the host compiler
+        run: apt-get update && apt-get install -y --no-install-recommends g++ git ca-certificates
+      # uv's cache on the file system of the checkout (the runner's mount), so that it hard-links the CUDA libraries
+      #   into .venv instead of copying them: the container leaves little free disk space
+      - name: Put uv's cache next to the checkout
+        run: echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+          # The CUDA wheels would take most of the repository's cache space
+          enable-cache: false
+      - name: Install the locked runtime dependencies (torch from PyPI, with CUDA)
+        run: uv sync --frozen --no-install-project --no-dev
+      - name: Build the C++/CUDA extension
+        run: python setup.py build_ext --inplace
+      - name: Import it (no GPU needed)
+        run: python -c "import point_frustums, torch; print('CUDA', torch.version.cuda, point_frustums._C.__file__)"
+
+  expmgr:
+    name: expmgr (cargo test, Python tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tools/expmgr
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-env
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/expmgr
+      # The end-to-end tests run a toy Lightning training with this Python
+      - name: cargo test
+        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked
+      - name: Python tests
+        run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
