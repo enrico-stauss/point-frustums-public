@@ -4,7 +4,7 @@ cluster: data
 universe: live
 status: verified
 description: NuScenes dataset, litdata streaming dataset, weighted sampling, the DataModule
-verified: 2026-12-08 @ 582357e
+verified: 2026-12-12 @ 78b0e5c
 entity: point_frustums/dataloaders/nuscenes.py
 ---
 
@@ -19,7 +19,9 @@ Raw trainval lidar is too large to keep on disk, so it is converted part by part
 ## Shape
 
 - Dataset: `point_frustums/dataloaders/nuscenes.py:105`; streaming `:682`; collate `:713`; DataModule `:766`.
-- Streaming build CLI: `python -m point_frustums.dataloaders.build_streaming` (`point_frustums/dataloaders/build_streaming.py:539`; resumable: per-part raw file lists, `*.prev` restore point, SIGTERM exit 3 at a safe point, pinned `build_config.yaml`, `--source-dir`); remote storage helpers `point_frustums/utils/storage.py`.
+- Streaming build CLI: `python -m point_frustums.dataloaders.build_streaming` (`point_frustums/dataloaders/build_streaming.py:704`; resumable: per-part raw file lists, `*.prev` restore point, SIGTERM exit 3 at a safe point, pinned `build_config.yaml`, `--source-dir`); remote storage helpers `point_frustums/utils/storage.py`.
+- `build_state.json` schema 1 (the format is in the module docstring): per-part items/chunks/bytes, `built_at`, `commit`, `source`, an informational `in_progress`, and `totals` that equal the index sums (`:375`, `:538`). Parts done before it get one combined backfill entry (the local trainval stream: `"1-5"`, written on its next build).
+- Bucket copy: `--mirror s3://...` copies a local build after each part and refuses to start when the bucket is ahead (`:404`, `:598`); the copy itself is `python -m point_frustums.utils.stream_sync SRC DST` (`point_frustums/utils/stream_sync.py:225`, prefix guard `:87`). Credentials only from an AWS profile; `scripts/aws_keychain_creds.py` is the Keychain `credential_process`. The bucket stays private: the nuScenes terms forbid redistribution.
 - Sampling: `point_frustums/dataloaders/sampling.py:34` (SamplingConfig), `:67` (frame weights from per-class target counts).
 - Dataset config: `point_frustums/config_dataclasses/dataset.py:108`, YAML `configs/datasets/nuscenes.yaml`.
 - Data roots are cached per machine in `.data-root.yaml` (gitignored); never commit it. Without a terminal (nohup, a DDP rank, a remote launch), a missing root is not prompted for: `data_root_getter` returns None and only reading the raw dataset fails (`require_data_root`).
@@ -40,6 +42,7 @@ Raw trainval lidar is too large to keep on disk, so it is converted part by part
 | Surface | Role |
 |---|---|
 | `test/dataloaders/`, `test/config_dataclasses/test_dataset.py` | tests (some skip without the mini dataset) |
+| `test/utils/test_stream_sync.py`, S3 tests in `test/dataloaders/test_build_streaming.py` | need `moto` (dev group); a local S3 server from `test/conftest.py` |
 
 ## See
 
