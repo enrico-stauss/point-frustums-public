@@ -89,6 +89,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/groups/{group}/rebase", post(rebase_group))
         .route("/storage", get(storage))
         .route("/datasets", get(datasets))
+        .route("/datasets/refresh", post(datasets_refresh))
         .route("/datasets/{family}/{version}", get(dataset))
         .route("/ignored-runs/{run}", axum::routing::delete(restore_run))
         .route("/queue", put(reorder))
@@ -825,6 +826,16 @@ async fn datasets(State(app): S) -> ApiResult<Json<Value>> {
 async fn dataset(State(app): S, UrlPath((family, version)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let id = format!("{family}/{version}");
     blocking(move || app.dataset(&id)).await?.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such dataset".into()))
+}
+
+#[derive(Deserialize)]
+struct RefreshQuery {
+    full: Option<u8>,
+}
+
+/// Run `[datasets].describe` (job `datasets.describe`) → {job}
+async fn datasets_refresh(State(app): S, Query(q): Query<RefreshQuery>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"job": app.refresh_datasets(q.full.unwrap_or(0) != 0)?})))
 }
 
 async fn restore_run(State(app): S, UrlPath(run): UrlPath<String>) -> ApiResult<Json<Value>> {

@@ -1341,3 +1341,82 @@ async fn datasets_are_read_from_their_descriptors() {
     let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
     assert_eq!(d["error"], "the descriptor file is gone");
 }
+
+/// The describe command runs as the built-in job datasets.describe (slot meta) on request and after a job that wrote a
+/// copy a descriptor names; the descriptors it prints are read at once (also outside `descriptors`); it gets the
+/// profile of the remote copy as AWS_PROFILE and, with [env].pass, nothing else of the server's environment; the copy
+/// a job writes shows the job
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn describe_runs_on_request_and_after_a_job_wrote_a_dataset() {
+    let repo = project();
+    let root = repo.path().canonicalize().unwrap();
+    let manifest = r#"
+[datasets]
+describe = ["/bin/sh", "{repo}/describe.sh"]
+describe_full = ["--full"]
+[env]
+pass = ["AWS_PROFILE"]
+[[jobs]]
+kind = "toy.build"
+slot = "data"
+argv = ["/bin/sh", "-c", "touch {repo}/building; sleep 2"]
+writes = ["{repo}/stream"]
+[[jobs]]
+kind = "toy.other"
+argv = ["/bin/sh", "-c", "true"]
+writes = ["{repo}/elsewhere"]
+"#;
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{manifest}")).unwrap();
+    let out = root.join("out/nuscenes.json");
+    std::fs::write(
+        repo.path().join("describe.sh"),
+        format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = root.display(), o = out.display()),
+    )
+    .unwrap();
+    std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
+    let h = harness(repo.path()).await;
+    let describes = async || h.get("/api/jobs?limit=100").await.as_array().unwrap().iter().filter(|j| j["kind"] == "datasets.describe").cloned().collect::<Vec<_>>();
+    let env = || std::fs::read_to_string(root.join("env.txt")).unwrap();
+
+    assert!(h.get("/api/datasets").await.as_array().unwrap().is_empty());
+    let id = h.send(Method::POST, "/api/datasets/refresh", json!({})).await["job"].as_i64().unwrap();
+    let job = h.wait_job(id).await;
+    assert_eq!((job["status"].as_str(), job["slot"].as_str()), (Some("done"), Some("meta")), "{job}");
+    let list = h.get("/api/datasets").await;
+    assert_eq!((list[0]["path"].as_str(), list[0]["id"].as_str()), (Some(out.to_str().unwrap()), Some("nuscenes/v1.0-trainval")), "{list}");
+    assert!(!env().contains("AWS_PROFILE=") && !env().contains("CARGO_MANIFEST_DIR="), "{}", env());
+
+    // Full: the extra arguments; the remote's profile now known
+    let id = h.send(Method::POST, "/api/datasets/refresh?full=1", json!({})).await["job"].as_i64().unwrap();
+    assert_eq!(h.wait_job(id).await["status"], "done");
+    assert_eq!(std::fs::read_to_string(root.join("args.txt")).unwrap(), "\n--full\n");
+    assert!(env().contains("AWS_PROFILE=pf-r2-ro\n") && !env().contains("CARGO_MANIFEST_DIR="), "{}", env());
+
+    // A build writes the local copy: the page shows it, and a describe follows it
+    std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
+    let build = run_job(&h, "toy.build", json!({})).await;
+    wait_until("the build runs", async || root.join("building").exists()).await;
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
+    assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
+    assert_eq!(h.wait_job(build).await["status"], "done");
+    let mut all = vec![];
+    wait_until("a describe followed the build", async || {
+        all = describes().await;
+        all.len() == 3 && all[0]["status"] == "done"
+    })
+    .await;
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!((d["locations"][0]["splits"]["train"]["items"].as_u64(), d["locations"][0]["locks"].clone()), (Some(11317), json!([])));
+    // A job that writes elsewhere is not followed by one
+    let other = run_job(&h, "toy.other", json!({})).await;
+    assert_eq!(h.wait_job(other).await["status"], "done");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(describes().await.len(), 3);
+
+    // Without [datasets].describe there is nothing to run
+    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST).unwrap();
+    h.send(Method::POST, "/api/reload", json!({})).await;
+    let (status, body) = h.call(Method::POST, "/api/datasets/refresh", None, true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body["error"].as_str().unwrap().contains("[datasets].describe"), "{body}");
+}

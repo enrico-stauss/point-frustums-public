@@ -168,11 +168,17 @@ impl Default for Locks {
 pub struct Datasets {
     /// Where the descriptors are: paths relative to the repository or absolute, `*` and `?` within a component
     pub descriptors: Vec<String>,
+    /// The command that writes the descriptors (`{python}`, `{repo}`; runs in the repository as the built-in job
+    /// `datasets.describe`, slot `meta`). It prints the paths of the descriptors it wrote, one per line (or names
+    /// them in its result: `{"descriptors": [...]}`). None: no refresh from expmgr
+    pub describe: Option<Vec<String>>,
+    /// Appended to `describe` for a full refresh (slow: the producer loads the dataset's metadata)
+    pub describe_full: Vec<String>,
 }
 
 impl Default for Datasets {
     fn default() -> Self {
-        Self { descriptors: vec!["litdata/*/dataset.json".into()] }
+        Self { descriptors: vec!["litdata/*/dataset.json".into()], describe: None, describe_full: vec![] }
     }
 }
 
@@ -594,6 +600,15 @@ impl Manifest {
         for d in &self.datasets.descriptors {
             ensure!(!d.trim().is_empty(), "datasets.descriptors: empty path");
         }
+        if let Some(argv) = &self.datasets.describe {
+            ensure!(!argv.is_empty(), "datasets.describe is empty");
+        }
+        for a in self.datasets.describe.iter().flatten().chain(&self.datasets.describe_full) {
+            for name in placeholders(a) {
+                ensure!(name == "python" || name == "repo", "datasets.describe: unknown placeholder {{{name}}} (only {{python}} and {{repo}})");
+            }
+            pieces(a).context("datasets.describe")?;
+        }
         for name in self.env.pass.iter().flatten() {
             ensure!(!name.is_empty() && !name.contains('='), "env.pass holds names, not values ({name:?})");
         }
@@ -623,6 +638,7 @@ impl Manifest {
         for j in &self.jobs {
             j.validate(&slots)?;
             ensure!(kinds.insert(&j.kind), "jobs.kind {:?} appears twice", j.kind);
+            ensure!(j.kind != crate::datasets::DESCRIBE, "jobs.kind {:?} is built in (see [datasets].describe)", j.kind);
         }
         Ok(())
     }
@@ -757,6 +773,10 @@ mod tests {
         assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
         assert!(Manifest::parse("[file_roots]\nx = 1\n").is_ok());
         assert!(Manifest::parse("[datasets]\ny = 2\n").is_err());
+        let m = Manifest::parse("[datasets]\ndescribe = [\"{python}\", \"-m\", \"d\", \"--stream\", \"{repo}/s\"]\ndescribe_full = [\"--full\"]\n").unwrap();
+        assert_eq!((m.datasets.describe.unwrap().len(), m.datasets.descriptors), (5, Datasets::default().descriptors));
+        assert!(Manifest::parse("[datasets]\ndescribe = [\"{config}\"]\n").is_err());
+        assert!(Manifest::parse("[datasets]\ndescribe = []\n").is_err());
         assert!(Manifest::parse("[trian]\nmodule = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodul = \"x\"\n").is_err());
         assert!(Manifest::parse("[train]\nmodule = 3\n").is_err());
