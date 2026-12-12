@@ -399,3 +399,25 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .disk-path { margin-top: 8px; font-size: 12px; }
 .disk-path pre { margin: 2px 0 0; padding: 6px 60px 6px 8px; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 #sys .grid2, #storage { margin-top: 16px; }
+
+/* "Compare with…" (experiment tabs): a panel under the button, kept inside the window by app.js; a sheet on a phone.
+   The summary's backdrop closes it on a click (or tap) outside. */
+.cmp-pick { position: relative; }
+.cmp-pick > summary { list-style: none; }
+.cmp-pick > summary::-webkit-details-marker { display: none; }
+.cmp-pick[open] > summary::before { content: ""; position: fixed; inset: 0; z-index: 29; cursor: default; }
+.cmp-panel { position: absolute; left: 0; top: 100%; z-index: 30; margin-top: 4px; width: min(380px, calc(100vw - 16px)); padding: 10px;
+  display: flex; flex-direction: column; gap: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.18); }
+.cmp-head { display: flex; align-items: center; gap: 8px; }
+.cmp-head input { flex: 1; min-width: 0; }
+.cmp-panel #cmp-list { max-height: min(360px, 60vh); }
+.cmp-panel label { display: flex; align-items: baseline; gap: 6px; }
+.cmp-panel label input { align-self: center; }
+.cmp-panel .cmp-run { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .cmp-pick[open] > summary::before { background: rgba(0,0,0,.35); }
+  .cmp-panel { position: fixed; left: 0; right: 0; bottom: 0; top: auto; width: auto; margin: 0; height: min(70vh, 600px);
+    border-radius: 12px 12px 0 0; padding: 12px 12px max(12px, env(safe-area-inset-bottom)); }
+  .cmp-panel #cmp-list { max-height: none; flex: 1; min-height: 0; }
+  .cmp-panel label { padding-top: 4px; padding-bottom: 4px; }
+}
