@@ -1,8 +1,10 @@
 """
-Lightning integration: `SQLiteLogger` (scalars and hyperparameters into the run's MetricsStore) and `ExpmgrCallback`
-(progress heartbeats, fit/epoch/validation events, the schedule for the ETA, point cloud frames and their images).
+Lightning integration: `ExpmgrLogger` (scalars, hyperparameters, images and point clouds into the run's MetricsStore)
+and `ExpmgrCallback` (progress heartbeats, fit/epoch/validation events, the schedule for the ETA, point cloud frames and
+their images).
 
-Both are added by `expmgr.launch` next to the configured loggers, so the experiment's code needs no changes. Point
+Both can be configured (`trainer.logger`, `trainer.callbacks`); `expmgr.launch` adds each one the config lacks, so the
+experiment's code needs no changes. Point
 clouds of the point-frustums model are extracted with `frame_from_batch` (boxes with their velocities); every logged
 frame is also logged as a bird's-eye view image (`bev_image`, the model's own plot with the velocity arrows). For other
 models the callback only logs progress.
@@ -14,6 +16,7 @@ import traceback
 from argparse import Namespace
 from typing import Any
 
+import numpy as np
 import torch
 from pytorch_lightning import Callback, LightningModule, Trainer
 from pytorch_lightning.loggers import Logger
@@ -23,31 +26,65 @@ from .pointcloud import encode_boxes, encode_points
 from .store import MetricsStore
 
 
-class SQLiteLogger(Logger):
-    def __init__(self, path: str, flush_secs: float = 5.0):
+class ExpmgrLogger(Logger):
+    """
+    Scalars, hyperparameters, images and point clouds into a MetricsStore (the run's `metrics.db`), usable like any
+    Lightning logger (`trainer.logger` in the config) and appended by `expmgr.launch` if the config has none.
+
+    The directory layout is the one of the TensorBoardLogger, `<save_dir>/<name>/version_N`, so if this is the first
+    logger the checkpoints land in `version_N/checkpoints` and the resume of `expmgr.launch` finds the version there.
+    Under expmgr (EXPMGR_DB or EXPMGR_RUN_DIR set) the store is the run's one `metrics.db` (the versions of a resumed run
+    are merged by `MetricsStore.truncate_after`); outside expmgr it is `<log_dir>/metrics.db`.
+
+    :param path: the store, default $EXPMGR_DB, else $EXPMGR_RUN_DIR/metrics.db, else `<log_dir>/metrics.db`
+    :param save_dir: default $EXPMGR_RUN_DIR, else the working directory (the default of trainer.default_root_dir; a
+        logger does not see the trainer, so set it explicitly if default_root_dir is set)
+    :param name: the subdirectory of save_dir holding the versions
+    :param version: the version (directory version_N), default the next free one as the TensorBoardLogger picks it
+    :param flush_secs: maximum delay of buffered scalars
+    """
+
+    def __init__(self, path: str | None = None, save_dir: str | None = None, name: str = "lightning_logs",
+                 version: int | str | None = None, flush_secs: float = 5.0):  # fmt: skip
         super().__init__()
-        self._path = path
+        self._save_dir = os.path.abspath(save_dir or os.environ.get("EXPMGR_RUN_DIR") or os.getcwd())
+        self._name = name
+        # Fixed now, before any logger creates its version directory: a TensorBoardLogger in the same directory picks
+        # the next free version lazily, the two agree as long as both choose before either directory exists
+        self._version = _next_version(os.path.join(self._save_dir, name)) if version is None else version
+        self._path = path or _expmgr_db() or os.path.join(self.log_dir, "metrics.db")
         self._flush_secs = flush_secs
-        self._store: MetricsStore | None = None
+        self._store: _LazyStore | None = None
 
     @property
     def name(self) -> str:
-        return "expmgr"
+        return self._name
 
     @property
-    def version(self) -> int:
-        return 0
+    def version(self) -> int | str:
+        return self._version
 
     @property
     def save_dir(self) -> str:
-        return os.path.dirname(os.path.abspath(self._path))
+        return self._save_dir
+
+    @property
+    def log_dir(self) -> str:
+        version = self._version if isinstance(self._version, str) else f"version_{self._version}"
+        return os.path.join(self._save_dir, self._name, version)
+
+    @property
+    def path(self) -> str:
+        """The metrics store (`metrics.db`)"""
+        return self._path
 
     @property
     @rank_zero_only
     def experiment(self) -> MetricsStore:
+        """The store, opened at its first use"""
         if self._store is None:
-            self._store = MetricsStore(self._path, self._flush_secs)
-        return self._store
+            self._store = _LazyStore(self._path, self._flush_secs)
+        return self._store  # type: ignore[return-value]
 
     @rank_zero_only
     def log_metrics(self, metrics: dict[str, Any], step: int | None = None):
@@ -70,15 +107,113 @@ class SQLiteLogger(Logger):
         self.experiment.set_meta("hparams", _jsonable(params))
 
     @rank_zero_only
+    def log_image(self, tag: str, image, step: int):
+        """
+        :param image: PNG bytes or a matplotlib Figure (rendered here, the figure is not closed)
+        """
+        if not isinstance(image, (bytes, bytearray)):
+            image = _figure_png(image)
+        self.experiment.add_image(tag, int(step), bytes(image))
+
+    @rank_zero_only
+    def log_pointcloud(self, tag: str, step: int, points, boxes: dict[str, dict] | None = None, *, source: str,
+                       sample: str | None = None, epoch: int | None = None, max_points: int = 60000,
+                       meta: dict | None = None):  # fmt: skip
+        """
+        A point cloud frame for the web viewer, encoded by `expmgr.pointcloud` (see there for the format).
+
+        :param points: [N, >=3] (numpy or torch) x, y, z in m and optionally the intensity (0..255) as fourth column;
+            uniformly subsampled to max_points
+        :param boxes: per group ("gt", "det", ...) a dict with "corners" [M, 8, 3] in m (pytorch3d corner order),
+            "classes" [M], optionally "scores" [M] and "velocities" [M, 2+] in m/s
+        :param source: what the frame is from, e.g. "train" or "val"
+        :param sample: the sample's identifier (e.g. the nuScenes sample token)
+        :param meta: stored with the frame, e.g. {"classes": [names of the class indices]}
+        """
+        points = _numpy(points)
+        blob, n_points = encode_points(points[:, :3], points[:, 3] if points.shape[1] > 3 else None, max_points)
+        encoded = {}
+        for group, b in (boxes or {}).items():
+            optional = {k: _numpy(b[k]) for k in ("scores", "velocities") if b.get(k) is not None}
+            encoded[group] = encode_boxes(_numpy(b["corners"]), _numpy(b["classes"]).astype(int).tolist(),
+                                          optional.get("scores"), optional.get("velocities"))  # fmt: skip
+        meta = {"corner_order": "pytorch3d", "quant": 100, "n_points_raw": int(points.shape[0]),
+                "sample_token": sample, **(meta or {})}  # fmt: skip
+        self.experiment.add_pointcloud(tag=tag, step=int(step), epoch=epoch, source=source, sample=sample,
+                                       n_points=n_points, meta=meta, points=blob, boxes=encoded)  # fmt: skip
+
+    @rank_zero_only
     def save(self):
-        if self._store is not None:
+        if self._store is not None and self._store.opened:
             self._store.flush()
 
     @rank_zero_only
     def finalize(self, status: str):
-        if self._store is not None:
+        if self._store is not None and self._store.opened:
             self._store.set_meta("logger_status", status)
             self._store.flush()
+
+
+class _LazyStore:
+    """
+    A MetricsStore that opens at the first use of one of its methods. Lightning touches the `experiment` of every logger
+    in turn in its setup; opening the store there (outside expmgr in version_N) would make a TensorBoardLogger listed
+    after this logger, which picks its version lazily, see version_N taken and choose version_N+1.
+    """
+
+    def __init__(self, path: str, flush_secs: float):
+        self._args = (path, flush_secs)
+        self._store: MetricsStore | None = None
+
+    @property
+    def opened(self) -> bool:
+        return self._store is not None
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):  # not a store method (copy, pickle, or _store before __init__)
+            raise AttributeError(name)
+        if self._store is None:
+            self._store = MetricsStore(*self._args)
+        return getattr(self._store, name)
+
+
+SQLiteLogger = ExpmgrLogger  # the name before it became configurable, kept for one release
+
+
+def _expmgr_db() -> str | None:
+    if os.environ.get("EXPMGR_DB"):
+        return os.environ["EXPMGR_DB"]
+    if os.environ.get("EXPMGR_RUN_DIR"):
+        return os.path.join(os.path.abspath(os.environ["EXPMGR_RUN_DIR"]), "metrics.db")
+    return None
+
+
+def _next_version(root: str) -> int:
+    """The next free version_N in root, as the TensorBoardLogger numbers them"""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    versions = [int(n[8:]) for n in names
+                if n.startswith("version_") and n[8:].isdigit() and os.path.isdir(os.path.join(root, n))]  # fmt: skip
+    return max(versions) + 1 if versions else 0
+
+
+def _numpy(value) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        value = value.detach().float().cpu().numpy()
+    return np.asarray(value)
+
+
+def _figure_png(figure) -> bytes:
+    # pylint: disable=import-outside-toplevel
+    import io
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    buffer = io.BytesIO()
+    FigureCanvasAgg(figure).print_png(buffer)  # independent of the pyplot backend of the process
+    return buffer.getvalue()
 
 
 def _jsonable(value: Any, depth: int = 0) -> Any:
@@ -97,7 +232,10 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
 
 class ExpmgrCallback(Callback):
     """
-    :param store: the run's MetricsStore (shared with the SQLiteLogger)
+    Usable from a config (`trainer.callbacks`): without a store it writes into the store of the first ExpmgrLogger of
+    the trainer.
+
+    :param store: the run's MetricsStore (shared with the ExpmgrLogger), default the store of the first ExpmgrLogger
     :param heartbeat_secs: minimum interval between two progress heartbeats
     :param val_samples: indices of the validation samples whose point clouds are logged at every validation
     :param train_every_n_steps: log the point cloud of the first sample of a training batch every n global steps
@@ -105,9 +243,10 @@ class ExpmgrCallback(Callback):
     :param max_points: points per logged frame
     """
 
-    def __init__(self, store: MetricsStore, heartbeat_secs: float = 5.0, val_samples: tuple[int, ...] = (0, 1000),
+    def __init__(self, store: MetricsStore | None = None, heartbeat_secs: float = 5.0, val_samples: tuple[int, ...] = (0, 1000),
                  train_every_n_steps: int = 0, max_points: int = 60000):  # fmt: skip
-        self.store = store
+        self._store = store
+        self._logger: ExpmgrLogger | None = None
         self.heartbeat_secs = heartbeat_secs
         self.val_samples = set(val_samples)
         self.train_every_n_steps = train_every_n_steps
@@ -117,6 +256,20 @@ class ExpmgrCallback(Callback):
         self._pointcloud_errors = 0
         self._image_errors = 0
         self._last_train_frame_step = -1
+
+    @property
+    def store(self) -> MetricsStore:
+        if self._store is None:
+            if self._logger is None:
+                raise RuntimeError("ExpmgrCallback: no store given and no ExpmgrLogger among the trainer's loggers")
+            return self._logger.experiment
+        return self._store
+
+    def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str):
+        if self._store is None:
+            self._logger = next((lg for lg in trainer.loggers if isinstance(lg, ExpmgrLogger)), None)
+            if self._logger is None:
+                raise RuntimeError("ExpmgrCallback: no store given and no ExpmgrLogger among the trainer's loggers")
 
     # --- schedule and events ----------------------------------------------------------------------------------------
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule):
