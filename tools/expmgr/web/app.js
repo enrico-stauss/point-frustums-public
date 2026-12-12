@@ -1,4 +1,4 @@
-/* expmgr web UI: hash routes #/, #/exp/<name>/<tab>, #/compare?names=..., #/system */
+/* expmgr web UI: hash routes #/, #/exp/<name>/<tab>, #/compare?names=..., #/data[/<family>/<version>], #/system */
 (function () {
   "use strict";
 
@@ -217,11 +217,12 @@
     const main = $("#main");
     if (!project) try { project = (await api("/system")).project; } catch (e) { /* the page reports it */ }
     document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
-      a.dataset.nav === (["compare", "system", "duel"].includes(parts[0]) ? parts[0] : "experiments")));
+      a.dataset.nav === (["compare", "system", "duel", "data"].includes(parts[0]) ? parts[0] : "experiments")));
     try {
       if (parts[0] === "exp" && parts[1] && parts[2]) await experimentPage(main, `${parts[1]}/${parts[2]}`, parts[3] || "overview");
       else if (parts[0] === "compare") await comparePage(main, query);
       else if (parts[0] === "system") await systemPage(main);
+      else if (parts[0] === "data") await dataPage(main, parts);
       else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every });
       else await experimentsPage(main);
     } catch (e) {
@@ -1920,6 +1921,157 @@
     $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; clearTimeout(t); t = setTimeout(refill, 150); };
     $("#robust").onchange = (ev) => { st.robust = ev.target.checked; refill(); };
     await draw();
+  }
+
+  // --- data ----------------------------------------------------------------------------------------------------------------
+  /* The datasets (descriptors expmgr.dataset/1 that the project's describe command writes): #/data lists them with what
+     is built of each split, #/data/<family>/<version> shows one. Values come from the producer; nothing is computed
+     here but shares and spans */
+  const LOC_STATE = { ok: "finished", unreachable: "stalled", absent: "draft" };
+  const locBadge = (l) => `<span class="badge ${LOC_STATE[l.status] || "unknown"}">${esc(l.status || "unknown")}</span>`;
+  const isoAgo = (t) => { const s = Date.parse(t); return isFinite(s) ? ago(s / 1000) : "–"; };
+  const int = (n) => (n === null || n === undefined ? "–" : Number(n).toLocaleString("en-US"));
+  const shortFp = (f) => esc(String(f || "").replace(/^sha1:/, "").slice(0, 10));
+  const locName = (l) => `${esc(l.id)}${l.kind && l.kind !== l.id ? ` <span class="faint small">${esc(l.kind)}</span>` : ""}`;
+
+  /* One bar per stream and split: built in a local copy, only in a remote one (hatched while it is unreachable), missing
+     of the whole split (the producer's totals; without them the bar ends at what is built) */
+  function coverage(d) {
+    const streams = [...new Set(d.locations.map((l) => l.stream))];
+    const rows = [];
+    for (const s of streams) {
+      const locs = d.locations.filter((l) => l.stream === s);
+      const splits = [...new Set(locs.flatMap((l) => Object.keys(l.splits || {})))];
+      for (const split of splits) {
+        const items = (kind) => Math.max(0, ...locs.filter((l) => (l.kind === "local") === (kind === "local")).map((l) => l.splits?.[split]?.items || 0));
+        const local = items("local"), remote = items("remote");
+        const unreachable = locs.some((l) => l.kind !== "local" && l.status === "unreachable");
+        const total = d.splits?.[split]?.frames;
+        const scale = Math.max(total || 0, local, remote) || 1;
+        const pct = (n) => (100 * n / scale).toFixed(2) + "%";
+        const extra = Math.max(0, remote - local);
+        rows.push(`<div class="cov-row"><div class="small"><b>${esc(split)}</b>${streams.length > 1 ? ` <span class="faint">${esc(s)}</span>` : ""}
+            <span class="num">${int(local)}</span> local${extra ? ` · <span class="num">+${int(extra)}</span> remote only${unreachable ? " (unreachable)" : ""}` : ""}
+            ${total ? ` of <span class="num">${int(total)}</span> frames (${(100 * Math.max(local, remote) / total).toFixed(0)}%)` : ` <span class="faint">(whole split unknown)</span>`}</div>
+          <div class="cov" title="${esc(split)}: built locally / remote only / missing"><div class="l" style="width:${pct(local)}"></div><div class="r${unreachable ? " hatch" : ""}" style="width:${pct(extra)}"></div></div></div>`);
+      }
+    }
+    return rows.join("") || `<div class="faint small">Nothing built.</div>`;
+  }
+
+  function datasetCard(d) {
+    if (!d.locations) return `<div class="card"><div class="row"><b class="grow">Invalid descriptor</b><span class="badge failed">not read</span></div><div class="mono small faint" style="overflow-wrap:anywhere">${esc(d.path)}</div><div class="msg err">${esc(d.error)}</div></div>`;
+    const [family, version] = String(d.id).split("/");
+    return `<div class="card"><div class="row" style="flex-wrap:wrap"><a class="grow" href="#/data/${enc(family)}/${enc(version)}"><b>${esc(d.title)}</b></a>
+        ${d.locations.map((l) => `<span class="small">${esc(l.id)} ${locBadge(l)}</span>`).join(" ")}</div>
+      <div class="small faint" style="margin:2px 0 8px">${esc(d.id)} · described ${isoAgo(d.generated?.at)}${d.generated?.mode ? ` (${esc(d.generated.mode)})` : ""}${d.parts ? ` · ${d.parts.length} parts` : ""}</div>
+      ${d.error ? `<div class="msg err">${esc(d.error)} (showing the last valid content)</div>` : ""}
+      ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}
+      ${coverage(d)}</div>`;
+  }
+
+  async function dataPage(main, parts) {
+    if (parts[1] && parts[2]) return datasetPage(main, `${parts[1]}/${parts[2]}`);
+    main.innerHTML = `<div class="row section"><h1 class="grow">Data</h1></div><div id="ds"></div>`;
+    const draw = async () => {
+      // The ones that cannot be read last
+      const list = (await api("/datasets")).sort((a, b) => !a.locations - !b.locations || String(a.title).localeCompare(String(b.title)));
+      const el = $("#ds");
+      if (!el) return;
+      morph(el, list.length ? `<div class="grid2">${list.map(datasetCard).join("")}</div>`
+        : `<div class="empty">No dataset descriptors. The project's describe command writes them (expmgr.dataset/1); expmgr looks for ${((project && project.datasets && project.datasets.descriptors) || []).map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")}.</div>`);
+    };
+    await draw();
+    every(10000, draw);
+  }
+
+  /* The parts of a dataset per copy: done or not; an entry of the build bookkeeping that covers several parts ("1-3")
+     spans their columns */
+  function partsGrid(desc, locs) {
+    const ids = desc.parts.map((p) => String(p.id));
+    const rows = locs.map((l) => {
+      const done = new Set((l.parts || []).map(String));
+      const entries = desc.streams.find((x) => x.id === l.stream)?.locations.find((x) => x.id === l.id)?.part_entries || {};
+      const cells = [];
+      for (let i = 0; i < ids.length;) {
+        const key = Object.keys(entries).find((k) => { const [a, b] = k.split("-"); return b !== undefined && a === ids[i] && ids.indexOf(b) > i; });
+        const span = key ? ids.indexOf(key.split("-")[1]) - i + 1 : 1;
+        const entry = entries[key || ids[i]];
+        const isDone = ids.slice(i, i + span).every((p) => done.has(p));
+        const info = entry ? Object.entries(entry).filter(([, v]) => v && typeof v === "object" && "items" in v).map(([s, v]) => `${s} ${int(v.items)}`).join(", ") : "";
+        cells.push(`<td colspan="${span}" class="part ${isDone ? "done" : ""}" title="${esc((key || ids[i]) + (info ? ": " + info : ""))}">${isDone ? (span > 1 ? esc(key) : "✓") : "–"}</td>`);
+        i += span;
+      }
+      return `<tr><td>${locName(l)}</td>${cells.join("")}</tr>`;
+    });
+    return `<div class="table-wrap"><table class="parts"><thead><tr><th>Copy</th>${desc.parts.map((p) => `<th class="n" title="${esc(p.label || "")}">${esc(p.id)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  }
+
+  /* A panel of the descriptor, drawn by its kind; stale if computed for another fingerprint than the current one of its
+     scope (<stream>@<location>/<split>) */
+  function panel(p, current) {
+    const stale = p.scope && p.fingerprint && current[p.scope] && current[p.scope] !== p.fingerprint;
+    const head = `<div class="row"><h3 class="grow">${esc(p.title)}</h3>${stale ? `<span class="tag" title="computed for ${shortFp(p.fingerprint)}, the stream is at ${shortFp(current[p.scope])} now">stale</span>` : ""}</div>`;
+    const unit = p.unit ? ` ${esc(p.unit)}` : "";
+    const table = (cols, rows) => `<div class="table-wrap"><table class="small"><thead><tr>${cols.map((c, i) => `<th class="${i ? "n" : ""}">${c}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${i ? "n num" : ""}">${typeof v === "number" ? int(v) : esc(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    let body = "";
+    if (p.kind === "value") body = `<div style="font-size:22px" class="num">${typeof p.value === "number" ? int(p.value) : esc(p.value)}${unit}</div>`;
+    else if (p.kind === "table") body = table((p.columns || []).map(esc), p.rows || []);
+    else if (p.kind === "histogram") {
+      const e = p.edges || [], bin = (i) => `${e[i]}${e[i + 1] >= 1e8 ? "+" : `–${e[i + 1]}`}`;
+      body = table(["", ...e.slice(0, -1).map((_, i) => esc(bin(i)) + unit)], Object.entries(p.series || {}).map(([k, v]) => [k, ...v]));
+    } else if (p.kind === "quantiles") body = table(["", ...(p.q || []).map((q) => `p${Math.round(q * 100)}`)], Object.entries(p.series || {}).map(([k, v]) => [k, ...v]));
+    else body = `<div class="faint small">Unknown panel kind ${esc(p.kind)}.</div>`;
+    return `<div class="card">${head}${body}</div>`;
+  }
+
+  async function datasetPage(main, id) {
+    main.innerHTML = `<div id="ds"></div>`;
+    const draw = async () => {
+      const d = await api(`/datasets/${ep(id)}`);
+      const desc = d.descriptor, el = $("#ds");
+      if (!el) return;
+      const locs = d.locations;
+      const splits = [...new Set([...Object.keys(desc.splits || {}), ...locs.flatMap((l) => Object.keys(l.splits || {}))])];
+      const current = {};
+      locs.forEach((l) => Object.entries(l.splits || {}).forEach(([s, x]) => { current[`${l.stream}@${l.id}/${s}`] = x.fingerprint; }));
+      const g = desc.generated || {};
+      const classes = desc.taxonomy?.classes || [];
+      const kinds = ((project && project.jobs) || []).filter((k) => k.group === id && k.scope === "global");
+      const full = (l, s) => desc.streams.find((x) => x.id === l.stream)?.locations.find((x) => x.id === l.id)?.splits?.[s] || {};
+      morph(el, `
+        <div class="row section" style="flex-wrap:wrap"><h1 class="grow"><a class="crumb" href="#/data">Data</a> <span class="crumb">/</span> ${esc(desc.title)}</h1></div>
+        <div class="small faint section">${esc(desc.id)} · described ${isoAgo(g.at)} (${esc(g.mode || "?")}) by <span class="mono">${esc(g.by || "?")}</span>${g.commit ? ` at <span class="mono">${esc(String(g.commit).slice(0, 8))}</span>` : ""}
+          · <span class="mono" style="overflow-wrap:anywhere">${esc(d.path)}</span></div>
+        ${d.error ? `<div class="msg err">${esc(d.error)} (showing the last valid content)</div>` : ""}
+        ${(d.warnings || []).map((w) => `<div class="msg info">${esc(w)}</div>`).join("")}
+        <div class="grid2 section">
+          <div class="card"><h3>Coverage</h3>${coverage(d)}</div>
+          <div class="card"><h3>Copies</h3>${locs.map((l) => `<div style="margin-bottom:8px"><div class="row" style="flex-wrap:wrap">${locName(l)} ${locBadge(l)}${l.prefix_of ? ` <span class="tag" title="the producer checked that this copy holds a prefix of the parts and chunks of ${esc(l.prefix_of)}">prefix of ${esc(l.prefix_of)}</span>` : ""}</div>
+              <div class="mono small" style="overflow-wrap:anywhere">${esc(l.uri)}</div>
+              <div class="small faint">${l.status === "unreachable" ? `unreachable (${esc(l.error || "?")}), last seen ${isoAgo(l.as_of)}` : l.as_of ? `read ${isoAgo(l.as_of)}` : "not checked yet"}${l.in_progress ? ` · build in progress: ${esc(JSON.stringify(l.in_progress))}` : ""}</div></div>`).join("")}</div></div>
+        <div class="card section" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Split</th><th class="n">Scenes</th><th class="n">Frames</th>${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>
+          ${splits.map((s) => `<tr><td>${esc(s)}</td><td class="n num">${int(desc.splits?.[s]?.scenes)}</td><td class="n num">${int(desc.splits?.[s]?.frames)}</td>
+            ${locs.map((l) => { const x = l.splits?.[s]; return `<td class="n num">${x ? `${int(x.items)}${x.scenes !== null && x.scenes !== undefined ? ` <span class="faint">(${int(x.scenes)} sc.)</span>` : ""}` : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>
+        ${desc.parts?.length ? `<div class="card section"><h3>Parts</h3>${partsGrid(desc, locs)}</div>` : ""}
+        ${classes.length ? `<div class="card section"><h3>Objects per class (local copy / whole split)</h3><div class="table-wrap"><table class="small"><thead><tr><th>Class</th>${splits.map((s) => `<th class="n">${esc(s)}</th>`).join("")}</tr></thead><tbody>
+          ${classes.map((c, i) => `<tr><td>${esc(c)}</td>${splits.map((s) => { const l = locs.find((x) => x.kind === "local" && full(x, s).objects); const have = l ? full(l, s).objects[i] : null, all = desc.splits?.[s]?.objects?.[i];
+            return `<td class="n num">${int(have)}${all !== undefined ? ` <span class="faint">/ ${int(all)}</span>` : ""}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>` : ""}
+        <div class="card section"><h3>Sizes</h3><div class="table-wrap"><table class="small"><thead><tr><th>Copy</th><th>Split</th><th class="n">Size</th><th class="n">Chunks</th><th class="n">Items per chunk</th><th class="n">Mean chunk</th></tr></thead><tbody>
+          ${locs.flatMap((l) => Object.keys(l.splits || {}).map((s) => { const x = full(l, s), c = x.chunks || {};
+            return `<tr><td>${locName(l)}</td><td>${esc(s)}</td><td class="n num">${gb(x.bytes)}</td><td class="n num">${int(c.n)}</td><td class="n num">${c.n ? `${c.items_min}–${c.items_max}` : "–"}</td><td class="n num">${gb(c.bytes_mean)}</td></tr>`; })).join("")}</tbody></table></div>
+          ${desc.storage ? `<dl class="kv" style="margin-top:8px">${desc.storage.volume_free_bytes !== undefined ? `<dt>Free on the volume</dt><dd>${gb(desc.storage.volume_free_bytes)}</dd>` : ""}${desc.storage.raw_root ? `<dt>Raw data</dt><dd>${gb(desc.storage.raw_root.bytes)} <span class="mono small">${esc(desc.storage.raw_root.path)}</span></dd>` : ""}</dl>` : ""}</div>
+        ${(desc.panels || []).length ? `<div class="grid2 section">${desc.panels.map((p) => panel(p, current)).join("")}</div>` : ""}
+        <div class="card section" style="padding:0"><div style="padding:12px 16px 0"><h3>Snapshots</h3><div class="small faint">Every state of a split a descriptor reported (the sha1 of its index.json); kept as the stream grows.</div></div>
+          <div class="table-wrap"><table class="small"><thead><tr><th>Fingerprint</th><th>Copy</th><th>Split</th><th class="n">Frames</th><th>Parts</th><th>First seen</th><th>Last seen</th></tr></thead><tbody>
+          ${d.snapshots.map((s) => `<tr><td class="mono" title="${esc(s.fingerprint)}">${shortFp(s.fingerprint)}</td><td>${esc(s.location)}${d.locations.some((l) => l.stream !== s.stream) ? ` <span class="faint">${esc(s.stream)}</span>` : ""}</td><td>${esc(s.split)}</td><td class="n num">${int(s.items)}</td>
+            <td>${esc(s.parts.join(", ")) || "–"}</td><td>${clock(s.first_seen)}</td><td>${clock(s.last_seen)}</td></tr>`).join("") || `<tr><td colspan="7" class="faint">None yet.</td></tr>`}</tbody></table></div></div>
+        ${kinds.length ? `<div class="card section"><h3>Actions</h3><div class="row" style="flex-wrap:wrap">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
+        ${d.also_at.length ? `<div class="small faint section">Also described in ${d.also_at.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")}</div>` : ""}`);
+      el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind])));
+    };
+    await draw();
+    every(10000, draw);
   }
 
   // --- system --------------------------------------------------------------------------------------------------------------

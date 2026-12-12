@@ -1222,3 +1222,122 @@ disk_margin_gb = 0
     let id = run_job(&h, "toy.big", json!({"gb": 1})).await;
     assert_eq!(h.wait_job(id).await["status"], "done");
 }
+
+/// A descriptor `expmgr.dataset/1` like the one point-frustums writes for nuScenes trainval: ten parts, the whole
+/// splits, a local copy of parts `local_parts` and a remote one (`remote`: its status)
+fn nuscenes_descriptor(stream: &Path, local_parts: &[&str], train_items: u64, remote: &str) -> Value {
+    let fp = |n: u64| format!("sha1:{n:040x}");
+    let split = |items: u64| json!({"fingerprint": fp(items), "items": items, "bytes": items * 4_000_000, "scenes": items / 40,
+        "chunks": {"n": items / 15, "items_min": 8, "items_max": 18, "bytes_mean": 61_570_000}, "objects": [items * 10, items]});
+    let mut r2 = json!({"id": "r2", "kind": "s3", "uri": "s3://bucket/nuscenes-trainval-lidar", "profile": "pf-r2-ro", "status": remote,
+        "as_of": "2026-12-12T09:00:00Z", "parts": ["1", "2", "3", "4", "5"], "splits": {"train": split(14000)}});
+    if remote == "unreachable" {
+        r2["error"] = json!("NoCredentialsError: Unable to locate credentials");
+    }
+    json!({
+        "schema": "expmgr.dataset/1", "id": "nuscenes/v1.0-trainval", "family": "nuscenes", "version": "v1.0-trainval",
+        "title": "nuScenes v1.0-trainval",
+        "generated": {"at": format!("2026-12-12T10:00:{:02}Z", local_parts.len()), "by": "point_frustums.dataloaders.describe", "commit": "abc", "mode": "quick"},
+        "taxonomy": {"id": "point-frustums-2", "classes": ["car", "pedestrian"]},
+        "splits": {"train": {"scenes": 700, "frames": 28130, "objects": [400000, 150000]}, "val": {"scenes": 150, "frames": 6019}},
+        "parts": (1..=10).map(|p| json!({"id": p.to_string(), "label": format!("blobs {p:02}")})).collect::<Vec<_>>(),
+        "streams": [{"id": "lidar", "format": "litdata", "config": {"sensors": ["LIDAR_TOP"], "sweeps": 10},
+            "locations": [
+                {"id": "local", "kind": "local", "uri": stream.display().to_string(), "status": "ok", "as_of": "2026-12-12T10:00:00Z",
+                 "parts": local_parts, "part_entries": {"1-3": {"train": {"items": 8617}}, "4": {"train": {"items": 2700}}},
+                 "prefix_of": "r2", "splits": {"train": split(train_items), "val": split(1828)}},
+                r2]}],
+        "storage": {"volume_free_bytes": 7.8e10},
+        "panels": [{"id": "range-train", "kind": "histogram", "title": "Objects by range (train)", "unit": "m", "edges": [0, 10, 1e9],
+            "scope": "lidar@local/train", "fingerprint": fp(8617), "series": {"car": [5, 7], "pedestrian": [3, 1]}}],
+        "warnings": [],
+    })
+}
+
+/// Descriptors are found by the manifest's paths (relative or absolute), read again when they change; a dataset
+/// without parts or totals is shown, an unknown major version is listed with the reason, and the snapshots of the
+/// copies that were read are kept as the stream grows
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn datasets_are_read_from_their_descriptors() {
+    let repo = project();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere_path = elsewhere.path().canonicalize().unwrap();
+    std::fs::write(
+        repo.path().join("expmgr.toml"),
+        format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\", \"{}/*.json\"]\n", elsewhere_path.display()),
+    )
+    .unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    std::fs::create_dir_all(&stream).unwrap();
+    let nuscenes = stream.join("dataset.json");
+    std::fs::write(&nuscenes, nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "unreachable").to_string()).unwrap();
+    // Another family: no parts, no totals of the whole splits, a single local copy
+    std::fs::create_dir_all(root.join("litdata/kitti")).unwrap();
+    let kitti = json!({"schema": "expmgr.dataset/1", "id": "kitti/object", "family": "kitti", "version": "object", "title": "KITTI object",
+        "generated": {"at": "2026-12-01T00:00:00Z", "by": "kitti.describe", "mode": "quick"},
+        "streams": [{"id": "lidar", "format": "litdata", "locations": [{"id": "local", "kind": "local", "uri": "/data/kitti", "status": "ok",
+            "splits": {"train": {"fingerprint": format!("sha1:{}", "b".repeat(40)), "items": 3712}}}]}]});
+    std::fs::write(root.join("litdata/kitti/dataset.json"), kitti.to_string()).unwrap();
+    let future = elsewhere_path.join("future.json");
+    std::fs::write(&future, json!({"schema": "expmgr.dataset/2", "id": "x/y", "everything": "changed"}).to_string()).unwrap();
+    let h = harness(repo.path()).await;
+
+    let list = h.get("/api/datasets").await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 3, "{list:?}");
+    let by_path = |p: &Path| list.iter().find(|d| d["path"] == p.display().to_string()).unwrap_or_else(|| panic!("{p:?} in {list:?}")).clone();
+    let invalid = by_path(&future);
+    assert!(invalid["error"].as_str().unwrap().contains("unknown major version 2"), "{invalid}");
+    assert!(invalid["id"].is_null());
+    let k = by_path(&root.join("litdata/kitti/dataset.json"));
+    assert_eq!((k["id"].as_str(), k["parts"].is_null(), k["splits"].is_null()), (Some("kitti/object"), true, true), "{k}");
+    assert_eq!(k["locations"][0]["splits"]["train"]["items"], 3712);
+    let n = by_path(&nuscenes);
+    assert!(n["error"].is_null(), "{n}");
+    assert_eq!(n["parts"].as_array().unwrap().len(), 10);
+    let local = &n["locations"][0];
+    assert_eq!((local["id"].as_str(), local["parts"].as_array().unwrap().len()), (Some("local"), 3));
+    assert_eq!((local["splits"]["train"]["items"].as_u64(), local["splits"]["train"]["frames_total"].as_u64()), (Some(8617), Some(28130)));
+    // The remote that could not be read: its last values, the error and when they were read
+    let r2 = &n["locations"][1];
+    assert_eq!((r2["status"].as_str(), r2["as_of"].as_str()), (Some("unreachable"), Some("2026-12-12T09:00:00Z")));
+    assert!(r2["error"].as_str().unwrap().starts_with("NoCredentialsError"));
+
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!(d["descriptor"]["panels"][0]["kind"], "histogram");
+    // Snapshots only of what was read now: not of the unreachable remote
+    let snaps = d["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 2, "{snaps:?}");
+    assert!(snaps.iter().all(|s| s["location"] == "local"));
+    let (status, _) = h.call(Method::GET, "/api/datasets/nuscenes/v9", None, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The stream grows (part 4): the changed file is read again on the next request; the old snapshot stays
+    std::fs::write(&nuscenes, nuscenes_descriptor(&stream, &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!(d["locations"][0]["splits"]["train"]["items"], 11317);
+    let train: Vec<(String, Value, Value)> = d["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["split"] == "train" && s["location"] == "local")
+        .map(|s| (s["fingerprint"].as_str().unwrap().to_string(), s["items"].clone(), s["parts"].clone()))
+        .collect();
+    assert_eq!(train.len(), 2, "{train:?}");
+    assert_eq!((train[0].1.clone(), train[0].2.clone()), (json!(11317), json!(["1", "2", "3", "4"])), "newest first");
+    assert_eq!((train[1].1.clone(), train[1].2.clone()), (json!(8617), json!(["1", "2", "3"])));
+    assert!(d["snapshots"].as_array().unwrap().iter().any(|s| s["location"] == "r2"), "the remote was read this time");
+    // Unchanged: not read again (the ingestion time stays)
+    let ingested = d["ingested"].clone();
+    assert_eq!(h.get("/api/datasets/nuscenes/v1.0-trainval").await["ingested"], ingested);
+
+    // A broken rewrite keeps the last valid content with the reason; a removed file too
+    std::fs::write(&nuscenes, "{\"schema\": \"expmgr.dataset/1\"").unwrap();
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert!(d["error"].as_str().unwrap().starts_with("not JSON"), "{d}");
+    assert_eq!(d["locations"][0]["splits"]["train"]["items"], 11317);
+    std::fs::remove_file(&nuscenes).unwrap();
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!(d["error"], "the descriptor file is gone");
+}

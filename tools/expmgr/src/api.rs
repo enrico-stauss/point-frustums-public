@@ -88,6 +88,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/groups/{group}", axum::routing::patch(patch_group).delete(delete_group))
         .route("/groups/{group}/rebase", post(rebase_group))
         .route("/storage", get(storage))
+        .route("/datasets", get(datasets))
+        .route("/datasets/{family}/{version}", get(dataset))
         .route("/ignored-runs/{run}", axum::routing::delete(restore_run))
         .route("/queue", put(reorder))
         .route("/queue/hold", post(queue_hold).delete(queue_release))
@@ -814,6 +816,17 @@ async fn storage(State(app): S) -> ApiResult<Json<Value>> {
     Ok(Json(blocking(move || app2.storage()).await?))
 }
 
+/// The dataset descriptors (summaries; changed files are read again)
+async fn datasets(State(app): S) -> ApiResult<Json<Value>> {
+    Ok(Json(blocking(move || app.datasets_list()).await?))
+}
+
+/// One dataset: its newest descriptor, the history of its snapshots
+async fn dataset(State(app): S, UrlPath((family, version)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let id = format!("{family}/{version}");
+    blocking(move || app.dataset(&id)).await?.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such dataset".into()))
+}
+
 async fn restore_run(State(app): S, UrlPath(run): UrlPath<String>) -> ApiResult<Json<Value>> {
     Ok(Json(app.restore_run(&run).await?))
 }
@@ -1045,6 +1058,7 @@ fn project(app: &App) -> Value {
         "summary": m.summary,
         "jobs": m.jobs,
         "slots": m.slots(),
+        "datasets": m.datasets,
     })
 }
 

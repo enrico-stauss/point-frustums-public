@@ -163,6 +163,11 @@ pub enum ClientCommand {
         #[arg(long, default_value_t = 20000)]
         tail: u64,
     },
+    /// The datasets (their descriptors: coverage per copy and split), or one with its snapshots
+    Datasets {
+        /// `<family>/<version>`
+        id: Option<String>,
+    },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
     /// Read expmgr.toml again ([project] paths need a restart of the server)
@@ -520,6 +525,10 @@ impl ClientCommand {
             ClientCommand::JobLog { id, tail } => {
                 print!("{}", c.get(&format!("/api/jobs/{id}/log?tail={tail}"))?["text"].as_str().unwrap_or(""))
             }
+            ClientCommand::Datasets { id } => match id {
+                Some(id) => print(&c.get(&format!("/api/datasets/{}", id_path(&id)))?),
+                None => print(&c.get("/api/datasets")?),
+            },
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),
             ClientCommand::Groups => print(&c.get("/api/groups")?),

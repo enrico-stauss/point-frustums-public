@@ -5,6 +5,7 @@ pub mod app;
 pub mod auth;
 pub mod cli;
 pub mod configtree;
+pub mod datasets;
 pub mod db;
 pub mod executor;
 pub mod git;
