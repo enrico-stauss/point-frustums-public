@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "expmgr.dataset/1",
+  "title": "expmgr dataset descriptor, major version 1",
+  "description": "One descriptor per dataset version, written by the project's describe command. Readers ignore unknown fields; a breaking change bumps the major version in `schema`. Per-class arrays follow the order of taxonomy.classes.",
+  "type": "object",
+  "required": ["schema", "id", "family", "version", "title", "generated", "streams"],
+  "properties": {
+    "schema": {"const": "expmgr.dataset/1"},
+    "id": {"type": "string", "pattern": "^[^/]+/[^/]+$", "description": "<family>/<version>"},
+    "family": {"type": "string"},
+    "version": {"type": "string"},
+    "title": {"type": "string"},
+    "generated": {
+      "type": "object",
+      "required": ["at", "by", "mode"],
+      "properties": {
+        "at": {"$ref": "#/$defs/time"},
+        "by": {"type": "string"},
+        "commit": {"type": ["string", "null"]},
+        "mode": {"enum": ["quick", "full"]}
+      }
+    },
+    "taxonomy": {
+      "type": "object",
+      "required": ["classes"],
+      "properties": {
+        "id": {"type": "string"},
+        "classes": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+      }
+    },
+    "splits": {
+      "description": "The whole dataset per split, from the metadata, independent of what is built",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "scenes": {"$ref": "#/$defs/count"},
+          "frames": {"$ref": "#/$defs/count"},
+          "objects": {"$ref": "#/$defs/counts"}
+        }
+      }
+    },
+    "parts": {
+      "description": "The units the dataset is built from, in build order (optional)",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string"},
+          "label": {"type": "string"},
+          "raw_bytes": {"type": "number", "minimum": 0},
+          "raw": {"enum": ["absent", "present"]}
+        }
+      }
+    },
+    "streams": {"type": "array", "items": {"$ref": "#/$defs/stream"}},
+    "storage": {
+      "type": "object",
+      "properties": {
+        "raw_root": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {"path": {"type": "string"}, "bytes": {"type": "number", "minimum": 0}}
+        },
+        "volume_free_bytes": {"type": "number", "minimum": 0}
+      }
+    },
+    "panels": {"type": "array", "items": {"$ref": "#/$defs/panel"}},
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "time": {"type": "string", "format": "date-time"},
+    "count": {"type": "integer", "minimum": 0},
+    "counts": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+    "stream": {
+      "type": "object",
+      "required": ["id", "format", "locations"],
+      "properties": {
+        "id": {"type": "string"},
+        "format": {"type": "string"},
+        "config": {"type": "object"},
+        "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}}
+      }
+    },
+    "location": {
+      "description": "A copy of a stream. A local copy holds a prefix of the parts of the remote one; the producer checks it (prefix_of).",
+      "type": "object",
+      "required": ["id", "kind", "uri", "status"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"enum": ["local", "s3"]},
+        "uri": {"type": "string", "pattern": "^(/|s3://)", "description": "An absolute path or s3://bucket/prefix"},
+        "profile": {"type": "string", "description": "The name of the AWS profile to read it with, never a secret"},
+        "status": {"enum": ["ok", "unreachable", "absent"]},
+        "error": {"type": ["string", "null"]},
+        "as_of": {"anyOf": [{"$ref": "#/$defs/time"}, {"type": "null"}], "description": "When the values were read; the last successful read if unreachable"},
+        "parts": {"type": "array", "items": {"type": "string"}, "description": "The parts that are done (build_state.json parts_done)"},
+        "part_entries": {"type": "object", "description": "build_state.json parts, verbatim"},
+        "in_progress": {"type": ["object", "null"], "description": "Informational, from build_state.json"},
+        "prefix_of": {"type": ["string", "null"], "description": "The id of the location this one was checked to be a prefix of"},
+        "splits": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["fingerprint", "items"],
+            "properties": {
+              "fingerprint": {"type": "string", "pattern": "^sha1:[0-9a-f]{40}$"},
+              "items": {"$ref": "#/$defs/count"},
+              "scenes": {"$ref": "#/$defs/count"},
+              "bytes": {"$ref": "#/$defs/count"},
+              "chunks": {
+                "type": "object",
+                "properties": {
+                  "n": {"$ref": "#/$defs/count"},
+                  "items_min": {"$ref": "#/$defs/count"},
+                  "items_max": {"$ref": "#/$defs/count"},
+                  "bytes_mean": {"type": "number", "minimum": 0}
+                }
+              },
+              "objects": {"$ref": "#/$defs/counts"}
+            }
+          }
+        }
+      }
+    },
+    "panel": {
+      "description": "A self-describing metric; readers render kinds, not names. A panel whose fingerprint differs from the current fingerprint of its scope (<stream>@<location>/<split>) is stale.",
+      "type": "object",
+      "required": ["id", "kind", "title"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"enum": ["value", "table", "histogram", "quantiles"]},
+        "title": {"type": "string"},
+        "unit": {"type": "string"},
+        "scope": {"type": "string"},
+        "fingerprint": {"type": "string"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "value"}}},
+          "then": {"required": ["value"], "properties": {"value": {"type": ["number", "string"]}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "table"}}},
+          "then": {
+            "required": ["columns", "rows"],
+            "properties": {
+              "columns": {"type": "array", "items": {"type": "string"}},
+              "rows": {"type": "array", "items": {"type": "array"}}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"kind": {"const": "histogram"}}},
+          "then": {
+            "required": ["edges", "series"],
+            "properties": {
+              "edges": {"type": "array", "items": {"type": "number"}, "minItems": 2},
+              "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"kind": {"const": "quantiles"}}},
+          "then": {
+            "required": ["q", "series"],
+            "properties": {
+              "q": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}},
+              "series": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}}
+            }
+          }
+        }
+      ]
+    }
+  }
+}
