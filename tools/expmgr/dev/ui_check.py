@@ -30,7 +30,8 @@ def main() -> int:
 
     experiments = call("/experiments")
     names = [e["name"] for e in experiments]
-    with_metrics = [e["name"] for e in experiments if (e.get("summary") or {}).get("nds")]
+    # Runs with a value of any key metric of the project
+    with_metrics = [e["name"] for e in experiments if e.get("summary")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
     pages = [("list", "#/"), ("system", "#/system"), ("compare", "#/compare?names=" + ",".join(with_metrics[:3]))]
     if names:

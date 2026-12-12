@@ -278,28 +278,48 @@ impl ClientCommand {
                     print(&list);
                     return Ok(());
                 }
-                println!("{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}  {}", "NAME", "KIND", "STATUS", "DONE", "ETA", "NDS", "mAP", "BEHIND");
+                // The key metrics of the project (the manifest's [[summary]]), one column each
+                let system = c.get("/api/system")?;
+                let defs: Vec<(String, String, usize, usize)> = system["project"]["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| {
+                        let key = d["key"].as_str()?.to_string();
+                        let label = d["label"].as_str().unwrap_or(&key).to_string();
+                        let digits = d["digits"].as_u64().unwrap_or(4) as usize;
+                        // The column fits the label and a value 0.<digits>
+                        let width = label.chars().count().max(digits + 3);
+                        Some((key, label, digits, width))
+                    })
+                    .collect();
+                let mut head = format!("{:<28} {:<10} {:<11} {:>6} {:>8}", "NAME", "KIND", "STATUS", "DONE", "ETA");
+                for (_, label, _, width) in &defs {
+                    head += &format!(" {label:>width$}");
+                }
+                head += "  BEHIND";
+                println!("{head}");
                 for e in list.as_array().into_iter().flatten() {
                     let p = &e["progress"];
                     let pct = p["fraction"].as_f64().map_or("-".into(), |f| format!("{:.0}%", f * 100.0));
-                    let nds = e["summary"]["nds"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
-                    let map = e["summary"]["map"]["last"].as_f64().map_or("-".into(), |v| format!("{v:.4}"));
                     let status = if e["kind"] == "imported" { p["phase"].as_str().unwrap_or("imported") } else { e["status"].as_str().unwrap_or("") };
                     let behind = match e["behind"]["commits"].as_u64() {
                         Some(n) if n > 0 => format!("{n} ({})", e["behind"]["ref"].as_str().unwrap_or("")),
                         _ => String::new(),
                     };
-                    println!(
-                        "{:<28} {:<10} {:<11} {:>6} {:>8} {:>7} {:>7}  {}",
+                    let mut line = format!(
+                        "{:<28} {:<10} {:<11} {:>6} {:>8}",
                         e["name"].as_str().unwrap_or(""),
                         e["kind"].as_str().unwrap_or(""),
                         status,
                         pct,
-                        fmt_eta(p["eta"].as_f64()),
-                        nds,
-                        map,
-                        behind
+                        fmt_eta(p["eta"].as_f64())
                     );
+                    for (key, _, digits, width) in &defs {
+                        let v = e["summary"][key]["last"].as_f64().map_or("-".into(), |v| format!("{v:.digits$}"));
+                        line += &format!(" {v:>width$}");
+                    }
+                    println!("{line}  {behind}");
                 }
             }
             ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),

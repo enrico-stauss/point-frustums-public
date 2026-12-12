@@ -4,6 +4,7 @@ expmgr (and runs started outside of it) can be shown and compared. The versions 
 version replaces what earlier versions logged from its first step onwards.
 
     python -m expmgr.importer --logs training_logs --out training_logs/expmgr/imported [--run NAME ...] [--if-changed]
+        [--val-tag TAG ...]
 
 Each run is written to a temporary file that atomically replaces <out>/<run>/metrics.db.
 """
@@ -21,6 +22,8 @@ import yaml
 from .store import MetricsStore
 
 MAX_IMAGES_PER_TAG = 30
+# Scalars logged once per validation (expmgr passes the tags of the manifest's [[summary]])
+VAL_TAGS = ("Loss/sum/val", "Metric/NDS/val")
 
 
 def find_runs(logs: str) -> dict[str, list[str]]:
@@ -69,7 +72,7 @@ def steps_per_epoch(config: dict, repo: str) -> int | None:
     return math.ceil(batches / int(trainer.get("accumulate_grad_batches") or 1))
 
 
-def import_run(name: str, versions: list[str], out_dir: str, repo: str) -> dict:
+def import_run(name: str, versions: list[str], out_dir: str, repo: str, val_tags=VAL_TAGS) -> dict:
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator  # pylint: disable=C0415
 
     accs = []
@@ -107,8 +110,8 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str) -> dict:
     for step in sorted(epochs):
         event = epochs[step]
         store.add_progress(step, int(event.value), "train", None, None, wall_time=event.wall_time)
-    # Validation ends: the wall time of the first validation metric of each validation
-    val_tag = next((t for t in ("Loss/sum/val", "Metric/NDS/val") if t in merged_by_tag), None)
+    # Validation ends: the wall time of the first of the validation tags the run has, at each of its steps
+    val_tag = next((t for t in val_tags if t in merged_by_tag), None)
     if val_tag:
         for step in sorted(merged_by_tag[val_tag]):
             event = merged_by_tag[val_tag][step]
@@ -168,6 +171,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run", action="append", default=None)
     parser.add_argument("--if-changed", action="store_true", help="Skip runs whose import is newer than their events")
     parser.add_argument("--skip", action="append", default=[], help="Runs not to import (removed from expmgr)")
+    parser.add_argument("--val-tag", action="append", default=None,
+                        help=f"A scalar logged once per validation; the first the run has marks the validation ends "
+                             f"(repeatable; default: {', '.join(VAL_TAGS)})")  # fmt: skip
     args = parser.parse_args(argv)
     repo = args.repo or os.path.dirname(os.path.abspath(args.logs))
     runs = find_runs(args.logs)
@@ -182,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"run": name, "skipped": True})
             continue
         try:
-            results.append(import_run(name, runs[name], args.out, repo))
+            results.append(import_run(name, runs[name], args.out, repo, args.val_tag or VAL_TAGS))
         except Exception as error:  # pylint: disable=broad-except
             results.append({"run": name, "error": repr(error)})
     print(json.dumps(results))

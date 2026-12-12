@@ -45,7 +45,8 @@ dashboard becomes unreachable.
 What expmgr knows about the project lives in `expmgr.toml` at the root of the main checkout: the interpreter and
 state paths (`[project]`), the LightningCLI module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
-(`[external]`) and an optional environment allowlist for child processes (`[env]`). Every key is optional; the
+(`[external]`), an optional environment allowlist for child processes (`[env]`) and the key metrics listed per
+experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits). Every key is optional; the
 defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 

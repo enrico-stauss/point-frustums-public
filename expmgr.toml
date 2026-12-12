@@ -29,6 +29,26 @@ artifacts = ["point_frustums/_C*.so"]
 # Trainings started outside of expmgr hold its queue (words: the first anywhere, the others at the start of an argument)
 patterns = ["point_frustums fit"]
 
+# The key metrics of a run (last and best), listed per experiment in this order; better = "max" (default) or "min"
+[[summary]]
+key = "nds"
+tag = "Metric/NDS/val"
+label = "NDS"
+digits = 4
+
+[[summary]]
+key = "map"
+tag = "Metric/mAP/val"
+label = "mAP"
+digits = 4
+
+[[summary]]
+key = "val_loss"
+tag = "Loss/sum/val"
+label = "Val loss"
+better = "min"
+digits = 3
+
 # [env]
 # pass = ["AWS_PROFILE"]  # if set, child processes get only these variables (and PATH, HOME, ...) of the server's
 #                         # environment; without it they inherit all of it

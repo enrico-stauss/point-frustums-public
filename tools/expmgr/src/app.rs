@@ -1501,6 +1501,11 @@ impl App {
         for r in &ignored {
             args.extend(["--skip", r.as_str()]);
         }
+        // The key metrics are logged once per validation: the first a run has marks its validation ends
+        let manifest = self.manifest();
+        for m in &manifest.summary {
+            args.extend(["--val-tag", m.tag.as_str()]);
+        }
         let repo = self.settings.repo.clone();
         let result = self.python(&repo, &args).await;
         let (ok, log, value) = match result {
