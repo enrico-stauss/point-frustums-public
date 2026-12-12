@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS dataset_snapshots (
     last_seen REAL NOT NULL,
     PRIMARY KEY (dataset, stream, location, split, fingerprint)
 );
+-- How the web UI shows an experiment (compared runs, smoothing, log axes, ...): a JSON object the UI owns; the server
+-- keeps it whole (keys it does not know included) so that every device sees the same view
+CREATE TABLE IF NOT EXISTS view_settings (
+    experiment TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated REAL NOT NULL
+);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +490,7 @@ impl Db {
         self.conn.execute("UPDATE experiments SET parent = ? WHERE parent = ?", params![new_id, id])?;
         self.conn.execute("UPDATE groups SET baseline = NULL WHERE baseline = ?", [id])?;
         self.conn.execute("UPDATE jobs SET experiment = ? WHERE experiment = ?", params![new_id, id])?;
+        self.conn.execute("UPDATE view_settings SET experiment = ? WHERE experiment = ?", params![new_id, id])?;
         Ok(new_id)
     }
 
@@ -585,6 +593,24 @@ impl Db {
 
     pub fn delete(&self, name: &str) -> Result<()> {
         self.conn.execute("DELETE FROM experiments WHERE name = ?", [name])?;
+        self.conn.execute("DELETE FROM view_settings WHERE experiment = ?", [name])?;
+        Ok(())
+    }
+
+    // --- view settings of the web UI ---------------------------------------------------------------------------------
+    pub fn view_settings(&self, name: &str) -> Result<Option<serde_json::Value>> {
+        let v: Option<String> =
+            self.conn.query_row("SELECT json FROM view_settings WHERE experiment = ?", [name], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Replace the experiment's view settings (the UI sends the whole object: the last write wins)
+    pub fn set_view_settings(&self, name: &str, value: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO view_settings (experiment, json, updated) VALUES (?, ?, ?) \
+             ON CONFLICT(experiment) DO UPDATE SET json = excluded.json, updated = excluded.updated",
+            params![name, value.to_string(), now()],
+        )?;
         Ok(())
     }
 

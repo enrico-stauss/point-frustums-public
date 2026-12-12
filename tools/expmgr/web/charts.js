@@ -52,7 +52,8 @@
     /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY,
               yRange: [lo, hi] (fixed), yFormat: (v) => text,
               stacked: true (the series are stacked as areas, a band per x interval; all series share the same x values;
-                       a series may list `members` [{label, points}] that the tooltip itemizes)} */
+                       a series may list `members` [{label, points}] that the tooltip itemizes),
+              onLog: (on) => … (the user switched the log scale, e.g. to keep the choice)} */
     constructor(el, opts) {
       this.el = el;
       el.classList.add("chart");
@@ -166,7 +167,7 @@
 
     syncTools() {
       if (!this.tools) return;
-      this.tools.querySelector("[data-a=log]")?.classList.toggle("on", !!this.state.logY);
+      this.tools.querySelector("[data-a=log]")?.classList.toggle("on", !!this.logY);
       const r = this.tools.querySelector("[data-a=reset]");
       if (r) r.hidden = !this.state.view;
     }
@@ -176,7 +177,7 @@
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null, onLog: null }, opts);
       if (this.opts.sync) {
         if (!SYNC.has(this.opts.sync)) SYNC.set(this.opts.sync, { charts: new Set(), view: undefined });
         const group = SYNC.get(this.opts.sync);
@@ -206,7 +207,7 @@
         `<button type="button" data-a="reset" title="Reset the zoom (or double-click / double-tap the chart)" hidden>reset zoom</button>`;
       this.tools.onclick = (e) => {
         const a = e.target.closest("button")?.dataset.a;
-        if (a === "log") { this.state.logY = !this.logY; this.syncTools(); this.draw(); }
+        if (a === "log") { this.state.logY = !this.logY; this.syncTools(); this.draw(); this.opts.onLog?.(this.state.logY); }
         if (a === "reset") this.reset();
       };
       this.syncTools();
