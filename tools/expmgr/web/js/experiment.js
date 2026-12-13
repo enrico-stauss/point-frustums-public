@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, api, badge, behindText, clock, dur, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { action, copyBlock, metricLine, progressBlock, showError } from "./experiments.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
@@ -126,7 +126,8 @@ export async function overviewTab(el, e) {
     every(5000, async () => {
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
-      if (fresh.status !== e.status) route(); else draw(fresh);
+      // A new status changes the tabs: a new page, unless that would discard typed Notes or options
+      if (fresh.status !== e.status && !hasTypedInput(el)) route(); else draw(fresh);
     });
   }
 }
@@ -381,8 +382,12 @@ export async function configTab(el, e) {
   // --- editing ---
   const save = async () => {
     try {
-      await api(`/experiments/${ep(e.name)}/config`, { method: "PUT", text: st.text });
-      st.saved = st.text; setDirty(); msg("ok", "Saved."); return true;
+      const r = await api(`/experiments/${ep(e.name)}/config`, { method: "PUT", text: st.text });
+      st.saved = st.text; setDirty();
+      if (e.status === "queued" && r.status === "draft") msg("info", "Saved. It left the queue (validated with the old config): validate and queue it again.");
+      else msg("ok", "Saved.");
+      e.status = r.status;
+      return true;
     } catch (err) { msg("err", esc(err.message)); return false; }
   };
   if (!editable) return;

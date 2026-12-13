@@ -1730,3 +1730,22 @@ async fn a_resume_refuses_changed_code() {
     h.wait_status("g/c", &["running"], 60).await;
     assert_eq!(fake.spawned.lock().unwrap().len(), 2);
 }
+
+/// B15: a queued experiment was validated with its config; a changed config sends it back to draft (an unchanged save
+/// keeps it queued)
+#[tokio::test]
+async fn editing_a_queued_config_sends_it_back_to_draft() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
+    assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+    let config = h.app.read_config("g/q").unwrap();
+
+    assert_eq!(h.app.write_config("g/q", &config).unwrap().as_str(), "queued", "unchanged");
+    assert_eq!(h.app.write_config("g/q", &format!("{config}\n# edited\n")).unwrap().as_str(), "draft");
+    let e = h.get("/api/experiments/g/q").await;
+    assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
+}

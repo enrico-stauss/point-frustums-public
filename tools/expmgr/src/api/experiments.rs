@@ -147,8 +147,8 @@ pub(super) async fn get_config(State(app): S, UrlPath((g, n)): UrlPath<(String, 
 
 pub(super) async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: String) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    app.write_config(&name, &body)?;
-    Ok(Json(json!({"ok": true})))
+    let status = app.write_config(&name, &body)?;
+    Ok(Json(json!({"ok": true, "status": status.as_str()})))
 }
 
 /// The view settings of the web UI for an experiment ({} before any were saved)
