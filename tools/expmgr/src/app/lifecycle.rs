@@ -92,7 +92,7 @@ impl App {
         state
     }
 
-    /// Snapshot, extension, spawn, monitor
+    /// Snapshot, extension, spawn
     pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
         self.busy.lock().unwrap().insert(name.to_string());
         let e = self.get(name)?;
@@ -163,19 +163,9 @@ impl App {
             }
             self.db().update(name, &[("options", options.to_string().into())])?;
         }
-        self.owned.lock().unwrap().insert(name.to_string());
         self.busy.lock().unwrap().remove(name);
         tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
-        // Not our child (no wait status): poll; an unreachable executor is not an end
-        let exit = loop {
-            if let RunState::Gone { exit } = self.poll(&self.get(name)?).await {
-                break exit;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        };
-        self.owned.lock().unwrap().remove(name);
-        self.finalize(name, exit)?;
-        self.wake.notify_one();
+        // From here on the scheduler's tick polls it, like every running training (also after a server restart)
         Ok(())
     }
 
