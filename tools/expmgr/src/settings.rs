@@ -179,8 +179,10 @@ mod tests {
         let (s, warning) = Settings::for_client(&repo).unwrap();
         assert_eq!(s.state, repo.join("training_logs/expmgr"));
         assert!(warning.is_some());
+        // None at all: a server refuses to start, a client warns and uses the default state
         std::fs::remove_file(&file).unwrap();
-        assert!(Settings::for_client(&repo).unwrap().1.is_none());
+        assert!(Settings::new(&repo).is_err());
+        assert!(Settings::for_client(&repo).unwrap().1.unwrap().contains(crate::manifest::FILE));
     }
 }
 

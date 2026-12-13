@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "expmgr.toml";
@@ -40,7 +40,7 @@ impl Default for Manifest {
             build: Build::default(),
             external: External::default(),
             env: Env::default(),
-            summary: Summary::defaults(),
+            summary: vec![],
             jobs: vec![],
             slots: BTreeMap::new(),
             locks: Locks::default(),
@@ -74,7 +74,7 @@ impl Default for Project {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Train {
     /// The module whose LightningCLI resolves and validates configs (`python -m <module> fit ... --print_config`)
@@ -88,31 +88,16 @@ pub struct Train {
     pub frame_hook: Option<String>,
 }
 
-impl Default for Train {
-    fn default() -> Self {
-        Self {
-            module: "point_frustums".into(),
-            base_config: "configs/point_frustums.yaml".into(),
-            overlay_dirs: vec!["configs".into(), "training_logs/configs*".into()],
-            frame_hook: None,
-        }
-    }
-}
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Worktree {
     /// Files of the main checkout (machine specific, ignored by git) symlinked into every experiment worktree
     pub link: Vec<String>,
 }
 
-impl Default for Worktree {
-    fn default() -> Self {
-        Self { link: vec![".data-root.yaml".into()] }
-    }
-}
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Build {
     /// Builds the compiled extension in the worktree (argv; `{python}` is replaced)
@@ -124,17 +109,8 @@ pub struct Build {
     pub artifacts: Vec<String>,
 }
 
-impl Default for Build {
-    fn default() -> Self {
-        Self {
-            command: ["{python}", "setup.py", "build_ext", "--inplace"].map(String::from).into(),
-            key_paths: vec!["point_frustums/ops/csrc".into(), "setup.py".into()],
-            artifacts: vec!["point_frustums/_C*.so".into()],
-        }
-    }
-}
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct External {
     /// Python command lines that are trainings started outside of expmgr (they hold the queue): all words of a pattern
@@ -142,11 +118,6 @@ pub struct External {
     pub patterns: Vec<String>,
 }
 
-impl Default for External {
-    fn default() -> Self {
-        Self { patterns: vec!["point_frustums fit".into()] }
-    }
-}
 
 /// Locks and the disk check of jobs (locks.rs)
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -223,14 +194,6 @@ impl Summary {
         4
     }
 
-    fn defaults() -> Vec<Self> {
-        let s = |key: &str, tag: &str, label: &str, better, digits| Self { key: key.into(), tag: tag.into(), label: Some(label.into()), better, digits };
-        vec![
-            s("nds", "Metric/NDS/val", "NDS", Better::Max, 4),
-            s("map", "Metric/mAP/val", "mAP", Better::Max, 4),
-            s("val_loss", "Loss/sum/val", "Val loss", Better::Min, 3),
-        ]
-    }
 
     pub fn label(&self) -> &str {
         self.label.as_deref().unwrap_or(&self.key)
@@ -568,7 +531,9 @@ impl Manifest {
         let path = repo.join(FILE);
         match std::fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text).with_context(|| format!("{}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("no {FILE} in {}: it names the project's training module and base config (see tools/expmgr/README.md)", repo.display())
+            }
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
     }
@@ -737,60 +702,64 @@ pub fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn empty_manifest_is_the_default() {
-        assert_eq!(Manifest::parse("").unwrap(), Manifest::default());
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(Manifest::load(dir.path()).unwrap(), Manifest::default());
+    /// The keys every manifest must have, appended unless the text has its own `[train]`
+    const TRAIN: &str = "\n[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n";
+
+    fn parse(text: &str) -> Result<Manifest> {
+        if text.contains("[train]") { Manifest::parse(text) } else { Manifest::parse(&format!("{text}{TRAIN}")) }
     }
 
     #[test]
-    fn the_repository_manifest_reproduces_the_defaults() {
-        // expmgr.toml of point-frustums states today's values explicitly
+    fn a_project_names_its_trainer_and_nothing_else_is_assumed() {
+        assert!(Manifest::parse("").is_err(), "no training module");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(format!("{:#}", Manifest::load(dir.path()).unwrap_err()).contains(FILE));
+        let m = parse("").unwrap();
+        assert!(m.build.key_paths.is_empty() && m.worktree.link.is_empty() && m.external.patterns.is_empty() && m.summary.is_empty());
+        assert!(m.train.overlay_dirs.is_empty());
+    }
+
+    #[test]
+    fn the_repository_manifest_is_valid() {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let m = Manifest::load(&repo).unwrap();
-        assert_eq!(m.train, Train::default());
-        assert_eq!(m.worktree, Worktree::default());
-        assert_eq!(m.build, Build::default());
-        assert_eq!(m.external, External::default());
-        assert_eq!(m.env, Env::default());
-        assert_eq!(m.summary, Summary::defaults());
+        assert!(!m.train.module.is_empty() && !m.build.key_paths.is_empty() && !m.summary.is_empty());
         let d = Project::default();
         assert_eq!((&m.project.python, &m.project.state, &m.project.experiments), (&d.python, &d.state, &d.experiments));
     }
 
     #[test]
     fn keys_override_their_default_only() {
-        let m = Manifest::parse("[train]\nmodule = \"toy\"\n[build]\nkey_paths = []\n").unwrap();
-        assert_eq!(m.train.module, "toy");
-        assert_eq!(m.train.base_config, Train::default().base_config);
+        let m = parse("[train]\nmodule = \"toy\"\nbase_config = \"b.yaml\"\n[build]\nkey_paths = []\n").unwrap();
+        assert_eq!((m.train.module.as_str(), m.train.base_config.as_str()), ("toy", "b.yaml"));
+        assert_eq!(m.train.overlay_dirs, Train::default().overlay_dirs);
         assert!(m.build.key_paths.is_empty());
         assert_eq!(m.worktree, Worktree::default());
     }
 
     #[test]
     fn later_sections_are_accepted_and_typos_are_not() {
-        assert!(Manifest::parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
-        assert!(Manifest::parse("[file_roots]\nx = 1\n").is_ok());
-        assert!(Manifest::parse("[datasets]\ny = 2\n").is_err());
-        let m = Manifest::parse("[datasets]\ndescribe = [\"{python}\", \"-m\", \"d\", \"--stream\", \"{repo}/s\"]\ndescribe_full = [\"--full\"]\n").unwrap();
+        assert!(parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
+        assert!(parse("[file_roots]\nx = 1\n").is_ok());
+        assert!(parse("[datasets]\ny = 2\n").is_err());
+        let m = parse("[datasets]\ndescribe = [\"{python}\", \"-m\", \"d\", \"--stream\", \"{repo}/s\"]\ndescribe_full = [\"--full\"]\n").unwrap();
         assert_eq!((m.datasets.describe.unwrap().len(), m.datasets.descriptors), (5, Datasets::default().descriptors));
-        assert!(Manifest::parse("[datasets]\ndescribe = [\"{config}\"]\n").is_err());
-        assert!(Manifest::parse("[datasets]\ndescribe = []\n").is_err());
-        assert!(Manifest::parse("[trian]\nmodule = \"x\"\n").is_err());
-        assert!(Manifest::parse("[train]\nmodul = \"x\"\n").is_err());
-        assert!(Manifest::parse("[train]\nmodule = 3\n").is_err());
+        assert!(parse("[datasets]\ndescribe = [\"{config}\"]\n").is_err());
+        assert!(parse("[datasets]\ndescribe = []\n").is_err());
+        assert!(parse("[trian]\nmodule = \"x\"\n").is_err());
+        assert!(parse("[train]\nmodul = \"x\"\n").is_err());
+        assert!(parse("[train]\nmodule = 3\n").is_err());
     }
 
     #[test]
     fn invalid_values_are_rejected() {
-        assert!(Manifest::parse("[build]\ncommand = [\"{pyhton}\", \"setup.py\"]\n").is_err());
-        assert!(Manifest::parse("[build]\nartifacts = [\"*/x.so\"]\n").is_err());
-        assert!(Manifest::parse("[build]\ncommand = []\n").is_err());
-        assert!(Manifest::parse("[build]\ncommand = []\nkey_paths = []\n").is_ok());
-        assert!(Manifest::parse("[env]\npass = [\"A=1\"]\n").is_err());
-        assert!(Manifest::parse("[train]\nframe_hook = \"mod.fn\"\n").is_err());
-        assert!(Manifest::parse("[train]\nbase_config = \"\"\n").is_err());
+        assert!(parse("[build]\ncommand = [\"{pyhton}\", \"setup.py\"]\n").is_err());
+        assert!(parse("[build]\nartifacts = [\"*/x.so\"]\n").is_err());
+        assert!(parse("[build]\ncommand = []\nkey_paths = [\"src\"]\n").is_err());
+        assert!(parse("[build]\ncommand = []\nkey_paths = []\n").is_ok());
+        assert!(parse("[env]\npass = [\"A=1\"]\n").is_err());
+        assert!(parse("[train]\nframe_hook = \"mod.fn\"\n").is_err());
+        assert!(parse("[train]\nbase_config = \"\"\n").is_err());
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), "[train\n").unwrap();
         assert!(format!("{:#}", Manifest::load(dir.path()).unwrap_err()).contains(FILE));
@@ -798,28 +767,27 @@ mod tests {
 
     #[test]
     fn summary_replaces_the_defaults() {
-        let m = Manifest::parse("[[summary]]\nkey = \"acc\"\ntag = \"val/acc\"\n[[summary]]\nkey = \"loss\"\ntag = \"val/loss\"\nbetter = \"min\"\ndigits = 3\n").unwrap();
+        let m = parse("[[summary]]\nkey = \"acc\"\ntag = \"val/acc\"\n[[summary]]\nkey = \"loss\"\ntag = \"val/loss\"\nbetter = \"min\"\ndigits = 3\n").unwrap();
         assert_eq!(m.summary.len(), 2);
         assert_eq!((m.summary[0].label(), m.summary[0].better, m.summary[0].digits), ("acc", Better::Max, 4));
         assert_eq!((m.summary[1].better, m.summary[1].digits), (Better::Min, 3));
-        assert_eq!(Manifest::default().summary[2].label(), "Val loss");
-        assert!(Manifest::parse("summary = []\n").unwrap().summary.is_empty());
-        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\n").is_err(), "the tag is required");
-        assert!(Manifest::parse("[[summary]]\nkey = \"a b\"\ntag = \"t\"\n").is_err());
-        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\n[[summary]]\nkey = \"a\"\ntag = \"u\"\n").is_err());
-        assert!(Manifest::parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\nbetter = \"up\"\n").is_err());
+        assert!(parse("summary = []\n").unwrap().summary.is_empty());
+        assert!(parse("[[summary]]\nkey = \"a\"\n").is_err(), "the tag is required");
+        assert!(parse("[[summary]]\nkey = \"a b\"\ntag = \"t\"\n").is_err());
+        assert!(parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\n[[summary]]\nkey = \"a\"\ntag = \"u\"\n").is_err());
+        assert!(parse("[[summary]]\nkey = \"a\"\ntag = \"t\"\nbetter = \"up\"\n").is_err());
     }
 
     #[test]
     fn jobs_are_validated() {
-        let job = |extra: &str| Manifest::parse(&format!("[[jobs]]\nkind = \"a.b\"\nargv = [\"{{python}}\", \"x\"]\n{extra}"));
+        let job = |extra: &str| parse(&format!("[[jobs]]\nkind = \"a.b\"\nargv = [\"{{python}}\", \"x\"]\n{extra}"));
         let m = job("scope = \"checkpoint\"\nslot = \"analysis\"\nproduces = \"ledger/v1\"\nout = \"{run_dir}/{ckpt_stem}-{param.n}.db\"\n[[jobs.params]]\nname = \"n\"\ntype = \"int\"\ndefault = 600\n").unwrap();
         let j = &m.jobs[0];
         assert_eq!((j.scope, j.cwd(), j.kill_after_s, j.executor.as_str()), (Scope::Checkpoint, Cwd::Worktree, 5, "local"));
         assert_eq!(m.job("a.b").unwrap().produces.as_deref(), Some("ledger/v1"));
         assert_eq!(m.slots()["meta"], 1);
         assert!(job("slot = \"gpu\"\n").is_err(), "unknown slot");
-        assert!(Manifest::parse("[slots]\ngpu = 2\n[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\nslot = \"gpu\"\n").is_ok());
+        assert!(parse("[slots]\ngpu = 2\n[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\nslot = \"gpu\"\n").is_ok());
         assert!(job("slot = \"data\"\n").is_err(), "a data job declares what it touches");
         assert!(job("slot = \"data\"\nwrites = [\"s3://b/p\"]\n").is_ok());
         assert!(job("slot = \"data\"\ncheck = [\"{python}\", \"-m\", \"c\"]\n").is_ok());
@@ -832,9 +800,9 @@ mod tests {
         assert!(job("[[jobs.params]]\nname = \"e\"\ntype = \"enum\"\n").is_err(), "an enum has choices");
         assert!(job("[[jobs.params]]\nname = \"s\"\ntype = \"string\"\npattern = \"(\"\n").is_err());
         assert!(job("[[jobs.params]]\nname = \"n\"\ntype = \"int\"\nmax = 3\ndefault = 5\n").is_err(), "default out of range");
-        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\n[[jobs]]\nkind = \"a\"\nargv = [\"y\"]\n").is_err());
-        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({{1: 2}})\"]\n").is_ok());
-        assert!(Manifest::parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({1: 2})\"]\n").is_err());
+        assert!(parse("[[jobs]]\nkind = \"a\"\nargv = [\"x\"]\n[[jobs]]\nkind = \"a\"\nargv = [\"y\"]\n").is_err());
+        assert!(parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({{1: 2}})\"]\n").is_ok());
+        assert!(parse("[[jobs]]\nkind = \"a\"\nargv = [\"print({1: 2})\"]\n").is_err());
     }
 
     #[test]
@@ -859,7 +827,7 @@ mod tests {
 
     #[test]
     fn external_patterns_match_words() {
-        let m = Manifest::default();
+        let m = parse("[external]\npatterns = [\"point_frustums fit\"]\n").unwrap();
         assert!(m.is_external_training("/x/python -P -m point_frustums fit --config a.yaml"));
         assert!(!m.is_external_training("/x/python -m point_frustums.outfit"));
         assert!(!m.is_external_training("/x/python -m other fit"));
@@ -878,9 +846,9 @@ mod tests {
         }
         std::fs::write(root.join("training_logs/configs-file"), "").unwrap();
         let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(root).unwrap().display().to_string()).collect::<Vec<_>>();
-        assert_eq!(rel(Manifest::default().overlay_dirs(root)), ["configs", "training_logs/configs-a", "training_logs/configs-b"]);
+        let m = parse("[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\noverlay_dirs = [\"configs\", \"training_logs/configs*\"]\n[build]\nkey_paths = [\"src\"]\nartifacts = [\"point_frustums/_C*.so\"]\ncommand = [\"{python}\", \"setup.py\"]\n").unwrap();
+        assert_eq!(rel(m.overlay_dirs(root)), ["configs", "training_logs/configs-a", "training_logs/configs-b"]);
         assert!(expand(root, "missing/*").is_empty());
-        let m = Manifest::default();
         assert_eq!(m.artifacts().collect::<Vec<_>>(), [("point_frustums", "_C*.so")]);
         assert_eq!(m.build_argv("/py")[0], "/py");
     }

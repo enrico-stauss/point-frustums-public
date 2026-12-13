@@ -203,13 +203,11 @@ pub struct TrainingProcess {
     pub pid: i64,
     pub pgid: i64,
     pub command: String,
-    /// training | queue script
+    /// Always "training" (shown in the UI)
     pub kind: String,
 }
 
-/// All training processes on the machine (the manifest's `[external].patterns`, or the expmgr launcher) and the shell
-/// scripts that queue trainings outside of expmgr (`training_logs/configs-*/run_*.sh`): a waiting script starts its
-/// next training when the current one ends, at the same moment expmgr would start the head of its queue
+/// All training processes on the machine: the manifest's `[external].patterns`, or the expmgr launcher
 pub fn training_processes(manifest: &crate::manifest::Manifest) -> Vec<TrainingProcess> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,command="]).output() else {
         return vec![];
@@ -218,7 +216,6 @@ pub fn training_processes(manifest: &crate::manifest::Manifest) -> Vec<TrainingP
 }
 
 pub fn parse_processes(ps: &str, manifest: &crate::manifest::Manifest) -> Vec<TrainingProcess> {
-    let mut scripts = std::collections::BTreeSet::new();
     ps.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
@@ -229,15 +226,7 @@ pub fn parse_processes(ps: &str, manifest: &crate::manifest::Manifest) -> Vec<Tr
             let training = python
                 && (manifest.is_external_training(&command) || command.contains("expmgr.launch"))
                 && !command.contains("--print_config");
-            if training {
-                return Some(TrainingProcess { pid, pgid, command, kind: "training".into() });
-            }
-            // A queue script (once, not also its caffeinate wrapper)
-            let script = command
-                .split_whitespace()
-                .find(|t| t.contains("training_logs/configs-") && t.contains("/run_") && t.ends_with(".sh"))?
-                .to_string();
-            scripts.insert(script).then_some(TrainingProcess { pid, pgid, command, kind: "queue script".into() })
+            training.then(|| TrainingProcess { pid, pgid, command, kind: "training".into() })
         })
         .collect()
 }
@@ -297,16 +286,18 @@ mod tests {
     }
 
     #[test]
-    fn trainings_and_queue_scripts() {
+    fn trainings_are_found_by_pattern() {
         let ps = "  717 57893 /opt/homebrew/Python.app/Contents/MacOS/Python -P -m point_frustums fit --config configs/point_frustums.yaml --config training_logs/configs-comparison/cmp-max-muon.yaml
  31504 31501 zsh training_logs/configs-comparison/run_next.sh
  31506 31504 caffeinate -i -s zsh training_logs/configs-comparison/run_next.sh
  4242 4242 /x/python -P -m point_frustums fit --config a.yaml --print_config
  5000 5000 /x/python -m expmgr.launch fit --config /e/experiment.yaml
  6000 6000 vim training_logs/configs-comparison/cmp-max.yaml";
-        let p = parse_processes(ps, &crate::manifest::Manifest::default());
-        let kinds: Vec<(i64, &str)> = p.iter().map(|x| (x.pid, x.kind.as_str())).collect();
-        assert_eq!(kinds, [(717, "training"), (31504, "queue script"), (5000, "training")]);
+        let mut manifest = crate::manifest::Manifest::default();
+        manifest.external.patterns = vec!["point_frustums fit".into()];
+        let p = parse_processes(ps, &manifest);
+        let pids: Vec<i64> = p.iter().map(|x| x.pid).collect();
+        assert_eq!(pids, [717, 5000], "trainings of the patterns and of the launcher; no config resolution, no editor, no shell");
     }
 
     #[test]
