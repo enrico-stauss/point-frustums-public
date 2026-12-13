@@ -210,7 +210,10 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
 - If the server finds such trainings at startup, the **queue is on hold**: the Experiments page shows them with their
   newest checkpoint and offers **Resume and continue the queue** (the interrupted trainings go first) or **Continue
   the queue without resuming**. The queue can also be held by hand (Hold / Continue).
-- **Resume** (any interrupted, failed or stopped managed experiment) queues it first with `EXPMGR_RESUME`: the
+- **Restart** (any interrupted, failed or stopped managed experiment, e.g. one that failed before its first
+  checkpoint): its run directory is kept aside as `run.<status>-<time>` next to it, and the experiment is a draft
+  again with the same branch and code, so that its config can be edited before it is queued.
+- **Resume** (any interrupted, failed or stopped managed experiment that has a checkpoint) queues it first with `EXPMGR_RESUME`: the
   launcher takes the newest checkpoint of the run that loads (a crash can leave the last one half written), passes it
   as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
@@ -228,6 +231,8 @@ expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NA
 expmgr start NAME [--no-validate] [--ignore-external] [--wait]
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
 expmgr stop NAME                            # running: SIGINT, SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
+expmgr resume NAME                          # interrupted/failed/stopped: continue from the newest checkpoint
+expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
 expmgr queue [NAME ...]                     # show / set the order
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
@@ -268,6 +273,7 @@ All under `/api`, JSON unless noted:
 | POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
 | GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
+| POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
 | POST/DELETE | `/queue/hold[?resume=1]` | hold the queue / continue it (with `resume=1`: resume the interrupted trainings of the hold first) |
 | GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET | `/experiments/{group}/{name}/config-from?source=ID` or `?file=PATH` | a config to start from (output paths rewritten; not saved) |
