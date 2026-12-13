@@ -65,6 +65,10 @@ impl App {
         let mut interrupted = vec![];
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
         for e in active {
+            // Preparing: the server may have gone down after the spawn but before it stored the handle
+            if e.status == Status::Preparing && self.adopt_launch(&e).await? {
+                continue;
+            }
             let gone = !matches!(self.poll(&e).await, RunState::Alive | RunState::Unreachable { .. });
             match e.status {
                 Status::Preparing if gone => self.db().set_status(&e.name, Status::Queued)?,
@@ -80,6 +84,36 @@ impl App {
             tracing::warn!("trainings interrupted while the server was down: {interrupted:?}; the queue is on hold");
         }
         Ok(())
+    }
+
+    /// Record the training a launch started if its handle was never stored: the executor finds it by the run's log
+    /// and the time the experiment was queued. Without this, the experiment went back to the queue while its training
+    /// ran on, and could be launched a second time into the same run directory
+    async fn adopt_launch(&self, e: &Experiment) -> Result<bool> {
+        let Some(run_dir) = e.run_dir.as_deref() else { return Ok(false) };
+        let log = Path::new(run_dir).join("run.log");
+        let Some(handle) = self.executor.adopt(&log, e.queued_at.unwrap_or(f64::INFINITY)).await else { return Ok(false) };
+        // A resume's checkpoint was used by this launch (launch removes it after the spawn)
+        let mut options = e.options.clone();
+        if let Some(o) = options.as_object_mut() {
+            o.remove("resume_from");
+        }
+        self.db().update(
+            &e.name,
+            &[
+                ("status", s("running")),
+                ("pid", handle.pid.into()),
+                ("started", f(handle.started)),
+                ("ended", null()),
+                ("exit_code", null()),
+                ("error", null()),
+                ("executor", s(handle.executor.clone())),
+                ("executor_state", s(serde_json::to_string(&handle)?)),
+                ("options", options.to_string().into()),
+            ],
+        )?;
+        tracing::warn!("{}: adopted its training (pid {}), started before the server went down", e.name, handle.pid);
+        Ok(true)
     }
 
     /// The executor's state of an experiment's training (Gone without a process), remembered for `alive`
