@@ -19,6 +19,7 @@ Uncaught exceptions and console errors of the page are printed at the end (and m
 import base64
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -27,7 +28,22 @@ import tempfile
 import time
 import urllib.request
 
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+def find_chrome() -> str:
+    """$EXPMGR_CHROME, else the macOS app, else Chrome or Chromium on the PATH (Linux, CI)."""
+    if os.environ.get("EXPMGR_CHROME"):
+        return os.environ["EXPMGR_CHROME"]
+    if os.path.exists(MAC_CHROME):
+        return MAC_CHROME
+    for name in ("google-chrome", "chromium", "chromium-browser"):
+        if shutil.which(name):
+            return shutil.which(name)
+    return MAC_CHROME
+
+
+CHROME = find_chrome()
 DEVICES = {
     "phone": {"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": True},
     "desktop": {"width": 1400, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
@@ -157,7 +173,9 @@ def main(steps: list) -> int:
     profile = tempfile.mkdtemp(prefix="expmgr-chrome-")
     chrome = subprocess.Popen(
         [CHROME, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-         "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--hide-scrollbars", "about:blank"],
+         "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--hide-scrollbars",
+         # Linux runners restrict the user namespaces Chrome's sandbox needs; the pages are our own
+         *(["--no-sandbox"] if sys.platform.startswith("linux") else []), "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     try:

@@ -1749,3 +1749,39 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     let e = h.get("/api/experiments/g/q").await;
     assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
 }
+
+/// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or horizontal overflow
+/// (`dev/ui_check.py`, headless Chrome), against a server with a finished toy run. Needs Chrome, hence opt-in:
+/// `cargo test --test lifecycle -- --ignored web_pages` (CI runs it)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn web_pages_have_no_errors() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    assert_eq!(h.wait_status("g/a", &["finished", "failed"], 180).await["status"], "finished");
+    // A draft next to it (another set of buttons and tabs)
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let out = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev/ui_check.py");
+    let token = h.token.trim().to_string();
+    let run = tokio::process::Command::new("python3")
+        .arg(&script)
+        .args([url.as_str(), token.as_str(), out.path().to_str().unwrap(), "g/a"])
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "ui_check failed:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
+    assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
+}
