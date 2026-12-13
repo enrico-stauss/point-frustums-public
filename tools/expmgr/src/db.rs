@@ -828,13 +828,13 @@ impl Db {
         Ok(())
     }
 
-    /// Jobs left running by a previous server process. Those that ran inside it can never finish; detached jobs that
-    /// wait for their slot or run are kept (the job runner adopts them), except one that was being started: whether
-    /// its process exists is unknown
+    /// Jobs left running by a previous server process that ran inside it: they can never finish. Detached jobs that
+    /// wait for their slot or run are kept: the job runner adopts them, also one that was being started (see
+    /// `App::recover_jobs`)
     pub fn fail_orphaned_jobs(&self) -> Result<()> {
         self.conn.execute(
             "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' \
-             WHERE status = 'running' AND (spec IS NULL OR (started IS NOT NULL AND executor_state IS NULL))",
+             WHERE status = 'running' AND spec IS NULL",
             [now()],
         )?;
         Ok(())
