@@ -1,0 +1,400 @@
+//! Creating an experiment (worktree, branch, config), its config files, validation and enqueueing
+
+use super::storage::only_empty_dirs;
+use super::*;
+
+#[derive(Deserialize, Debug, Default)]
+pub struct CreateRequest {
+    /// The name within the group
+    pub name: String,
+    /// The group (default: the parent's, else `default`)
+    pub group: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// Fork: base the branch on this experiment (its snapshot, or its branch and uncommitted changes) and copy its
+    /// config; for an imported run only the config is taken
+    pub parent: Option<String>,
+    /// The commit/branch to create the experiment branch from (default: the parent's, else main)
+    pub base_ref: Option<String>,
+    /// Resolve the config from the base config and these overlay files (paths relative to the repository)
+    #[serde(default)]
+    pub config_files: Vec<String>,
+    /// Use this complete config text
+    pub config_text: Option<String>,
+    /// Launcher environment overrides (EXPMGR_VAL_SAMPLES, EXPMGR_TRAIN_PC_EVERY, ...)
+    #[serde(default)]
+    pub options: Value,
+}
+
+/// Point `default_root_dir` and every `save_dir` of the config at the run directory (the launcher enforces this as
+/// well; rewriting keeps the stored config truthful)
+pub fn rewrite_output_paths(config: &str, run_dir: &Path) -> String {
+    let run = run_dir.display().to_string();
+    let mut out: Vec<String> = config
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            for key in ["default_root_dir:", "save_dir:"] {
+                if let Some(rest) = trimmed.strip_prefix(key) {
+                    let value = rest.trim();
+                    if !value.is_empty() && value != "null" {
+                        let indent = &line[..line.len() - trimmed.len()];
+                        return format!("{indent}{key} {run}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    if config.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
+impl App {
+    /// Register the experiment and prepare it in the background; returns the job id
+    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
+        validate_name(&req.name)?;
+        let group = match (&req.group, &req.parent) {
+            (Some(g), _) if !g.is_empty() => g.clone(),
+            (_, Some(p)) => split_id(p)?.0.to_string(),
+            _ => "default".into(),
+        };
+        validate_name(&group)?;
+        let id = format!("{group}/{}", req.name);
+        // Everything an experiment writes into its branch lives under its own path: branches of different
+        // experiments merge without conflicts
+        let config_rel = format!("experiments/{id}/config.yaml");
+        let branch = format!("exp/{id}");
+        let dir = self.settings.experiment_dir(&id);
+        let (worktree, run_dir) = (dir.join("code"), dir.join("run"));
+        {
+            let db = self.db();
+            if db.get(&id)?.is_some() {
+                bail!("an experiment {id} exists already");
+            }
+            // Empty directories (left by a deleted draft) do not count; files do (the run of a deleted experiment)
+            if dir.exists() && !only_empty_dirs(&dir) {
+                bail!("{dir:?} exists already and holds files (the run of a deleted experiment?): choose another name, or delete it");
+            }
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)?;
+            }
+            if let Some(parent) = &req.parent {
+                db.must_get(parent)?;
+            }
+            let base = req.base_ref.clone().or_else(|| req.parent.clone()).unwrap_or_else(|| "main".into());
+            let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
+            db.insert_managed(
+                &id,
+                &config_rel,
+                &req.description,
+                req.parent.as_deref(),
+                &base,
+                &branch,
+                &worktree.to_string_lossy(),
+                &run_dir.to_string_lossy(),
+                &options,
+            )?;
+        }
+        let job = self.db().job_start(Some(&id), "create")?;
+        let guard_name = id.clone();
+        self.busy.lock().unwrap().insert(guard_name.clone());
+        let app = self.clone();
+        tokio::spawn(async move {
+            let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel).await;
+            let db = app.db();
+            match result {
+                Ok(log) => {
+                    let _ = db.update(&id, &[("status", s("draft")), ("error", null())]);
+                    let _ = db.job_end(job, true, &log, None);
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let _ = db.update(&id, &[("status", s("error")), ("error", s(msg.clone()))]);
+                    let _ = db.job_end(job, false, &msg, None);
+                }
+            }
+            app.busy.lock().unwrap().remove(&guard_name);
+        });
+        Ok(job)
+    }
+
+    async fn create_inner(
+        &self,
+        req: &CreateRequest,
+        id: &str,
+        worktree: &Path,
+        run_dir: &Path,
+        config_rel: &str,
+    ) -> Result<String> {
+        let repo = &self.settings.repo;
+        let mut log = String::new();
+        let parent = match &req.parent {
+            Some(p) => Some(self.get(p)?),
+            None => None,
+        };
+        // An imported parent ran with the code of a legacy worktree (training_logs/code-*): its config only validates
+        // against that code, so the fork starts from it (main may lack options the run used)
+        let legacy_code = parent.as_ref().filter(|p| p.kind == "imported").and_then(|p| self.legacy_code_dir(p));
+        let explicit = req.base_ref.as_deref().is_some_and(|r| !r.is_empty());
+        // The commit to branch from: an explicit ref, else the parent's code (managed: its snapshot or branch;
+        // imported: the HEAD of the worktree it ran in), else main
+        let base_ref = match (&req.base_ref, &parent, &legacy_code) {
+            (Some(r), _, _) if !r.is_empty() => r.clone(),
+            (_, Some(p), _) if p.kind == "managed" => {
+                p.snapshot_commit.clone().or_else(|| p.branch.clone()).context("parent has no branch")?
+            }
+            (_, Some(_), Some(dir)) => git::resolve_commit(dir, "HEAD").await.with_context(|| format!("HEAD of {}", dir.display()))?,
+            _ => "main".into(),
+        };
+        let base_commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
+        if let (false, Some(dir)) = (explicit, &legacy_code) {
+            log += &format!("code of the imported parent: {} ({base_commit})\n", dir.display());
+        }
+        self.db().update(id, &[("base_commit", s(base_commit.clone()))])?;
+        std::fs::create_dir_all(run_dir)?;
+        git::add_worktree(repo, worktree, &format!("exp/{id}"), &base_commit).await?;
+        log += &format!("worktree {} on exp/{id} at {base_ref} ({base_commit})\n", worktree.display());
+
+        // ... with the uncommitted changes of that legacy worktree
+        if let (false, Some(dir)) = (explicit, &legacy_code) {
+            let patch = git::uncommitted_patch(dir).await?;
+            if !patch.trim().is_empty() {
+                git::apply_patch(worktree, &patch).await?;
+                log += &format!("applied the uncommitted changes of {}\n", dir.display());
+            }
+        }
+
+        // Uncommitted code changes of a parent that has not run yet are carried over
+        if let Some(p) = parent.as_ref().filter(|p| p.kind == "managed" && p.snapshot_commit.is_none()) {
+            if req.base_ref.as_deref().is_none_or(str::is_empty) {
+                if let Some(pw) = &p.worktree {
+                    let patch = git::uncommitted_patch(Path::new(pw)).await?;
+                    if !patch.trim().is_empty() {
+                        git::apply_patch(worktree, &patch).await?;
+                        log += "applied the uncommitted changes of the parent\n";
+                    }
+                }
+            }
+        }
+
+        // Links to machine specific files of the main checkout that git ignores (e.g. the data root)
+        let manifest = self.manifest();
+        for rel in &manifest.worktree.link {
+            let source = repo.join(rel);
+            if source.exists() {
+                let target = worktree.join(rel);
+                let _ = std::fs::remove_file(&target);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::os::unix::fs::symlink(&source, &target)?;
+            }
+        }
+        // The compiled extension, if cached for this version of the sources
+        match self.ext_from_cache(worktree, &base_commit).await? {
+            Some(file) => log += &format!("extension {file} from the cache\n"),
+            None => log += "extension: not cached for these sources, it is built at start\n",
+        }
+
+        // The config
+        let config = if let Some(text) = &req.config_text {
+            text.clone()
+        } else if let Some(p) = &parent {
+            if p.kind == "managed" {
+                let path = self.config_path(p)?;
+                std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?
+            } else {
+                let conn = metrics::open(Path::new(p.metrics_db.as_deref().context("parent has no metrics")?))?;
+                metrics::meta(&conn)?
+                    .get("config")
+                    .and_then(Value::as_str)
+                    .context("the imported run has no saved config")?
+                    .to_string()
+            }
+        } else {
+            let mut args = vec!["-m", manifest.train.module.as_str(), "fit", "--config", manifest.train.base_config.as_str()];
+            let files: Vec<String> = req
+                .config_files
+                .iter()
+                .map(|f| if Path::new(f).is_absolute() { f.clone() } else { repo.join(f).display().to_string() })
+                .collect();
+            for file in &files {
+                args.extend(["--config", file.as_str()]);
+            }
+            args.push("--print_config");
+            let out = self.python(worktree, &args).await?.check("resolving the config (print_config)")?;
+            out.stdout
+        };
+        let config = rewrite_output_paths(&config, run_dir);
+        let path = worktree.join(config_rel);
+        std::fs::create_dir_all(path.parent().context("config path")?)?;
+        std::fs::write(&path, config)?;
+        log += &format!("config written to {}\n", path.display());
+        Ok(log)
+    }
+
+    pub fn config_path(&self, e: &Experiment) -> Result<PathBuf> {
+        Ok(Path::new(e.worktree.as_deref().context("no worktree (imported run)")?).join(&e.config_rel))
+    }
+
+    pub fn read_config(&self, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        if e.kind == "imported" {
+            let conn = metrics::open(Path::new(e.metrics_db.as_deref().context("no metrics")?))?;
+            return Ok(metrics::meta(&conn)?.get("config").and_then(Value::as_str).unwrap_or("").to_string());
+        }
+        Ok(std::fs::read_to_string(self.config_path(&e)?)?)
+    }
+
+    pub fn write_config(&self, name: &str, text: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !e.status.editable() {
+            bail!("the config of {name} cannot be edited in status {}", e.status.as_str());
+        }
+        let path = self.config_path(&e)?;
+        let tmp = path.with_extension("yaml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// A config to start from for `target` (shown in its editor, saved only by the user): the config of another
+    /// experiment, or overlay files resolved onto the base config with the target's code; output paths point at the
+    /// target's run directory
+    pub async fn config_from(&self, target: &str, source: Option<&str>, file: Option<&str>) -> Result<String> {
+        let e = self.get(target)?;
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let text = match (source, file) {
+            (Some(source), _) => self.read_config(source)?,
+            (None, Some(file)) => {
+                let worktree = PathBuf::from(e.worktree.as_deref().context("resolving files needs a worktree")?);
+                let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { self.settings.repo.join(file) };
+                if !path.exists() {
+                    bail!("no such file {file}");
+                }
+                let path = path.display().to_string();
+                let m = self.manifest();
+                let args = ["-m", m.train.module.as_str(), "fit", "--config", m.train.base_config.as_str(), "--config", &path, "--print_config"];
+                self.python(&worktree, &args).await?.check("resolving the config (print_config)")?.stdout
+            }
+            _ => bail!("give a source experiment or a file"),
+        };
+        if text.trim().is_empty() {
+            bail!("the source has no config");
+        }
+        Ok(rewrite_output_paths(&text, &run_dir))
+    }
+
+    /// Parameter descriptions of an experiment's config, derived from its own code (python/expmgr/configdocs.py),
+    /// cached per config and commit. Imported runs use the code of the main checkout.
+    pub async fn config_docs(&self, id: &str) -> Result<Value> {
+        let e = self.get(id)?;
+        let text = self.read_config(id)?;
+        let (cwd, head) = match e.worktree.as_deref().filter(|w| Path::new(w).exists()) {
+            Some(w) => (PathBuf::from(w), git::git_ok(Path::new(w), &["rev-parse", "HEAD"]).await.unwrap_or_default()),
+            None => (self.settings.repo.clone(), "main".into()),
+        };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text.as_str(), head.as_str(), cwd.as_path()).hash(&mut h);
+        let cache = self.settings.state.join("docs").join(format!("{:016x}.json", h.finish()));
+        if let Ok(cached) = std::fs::read_to_string(&cache) {
+            if let Ok(v) = serde_json::from_str(&cached) {
+                return Ok(v);
+            }
+        }
+        std::fs::create_dir_all(cache.parent().unwrap())?;
+        let config = cache.with_extension("yaml");
+        std::fs::write(&config, &text)?;
+        let out = self.python(&cwd, &["-m", "expmgr.configdocs", "--config", &config.display().to_string()]).await;
+        let _ = std::fs::remove_file(&config);
+        let out = out?.check("deriving the parameter descriptions")?;
+        let value: Value = serde_json::from_str(out.stdout.trim()).context("configdocs output")?;
+        std::fs::write(&cache, value.to_string())?;
+        Ok(value)
+    }
+
+    /// Validate the config with LightningCLI (--print_config parses and type-checks all of it)
+    pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
+        let e = self.get(name)?;
+        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let config = self.config_path(&e)?.display().to_string();
+        let module = self.manifest().train.module.clone();
+        let out = self.python(&worktree, &["-m", &module, "fit", "--config", &config, "--print_config"]).await?;
+        Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
+    }
+
+    pub fn validate_job(self: &Arc<Self>, name: &str, then_enqueue: bool) -> Result<i64> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !e.status.editable() {
+            bail!("{name} cannot be validated/started in status {}", e.status.as_str());
+        }
+        if then_enqueue && e.status == Status::Queued {
+            bail!("{name} is queued already");
+        }
+        let guard = self.mark_busy(name)?;
+        std::mem::forget(guard); // released by the task
+        let job = self.db().job_start(Some(name), if then_enqueue { "start" } else { "validate" })?;
+        let app = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let result = app.validate(&name).await;
+            {
+                let db = app.db();
+                match result {
+                    Ok((true, log)) => {
+                        let _ = db.job_end(job, true, &log, Some(&json!({"valid": true})));
+                        if then_enqueue {
+                            if let Ok(e) = db.must_get(&name) {
+                                if e.status.editable() && e.status != Status::Queued {
+                                    let _ = db.enqueue(&name);
+                                }
+                            }
+                        }
+                    }
+                    Ok((false, log)) => {
+                        let _ = db.job_end(job, false, &log, Some(&json!({"valid": false})));
+                    }
+                    Err(e) => {
+                        let _ = db.job_end(job, false, &format!("{e:#}"), None);
+                    }
+                }
+            }
+            app.busy.lock().unwrap().remove(&name);
+            app.wake.notify_one();
+        });
+        Ok(job)
+    }
+
+    /// Queue without validation (API option; the validation costs ~15 s)
+    pub fn enqueue_now(&self, name: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !matches!(e.status, Status::Draft | Status::Error) {
+            bail!("{name} cannot be started in status {}", e.status.as_str());
+        }
+        if e.status == Status::Error && !self.config_path(&e).is_ok_and(|p| p.exists()) {
+            bail!("{name} failed during creation; delete and recreate it");
+        }
+        self.db().enqueue(name)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_paths_are_rewritten() {
+        let config = "trainer:\n  default_root_dir: /old\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /old/x\n      sub_dir: null\n  other: null\n";
+        let out = rewrite_output_paths(config, Path::new("/new/run"));
+        assert_eq!(
+            out,
+            "trainer:\n  default_root_dir: /new/run\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /new/run\n      sub_dir: null\n  other: null\n"
+        );
+    }
+}

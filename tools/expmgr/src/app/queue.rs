@@ -1,0 +1,142 @@
+//! The scheduler: the queue, its hold, and the tick that launches the next queued experiment
+
+use super::*;
+
+impl App {
+    pub async fn scheduler(self: Arc<Self>) {
+        // Detached jobs: adopted from a previous server process, and started as their slots free up
+        tokio::spawn(self.clone().job_runner());
+        if let Err(e) = self.recover().await {
+            tracing::error!("recover: {e:#}");
+        }
+        loop {
+            if let Err(e) = self.tick().await {
+                tracing::error!("scheduler: {e:#}");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.settings.tick) => {}
+                _ = self.wake.notified() => {}
+            }
+        }
+    }
+
+    pub async fn tick(self: &Arc<Self>) -> Result<()> {
+        // Adopted processes (started by a previous server process): finalize when gone
+        let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+        for e in &active {
+            let owned = self.owned.lock().unwrap().contains(&e.name);
+            if !owned && e.status != Status::Preparing {
+                if let RunState::Gone { exit } = self.poll(e).await {
+                    self.finalize(&e.name, exit)?;
+                }
+            }
+        }
+        let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
+        let held = self.db().state(QUEUE_HOLD)?.is_some();
+        let mut waiting = None;
+        if !active && !held {
+            // Trainings (or queue scripts) outside of expmgr block the queue, except for experiments marked to ignore
+            // them (e.g. a small CPU debug run next to a GPU training)
+            let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
+            let ignores = |e: &Experiment| e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
+            let next = self.db().with_status(Status::Queued)?.into_iter().find(|e| !blocked || ignores(e));
+            // The head waits while a job writes what it reads
+            let gate = next.as_ref().and_then(|e| Some((e.name.clone(), self.queue_gate(e)?)));
+            if gate.is_some() {
+                waiting = gate;
+            } else {
+                if let Some(next) = next {
+                    if !self.is_busy(&next.name) {
+                        self.db().update(&next.name, &[("status", s("preparing")), ("error", null())])?;
+                        let app = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = app.clone().launch(&next.name).await {
+                                tracing::error!("launch {}: {e:#}", next.name);
+                                let _ = app.db().update(
+                                    &next.name,
+                                    &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))],
+                                );
+                            }
+                            app.busy.lock().unwrap().remove(&next.name);
+                        });
+                    }
+                }
+            }
+        }
+        *self.queue_waiting.lock().unwrap() = waiting;
+        // Keep the imports of running legacy runs fresh
+        let due = now() - *self.last_reimport.lock().unwrap() >= self.settings.reimport_every.as_secs_f64();
+        if due {
+            *self.last_reimport.lock().unwrap() = now();
+            // Running runs (also new ones, started by the shell queue), plus the runs that ended since the last
+            // re-import, so that their import is complete
+            let running = self.running_legacy_runs();
+            let mut runs = running.clone();
+            runs.extend(std::mem::replace(&mut *self.last_running.lock().unwrap(), running));
+            if !runs.is_empty() {
+                let app = self.clone();
+                tokio::spawn(async move {
+                    let _ = app.import(Some(runs.into_iter().collect()), false).await;
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The queue head and why it waits for a job, if it does
+    pub fn queue_waiting(&self) -> Option<(String, String)> {
+        self.queue_waiting.lock().unwrap().clone()
+    }
+
+    /// Training processes that this server did not start
+    pub fn external_processes(&self) -> Vec<procs::TrainingProcess> {
+        let ours: HashSet<i64> = self
+            .db()
+            .list(true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.status.active())
+            .filter_map(|e| e.pid)
+            .map(procs::pgid_of)
+            .collect();
+        procs::training_processes(&self.manifest()).into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
+    }
+
+    /// The queue hold: set after a restart that found interrupted trainings (or by the user); nothing starts while it
+    /// is set
+    pub fn queue_hold(&self) -> Result<Option<Value>> {
+        self.db().state(QUEUE_HOLD)
+    }
+
+    pub fn hold_queue(&self) -> Result<()> {
+        self.db().set_state(QUEUE_HOLD, Some(&json!({"reason": "user", "experiments": [], "since": now()})))
+    }
+
+    /// Lift the hold; with `resume` the interrupted trainings of the hold are resumed first (in their order)
+    pub fn release_queue(&self, resume: bool) -> Result<Value> {
+        let hold = self.queue_hold()?;
+        let names: Vec<String> = hold
+            .as_ref()
+            .and_then(|h| h.get("experiments"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        let (mut resumed, mut errors) = (vec![], vec![]);
+        if resume {
+            // Each resume goes to the head of the queue: in reverse, so that the first ends up first
+            for name in names.iter().rev() {
+                match self.get(name) {
+                    Ok(e) if e.status == Status::Interrupted => match self.resume(name) {
+                        Ok(ckpt) => resumed.push(json!({"name": name, "checkpoint": ckpt})),
+                        Err(err) => errors.push(json!({"name": name, "error": format!("{err:#}")})),
+                    },
+                    _ => {}
+                }
+            }
+            resumed.reverse();
+        }
+        self.db().set_state(QUEUE_HOLD, None)?;
+        self.wake.notify_one();
+        Ok(json!({"resumed": resumed, "errors": errors}))
+    }
+}
