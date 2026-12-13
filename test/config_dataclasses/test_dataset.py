@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 
@@ -20,7 +21,11 @@ def test_attribute_labels_are_identical_across_processes():
     #   depend on the (per process randomized) hash seed
     orders = {
         subprocess.run(
-            [sys.executable, "-c", CODE], env={"PYTHONHASHSEED": str(seed)}, capture_output=True, text=True, check=True
+            [sys.executable, "-c", CODE],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
         for seed in range(5)
     }

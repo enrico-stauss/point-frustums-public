@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import os
+from pathlib import Path
 import signal
 import tarfile
 import types
@@ -73,7 +74,7 @@ def test_download_and_extract_streams_tgz(tmp_path):
 
     dest = tmp_path / "root"
     files = build_streaming.download_and_extract(archive.as_uri(), str(dest))
-    assert sorted(os.path.relpath(f, dest) for f in files) == [
+    assert sorted(Path(os.path.relpath(f, dest)).as_posix() for f in files) == [
         "samples/LIDAR_TOP/a.pcd.bin",
         "samples/LIDAR_TOP/b.pcd.bin",
     ]
@@ -98,7 +99,7 @@ def test_download_and_extract_keeps_preexisting_files(tmp_path):
     (dest / "samples" / "LIDAR_TOP").mkdir(parents=True)
     (dest / "samples" / "LIDAR_TOP" / "a.pcd.bin").write_bytes(b"a" * 100)
     files = build_streaming.download_and_extract(archive.as_uri(), str(dest))
-    assert [os.path.relpath(f, dest) for f in files] == ["samples/LIDAR_TOP/b.pcd.bin"]
+    assert [Path(os.path.relpath(f, dest)).as_posix() for f in files] == ["samples/LIDAR_TOP/b.pcd.bin"]
 
     build_streaming.remove_files(files, str(dest))
     assert (dest / "samples" / "LIDAR_TOP" / "a.pcd.bin").exists()
@@ -142,7 +143,9 @@ def test_download_and_extract_resumes_interrupted_part(tmp_path, monkeypatch):
 
     # The resumed extraction overwrites the (possibly truncated) files of the interrupted one and returns them as well
     files = build_streaming.download_and_extract(archive.as_uri(), str(dest), file_list=file_list)
-    assert sorted(os.path.relpath(f, dest) for f in files) == [f"samples/LIDAR_TOP/{c}.pcd.bin" for c in "abc"]
+    assert sorted(Path(os.path.relpath(f, dest)).as_posix() for f in files) == [
+        f"samples/LIDAR_TOP/{c}.pcd.bin" for c in "abc"
+    ]
     assert sorted(build_streaming.read_file_list(file_list)) == sorted(files)
     for c in "abc":
         assert (dest / "samples" / "LIDAR_TOP" / f"{c}.pcd.bin").read_bytes() == c.encode() * 100

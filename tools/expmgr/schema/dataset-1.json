@@ -91,7 +91,7 @@
       "properties": {
         "id": {"type": "string"},
         "kind": {"enum": ["local", "s3"]},
-        "uri": {"type": "string", "pattern": "^(/|s3://)", "description": "An absolute path or s3://bucket/prefix"},
+        "uri": {"type": "string", "pattern": "^(/|[A-Za-z]:[\\\\/]|s3://)", "description": "An absolute path (POSIX or Windows) or s3://bucket/prefix"},
         "profile": {"type": "string", "description": "The name of the AWS profile to read it with, never a secret"},
         "status": {"enum": ["ok", "unreachable", "absent"]},
         "error": {"type": ["string", "null"]},

@@ -3,8 +3,12 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "aws_keychain_creds.py")
 SECRET = "pf-test-secret-3f9c1a"
+# The fake `security` below is a shell script, and the credential process reads the macOS Keychain
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell for the fake `security`")
 
 
 def _run(tmp_path, service: str) -> subprocess.CompletedProcess:
