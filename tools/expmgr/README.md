@@ -311,7 +311,7 @@ tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
-  web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
+  web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback, frames), launch.py, importer.py, render.py,
               ledger.py (object ledgers), configdocs.py (parameter descriptions), job.py (progress and result of a job)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py

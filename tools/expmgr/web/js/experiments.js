@@ -1,0 +1,400 @@
+/* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
+import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { refreshSched } from "./main.js";
+import { newExperimentDialog } from "./newexp.js";
+
+// --- experiments overview ---------------------------------------------------------------------------------------------
+export async function experimentsPage(main) {
+  main.innerHTML = `<div class="empty">Loading…</div>`;
+  const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
+  const draw = async () => {
+    const [list, sys, groups] = await Promise.all([api("/experiments"), api("/system"), api("/groups")]);
+    const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
+    const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
+    const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
+    const history = list.filter((e) => !running.includes(e) && !queue.includes(e) && !drafts.includes(e));
+    const focused = document.activeElement && document.activeElement.id === "hist-filter";
+    morph(main, `
+      <div class="row section"><h1 class="grow">Experiments</h1>
+        <button title="Create an experiment: fork one, or start from config files or the base config" class="primary" id="new-exp">＋ New experiment</button></div>
+      ${recoveryBanner(sys, queue)}
+      <div class="section"><div class="section-head"><h2>Running</h2></div>
+        <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
+      <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}</span>
+        ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
+        <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
+      <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
+        <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
+      <div class="section"><div class="section-head row"><h2>History</h2>
+        <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
+        <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
+        <button title="Compare the selected runs (metrics overlaid)" id="cmp-btn" ${state.selected.size < 1 ? "disabled" : ""}>Compare ${state.selected.size || ""}</button></div>
+        ${historyGroups(history, list, groups, state)}</div>`);
+    if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+    $("#new-exp").onclick = () => newExperimentDialog({});
+    bindQueue($("#queue"), queue.map((e) => e.name), draw);
+    main.querySelectorAll("[data-act]").forEach((b) => (b.onclick = (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
+    $("#hist-filter").oninput = (ev) => { state.filter = ev.target.value; draw(); };
+    $("#hist-group").onchange = (ev) => { state.group = ev.target.value; draw(); };
+    main.querySelectorAll("details[data-hgroup]").forEach((d) => (d.ontoggle = () => {
+      d.open ? state.closed.delete(d.dataset.hgroup) : state.closed.add(d.dataset.hgroup);
+    }));
+    main.querySelectorAll("th[data-sort]").forEach((th) => th.onclick = () => {
+      state.dir = state.sort === th.dataset.sort ? -state.dir : -1; state.sort = th.dataset.sort; draw();
+    });
+    main.querySelectorAll("input[data-sel]").forEach((cb) => cb.onchange = () => {
+      cb.checked ? state.selected.add(cb.dataset.sel) : state.selected.delete(cb.dataset.sel); draw();
+    });
+    $("#cmp-btn").onclick = () => { location.hash = "#/compare?names=" + [...state.selected].map(enc).join(","); };
+  };
+  await draw();
+  refreshSched();
+  every(5000, () => { if (!document.querySelector(".queue li.dragging") && !document.querySelector("dialog[open]")) draw(); });
+}
+
+export function queueHint(sys, queue) {
+  if (!queue.length) return "";
+  if (sys.queue_hold) return "On hold: nothing new starts until you continue. Drag to reorder.";
+  if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
+  if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
+  if (sys.queue_waiting) return `${esc(sys.queue_waiting.experiment)}: ${esc(sys.queue_waiting.reason)}. Drag to reorder.`;
+  return "Starting… Drag to reorder.";
+}
+
+/* Trainings that ended without shutting down (crash, reboot, killed): resume them from their newest checkpoint. After
+   a restart that found such trainings, the queue waits for this decision. */
+export function recoveryBanner(sys, queue) {
+  const items = sys.interrupted || [];
+  const held = sys.queue_hold && sys.queue_hold.reason === "interrupted";
+  if (!items.length && !held) return "";
+  const list = items.map((i) => `<li><a href="#/exp/${ep(i.name)}">${esc(i.name)}</a>
+      <span class="faint small">${i.checkpoint ? `from <span class="mono">${esc(i.checkpoint)}</span> (saved ${ago(i.checkpoint_time)})` : "no checkpoint: start a fork instead"}</span>
+      ${i.checkpoint && !held ? `<button title="Continue this training from its newest checkpoint, first in the queue" class="icon" data-act="resume" data-name="${esc(i.name)}">⟳ Resume</button>` : ""}</li>`).join("");
+  const waiting = queue.length ? `The queue (${queue.length}) waits.` : "";
+  return `<div class="card section recovery">
+    <h3>${held ? "Interrupted by a crash or reboot" : "Interrupted trainings"}</h3>
+    <div class="small muted">${held ? `These trainings ended without shutting down while expmgr was not running. ${waiting}` : "These trainings ended without shutting down (crash, reboot or killed)."}</div>
+    <ul>${list}</ul>
+    ${held ? `<div class="row"><button title="Resume the interrupted trainings first, then start the queue again" class="primary" data-act="release-resume" data-name="">⟳ Resume and continue the queue</button>
+      <button title="Start the queue again; the interrupted trainings stay interrupted (resume them later)" data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
+}
+
+export function progressBlock(e) {
+  const p = e.progress || {};
+  const frac = p.fraction ?? 0;
+  const epoch = p.epoch !== null && p.epoch !== undefined ? `${p.epoch + 1}/${p.max_epochs ?? "?"}` : "–";
+  const etaLeft = p.eta ? p.eta - now() : null;
+  // Two bars as in the old dashboard: the current epoch (or validation) and the whole run
+  const live = ["training", "validating", "stalled"].includes(p.phase);
+  const bars = [];
+  if (live && p.phase === "validating" && p.batches) {
+    bars.push(["Validation", "", p.batch / p.batches, `${p.batch ?? 0}/${p.batches} batches`]);
+  } else if (live && p.steps_per_epoch && p.step !== null && p.step !== undefined && p.epoch !== null && p.epoch !== undefined) {
+    const inEpoch = Math.min(1, Math.max(0, (p.step - p.epoch * p.steps_per_epoch) / p.steps_per_epoch));
+    const ends = p.s_per_step ? ` · ends ${clock(now() + (1 - inEpoch) * p.steps_per_epoch * p.s_per_step)}` : "";
+    bars.push([`Epoch ${p.epoch + 1}`, "", inEpoch, `${Math.floor(100 * inEpoch)} %${ends}`]);
+  }
+  bars.push(["Run", phaseOf(e) === "finished" ? "done" : "", frac, `${Math.floor(100 * frac)} %${live && p.eta ? " · ends " + clock(p.eta) : ""}`]);
+  return `
+    <div class="pbars">${bars.map(([label, cls, f, info]) => `<div class="pbar">
+      <div class="head"><span class="l">${esc(label)}</span><span class="i">${info}</span></div>
+      <div class="progress ${cls}"><div style="width:${(100 * Math.min(1, f)).toFixed(1)}%"></div></div></div>`).join("")}</div>
+    <div class="stats">
+      <div class="stat"><div class="v">${(frac * 100).toFixed(1)}%</div><div class="l">done</div></div>
+      <div class="stat"><div class="v">${epoch}</div><div class="l">epoch</div></div>
+      <div class="stat"><div class="v">${p.step ?? "–"}<span class="faint small">/${p.total_steps ?? "?"}</span></div><div class="l">step</div></div>
+      <div class="stat"><div class="v">${p.s_per_step ? p.s_per_step.toFixed(2) : "–"}</div><div class="l">s / step</div></div>
+      <div class="stat"><div class="v">${etaLeft !== null ? dur(etaLeft) : "–"}</div><div class="l">left${p.eta ? " · " + clock(p.eta) : ""}</div></div>
+      ${p.val_duration ? `<div class="stat"><div class="v">${dur(p.val_duration)}</div><div class="l">validation</div></div>` : ""}
+    </div>`;
+}
+
+export function metricLine(e) {
+  const s = e.summary || {};
+  const parts = summaryDefs().filter((d) => s[d.key]).map((d) => `${esc(summaryLabel(d))} <b class="num">${num(s[d.key].last, d.digits)}</b>`);
+  return parts.length ? `<div class="small muted">${parts.join(" · ")}</div>` : "";
+}
+
+export function runningCard(e) {
+  const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
+  return `<div class="card exp-card">
+    <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
+    ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+    ${progressBlock(e)}${metricLine(e)}</div>`;
+}
+
+export function queueItem(e, i) {
+  return `<li data-name="${esc(e.name)}">
+    <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
+    <span class="pos">${i + 1}</span>
+    <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
+    <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
+    ${behindText(e) ? `<span class="faint small hide-phone">${esc(behindText(e))}</span>` : ""}
+    <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
+    <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
+    <button class="icon" data-act="unqueue" data-name="${esc(e.name)}" title="Back to drafts">Unqueue</button></li>`;
+}
+
+export function draftCard(e) {
+  const err = e.status === "error" ? `<div class="msg err small">${esc((e.error || "").slice(0, 400))}</div>` : "";
+  const busy = e.status === "creating" || e.busy;
+  return `<div class="card exp-card">
+    <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a></div>
+    ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+    <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}${behindText(e) ? " · " + esc(behindText(e)) : ""}</div>${err}
+    <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
+      <button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Queue</button>
+      <span class="grow"></span>
+      <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
+}
+
+/* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
+export function historyGroups(history, all, groups, state) {
+  const f = state.filter.toLowerCase();
+  const rows = history.filter((e) => (!state.group || e.group === state.group) && (!f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f)));
+  if (!rows.length) return `<div class="card empty">No runs.</div>`;
+  const byGroup = new Map();
+  for (const e of rows) { if (!byGroup.has(e.group)) byGroup.set(e.group, []); byGroup.get(e.group).push(e); }
+  const last = (e) => e.ended || (e.progress && e.progress.last_beat) || e.created;
+  const order = [...byGroup.keys()].sort((a, b) => Math.max(...byGroup.get(b).map(last)) - Math.max(...byGroup.get(a).map(last)));
+  return order.map((g) => {
+    const info = groups.find((x) => x.name === g) || {};
+    const baseline = all.find((e) => e.name === info.baseline);
+    return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
+      <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
+        ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
+        ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}
+        <span class="grow"></span>${all.some((e) => e.group === g && e.behind && e.behind.commits > 0) ? `<button class="icon" data-act="rebase-group" data-name="${esc(g)}" title="Rebase every draft and queued experiment of the group onto main (a report per experiment)">Rebase drafts onto main</button>` : ""}<button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
+      ${historyTable(byGroup.get(g), state, baseline)}</details>`;
+  }).join("");
+}
+
+/* A delta against the baseline in text ink with a sign glyph (never color alone) */
+export function delta(v, b, higherIsBetter, digits) {
+  if (v === null || v === undefined || b === null || b === undefined || !isFinite(v) || !isFinite(b)) return "";
+  const d = v - b;
+  if (Math.abs(d) < Math.pow(10, -digits) / 2) return `<span class="delta">±0</span>`;
+  const better = higherIsBetter ? d > 0 : d < 0;
+  return `<span class="delta ${better ? "better" : "worse"}">${d > 0 ? "▲" : "▼"}${Math.abs(d).toFixed(digits)}</span>`;
+}
+
+export function historyTable(list, state, baseline) {
+  const rows = list.slice();
+  const defs = summaryDefs();
+  const keys = {
+    name: (e) => e.name,
+    ended: (e) => e.ended || (e.progress && e.progress.last_beat) || e.created,
+    epochs: (e) => e.progress?.epoch ?? -1,
+  };
+  // Summary columns sort as s:<key>; runs without the metric go last when sorted best first
+  for (const d of defs) keys["s:" + d.key] = (e) => e.summary?.[d.key]?.last ?? (d.better === "min" ? Infinity : -Infinity);
+  const key = keys[state.sort] || keys.ended;
+  rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
+  if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
+  const b = baseline ? baseline.summary || {} : {};
+  const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
+  return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
+    ${defs.map((d) => th("s:" + d.key, esc(summaryLabel(d)), "n")).join("")}</tr></thead><tbody>
+    ${rows.map((e) => {
+      const s = e.summary || {}, p = e.progress || {};
+      const isBase = baseline && e.name === baseline.name;
+      const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
+      return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
+        <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
+        <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
+        <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
+        ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${d(s[m.key]?.last, b[m.key]?.last, m.better !== "min", m.digits)}</td>`).join("")}</tr>`;
+    }).join("")}</tbody></table></div>`;
+}
+
+export async function action(act, name, after) {
+  try {
+    if (act === "start") {
+      const r = await api(`/experiments/${ep(name)}/start`, { method: "POST" });
+      toast(`Validating the config of ${name}, then queueing it…`);
+      if (after) after();
+      const job = await waitJob(r.job);
+      if (job.status === "done") toast(`${name} is queued`);
+      else showError(`The config of ${name} is invalid — not started`, job.log);
+    } else if (act === "rebase" || act === "rebase-group") {
+      const what = act === "rebase" ? name : `the drafts and queued experiments of ${name}`;
+      if (!confirm(`Rebase ${what} onto main? Uncommitted code changes and the config are kept; on a conflict nothing changes.`)) return;
+      const r = await api(act === "rebase" ? `/experiments/${ep(name)}/rebase` : `/groups/${enc(name)}/rebase`, { method: "POST", json: { onto: "main" } });
+      toast(`Rebasing ${what} onto main…`);
+      if (after) after();
+      const job = await waitJob(r.job);
+      showError(job.status === "done" ? `Rebased ${what} onto main` : `Rebase of ${what}: not (all) done`, job.log);
+    } else if (act === "stop") {
+      if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
+      const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
+      toast(`${name}: ${r.result}`);
+    } else if (act === "archive-group") {
+      const list = (await api("/experiments")).filter((e) => e.group === name && !e.archived && !["running", "preparing", "stopping", "queued", "creating"].includes(e.status) && !e.alive);
+      if (!list.length) return toast("Nothing to archive");
+      if (!confirm(`Archive the ${list.length} runs of ${name}? They are hidden from the lists and kept (unarchive them on the System page).`)) return;
+      for (const e of list) await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { archived: true } });
+      toast(`${list.length} runs of ${name} archived`);
+    } else if (act === "restart") {
+      if (!confirm(`Start ${name} over? Its run is kept aside (renamed), and the experiment becomes a draft again: edit its config if you like, then queue it.`)) return;
+      const r = await api(`/experiments/${ep(name)}/restart`, { method: "POST" });
+      toast(r.old_run ? `${name} is a draft again; the old run is in ${r.old_run.split("/").pop()}` : `${name} is a draft again`);
+    } else if (act === "resume") {
+      const r = await api(`/experiments/${ep(name)}/resume`, { method: "POST" });
+      toast(`${name} resumes from ${r.checkpoint} (first in the queue)`);
+    } else if (act === "release-resume") {
+      const r = await api("/queue/hold?resume=1", { method: "DELETE" });
+      for (const e of r.errors) showError(`${e.name} cannot be resumed`, e.error);
+      toast(r.resumed.length ? `Resuming ${r.resumed.map((x) => x.name).join(", ")}; the queue continues after` : "The queue continues");
+    } else if (act === "release") {
+      await api("/queue/hold", { method: "DELETE" });
+      toast("The queue continues");
+    } else if (act === "hold") {
+      await api("/queue/hold", { method: "POST" });
+      toast("The queue is on hold");
+    } else if (act === "unqueue") {
+      const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
+      toast(r.result === "resume cancelled" ? `${name}: resume cancelled` : `${name} is a draft again`);
+    } else if (act === "delete") {
+      const choice = await deleteDialog(name);
+      if (!choice) return;
+      await api(`/experiments/${ep(name)}${choice.withRun ? "?run=1" : ""}`, { method: "DELETE" });
+      toast(`${name} deleted`);
+      if (location.hash.startsWith("#/exp/")) location.hash = "#/";
+    } else if (act === "up" || act === "down") {
+      const items = [...document.querySelectorAll("#queue li")].map((li) => li.dataset.name);
+      const i = items.indexOf(name), j = act === "up" ? i - 1 : i + 1;
+      if (j < 0 || j >= items.length) return;
+      [items[i], items[j]] = [items[j], items[i]];
+      await api("/queue", { method: "PUT", json: { order: items } });
+    }
+    if (after) await after();
+    refreshSched();
+  } catch (e) {
+    showError(e.message);
+  }
+}
+
+export async function deleteDialog(name) {
+  const e = await api(`/experiments/${ep(name)}`);
+  const body = e.kind === "imported"
+    ? `<p style="margin:0">This removes the TensorBoard run from expmgr; it is not imported again (restore it on the System page). Its files stay unless you tick:</p>
+        <label class="check"><input type="checkbox" id="del-run"> Also delete the run's files: <span class="mono small">${esc(e.run_dir || "")}</span> (TensorBoard logs, checkpoints, ledgers)</label>`
+    : `<p style="margin:0">This removes its worktree, <b>including uncommitted code changes</b>. The branch <code>${esc(e.branch || "")}</code> is kept if it holds snapshots of code that ran; an empty run directory goes.</p>
+        <label class="check"><input type="checkbox" id="del-run"> Also delete the run directory (logs, checkpoints, metrics)</label>`;
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
+      <div class="dlg-body">${body}</div>
+      <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+    document.body.append(d);
+    let result = null;
+    d.querySelector("#del-no").onclick = () => d.close();
+    d.querySelector("#del-yes").onclick = () => { result = { withRun: d.querySelector("#del-run").checked }; d.close(); };
+    d.addEventListener("close", () => { d.remove(); resolve(result); });
+    d.showModal();
+  });
+}
+
+/* Text with a Copy button (error messages, job logs). Over plain http (phone in the LAN) the Clipboard API is not
+   available: then a selected textarea is copied with execCommand. */
+export const copyBlock = (text, cls = "", style = "") =>
+  `<div class="copyable"><button class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
+export async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return; } catch (err) { /* denied: the fallback below */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
+  (document.querySelector("dialog[open]") || document.body).append(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy failed");
+}
+// (i) buttons of charts and panels: the explanation, toggled below the heading (tooltips do not work on touch)
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-help]");
+  if (!b) return;
+  ev.preventDefault();
+  const head = b.closest(".chart-title, h3, h2") || b.parentElement;
+  const next = head.nextElementSibling;
+  if (next && next.classList.contains("chart-help")) { next.remove(); return; }
+  head.insertAdjacentHTML("afterend", `<div class="chart-help">${esc(b.dataset.help)}</div>`);
+});
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("[data-copy]");
+  if (!b) return;
+  ev.preventDefault();
+  const pre = b.parentElement.querySelector("pre");
+  try { await copyText(pre.textContent); b.textContent = "Copied"; }
+  catch (err) { b.textContent = "Copy failed"; }
+  setTimeout(() => (b.textContent = "Copy"), 1500);
+});
+
+export function showError(title, detail) {
+  // A long message without details: copyable as the detail
+  if (!detail && String(title).length > 80) [title, detail] = ["Error", title];
+  const d = document.createElement("dialog");
+  d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", "max-height:50vh") : ""}</div>
+    <div class="dlg-foot"><button class="primary">Close</button></div>`;
+  document.body.append(d);
+  d.querySelector(".dlg-foot button").onclick = () => d.close();
+  d.addEventListener("close", () => d.remove());
+  d.showModal();
+}
+
+/* Drag to reorder with pointer events (works with touch, unlike HTML5 drag and drop on iOS) */
+export function bindQueue(ol, names, after) {
+  if (!ol) return;
+  ol.querySelectorAll(".handle").forEach((handle) => {
+    handle.onpointerdown = (ev) => {
+      ev.preventDefault();
+      const li = handle.closest("li");
+      const items = [...ol.children];
+      const rects = items.map((x) => x.getBoundingClientRect());
+      const startY = ev.clientY;
+      const from = items.indexOf(li);
+      let to = from;
+      li.classList.add("dragging");
+      handle.setPointerCapture(ev.pointerId);
+      const move = (e) => {
+        const dy = e.clientY - startY;
+        li.style.transform = `translateY(${dy}px)`;
+        const center = rects[from].top + rects[from].height / 2 + dy;
+        to = rects.findIndex((r) => center < r.top + r.height / 2);
+        if (to < 0) to = items.length - 1;
+        const h = rects[from].height + 6;
+        items.forEach((x, k) => {
+          if (x === li) return;
+          let shift = 0;
+          if (from < to && k > from && k <= to) shift = -h;
+          if (from > to && k >= to && k < from) shift = h;
+          x.style.transform = shift ? `translateY(${shift}px)` : "";
+          x.style.transition = "transform .12s";
+        });
+      };
+      const up = async () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+        items.forEach((x) => { x.style.transform = ""; x.style.transition = ""; });
+        li.classList.remove("dragging");
+        if (to === from) return;
+        const order = names.slice();
+        const [moved] = order.splice(from, 1);
+        order.splice(to, 0, moved);
+        try {
+          await api("/queue", { method: "PUT", json: { order } });
+          toast(`Queue: ${order.join(" → ")}`);
+        } catch (e) { showError(e.message); }
+        after();
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    };
+  });
+}
