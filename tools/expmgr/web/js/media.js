@@ -1,0 +1,295 @@
+/* expmgr web UI: The Point clouds and Images tabs */
+import { $, api, enc, ep, esc, every, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
+import { panel } from "./data.js";
+import { showError } from "./experiments.js";
+import { route } from "./main.js";
+import { bindCompareControls, compareControlsHtml, comparedWith, frameCache, loadView, setView } from "./metrics.js";
+
+export async function loadFrame(name, id) {
+  const key = name + "/" + id;
+  if (frameCache.has(key)) { const v = frameCache.get(key); frameCache.delete(key); frameCache.set(key, v); return v; }
+  const [res, boxes] = await Promise.all([
+    api(`/experiments/${ep(name)}/pointclouds/${id}/points`, { raw: true }),
+    api(`/experiments/${ep(name)}/pointclouds/${id}/boxes`),
+  ]);
+  const frame = { points: await res.arrayBuffer(), boxes: boxes.boxes || {}, meta: boxes.meta || {}, n: boxes.n_points };
+  frameCache.set(key, frame);
+  while (frameCache.size > 8) frameCache.delete(frameCache.keys().next().value);
+  return frame;
+}
+
+export async function pointcloudsTab(el, e) {
+  const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
+  const byTag = new Map();
+  for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
+  const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const [ckpts, info, vs] = await Promise.all([
+    api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
+    api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
+    loadView(e.name),
+  ]);
+  // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
+  const PC = { mode: 1, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
+  const pcSaved = vs.pc && typeof vs.pc === "object" ? vs.pc : {};
+  const pc = Object.fromEntries(Object.entries(PC).map(([k, d]) => [k, typeof pcSaved[k] === typeof d ? pcSaved[k] : d]));
+  const keepPc = (changes) => setView(e.name, { pc: { ...pcSaved, ...Object.assign(pc, changes) } });
+  ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
+  const canRender = ckpts.length > 0;
+  const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
+  // Imported runs: the worktree the run's code is in (guessed from the queue scripts; selectable)
+  const codeSel = e.kind === "managed" ? "" : `<label class="field" style="margin-top:6px">Code <select id="r-code">
+      ${info.code ? "" : `<option value="">unknown, choose the worktree</option>`}
+      ${info.worktrees.map((w) => `<option value="${esc(w)}" ${w === info.code ? "selected" : ""}>${esc(rel(w))}</option>`).join("")}</select></label>`;
+  el.innerHTML = `
+    <div class="viewer-wrap">
+      <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
+        <div class="hud"><button title="Perspective view (drag to orbit)" class="icon" id="v-3d">3D</button><button title="Bird's-eye view from above" class="icon" id="v-bev">BEV</button></div>
+        ${list.length ? "" : `<div class="loading">No point clouds logged yet. Validation samples are logged at every validation, training frames every n steps (Overview → logging options); or render one from a checkpoint.</div>`}</div>
+      <div class="side">
+        <div class="card"><h3>Frame</h3>
+          <select id="pc-tag" style="width:100%">${tags.map((t) => `<option>${esc(t)}</option>`).join("")}</select>
+          <div style="margin-top:8px"><input type="range" id="pc-step" min="0" max="0" value="0"></div>
+          <div class="small muted num" id="pc-step-label"></div>
+          <div class="small faint" id="pc-info" style="margin-top:6px"></div>
+          ${list.length ? `<div class="row" style="margin-top:8px"><button class="icon" id="pc-del" title="Delete this frame">Delete frame</button><button class="icon" id="pc-del-tag" title="Delete every frame of this tag">Delete all of this tag</button></div>` : ""}</div>
+        <div class="card"><h3>Display</h3>
+          <label class="field">Color by <select id="pc-mode">${[[1, "Intensity"], [0, "Height"], [2, "Range"], [3, "Gray"]].map(([v, l]) => `<option value="${v}" ${pc.mode === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="${pc.size}"></label>
+          <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" ${pc.gt ? "checked" : ""}><span class="swatch" style="background:#2fd65a"></span>Targets</label>
+            <label class="check"><input type="checkbox" id="pc-det" ${pc.det ? "checked" : ""}><span class="swatch" style="background:#ff8a3d"></span>Detections</label>
+            <label class="check" title="An arrow per box from its centre to where it is in 1 s (from 0.2 m/s; frames logged before the velocities were stored have none)"><input type="checkbox" id="pc-vel" ${pc.velocity ? "checked" : ""}>Velocity</label></div>
+          <label class="field" style="margin-top:6px">Min. score <span class="num" id="pc-score-v">${pc.minScore.toFixed(2)}</span><input type="range" id="pc-score" min="0" max="1" step="0.05" value="${pc.minScore}"></label>
+          <div id="pc-classes" class="row small" style="margin-top:6px"></div>
+          <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
+        ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
+          <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("")}</select></label>
+          ${codeSel}
+          <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
+            <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
+          <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
+          <div class="row" style="margin-top:8px"><button title="Run the checkpoint on these samples (CPU) and add the frames here" id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
+      </div></div>
+    <div id="pc-cams" hidden></div>`;
+  if (!list.length && !canRender) return;
+  let viewer;
+  try { viewer = new PointViewer($("#viewer")); } catch (err) { $("#viewer").innerHTML = `<div class="loading">${esc(err.message)}</div>`; return; }
+  onCleanup(() => viewer.destroy());
+  viewer.update({ ...pc });
+  // The camera images of the frame (if its sample's images are on disk) follow the viewer's box settings
+  const cams = new CameraViews($("#pc-cams"));
+  onCleanup(() => cams.destroy());
+  const viewerUpdate = viewer.update.bind(viewer);
+  viewer.update = (settings) => { viewerUpdate(settings); cams.update({ ...viewer.settings }); };
+  $("#v-3d").onclick = () => viewer.setView("3d");
+  $("#v-bev").onclick = () => viewer.setView("bev");
+  const ov = $("#ov");
+  let classesShown = null, frame = null;
+  const counts = () => { const c = viewer.counts(); $("#pc-counts").textContent = `${c.gt} targets · ${c.det} detections shown`; };
+  const show = async () => {
+    const tag = $("#pc-tag").value;
+    const frames = byTag.get(tag) || [];
+    if (!frames.length) return;
+    const slider = $("#pc-step");
+    slider.max = frames.length - 1;
+    const f = frames[Math.min(+slider.value, frames.length - 1)];
+    $("#pc-step-label").textContent = `step ${f.step}${f.epoch !== null ? " · epoch " + (f.epoch + 1) : ""} · ${frames.indexOf(f) + 1}/${frames.length}`;
+    ov.textContent = "loading…";
+    frame = await loadFrame(e.name, f.id);
+    viewer.setFrame(frame);
+    cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points }, { ...viewer.settings });
+    const classes = frame.meta.classes || [];
+    if (!classesShown) classesShown = new Set(classes.map((_, i) => i));
+    $("#pc-classes").innerHTML = classes.map((c, i) => `<label class="check"><input type="checkbox" data-c="${i}" ${classesShown.has(i) ? "checked" : ""}>${esc(c)}</label>`).join("");
+    $("#pc-classes").querySelectorAll("input").forEach((cb) => (cb.onchange = () => {
+      cb.checked ? classesShown.add(+cb.dataset.c) : classesShown.delete(+cb.dataset.c);
+      viewer.update({ classes: classesShown }); counts();
+    }));
+    viewer.update({ classes: classes.length ? classesShown : null });
+    ov.textContent = `${f.n_points.toLocaleString()} points · ${(f.bytes / 1024).toFixed(0)} kB · ${f.source}`;
+    $("#pc-info").innerHTML = `${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}`;
+    counts();
+  };
+  $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
+  $("#pc-step").oninput = show;
+  $("#pc-mode").onchange = (ev) => { viewer.update({ mode: +ev.target.value }); keepPc({ mode: +ev.target.value }); };
+  const current = () => { const frames = byTag.get($("#pc-tag").value) || []; return frames[Math.min(+$("#pc-step").value, frames.length - 1)]; };
+  if ($("#pc-del")) $("#pc-del").onclick = async () => {
+    const f = current();
+    if (!f || !confirm(`Delete the frame ${f.tag} (step ${f.step})?`)) return;
+    await api(`/experiments/${ep(e.name)}/pointclouds/${f.id}`, { method: "DELETE" });
+    toast("Frame deleted"); route();
+  };
+  if ($("#pc-del-tag")) $("#pc-del-tag").onclick = async () => {
+    const tag = $("#pc-tag").value, n = (byTag.get(tag) || []).length;
+    if (!confirm(`Delete all ${n} frames of ${tag}?`)) return;
+    await api(`/experiments/${ep(e.name)}/pointclouds?tag=${enc(tag)}`, { method: "DELETE" });
+    toast(`${n} frames deleted`); route();
+  };
+  $("#pc-size").oninput = (ev) => { viewer.update({ size: +ev.target.value }); keepPc({ size: +ev.target.value }); };
+  $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); keepPc({ gt: ev.target.checked }); counts(); };
+  $("#pc-det").onchange = (ev) => { viewer.update({ det: ev.target.checked }); keepPc({ det: ev.target.checked }); counts(); };
+  $("#pc-vel").onchange = (ev) => { viewer.update({ velocity: ev.target.checked }); keepPc({ velocity: ev.target.checked }); };
+  $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); keepPc({ minScore: +ev.target.value }); counts(); };
+  const go = $("#r-go");
+  if (go) go.onclick = async () => {
+    go.disabled = true;
+    $("#r-msg").textContent = "rendering on the CPU…";
+    try {
+      const body = { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value };
+      if ($("#r-code")) body.code = $("#r-code").value;
+      const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: body });
+      const job = await waitJob(r.job);
+      if (job.status === "done") { toast("Rendered"); route(); } else showError("Rendering failed", job.log);
+    } catch (err) { showError(err.message); }
+    go.disabled = false;
+    $("#r-msg").textContent = "";
+  };
+  if (tags.length) {
+    $("#pc-step").max = byTag.get(tags[0]).length - 1;
+    $("#pc-step").value = byTag.get(tags[0]).length - 1;
+    await show();
+  }
+}
+
+// Images
+/* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
+   slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
+   shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
+   epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
+   current one. */
+export async function imagesTab(el, e) {
+  const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
+  const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
+  const kindOf = (i) => i.tag.split(":")[0];
+  const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
+  let list = await load(e.name);
+  if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
+  const [allList, groups] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
+  const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
+  const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+  const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
+  el.innerHTML = `<div class="gallery">
+    <div class="row section gallery-controls">
+      <select id="img-tag" aria-label="Kind"></select>
+      <button id="img-prev" aria-label="Previous image">‹</button>
+      <input type="range" id="img-slider" min="0" value="0" aria-label="Training progress">
+      <button id="img-next" aria-label="Next image">›</button>
+    </div>
+    <div class="row section"><span class="grow"></span>${compareControlsHtml(all, baseline !== e.name ? baseline : null, selected, e.group)}</div>
+    <div class="gal-panels" id="gal-panels"></div></div>`;
+  const sel = $("#img-tag"), slider = $("#img-slider");
+  const panels = [{ name: e.name, list, spe: e.progress?.steps_per_epoch }];
+  let shown = [], pos = 0;
+  const panelHtml = (p, k) => `<div class="gal-panel"><div class="gal-head"><b>${esc(shortOf(p.name))}</b>${k ? ` <span class="faint small">${esc(p.group || "")}</span>` : ""}</div>
+    <div class="small muted gal-cap" id="gal-cap${k}"></div><a id="gal-link${k}" target="_blank" rel="noopener"><img id="gal-img${k}" alt=""></a></div>`;
+  const layout = () => {
+    $("#gal-panels").innerHTML = panels.map(panelHtml).join("");
+    $("#gal-panels").classList.toggle("two", panels.length === 2);
+    $("#gal-panels").classList.toggle("many", panels.length > 2);
+  };
+  const fill = () => {
+    const kinds = [...new Set(list.map(kindOf))].sort();
+    const cur = sel.value;
+    sel.innerHTML = (kinds.length > 1 ? `<option value="">All (${list.length})</option>` : "") +
+      kinds.map((x) => `<option value="${esc(x)}">${esc(x)} (${list.filter((i) => kindOf(i) === x).length})</option>`).join("");
+    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  };
+  const ofKind = (l) => l.filter((i) => !sel.value || kindOf(i) === sel.value);
+  // Training progress of an image: epochs if every shown run knows its steps per epoch, else steps
+  const byEpoch = () => panels.every((p) => p.spe);
+  const progressOf = (p, i) => (byEpoch() ? i.step / p.spe : i.step);
+  const fmt = (p, i) => `step ${i.step.toLocaleString()}` + (p.spe ? ` · epoch ${(i.step / p.spe).toFixed(2)}` : "");
+  const put = (k, src, alt) => {
+    const img = $(`#gal-img${k}`);
+    if (!img) return;
+    img.dataset.want = src;
+    const pre = new Image();
+    pre.onload = () => { if (img.dataset.want === src) { img.src = src; img.alt = alt; $(`#gal-link${k}`).href = src; } };
+    pre.src = src;
+  };
+  const srcOf = (p, i) => `/api/experiments/${ep(p.name)}/images/${i.id}`;
+  const show = (k) => {
+    if (!shown.length) return;
+    pos = Math.max(0, Math.min(shown.length - 1, k));
+    slider.value = pos;
+    const lead = panels[0], it = shown[pos];
+    $("#gal-cap0").textContent = `${pos + 1} / ${shown.length} · ${fmt(lead, it)} · ${sampleOf(it)}`;
+    put(0, srcOf(lead, it), it.tag);
+    [pos - 1, pos + 1].filter((x) => x >= 0 && x < shown.length).forEach((x) => { new Image().src = srcOf(lead, shown[x]); });
+    panels.slice(1).forEach((p, n) => {
+      const k2 = n + 1, l = ofKind(p.list);
+      if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
+      const target = progressOf(lead, it);
+      const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+      const unit = byEpoch() ? "epochs" : "steps";
+      const off = progressOf(p, best) - target;
+      $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+        (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
+      put(k2, srcOf(p, best), best.tag);
+    });
+  };
+  const select = (keepPosition) => {
+    const atEnd = !shown.length || pos === shown.length - 1;
+    const current = shown[pos]?.id;
+    shown = ofKind(list);
+    slider.max = Math.max(0, shown.length - 1);
+    slider.disabled = shown.length < 2;
+    const k = keepPosition && !atEnd ? shown.findIndex((i) => i.id === current) : -1;
+    show(k >= 0 ? k : shown.length - 1);
+  };
+  const compareWith = async (names) => {
+    const loaded = await Promise.all(names.map(async (name) => {
+      const x = all.find((o) => o.name === name);
+      let l = [];
+      try { l = await load(name); } catch (err) { /* no images */ }
+      return { name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch };
+    }));
+    panels.length = 1;
+    panels.push(...loaded);
+    layout();
+    select(true);
+  };
+  fill();
+  sel.onchange = () => select(false);
+  slider.oninput = () => show(+slider.value);
+  $("#img-prev").onclick = () => show(pos - 1);
+  $("#img-next").onclick = () => show(pos + 1);
+  bindCompareControls(el, e.name, baseline, (names) => compareWith(names));
+  const key = (ev) => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement !== slider) return;
+    if (ev.key === "ArrowLeft") { show(pos - 1); ev.preventDefault(); }
+    if (ev.key === "ArrowRight") { show(pos + 1); ev.preventDefault(); }
+  };
+  document.addEventListener("keydown", key);
+  onCleanup(() => document.removeEventListener("keydown", key));
+  if (selected.length) await compareWith(selected);
+  else { layout(); select(false); }
+  // Running experiments get new images (any panel); the slider follows them while it is at the newest image
+  every(60000, async () => {
+    if (!e.alive && !panels.slice(1).some((p) => all.find((o) => o.name === p.name)?.alive)) return;
+    const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
+    if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
+    fresh.forEach((l, k) => (panels[k].list = l));
+    list = panels[0].list;
+    fill();
+    select(true);
+  });
+}
+
+// Log
+export async function logTab(el, e) {
+  let bytes = 60000;
+  el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
+  const pre = $("#log");
+  const load = async () => {
+    const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = r.text || "(empty)";
+    $("#log-path").textContent = r.path || "";
+    if (atBottom || $("#follow").checked) pre.scrollTop = pre.scrollHeight;
+  };
+  $("#more").onclick = () => { bytes *= 4; load(); };
+  await load();
+  pre.scrollTop = pre.scrollHeight;
+  every(4000, () => { if ($("#follow").checked) load(); });
+}

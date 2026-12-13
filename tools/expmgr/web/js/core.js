@@ -1,0 +1,213 @@
+/* expmgr web UI: Shared helpers, the API client, the page state (current project, cleanups, unsaved-config check) */
+import { route } from "./main.js";
+
+
+// --- utilities ------------------------------------------------------------------------------------------------------
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+export const enc = encodeURIComponent;
+// Experiment ids are <group>/<name>: in URL paths each part is encoded
+export const ep = (id) => String(id).split("/").map(enc).join("/");
+export const groupOf = (id) => String(id).split("/")[0];
+export const shortOf = (id) => String(id).split("/").slice(1).join("/");
+export const behindText = (e) => (e.behind && e.behind.commits > 0 ? `base is ${e.behind.commits} commits behind ${e.behind.ref}` : "");
+export const SERIES = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"];
+export const color = (i) => getComputedStyle(document.documentElement).getPropertyValue(SERIES[i % SERIES.length]).trim();
+
+export async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: {} };
+  if (opts.json !== undefined) { init.body = JSON.stringify(opts.json); init.headers["Content-Type"] = "application/json"; }
+  if (opts.text !== undefined) { init.body = opts.text; init.headers["Content-Type"] = "text/plain"; }
+  const res = await fetch("/api" + path, init);
+  if (res.status === 401) { location.href = "/login"; throw new Error("unauthorized"); }
+  if (opts.raw) { if (!res.ok) throw new Error(res.status + ""); return res; }
+  const type = res.headers.get("content-type") || "";
+  const body = type.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error(body && body.error ? body.error : res.status + " " + body);
+  return body;
+}
+
+export function toast(msg, ms = 3500) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = msg;
+  document.body.append(t);
+  setTimeout(() => t.remove(), ms);
+}
+
+export async function waitJob(id, onTick) {
+  for (;;) {
+    const job = await api("/jobs/" + id);
+    if (job.status !== "running") return job;
+    if (onTick) onTick(job);
+    await new Promise((r) => setTimeout(r, 800));
+  }
+}
+
+export const now = () => Date.now() / 1000;
+export function dur(s) {
+  if (s === null || s === undefined || !isFinite(s)) return "–";
+  s = Math.max(0, s);
+  if (s < 60) return Math.round(s) + "s";
+  const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (d > 0) return `${d}d ${h % 24}h`;
+  if (h > 0) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${m}m`;
+}
+/* The progress of a running job (the server's job.progress): waiting for its turn (or for the pre-start check), running,
+   or a bar with the units done, the time per unit and the time left (what the job reports through EXPMGR_PROGRESS) */
+export function jobProgress(j) {
+  if (j.status !== "running") return "";
+  const p = j.progress;
+  if (!p || p.started === null || p.started === undefined) return `<span class="small faint">${p && p.waiting ? `waiting: ${esc(p.waiting)}` : "waiting for its turn"}</span>`;
+  const what = [p.phase, p.message].filter(Boolean).map(esc).join(" · ");
+  if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}${p.done ? ` · ${p.done} ${esc(p.unit || "")}` : ""}${what ? ` · ${what}` : ""}</span>`;
+  const f = Math.min(1, (p.done || 0) / p.total), unit = esc(p.unit || "");
+  const info = p.done ? `${p.done}/${p.total} ${unit} · ${p.seconds_per_unit} s/${unit.replace(/s$/, "")} · ${dur(p.eta)} left` : `0/${p.total} ${unit} · loading`;
+  return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}${what ? ` · ${what}` : ""}</span></div>
+    <div class="progress"><div style="width:${(100 * f).toFixed(1)}%"></div></div></div>`;
+}
+export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status] || "running");
+
+/* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
+   project's check (or shows the command), Run queues it */
+export async function jobForm(kind, experiment) {
+  const d = document.createElement("dialog");
+  const ckpts = kind.scope === "checkpoint" ? await api(`/experiments/${ep(experiment)}/checkpoints`).catch(() => []) : [];
+  const field = (p) => {
+    const label = esc(p.label || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = p.default ?? "";
+    if (p.type === "bool") return `<label class="check"${help}><input type="checkbox" data-p="${esc(p.name)}" ${dv === true ? "checked" : ""}> ${label}</label>`;
+    if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => `<option ${c === dv ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
+    if (p.type === "multi" && p.choices.length) return `<div class="field"${help}>${label}<div class="multi">${p.choices.map((c) => `<label class="check"><input type="checkbox" data-m="${esc(p.name)}" value="${esc(c)}" ${(dv || []).includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("")}</div></div>`;
+    const num = p.type === "int" || p.type === "float";
+    const range = [p.min !== null && p.min !== undefined ? `min ${p.min}` : "", p.max !== null && p.max !== undefined ? `max ${p.max}` : ""].filter(Boolean).join(", ");
+    return `<label class="field"${help}>${label}${range ? ` <span class="faint small">(${range})</span>` : ""} <input data-p="${esc(p.name)}" value="${esc(Array.isArray(dv) ? dv.join(",") : dv)}" ${num ? 'inputmode="decimal"' : ""}></label>`;
+  };
+  d.innerHTML = `<div class="dlg-head"><b>${esc(kind.title || kind.kind)}</b> <span class="faint small mono" style="margin-left:8px">${esc(kind.kind)}</span></div>
+    <form class="dlg-body" id="jf">
+      ${experiment ? `<div class="small">Experiment <b>${esc(experiment)}</b></div>` : ""}
+      ${kind.scope === "checkpoint" ? `<label class="field">Checkpoint <select id="jf-ckpt">${ckpts.map((c) => `<option>${esc(c.path)}</option>`).join("")}</select></label>` : ""}
+      ${kind.params.map(field).join("")}
+      <div class="small faint">${kind.slot ? `Runs in the slot <b>${esc(kind.slot)}</b> (waits for its turn). ` : ""}Cancel stops it (SIGTERM, then SIGKILL after ${kind.kill_after_s} s).</div>
+      <div id="jf-msg"></div></form>
+    <div class="dlg-foot"><button type="button" id="jf-close">Close</button><button type="button" id="jf-check" title="Validate the parameters and run the project's check, without starting the job">Check</button><button class="primary" type="submit" form="jf" id="jf-run" title="Queue the job">Run</button></div>`;
+  document.body.append(d);
+  d.addEventListener("close", () => d.remove());
+  $("#jf-close", d).onclick = () => d.close();
+  const body = () => {
+    const params = {};
+    d.querySelectorAll("[data-p]").forEach((x) => { if (x.type === "checkbox") params[x.dataset.p] = x.checked; else if (x.value.trim() !== "") params[x.dataset.p] = x.value.trim(); });
+    for (const p of kind.params.filter((p) => p.type === "multi" && p.choices.length)) params[p.name] = [...d.querySelectorAll(`[data-m="${p.name}"]:checked`)].map((x) => x.value);
+    const b = { kind: kind.kind, params };
+    if (experiment) b.experiment = experiment;
+    if ($("#jf-ckpt", d)) b.ckpt = $("#jf-ckpt", d).value;
+    return b;
+  };
+  const msg = $("#jf-msg", d);
+  $("#jf", d).addEventListener("input", () => { $("#jf-run", d).disabled = false; });
+  $("#jf-check", d).onclick = async () => {
+    msg.innerHTML = `<div class="msg info">Checking…</div>`;
+    try {
+      const r = await api(`/job-kinds/${encodeURIComponent(kind.kind)}/check`, { method: "POST", json: body() });
+      const list = (xs) => xs.map((x) => `<div>${esc(x)}</div>`).join("");
+      const gb = (b) => `${(b / 1e9).toFixed(1)} GB`;
+      // The locks only make it wait; missing disk space refuses it (then Run is off until the next change)
+      const waits = (r.blocked_by || []).length ? `<div class="small">will wait for: ${r.blocked_by.map((b) => esc(b.reason)).join("; ")}</div>` : "";
+      const disk = (r.disk_check || []).map((c) => `<div class="small">disk ${esc(c.path)}: ${gb(c.need)} + ${gb(c.reserved)} reserved + ${gb(c.margin)} margin of ${c.free === null ? "?" : gb(c.free)} free ${c.ok ? "✓" : "✗"}</div>`).join("");
+      msg.innerHTML = `<div class="msg ${r.ok ? "ok" : "err"}">${r.ok ? "OK" : "Refused"}${list(r.errors || [])}${list(r.warnings || [])}
+        ${r.argv ? `<pre class="small">${esc(r.argv.join(" "))}</pre>` : ""}${(r.reads || []).length ? `<div class="small">reads ${r.reads.map(esc).join(", ")}</div>` : ""}${(r.writes || []).length ? `<div class="small">writes ${r.writes.map(esc).join(", ")}</div>` : ""}${waits}${disk}</div>`;
+      $("#jf-run", d).disabled = !r.ok;
+    } catch (e) { msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  };
+  $("#jf", d).onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      const r = await api("/jobs", { method: "POST", json: body() });
+      d.close();
+      toast(`Job ${r.job} queued`);
+      route();
+    } catch (e) { msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  };
+  d.showModal();
+}
+export function clock(t) {
+  if (!t) return "–";
+  const d = new Date(t * 1000), today = new Date();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === today.toDateString()) return time;
+  return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + " " + time;
+}
+export const ago = (t) => (t ? dur(now() - t) + " ago" : "–");
+export const num = (v, d = 4) => (v === null || v === undefined || !isFinite(v) ? "–" : Number(v).toFixed(d));
+
+export function phaseOf(e) {
+  if (e.kind === "imported") return (e.progress && e.progress.phase) || "imported";
+  if (e.status === "running" && e.progress) return e.progress.phase === "starting" ? "running" : e.progress.phase;
+  return e.status;
+}
+export const badge = (state) => `<span class="badge ${esc(state)}">${esc(state)}</span>`;
+
+/* Update the content of `target` to `html` in place (periodic refreshes): unchanged nodes stay, so nothing flashes and
+   scroll position, focus, open <details> and typed text survive. Handlers must be set as properties (onclick = …),
+   not with addEventListener, because the elements are reused. */
+export function morph(target, html) {
+  const next = document.createElement(target.tagName);
+  next.innerHTML = html;
+  morphChildren(target, next);
+}
+export function morphChildren(a, b) {
+  const want = [...b.childNodes];
+  want.forEach((y, i) => {
+    const x = a.childNodes[i];
+    if (!x) { a.appendChild(y); return; }
+    const same = x.nodeType === y.nodeType && x.nodeName === y.nodeName &&
+      (x.nodeType !== 1 || (x.id === y.id && x.getAttribute("data-name") === y.getAttribute("data-name")));
+    if (!same) { a.replaceChild(y, x); return; }
+    if (x.nodeType !== 1) { if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; return; }
+    for (const { name, value } of [...y.attributes]) {
+      if (x.tagName === "DETAILS" && name === "open") continue;
+      if (x.getAttribute(name) !== value) x.setAttribute(name, value);
+    }
+    for (const { name } of [...x.attributes]) {
+      if (x.tagName === "DETAILS" && name === "open") continue;
+      if (!y.hasAttribute(name)) x.removeAttribute(name);
+    }
+    if (x === document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(x.tagName)) return;
+    if (x.tagName === "INPUT") {
+      if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
+      else if (x.value !== (y.getAttribute("value") ?? "")) x.value = y.getAttribute("value") ?? "";
+    }
+    morphChildren(x, y);
+    if (x.tagName === "TEXTAREA" && x.value !== x.defaultValue) x.value = x.defaultValue;
+  });
+  while (a.childNodes.length > want.length) a.removeChild(a.lastChild);
+}
+
+// --- routing ----------------------------------------------------------------------------------------------------------
+export let cleanups = [];
+export let dirtyCheck = null;
+export const onCleanup = (f) => cleanups.push(f);
+export function every(ms, f) {
+  const id = setInterval(() => { if (document.visibilityState === "visible") f(); }, ms);
+  onCleanup(() => clearInterval(id));
+}
+
+export function parseHash() {
+  const h = location.hash.replace(/^#/, "") || "/";
+  const [path, query] = h.split("?");
+  return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), query: new URLSearchParams(query || "") };
+}
+
+/* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) */
+export let project = null;
+export const summaryDefs = () => (project && project.summary) || [];
+export const summaryLabel = (d) => d.label || d.key;
+
+
+/* Reassigned only here (an import is read-only): setters for the other modules */
+export function setProject(p) { project = p; }
+export function setDirtyCheck(f) { dirtyCheck = f; }
+export function runCleanups() {
+  cleanups.forEach((f) => { try { f(); } catch (e) { /* ignore */ } });
+  cleanups = [];
+}
