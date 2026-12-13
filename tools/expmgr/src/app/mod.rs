@@ -43,6 +43,8 @@ pub struct App {
     pub(crate) executor: Arc<dyn Executor>,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
+    /// `base_behind` per (base commit, base ref), with the branch refs' stamp it was counted at (see `refs_stamp`)
+    behind_cache: Mutex<HashMap<(String, String), (Vec<f64>, Option<Value>)>>,
     /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
     /// one twice; the stage itself follows from `stop_requested_at`, so a restart continues where it was
     stop_sent: Mutex<HashMap<String, usize>>,
@@ -130,6 +132,7 @@ impl App {
             auth,
             executor,
             run_states: Mutex::new(HashMap::new()),
+            behind_cache: Mutex::new(HashMap::new()),
             stop_sent: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),

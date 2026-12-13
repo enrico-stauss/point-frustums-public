@@ -12,9 +12,7 @@ fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
 }
 
 pub(super) async fn tags(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    Ok(Json(serde_json::to_value(metrics::tags(&conn)?).unwrap()))
+    Ok(Json(blocking(move || Ok(serde_json::to_value(metrics::tags(&store(&app, &format!("{g}/{n}"))?)?)?)).await?))
 }
 
 #[derive(Deserialize)]
@@ -33,9 +31,7 @@ fn series_json(conn: &rusqlite::Connection, tags: &str, max_points: usize) -> an
 }
 
 pub(super) async fn scalars(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ScalarsQuery>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    Ok(Json(series_json(&conn, &q.tags, q.max_points.unwrap_or(1500))?))
+    Ok(Json(blocking(move || series_json(&store(&app, &format!("{g}/{n}"))?, &q.tags, q.max_points.unwrap_or(1500))).await?))
 }
 
 #[derive(Deserialize)]
@@ -46,43 +42,42 @@ pub(super) struct CompareQuery {
 }
 
 pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> ApiResult<Json<Value>> {
-    let mut out = serde_json::Map::new();
-    for name in q.names.split(',').filter(|n| !n.is_empty()).take(16) {
-        let Ok(conn) = store(&app, name) else { continue };
-        let e = app.get(name)?;
-        let progress = app.progress(&e, None);
-        out.insert(
-            name.to_string(),
-            json!({
-                "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
-                "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800))?,
-            }),
-        );
-    }
-    Ok(Json(Value::Object(out)))
+    let out = blocking(move || {
+        let mut out = serde_json::Map::new();
+        for name in q.names.split(',').filter(|n| !n.is_empty()).take(16) {
+            let Ok(conn) = store(&app, name) else { continue };
+            let e = app.get(name)?;
+            let progress = app.progress(&e, None);
+            out.insert(
+                name.to_string(),
+                json!({
+                    "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
+                    "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800))?,
+                }),
+            );
+        }
+        Ok(Value::Object(out))
+    });
+    Ok(Json(out.await?))
 }
 
 pub(super) async fn events(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    let events: Vec<Value> = metrics::events(&conn)?
-        .into_iter()
-        .map(|e| json!({"wall_time": e.wall_time, "kind": e.kind, "step": e.step, "data": e.data}))
-        .collect();
-    Ok(Json(Value::Array(events)))
+    let events = blocking(move || metrics::events(&store(&app, &format!("{g}/{n}"))?)).await?;
+    Ok(Json(events.into_iter().map(|e| json!({"wall_time": e.wall_time, "kind": e.kind, "step": e.step, "data": e.data})).collect()))
 }
 
 pub(super) async fn pointclouds(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
-    Ok(Json(serde_json::to_value(metrics::pointclouds(&conn)?).unwrap()))
+    let list = blocking(move || {
+        let Ok(conn) = store(&app, &format!("{g}/{n}")) else { return Ok(json!([])) };
+        Ok(serde_json::to_value(metrics::pointclouds(&conn)?)?)
+    });
+    Ok(Json(list.await?))
 }
 
 /// The zlib compressed records, served as `Content-Encoding: deflate` (the browser inflates them natively)
 pub(super) async fn pointcloud_points(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Response> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    let data = metrics::pointcloud_points(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?;
+    let data = blocking(move || metrics::pointcloud_points(&store(&app, &format!("{g}/{n}"))?, id)).await?;
+    let data = data.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
@@ -95,21 +90,21 @@ pub(super) async fn pointcloud_points(State(app): S, UrlPath((g, n, id)): UrlPat
 }
 
 pub(super) async fn pointcloud_boxes(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    Ok(Json(metrics::pointcloud_boxes(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?))
+    let boxes = blocking(move || metrics::pointcloud_boxes(&store(&app, &format!("{g}/{n}"))?, id)).await?;
+    Ok(Json(boxes.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such frame".into()))?))
 }
 
 pub(super) async fn images(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let Ok(conn) = store(&app, &name) else { return Ok(Json(json!([]))) };
-    Ok(Json(serde_json::to_value(metrics::images(&conn)?).unwrap()))
+    let list = blocking(move || {
+        let Ok(conn) = store(&app, &format!("{g}/{n}")) else { return Ok(json!([])) };
+        Ok(serde_json::to_value(metrics::images(&conn)?)?)
+    });
+    Ok(Json(list.await?))
 }
 
 pub(super) async fn image(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Response> {
-    let name = format!("{g}/{n}");
-    let conn = store(&app, &name)?;
-    let (mime, data) = metrics::image(&conn, id)?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such image".into()))?;
+    let image = blocking(move || metrics::image(&store(&app, &format!("{g}/{n}"))?, id)).await?;
+    let (mime, data) = image.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such image".into()))?;
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=86400".to_string())], data).into_response())
 }
 
@@ -125,13 +120,13 @@ fn metrics_rw(app: &App, g: &str, n: &str) -> anyhow::Result<rusqlite::Connectio
 }
 
 pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
-    let conn = metrics_rw(&app, &g, &n)?;
-    Ok(Json(json!({"deleted": metrics::delete_pointclouds(&conn, Some(id), None)?})))
+    let deleted = blocking(move || metrics::delete_pointclouds(&metrics_rw(&app, &g, &n)?, Some(id), None)).await?;
+    Ok(Json(json!({"deleted": deleted})))
 }
 
 pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
-    let conn = metrics_rw(&app, &g, &n)?;
-    Ok(Json(json!({"deleted": metrics::delete_pointclouds(&conn, None, Some(&q.tag))?})))
+    let deleted = blocking(move || metrics::delete_pointclouds(&metrics_rw(&app, &g, &n)?, None, Some(&q.tag))).await?;
+    Ok(Json(json!({"deleted": deleted})))
 }
 
 pub(super) async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
