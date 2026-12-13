@@ -1,0 +1,70 @@
+---
+type: process
+universe: live
+status: verified
+description: Keep code small, readable and restart-safe - the checks before a commit, and the extra rules for expmgr
+verified: 2026-12-13 @ 06322dc
+consumes: [start-a-change.md]
+produces: []
+---
+
+# code-quality
+
+Check a change against these rules before committing it; a rule that cannot be met is named in the PR description with the reason.
+
+## Input → Movement → Output
+
+Input: a change in a worktree, ready to commit. Movement: check it against the rules for all code, and for `tools/expmgr` also against the expmgr rules; fix what fails or name it in the PR. Output: a PR whose size follows from its feature, with a test for each behaviour change.
+
+## Why this shape
+
+The line count of expmgr grew fast with its features, and the quality review of 2026-12-13 (`training_logs/code-expmgr-quality/REVIEW.md`, 49 findings) traced most bugs to a few habits: several copies of one loop drifting apart, multi-step changes without a restart story, partial updates that replaced state, and refusals without the next step. Each rule below names the findings it would have prevented, so it can be dropped once it prevents nothing.
+
+## Steps
+
+### All code
+
+1. **Size.** A file over ~800 lines or a function over ~80 (Rust, Python, JS) is split in the same PR that grows it past that, by responsibility, with no behaviour change in the split commit.
+2. **Reuse before writing.** Search for an existing helper first. A second copy of a logic block becomes one shared function in the same PR (S2: five directory walks, S4: five reads of a run record, S8).
+3. **Delete in the same PR.** Code a change makes unused (paths, options, fallbacks, compatibility shims) goes with it. A deprecation carries a removal condition (S7).
+4. **No speculative generality.** No option, trait or parameter without a current caller. The interfaces decided in `training_logs/plans-2026-12/ARCHITECTURE.md` are the only allowed shapes ahead of need.
+5. **The standard library and existing dependencies first.** A new dependency needs one sentence in the PR on why.
+6. **Readable first.** Names say what a thing is; a function does one thing at one level of abstraction; comments say why, not what; three plain lines beat a clever one-liner; lines with logic stay under ~120 characters (Y2).
+7. **Size in the PR.** The PR description states lines added and removed; growth needs a feature behind it. A plan names its expected size, and a PR past ~1.5x of it stops and explains before it goes on.
+8. **Tests.** Every behaviour change ships a test that fails without it; every bug fix ships the test that reproduces the bug. Where that is not possible yet (no web tests), the PR says so.
+9. **Errors explain the fix** in one sentence: what was refused, for which id, and the next command (Y1, B9).
+10. **Docs move with code.** A change to a mapped object updates its card, and a changed CLI command or route updates the README, in the same PR.
+
+### expmgr (`tools/expmgr`)
+
+1. **Intent, act, reconcile.** A multi-step change of process or git state writes what it is about to do to the DB before the side effect, and `recover` (`tools/expmgr/src/app/mod.rs`) finishes or undoes each intent at startup. An in-memory task that outlives a request needs its restart story in the PR (B5, B6, B7, B10).
+2. **A test restarts the server in each new window.** A change to the scheduler, executor, jobs or rebase gets a test over the `Local` transport that restarts the server between two of its writes (see the `*_cut_short_by_a_restart_*` tests in `tools/expmgr/tests/lifecycle.rs`).
+3. **One server per state dir.** Tests and agents run their own `--state` and port (a rehearsal: a copy of the state, port 8771, queue held); never the live state at `training_logs/expmgr` while it serves (B2).
+4. **Updates merge, never replace.** A PATCH changes only the keys it names; server-owned keys (`resume_from`) cannot be set or dropped by clients; the UI sends only what it edits (B1).
+5. **Periodic loops isolate items.** A tick logs one item's error and goes on with the others (B4, B11).
+6. **Status from the strongest evidence:** the process's exit code, then the run's own record, then absence. A message suggests an action only if the evidence supports it (B9).
+7. **No blocking calls on async threads** (processes, SQLite, directory walks): `spawn_blocking` or `tokio::process` (D2).
+8. **One path per concern:** one monitor path, one checkpoint walker (`files::walk`), one config resolver. Before adding a loop over the same things, find the existing one (D1, S2, S3).
+9. **Migrations** are additive, run in one transaction, and are tested on a database of the schema before them (B17, T7).
+10. **UI, CLI and API parity.** A new action lands in all three, or the PR names the gap; `every_ui_action_has_a_command` in `tools/expmgr/src/cli.rs` lists them (D3, T9).
+11. **No project knowledge in the core.** No dataset, model or framework names in `src/` or `python/expmgr/` outside adapters (A4 of ARCHITECTURE.md; the open leaks are D4).
+12. **Argv only.** Commands are argv vectors; paths are never interpolated into shell strings.
+13. **Web:** no function over ~80 lines; a redraw never discards what the user typed (`morph` in `web/js/core.js`, B14); a page change is checked with `dev/ui_check.py` against a rehearsal server, with no JavaScript errors.
+
+## If you change this
+
+- **Hits:** every PR's checklist, and the code review instructions that cite these rules.
+- **Does not hit:** code already merged; rules apply to the next change that touches it.
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| agents | check a change before committing; name unmet rules in the PR |
+| the user | decides on exceptions in review |
+
+## See
+
+- Process: [start-a-change](start-a-change.md), [test-and-build](test-and-build.md)
+- Objects: [expmgr](../objects/tooling/expmgr.md)
+- Source: `training_logs/code-expmgr-quality/REVIEW.md` (findings by id), `training_logs/plans-2026-12/ARCHITECTURE.md`
