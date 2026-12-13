@@ -64,6 +64,8 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(&app, &e, &legacy, true);
     v["jobs"] = jobs_json(&app, app.db().jobs(Some(&name), 10)?);
+    // Resume needs a checkpoint; without one, Restart is the way to run it again
+    v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| crate::app::newest_checkpoint(Path::new(d)).is_some()));
     if let Some(path) = e.metrics_db.as_deref().filter(|p| Path::new(p).exists()) {
         if let Ok(conn) = metrics::open(Path::new(path)) {
             let mut meta = metrics::meta(&conn).unwrap_or_default();
@@ -202,6 +204,11 @@ pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
 pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     Ok(Json(json!({"checkpoint": app.resume(&name)?})))
+}
+
+pub(super) async fn restart(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    Ok(Json(json!({"old_run": app.restart(&name)?})))
 }
 
 pub(super) async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {

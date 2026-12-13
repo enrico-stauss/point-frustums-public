@@ -326,6 +326,51 @@ impl App {
         }
     }
 
+    /// Start an interrupted, failed or stopped training over: its run directory is kept under a new name next to it
+    /// (`run.<status>-<time>`), and the experiment is a draft again, with the same branch and code, so that its config
+    /// can be changed before it is queued. Returns where the old run went (None: it had no run directory yet)
+    pub fn restart(&self, name: &str) -> Result<Option<String>> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
+            bail!("{name} cannot be restarted in status {} (only an interrupted, failed or stopped one)", e.status.as_str());
+        }
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
+        let kept = if run_dir.exists() {
+            let mut target = run_dir.with_file_name(format!("run.{}-{}", e.status.as_str(), now() as u64));
+            while target.exists() {
+                target = target.with_file_name(format!("{}-", target.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            std::fs::rename(&run_dir, &target).with_context(|| format!("move {run_dir:?} aside"))?;
+            Some(target.display().to_string())
+        } else {
+            None
+        };
+        let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        if let Some(o) = options.as_object_mut() {
+            o.remove("resume_from");
+        }
+        self.db().update(
+            name,
+            &[
+                ("status", s("draft")),
+                ("queue_pos", null()),
+                ("started", null()),
+                ("ended", null()),
+                ("pid", null()),
+                ("exit_code", null()),
+                ("error", null()),
+                ("snapshot_commit", null()),
+                ("executor_state", null()),
+                ("stop_requested", 0.into()),
+                ("stop_requested_at", null()),
+                ("options", options.to_string().into()),
+            ],
+        )?;
+        self.run_states.lock().unwrap().remove(name);
+        tracing::info!("{name}: restarted (draft again; the old run is in {})", kept.as_deref().unwrap_or("-"));
+        Ok(kept)
+    }
+
     /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
     /// continues in the same log directory (see expmgr.launch, EXPMGR_RESUME). Returns the checkpoint.
     pub fn resume(&self, name: &str) -> Result<String> {
@@ -334,7 +379,8 @@ impl App {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
         let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
-        let (ckpt, _) = newest_checkpoint(&run_dir).with_context(|| format!("{name} has no checkpoint to resume from"))?;
+        let (ckpt, _) = newest_checkpoint(&run_dir)
+            .with_context(|| format!("{name} has no checkpoint to resume from; restart it to train from the beginning"))?;
         let ckpt = ckpt.display().to_string();
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
         options["resume_from"] = json!(ckpt);

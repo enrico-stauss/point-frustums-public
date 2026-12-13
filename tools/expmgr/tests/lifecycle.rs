@@ -1659,3 +1659,40 @@ fn a_rebase_cut_short_by_a_restart_is_finished_or_undone() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// Restart: a stopped training without a checkpoint cannot be resumed; restarting keeps its run aside, makes it an
+/// editable draft again with the same branch, and it can be queued and run once more
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_run_without_checkpoint_is_restarted() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    let h = harness_with(repo.path(), Some(fake.clone())).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "r"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+    let e = h.wait_status("g/r", &["running"], 60).await;
+    let (run_dir, branch) = (PathBuf::from(e["run_dir"].as_str().unwrap()), e["branch"].clone());
+    std::fs::write(run_dir.join("run.log.marker"), "the first run").unwrap();
+    h.send(Method::POST, "/api/experiments/g/r/stop", json!({})).await;
+    let e = h.wait_status("g/r", &["stopped"], 30).await;
+    assert_eq!(e["resumable"], false, "{e}");
+    let (status, body) = h.call(Method::POST, "/api/experiments/g/r/resume", None, true).await;
+    assert!(status.is_client_error() && body.to_string().contains("restart it"), "{body}");
+
+    let old = h.send(Method::POST, "/api/experiments/g/r/restart", json!({})).await["old_run"].as_str().unwrap().to_string();
+    assert!(Path::new(&old).join("run.log.marker").exists() && !run_dir.exists(), "the old run is kept aside: {old}");
+    assert!(Path::new(&old).file_name().unwrap().to_string_lossy().starts_with("run.stopped-"), "{old}");
+    let e = h.get("/api/experiments/g/r").await;
+    assert_eq!((e["status"].as_str(), &e["branch"], &e["snapshot_commit"], &e["exit_code"]), (Some("draft"), &branch, &Value::Null, &Value::Null), "{e}");
+    // Editable again, and it runs once more
+    let config = h.get("/api/experiments/g/r/config").await.as_str().unwrap().to_string();
+    let (status, _) = h.call(Method::PUT, "/api/experiments/g/r/config", Some(Value::String(config)), true).await;
+    assert!(status.is_success());
+    *fake.ended.lock().unwrap() = None;
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+    h.wait_status("g/r", &["running"], 60).await;
+    assert_eq!(fake.spawned.lock().unwrap().len(), 2);
+    // Only a finished-for-now run can be restarted
+    let (status, _) = h.call(Method::POST, "/api/experiments/g/r/restart", None, true).await;
+    assert!(status.is_client_error());
+}

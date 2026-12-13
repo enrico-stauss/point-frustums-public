@@ -77,6 +77,10 @@ pub enum ClientCommand {
     },
     /// Stop a running experiment (SIGINT), or take a queued one back to draft
     Stop { name: String },
+    /// Continue an interrupted, failed or stopped training from its newest checkpoint (first in the queue)
+    Resume { name: String },
+    /// Start an interrupted, failed or stopped training over: its run is kept aside, the experiment is a draft again
+    Restart { name: String },
     /// Show the queue, or set its order (all queued experiments, in the new order)
     Queue { order: Vec<String> },
     /// Scalar tags with their last values
@@ -462,6 +466,8 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
+            ClientCommand::Resume { name } => print(&c.send("POST", &format!("/api/experiments/{}/resume", id_path(&name)), None)?),
+            ClientCommand::Restart { name } => print(&c.send("POST", &format!("/api/experiments/{}/restart", id_path(&name)), None)?),
             ClientCommand::Queue { order } => {
                 if order.is_empty() {
                     print(&c.get("/api/system")?["queue"]);
