@@ -1599,3 +1599,60 @@ fn stop_escalation_survives_a_restart() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// A server restart in the middle of a rebase: the next server undoes what git left (the temporary commit of the
+/// uncommitted changes) and records the base the branch really has: the old one if the rebase had not run, the new
+/// one if it had (before, the worktree kept the temporary commit and the base in the DB could be stale)
+#[test]
+fn a_rebase_cut_short_by_a_restart_is_finished_or_undone() {
+    let repo = project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (wt_x, wt_y, old) = rt1.block_on(async {
+        for name in ["x", "y"] {
+            let r = h.send(Method::POST, "/api/experiments", json!({"group": "rr", "name": name})).await;
+            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        }
+        let get = async |n: &str| h.get(&format!("/api/experiments/rr/{n}")).await;
+        let (x, y) = (get("x").await, get("y").await);
+        (PathBuf::from(x["worktree"].as_str().unwrap()), PathBuf::from(y["worktree"].as_str().unwrap()), x["base_commit"].as_str().unwrap().to_string())
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+
+    std::fs::write(repo.path().join("notes.txt"), "on main\n").unwrap();
+    sh(repo.path(), &["git", "add", "notes.txt"]);
+    sh(repo.path(), &["git", "commit", "-q", "-m", "a note"]);
+    let new = sh(repo.path(), &["git", "rev-parse", "HEAD"]);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let db = expmgr::db::Db::open(&db_path).unwrap();
+    for (name, wt) in [("rr/x", &wt_x), ("rr/y", &wt_y)] {
+        std::fs::write(wt.join("overlay.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
+        db.set_state(&format!("rebase:{name}"), Some(&json!({"old": old, "new": new, "onto": "main"}))).unwrap();
+        rt.block_on(expmgr::git::snapshot(wt, expmgr::git::REBASE_TEMP_MESSAGE)).unwrap();
+    }
+    // x: the server died before the rebase ran; y: after it ran, before the temporary commit was undone
+    let branch = sh(&wt_y, &["git", "symbolic-ref", "--short", "HEAD"]);
+    sh(&wt_y, &["git", "rebase", "-q", "--onto", &new, &old, &branch]);
+    drop(db);
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        wait_until("recovered", async || {
+            h.app.db().state("rebase:rr/x").unwrap().is_none() && h.app.db().state("rebase:rr/y").unwrap().is_none()
+        })
+        .await;
+        let x = h.get("/api/experiments/rr/x").await;
+        assert_eq!(x["base_commit"].as_str(), Some(old.as_str()), "{x}");
+        let y = h.get("/api/experiments/rr/y").await;
+        assert_eq!(y["base_commit"].as_str(), Some(new.as_str()), "{y}");
+    });
+    for (wt, head) in [(&wt_x, &old), (&wt_y, &new)] {
+        assert_eq!(&sh(wt, &["git", "rev-parse", "HEAD"]), head);
+        assert_eq!(sh(wt, &["git", "status", "--porcelain", "overlay.yaml"]), "M overlay.yaml", "the change is uncommitted again");
+    }
+    drop(h);
+    rt2.shutdown_background();
+}
