@@ -46,8 +46,6 @@ jobs:
     name: CPU tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    # Windows is not supported (yet): its job shows what breaks without failing the run
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
