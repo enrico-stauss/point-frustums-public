@@ -58,13 +58,17 @@ pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> Api
     Ok(Json(json!({"name": name, "job": job})))
 }
 
+/// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite)
 pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let e = app.get(&name)?;
+    Ok(Json(blocking(move || show_blocking(&app, &format!("{g}/{n}"))).await?))
+}
+
+fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
+    let e = app.get(name)?;
     let legacy = app.running_legacy_runs();
-    let mut v = experiment_json(&app, &e, &legacy, true);
-    let jobs = app.db().jobs(Some(&name), 10)?; // the DB lock is released before jobs_json
-    v["jobs"] = jobs_json(&app, jobs);
+    let mut v = experiment_json(app, &e, &legacy, true);
+    let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
+    v["jobs"] = jobs_json(app, jobs);
     // Resume needs a checkpoint; without one, Restart is the way to run it again
     v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| crate::app::newest_checkpoint(Path::new(d)).is_some()));
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
@@ -73,7 +77,7 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
         meta.remove("hparams");
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
-    Ok(Json(v))
+    Ok(v)
 }
 
 #[derive(Deserialize)]

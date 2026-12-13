@@ -63,10 +63,37 @@ impl App {
             return None;
         }
         let base = e.base_commit.as_deref()?;
+        // Counted again only when a branch ref moved (two git processes per experiment; the list is polled every few
+        // seconds). A rebase changes the base, hence the key
+        let key = (base.to_string(), e.base_ref.clone().unwrap_or_default());
+        let stamp = self.refs_stamp(&key.1);
+        if let (Some(stamp), Some((at, v))) = (&stamp, self.behind_cache.lock().unwrap().get(&key)) {
+            if stamp == at {
+                return v.clone();
+            }
+        }
+        let v = self.count_behind(base, e.base_ref.as_deref());
+        if let Some(stamp) = stamp {
+            self.behind_cache.lock().unwrap().insert(key, (stamp, v.clone()));
+        }
+        v
+    }
+
+    /// Modification times that change when a branch is created or moves: `refs/heads` (git renames a ref's lock file
+    /// into place), the directory of a nested ref, `packed-refs`. None when the repository's git dir is not a directory
+    fn refs_stamp(&self, base_ref: &str) -> Option<Vec<f64>> {
+        let git = self.settings.repo.join(".git");
+        let heads = git.join("refs/heads");
+        let nested = Path::new(base_ref).parent().filter(|p| !p.as_os_str().is_empty()).map(|p| heads.join(p));
+        let stamp = |p: &Path| std::fs::metadata(p).map_or(0.0, |m| crate::files::mtime(&m));
+        git.is_dir().then(|| [Some(heads.clone()), nested, Some(git.join("packed-refs"))].iter().flatten().map(|p| stamp(p)).collect())
+    }
+
+    fn count_behind(&self, base: &str, base_ref: Option<&str>) -> Option<Value> {
         let repo = &self.settings.repo;
         // A fork's base ref is its parent's id, a pinned commit is no branch either: those compare with main
         let is_branch = |r: &str| git::count_commits(repo, &format!("refs/heads/{r}"), &format!("refs/heads/{r}")).is_some();
-        let reference = e.base_ref.as_deref().filter(|r| is_branch(r)).unwrap_or("main");
+        let reference = base_ref.filter(|r| is_branch(r)).unwrap_or("main");
         let behind = git::count_commits(repo, base, &format!("refs/heads/{reference}"))?;
         Some(json!({"ref": reference, "commits": behind}))
     }

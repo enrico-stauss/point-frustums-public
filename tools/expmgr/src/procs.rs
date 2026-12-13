@@ -116,10 +116,30 @@ pub fn alive(pid: i64) -> bool {
         return false;
     }
     // A zombie (exited, not yet reaped) still "exists"
-    match std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
-        Ok(out) => !String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'),
-        Err(_) => true,
+    !zombie(pid)
+}
+
+/// Whether a process that `kill(pid, 0)` found has exited but is not reaped yet (asked from the kernel, no `ps`).
+/// macOS answers no process info for a zombie: ESRCH for a pid that signals still reach
+#[cfg(target_os = "macos")]
+fn zombie(pid: i64) -> bool {
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: the buffer is a proc_bsdshortinfo of the size given
+    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if n == size {
+        return info.pbsi_status == libc::SZOMB;
     }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn zombie(pid: i64) -> bool {
+    // /proc/<pid>/stat: "pid (command) S ...", the state after the last ')' (the command may contain one)
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()))
+        == Some('Z')
 }
 
 /// When the machine booted (seconds since the epoch; macOS `kern.boottime`, Linux `btime` of /proc/stat)
@@ -249,6 +269,21 @@ pub fn disk_free_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exited_unreaped_child_is_not_alive() {
+        assert!(alive(std::process::id() as i64));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i64;
+        // Not waited for: a zombie once it exits
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(pid) && zombie(pid));
+        child.wait().unwrap();
+        assert!(!alive(pid));
+    }
 
     #[test]
     fn boot_time_is_parsed() {
