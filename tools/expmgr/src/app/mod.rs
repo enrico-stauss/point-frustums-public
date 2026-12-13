@@ -1,0 +1,197 @@
+//! The experiment lifecycle: create (worktree, branch, config), validate, start (queue), the scheduler that launches
+//! the next queued experiment, monitoring, stopping, deleting; importing legacy runs; rendering point clouds.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
+use crate::executor::{Executor, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState};
+use crate::manifest::Manifest;
+use crate::procs::{self, Output};
+use crate::settings::Settings;
+use crate::{git, metrics};
+
+
+mod create;
+mod queue;
+mod lifecycle;
+mod rebase;
+mod extcache;
+mod legacy;
+mod analysis;
+mod storage;
+
+pub use create::{CreateRequest, rewrite_output_paths};
+pub use legacy::IGNORED_RUNS;
+pub use lifecycle::newest_checkpoint;
+pub use storage::tree_size;
+
+pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
+
+pub struct App {
+    pub settings: Settings,
+    /// The project manifest in effect (re-read by POST /reload)
+    manifest: RwLock<Arc<Manifest>>,
+    pub db: Mutex<Db>,
+    pub auth: crate::auth::Auth,
+    /// Where trainings and jobs run (this machine)
+    pub(crate) executor: Arc<dyn Executor>,
+    /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
+    run_states: Mutex<HashMap<String, RunState>>,
+    /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
+    owned: Mutex<HashSet<String>>,
+    /// Experiments with a creation, validation or preparation in flight
+    busy: Mutex<HashSet<String>>,
+    wake: tokio::sync::Notify,
+    last_reimport: Mutex<f64>,
+    /// Legacy runs that were training at the last re-import (imported once more when they end)
+    last_running: Mutex<HashSet<String>>,
+    /// One import at a time (overlapping imports of the same run would write the same files)
+    import_lock: tokio::sync::Mutex<()>,
+    /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
+    progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
+    /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
+    pub(crate) job_starting: Mutex<HashSet<i64>>,
+    /// Jobs whose slot is free but the pre-start hook said wait: the reason
+    pub(crate) job_waiting: Mutex<HashMap<i64, String>>,
+    pub(crate) pre_start: RwLock<Vec<crate::jobs::PreStartHook>>,
+    pub(crate) job_wake: tokio::sync::Notify,
+    /// The queue head and why it waits (a job writes what it reads: locks.rs)
+    queue_waiting: Mutex<Option<(String, String)>>,
+}
+
+fn s(v: impl Into<String>) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(v.into())
+}
+
+fn f(v: f64) -> rusqlite::types::Value {
+    rusqlite::types::Value::Real(v)
+}
+
+fn null() -> rusqlite::types::Value {
+    rusqlite::types::Value::Null
+}
+
+/// The scheduler state key of the queue hold (see Db::state)
+pub const QUEUE_HOLD: &str = "queue_hold";
+
+struct BusyGuard<'a> {
+    app: &'a App,
+    name: String,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.app.busy.lock().unwrap().remove(&self.name);
+    }
+}
+
+impl App {
+    pub fn new(settings: Settings) -> Result<Arc<Self>> {
+        let executor = Arc::new(LocalExecutor::new(settings.caffeinate));
+        Self::with_executor(settings, executor)
+    }
+
+    pub fn with_executor(settings: Settings, executor: Arc<dyn Executor>) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&settings.state)?;
+        std::fs::create_dir_all(&settings.experiments)?;
+        let db = Db::open(&settings.db_path())?;
+        db.fail_orphaned_jobs()?;
+        // Creations/validations of a previous server process will not finish (preparations: see recover)
+        for e in db.with_status(Status::Creating)? {
+            db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
+        }
+        let auth = crate::auth::Auth::open(&settings.db_path())?;
+        auth.ensure_cli_key(&settings.cli_key_path())?;
+        // The shared token of earlier versions is no longer accepted
+        let _ = std::fs::remove_file(settings.legacy_token_path());
+        let app = Arc::new(Self {
+            manifest: RwLock::new(Arc::new(settings.manifest.clone())),
+            settings,
+            db: Mutex::new(db),
+            auth,
+            executor,
+            run_states: Mutex::new(HashMap::new()),
+            owned: Mutex::new(HashSet::new()),
+            busy: Mutex::new(HashSet::new()),
+            wake: tokio::sync::Notify::new(),
+            last_reimport: Mutex::new(0.0),
+            last_running: Mutex::new(HashSet::new()),
+            import_lock: tokio::sync::Mutex::new(()),
+            progress_cache: Mutex::new(HashMap::new()),
+            job_starting: Mutex::new(HashSet::new()),
+            job_waiting: Mutex::new(HashMap::new()),
+            pre_start: RwLock::new(vec![]),
+            job_wake: tokio::sync::Notify::new(),
+            queue_waiting: Mutex::new(None),
+        });
+        app.add_pre_start_hook(crate::locks::hook(&app));
+        Ok(app)
+    }
+
+    pub fn db(&self) -> std::sync::MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, name: &str) -> Result<Experiment> {
+        self.db().must_get(name)
+    }
+
+    fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
+        if !self.busy.lock().unwrap().insert(name.to_string()) {
+            bail!("{name} is busy (creation, validation or preparation in progress)");
+        }
+        Ok(BusyGuard { app: self, name: name.to_string() })
+    }
+
+    pub fn is_busy(&self, name: &str) -> bool {
+        self.busy.lock().unwrap().contains(name)
+    }
+
+    pub fn manifest(&self) -> Arc<Manifest> {
+        self.manifest.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Read the manifest again. The [project] paths (python, state, experiments) are resolved once at start: a change
+    /// there needs a restart, which the result says
+    pub fn reload_manifest(&self) -> Result<Value> {
+        let new = Manifest::load(&self.settings.repo)?;
+        let paths = |p: &crate::manifest::Project| (p.python.clone(), p.state.clone(), p.experiments.clone());
+        let restart = paths(&self.manifest().project) != paths(&new.project);
+        *self.manifest.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
+        Ok(json!({"reloaded": true, "restart_needed": restart}))
+    }
+
+    /// The variables of the server's environment that child processes get: all, or BASE_ENV and `[env].pass`
+    pub(crate) fn env_pass(&self) -> Option<Vec<String>> {
+        let pass = self.manifest().env.pass.clone()?;
+        Some(crate::manifest::BASE_ENV.iter().map(|s| s.to_string()).chain(pass).collect())
+    }
+
+    pub(crate) fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
+        let mut env = vec![
+            ("PYTHONPATH", format!("{}:{}", worktree.display(), self.settings.pylib.display())),
+            ("PYTHONUNBUFFERED", "1".to_string()),
+            // The main checkout (its .data-root.yaml locates the nuScenes data, e.g. the camera images)
+            ("EXPMGR_REPO", self.settings.repo.display().to_string()),
+        ];
+        if let Some(run) = run_dir {
+            env.push(("EXPMGR_RUN_DIR", run.display().to_string()));
+        }
+        env
+    }
+
+    async fn python(&self, worktree: &Path, args: &[&str]) -> Result<Output> {
+        let env = self.python_env(worktree, None);
+        let python = self.settings.python.to_string_lossy().to_string();
+        let mut all = vec!["-P"];
+        all.extend_from_slice(args);
+        procs::run_with(&python, &all, worktree, &env, self.env_pass().as_deref()).await
+    }
+}
