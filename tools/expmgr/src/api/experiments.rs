@@ -63,7 +63,8 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
     let e = app.get(&name)?;
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(&app, &e, &legacy, true);
-    v["jobs"] = jobs_json(&app, app.db().jobs(Some(&name), 10)?);
+    let jobs = app.db().jobs(Some(&name), 10)?; // the DB lock is released before jobs_json
+    v["jobs"] = jobs_json(&app, jobs);
     // Resume needs a checkpoint; without one, Restart is the way to run it again
     v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| crate::app::newest_checkpoint(Path::new(d)).is_some()));
     if let Some(path) = e.metrics_db.as_deref().filter(|p| Path::new(p).exists()) {
@@ -190,6 +191,10 @@ pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
     let name = format!("{g}/{n}");
     if let Some(flag) = q.ignore_external {
         let e = app.get(&name)?;
+        // Checked before the option is written: a refused start changes nothing
+        if e.kind != "managed" || !e.status.editable() || e.status == crate::db::Status::Queued {
+            return Err(anyhow::anyhow!("{name} cannot be started in status {}", e.status.as_str()).into());
+        }
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
         options["ignore_external"] = json!(flag == 1);
         app.db().update(&name, &[("options", options.to_string().into())])?;

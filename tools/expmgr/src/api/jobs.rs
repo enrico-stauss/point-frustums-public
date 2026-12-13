@@ -28,7 +28,9 @@ pub(super) fn jobs_json(app: &App, jobs: Vec<crate::db::Job>) -> Value {
 }
 
 pub(super) async fn jobs(State(app): S, Query(q): Query<JobsQuery>) -> ApiResult<Json<Value>> {
-    Ok(Json(jobs_json(&app, app.db().jobs(q.experiment.as_deref(), q.limit.unwrap_or(30).min(500))?)))
+    // The rows first: the DB lock is released before jobs_json (which may read the DB itself)
+    let jobs = app.db().jobs(q.experiment.as_deref(), q.limit.unwrap_or(30).min(500))?;
+    Ok(Json(jobs_json(&app, jobs)))
 }
 
 pub(super) async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {

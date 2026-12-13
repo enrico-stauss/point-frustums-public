@@ -92,6 +92,18 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+/// A busy mark moved into a background task: released when the task ends, also if it panics
+struct TaskBusy {
+    app: Arc<App>,
+    name: String,
+}
+
+impl Drop for TaskBusy {
+    fn drop(&mut self) {
+        self.app.busy.lock().unwrap().remove(&self.name);
+    }
+}
+
 impl App {
     pub fn new(settings: Settings) -> Result<Arc<Self>> {
         let executor = Arc::new(LocalExecutor::new(settings.caffeinate));
@@ -141,6 +153,11 @@ impl App {
 
     pub fn get(&self, name: &str) -> Result<Experiment> {
         self.db().must_get(name)
+    }
+
+    fn mark_busy_for_task(self: &Arc<Self>, name: &str) -> Result<TaskBusy> {
+        std::mem::forget(self.mark_busy(name)?);
+        Ok(TaskBusy { app: self.clone(), name: name.to_string() })
     }
 
     fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
