@@ -1696,3 +1696,37 @@ async fn a_finished_run_without_checkpoint_is_restarted() {
     let (status, _) = h.call(Method::POST, "/api/experiments/g/r/restart", None, true).await;
     assert!(status.is_client_error());
 }
+
+/// A resume continues the checkpoint with the code it was trained with: after the worktree changed, it is refused
+/// (and says to restart or fork); with the code unchanged it runs
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_refuses_changed_code() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    let h = harness_with(repo.path(), Some(fake.clone())).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
+    let e = h.wait_status("g/c", &["running"], 60).await;
+    let (run_dir, worktree) = (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()));
+    std::fs::create_dir_all(run_dir.join("checkpoints")).unwrap();
+    std::fs::write(run_dir.join("checkpoints/last.ckpt"), "weights").unwrap();
+    h.send(Method::POST, "/api/experiments/g/c/stop", json!({})).await;
+    h.wait_status("g/c", &["stopped"], 30).await;
+
+    // The code changes in the worktree (as an agent fixing a bug in place would)
+    let original = std::fs::read_to_string(worktree.join("overlay.yaml")).unwrap();
+    std::fs::write(worktree.join("overlay.yaml"), "trainer:\n  max_epochs: 9\n").unwrap();
+    *fake.ended.lock().unwrap() = None;
+    h.send(Method::POST, "/api/experiments/g/c/resume", json!({})).await;
+    let e = h.wait_status("g/c", &["failed", "running"], 60).await;
+    assert_eq!(e["status"], "failed", "{e}");
+    assert!(e["error"].as_str().unwrap().contains("code in the worktree changed"), "{e}");
+    assert_eq!(fake.spawned.lock().unwrap().len(), 1, "nothing was launched");
+
+    // Back to the run's code: the resume runs
+    std::fs::write(worktree.join("overlay.yaml"), original).unwrap();
+    h.send(Method::POST, "/api/experiments/g/c/resume", json!({})).await;
+    h.wait_status("g/c", &["running"], 60).await;
+    assert_eq!(fake.spawned.lock().unwrap().len(), 2);
+}

@@ -73,29 +73,32 @@ pub async fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
 /// without touching the working tree and without running hooks (plumbing only). Returns the commit that is checked
 /// out afterwards: HEAD itself when there is nothing to commit.
 pub async fn snapshot(worktree: &Path, message: &str) -> Result<String> {
+    let tree = worktree_tree(worktree).await?;
+    let head = git_ok(worktree, &["rev-parse", "HEAD"]).await?;
+    let head_tree = git_ok(worktree, &["rev-parse", "HEAD^{tree}"]).await?;
+    if tree == head_tree {
+        return Ok(head);
+    }
+    let commit = git_ok(worktree, &["commit-tree", &tree, "-p", &head, "-m", message]).await?;
+    let branch = git_ok(worktree, &["symbolic-ref", "HEAD"]).await?;
+    git_ok(worktree, &["update-ref", &branch, &commit, &head]).await?;
+    // Align the worktree's index with the new commit (the files are unchanged)
+    git_ok(worktree, &["reset", "-q"]).await?;
+    Ok(commit)
+}
+
+/// The tree of the worktree's complete state (tracked changes and new files that are not ignored), written with a
+/// temporary index so that neither the working tree nor the worktree's index change
+pub async fn worktree_tree(worktree: &Path) -> Result<String> {
     // The temporary index lives in the worktree's git directory (not in the working tree, where `add -A` sees it)
     let git_dir = git_ok(worktree, &["rev-parse", "--absolute-git-dir"]).await?;
     let index = Path::new(&git_dir).join("expmgr-snapshot-index");
-    let index_str = index.to_string_lossy().to_string();
-    let env = [("GIT_INDEX_FILE", index_str.clone())];
+    let env = [("GIT_INDEX_FILE", index.to_string_lossy().to_string())];
     let _ = std::fs::remove_file(&index);
     let result = async {
         run("git", &["read-tree", "HEAD"], worktree, &env).await?.check("git read-tree")?;
-        run("git", &["add", "-A"], worktree, &env)
-            .await?
-            .check("git add")?;
-        let tree = run("git", &["write-tree"], worktree, &env).await?.check("git write-tree")?.stdout.trim().to_string();
-        let head = git_ok(worktree, &["rev-parse", "HEAD"]).await?;
-        let head_tree = git_ok(worktree, &["rev-parse", "HEAD^{tree}"]).await?;
-        if tree == head_tree {
-            return Ok(head);
-        }
-        let commit = git_ok(worktree, &["commit-tree", &tree, "-p", &head, "-m", message]).await?;
-        let branch = git_ok(worktree, &["symbolic-ref", "HEAD"]).await?;
-        git_ok(worktree, &["update-ref", &branch, &commit, &head]).await?;
-        // Align the worktree's index with the new commit (the files are unchanged)
-        git_ok(worktree, &["reset", "-q"]).await?;
-        Ok(commit)
+        run("git", &["add", "-A"], worktree, &env).await?.check("git add")?;
+        Ok(run("git", &["write-tree"], worktree, &env).await?.check("git write-tree")?.stdout.trim().to_string())
     }
     .await;
     let _ = std::fs::remove_file(&index);
