@@ -155,6 +155,10 @@ export function morph(target, html) {
   next.innerHTML = html;
   morphChildren(target, next);
 }
+/* A text field the user changed since it was last drawn (its value differs from the value it was drawn with) */
+const typed = (x) => (x.tagName === "TEXTAREA" || (x.tagName === "INPUT" && ["text", "search", "number", "url", "email"].includes(x.type))) && x.value !== x.defaultValue;
+/* Whether any text field under `root` holds typed, unsaved input (a redraw keeps it, a new page would not) */
+export const hasTypedInput = (root) => [...root.querySelectorAll("input, textarea")].some(typed);
 export function morphChildren(a, b) {
   const want = [...b.childNodes];
   want.forEach((y, i) => {
@@ -163,6 +167,8 @@ export function morphChildren(a, b) {
     const same = x.nodeType === y.nodeType && x.nodeName === y.nodeName &&
       (x.nodeType !== 1 || (x.id === y.id && x.getAttribute("data-name") === y.getAttribute("data-name")));
     if (!same) { a.replaceChild(y, x); return; }
+    // Typed input survives the redraw (a refresh must never discard what the user wrote): only its attributes change
+    const keep = x.nodeType === 1 && typed(x);
     if (x.nodeType !== 1) { if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; return; }
     for (const { name, value } of [...y.attributes]) {
       if (x.tagName === "DETAILS" && name === "open") continue;
@@ -172,7 +178,9 @@ export function morphChildren(a, b) {
       if (x.tagName === "DETAILS" && name === "open") continue;
       if (!y.hasAttribute(name)) x.removeAttribute(name);
     }
-    if (x === document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(x.tagName)) return;
+    // The drawn value moves on (the attribute above for an input), so a saved field counts as typed no longer
+    if (keep && x.tagName === "TEXTAREA" && x.defaultValue !== y.textContent) x.defaultValue = y.textContent;
+    if (keep || (x === document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(x.tagName))) return;
     if (x.tagName === "INPUT") {
       if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
       else if (x.value !== (y.getAttribute("value") ?? "")) x.value = y.getAttribute("value") ?? "";

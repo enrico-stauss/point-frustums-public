@@ -249,16 +249,27 @@ impl App {
         Ok(std::fs::read_to_string(self.config_path(&e)?)?)
     }
 
-    pub fn write_config(&self, name: &str, text: &str) -> Result<()> {
+    /// Save the config; a changed config of a queued experiment sends it back to draft (it was validated with the
+    /// old one, and would otherwise fail only when its turn comes). Returns the status afterwards
+    pub fn write_config(&self, name: &str, text: &str) -> Result<Status> {
+        // Busy while saving: the scheduler does not launch it meanwhile (status read after the mark)
+        let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !e.status.editable() {
             bail!("the config of {name} cannot be edited in status {}", e.status.as_str());
         }
         let path = self.config_path(&e)?;
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(text) {
+            return Ok(e.status);
+        }
         let tmp = path.with_extension("yaml.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
-        Ok(())
+        if e.status == Status::Queued {
+            self.db().update(name, &[("status", s("draft")), ("queue_pos", null())])?;
+            return Ok(Status::Draft);
+        }
+        Ok(e.status)
     }
 
     /// A config to start from for `target` (shown in its editor, saved only by the user): the config of another

@@ -19,6 +19,9 @@ struct Args {
     /// The server address for client commands
     #[arg(long, global = true, env = "EXPMGR_URL", default_value = "http://127.0.0.1:8770")]
     url: String,
+    /// How long client commands with --wait wait for their job, in seconds (default: until it ends)
+    #[arg(long, global = true, env = "EXPMGR_WAIT_TIMEOUT")]
+    wait_timeout: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -136,7 +139,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Client(command) => {
-            let client = cli::Client::new(&args.url, &client_key(&settings)?);
+            let client = cli::Client::new(&args.url, &client_key(&settings)?).with_wait_timeout(args.wait_timeout);
             command.run(&client)
         }
     }

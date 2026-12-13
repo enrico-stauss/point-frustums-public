@@ -274,12 +274,19 @@ pub struct Client {
     base: String,
     token: String,
     agent: ureq::Agent,
+    /// How long `--wait` waits for a job (None: until it ends)
+    wait_timeout: Option<std::time::Duration>,
 }
 
 impl Client {
     pub fn new(base: &str, token: &str) -> Self {
         let config = ureq::Agent::config_builder().http_status_as_error(false).build();
-        Self { base: base.trim_end_matches('/').to_string(), token: token.to_string(), agent: config.into() }
+        Self { base: base.trim_end_matches('/').to_string(), token: token.to_string(), agent: config.into(), wait_timeout: None }
+    }
+
+    pub fn with_wait_timeout(mut self, seconds: Option<u64>) -> Self {
+        self.wait_timeout = seconds.map(std::time::Duration::from_secs);
+        self
     }
 
     fn handle(&self, response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String> {
@@ -329,12 +336,25 @@ impl Client {
         Ok(serde_json::from_str(&self.handle(r)?)?)
     }
 
-    /// Poll a job until it ends
+    /// Poll a job until it ends, or until the wait timeout; rides out a server restart (connection errors for up
+    /// to two minutes; the job itself is adopted or failed by the new server)
     pub fn wait_job(&self, id: i64) -> Result<Value> {
+        let start = std::time::Instant::now();
+        let mut unreachable_since = None;
         loop {
-            let job = self.get(&format!("/api/jobs/{id}"))?;
-            if job["status"] != "running" {
-                return Ok(job);
+            match self.get(&format!("/api/jobs/{id}")) {
+                Ok(job) if job["status"] != "running" => return Ok(job),
+                Ok(_) => unreachable_since = None,
+                Err(e) if e.downcast_ref::<ureq::Error>().is_some() => {
+                    let since = *unreachable_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() > std::time::Duration::from_secs(120) {
+                        return Err(e.context(format!("job {id}: the server stayed unreachable for 2 minutes; `expmgr jobs` shows it once the server is back")));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(t) = self.wait_timeout.filter(|t| start.elapsed() > *t) {
+                bail!("job {id} is still running after {} s (it goes on; `expmgr job-log {id}` shows it, `expmgr job-cancel {id}` stops it)", t.as_secs());
             }
             std::thread::sleep(std::time::Duration::from_millis(700));
         }

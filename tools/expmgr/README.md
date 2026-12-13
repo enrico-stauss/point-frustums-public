@@ -183,7 +183,8 @@ own points suffice), *void* without any points (the learned prior).
    stash), the config is not changed. On a conflict the rebase is aborted and nothing changes; else the report lists
    the default config values that changed between the bases (`configs/point_frustums.yaml` resolved with the
    experiment's code before and after) and the validation: a queued experiment keeps its place if its config is still
-   valid, else it goes back to draft.
+   valid, else it goes back to draft. Saving a changed config of a queued experiment takes it out of the queue
+   (back to draft: it was validated with the old config); queue it again.
 3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
@@ -255,7 +256,9 @@ Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES` (validation sam
 every validation, default `0,1000,2000`), `EXPMGR_TRAIN_PC_EVERY` (a training frame every n steps, default 2000, 0 = off),
 `EXPMGR_MAX_POINTS` (default 60000).
 
-`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine.
+`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine. `--wait` waits until the
+job ends (a job held by a data lock can wait for hours); `--wait-timeout SECONDS` (or `EXPMGR_WAIT_TIMEOUT`) gives up
+earlier, leaving the job running. A server restart meanwhile is ridden out (up to two minutes without a connection).
 
 ## For agents
 
