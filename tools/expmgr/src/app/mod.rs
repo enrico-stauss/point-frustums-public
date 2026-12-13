@@ -205,6 +205,22 @@ impl App {
         env
     }
 
+    /// Resolve config files with the project's trainer, in order, on top of its base config if `on_base`: the
+    /// complete config (stdout), or why it is invalid (stderr). The one place that knows the trainer's command line
+    /// (LightningCLI's `fit --config ... --print_config`), and so the seam of a framework adapter
+    async fn resolve_config(&self, worktree: &Path, on_base: bool, files: &[&str]) -> Result<Output> {
+        let m = self.manifest();
+        let mut args = vec!["-m", m.train.module.as_str(), "fit"];
+        if on_base {
+            args.extend(["--config", m.train.base_config.as_str()]);
+        }
+        for file in files {
+            args.extend(["--config", file]);
+        }
+        args.push("--print_config");
+        self.python(worktree, &args).await
+    }
+
     async fn python(&self, worktree: &Path, args: &[&str]) -> Result<Output> {
         let env = self.python_env(worktree, None);
         let python = self.settings.python.to_string_lossy().to_string();
