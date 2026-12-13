@@ -31,6 +31,7 @@ export async function route() {
     else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every });
     else await experimentsPage(main);
   } catch (e) {
+    console.error(e); // shown on the page, and a failure for dev/ui_check.py
     main.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
   }
 }
