@@ -62,6 +62,9 @@ impl App {
     /// its process is queued again; a training that died while no server watched it (crash or reboot of the machine)
     /// holds the queue, so that the user resumes it first or continues without it (it is finalized by the first tick)
     pub(super) async fn recover(&self) -> Result<()> {
+        if let Err(err) = self.recover_rebases().await {
+            tracing::error!("recover: rebases: {err:#}");
+        }
         let mut interrupted = vec![];
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
         for e in active {

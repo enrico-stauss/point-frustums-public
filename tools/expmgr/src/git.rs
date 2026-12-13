@@ -144,6 +144,28 @@ pub async fn rebase_worktree(worktree: &Path, old_base: &str, new_base: &str) ->
     Ok(conflicts)
 }
 
+/// Undo what an interrupted `rebase_worktree` left behind: abort a rebase in progress, and turn the temporary commit
+/// of the uncommitted changes (if it is HEAD) back into uncommitted changes. Afterwards the branch is checked out,
+/// either at its old place or rebased, with the changes uncommitted. Returns whether anything was undone
+pub async fn undo_interrupted_rebase(worktree: &Path) -> Result<bool> {
+    let git_dir = git_ok(worktree, &["rev-parse", "--absolute-git-dir"]).await?;
+    let mut undone = false;
+    if ["rebase-merge", "rebase-apply"].iter().any(|d| Path::new(&git_dir).join(d).exists()) {
+        git_ok(worktree, &["rebase", "--abort"]).await?;
+        undone = true;
+    }
+    if git_ok(worktree, &["log", "-1", "--format=%s"]).await? == REBASE_TEMP_MESSAGE {
+        git_ok(worktree, &["reset", "-q", "HEAD~1"]).await?;
+        undone = true;
+    }
+    Ok(undone)
+}
+
+/// Whether `ancestor` is reachable from `commit`
+pub async fn is_ancestor(cwd: &Path, ancestor: &str, commit: &str) -> Result<bool> {
+    Ok(git(cwd, &["merge-base", "--is-ancestor", ancestor, commit]).await?.ok)
+}
+
 /// The number of commits reachable from `to` but not from `from`, synchronously (for listings)
 pub fn count_commits(repo: &Path, from: &str, to: &str) -> Option<u64> {
     let out = std::process::Command::new("git").args(["rev-list", "--count", &format!("{from}..{to}")]).current_dir(repo).output().ok()?;

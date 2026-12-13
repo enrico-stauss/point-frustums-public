@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The state key of a rebase in progress (the DB's `state` table)
+fn rebase_intent(name: &str) -> String {
+    format!("rebase:{name}")
+}
+
 /// A rebase report as plain text (the job log)
 fn rebase_log(r: &Value) -> String {
     let mut out = format!(
@@ -144,7 +149,20 @@ impl App {
         // The defaults as this experiment's code resolves them, before and after (its own changes are in both)
         let defaults_before = self.resolve_defaults(&worktree).await;
 
-        let conflicts = git::rebase_worktree(&worktree, &old, &new).await?;
+        // The intent first: a server restart in the middle of the git steps is finished or undone by recover_rebases
+        let intent = rebase_intent(name);
+        self.db().set_state(&intent, Some(&json!({"old": old, "new": new, "onto": onto})))?;
+        let conflicts = git::rebase_worktree(&worktree, &old, &new).await;
+        let conflicts = match conflicts {
+            Ok(c) => c,
+            Err(err) => {
+                self.db().set_state(&intent, None)?;
+                return Err(err);
+            }
+        };
+        if !conflicts.is_empty() {
+            self.db().set_state(&intent, None)?;
+        }
         if !conflicts.is_empty() {
             report["ok"] = json!(false);
             report["result"] = json!("conflict: rebase aborted, nothing changed");
@@ -156,6 +174,7 @@ impl App {
             std::fs::write(&config_path, &config)?;
         }
         self.db().update(name, &[("base_ref", s(onto)), ("base_commit", s(new.clone()))])?;
+        self.db().set_state(&intent, None)?;
         report["result"] = json!("rebased");
 
         // The extension, like at creation: from the cache if its sources changed, else built at start
@@ -189,6 +208,40 @@ impl App {
         report["validation"] = if valid { json!({"valid": true}) } else { json!({"valid": false, "log": log}) };
         report["status"] = json!(self.get(name)?.status.as_str());
         Ok(report)
+    }
+
+    /// Rebases a previous server process left unfinished (their intent is still recorded): undo a rebase in progress
+    /// and the temporary commit of the uncommitted changes, then record the base the branch really has now (the new
+    /// one if the rebase went through, else the old one)
+    pub(super) async fn recover_rebases(&self) -> Result<()> {
+        let experiments = self.db().list(true)?;
+        for e in experiments {
+            let intent = rebase_intent(&e.name);
+            let Some(v) = self.db().state(&intent)? else { continue };
+            let Some(worktree) = e.worktree.as_deref().map(PathBuf::from) else {
+                self.db().set_state(&intent, None)?;
+                continue;
+            };
+            let undone = git::undo_interrupted_rebase(&worktree).await?;
+            let field = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let (old, new, onto) = (field("old"), field("new"), field("onto"));
+            // On the new base: it is in the branch's history, and the old one is not (unless the new base contains it,
+            // as when moving forward); a move back to an older base would otherwise look done before it ran
+            let rebased = !new.is_empty()
+                && git::is_ancestor(&worktree, &new, "HEAD").await?
+                && (git::is_ancestor(&worktree, &old, &new).await? || !git::is_ancestor(&worktree, &old, "HEAD").await?);
+            if rebased {
+                self.db().update(&e.name, &[("base_ref", s(onto)), ("base_commit", s(new.clone()))])?;
+            }
+            self.db().set_state(&intent, None)?;
+            tracing::warn!(
+                "{}: a rebase was interrupted by a server restart{}; the branch is {}",
+                e.name,
+                if undone { " (undone what git had left)" } else { "" },
+                if rebased { "on the new base" } else { "on its old base" }
+            );
+        }
+        Ok(())
     }
 
     /// The base config resolved by the code in `worktree` (as at creation)
