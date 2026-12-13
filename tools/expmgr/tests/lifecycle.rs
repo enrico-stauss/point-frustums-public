@@ -1517,3 +1517,34 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// The server goes down while it starts a job: after the spawn, before it stored the handle. The next server adopts
+/// the job's process by its log (it was failed before, while it ran on and its locks were released)
+#[test]
+fn a_job_start_cut_short_by_a_restart_is_adopted() {
+    let repo = job_project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let id = rt1.block_on(async {
+        let id = run_job(&h, "toy.progress", json!({"n": 5, "secs": 3})).await;
+        wait_until("it runs", async || h.get(&format!("/api/jobs/{id}")).await["progress"]["started"].is_f64()).await;
+        id
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+    // As if the handle had never been written: `started` is then still the time of `job_starting`, before the spawn
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE jobs SET executor_state = NULL, started = started - 1 WHERE id = ?", [id])
+        .unwrap();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let job = h.wait_job(id).await;
+        assert_eq!((job["status"].as_str(), &job["result"]), (Some("done"), &json!({"n": 5, "job": id})), "{job}");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}

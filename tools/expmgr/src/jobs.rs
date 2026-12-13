@@ -441,6 +441,9 @@ impl App {
 
     // --- runner --------------------------------------------------------------------------------------------------------
     pub async fn job_runner(self: Arc<Self>) {
+        if let Err(e) = self.recover_jobs().await {
+            tracing::error!("jobs: recover: {e:#}");
+        }
         loop {
             if let Err(e) = self.jobs_tick().await {
                 tracing::error!("jobs: {e:#}");
@@ -450,6 +453,24 @@ impl App {
                 _ = self.job_wake.notified() => {}
             }
         }
+    }
+
+    /// Jobs a previous server process was starting (`started` set, no handle stored): the process may run, so adopt it
+    /// by its log if the executor finds one started since; only if not, the job failed. Before, such a job was failed
+    /// while its process could run on, and its locks were released for a second writer of the same data
+    async fn recover_jobs(&self) -> Result<()> {
+        let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
+        for j in jobs.iter().filter(|j| j.executor_state.is_none()) {
+            let (Some(started), Some(spec)) = (j.started, Self::job_spec(j)) else { continue };
+            match self.executor.adopt(&spec.log, started).await {
+                Some(h) => {
+                    self.db().job_started(j.id, &serde_json::to_value(&spec)?, &serde_json::to_value(&h)?, h.started)?;
+                    tracing::warn!("job {} ({}): adopted its process (pid {}), started before the server went down", j.id, spec.kind, h.pid);
+                }
+                None => self.db().job_finish(j.id, "failed", "(server restarted while starting it; no process was found)", None)?,
+            }
+        }
+        Ok(())
     }
 
     /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free
