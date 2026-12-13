@@ -156,7 +156,7 @@ impl App {
 
     /// Legacy runs (directory names under the legacy logs) with a live training process, imported or not yet
     pub fn running_legacy_runs(&self) -> HashSet<String> {
-        let trainings: Vec<_> = procs::training_processes(&self.manifest()).into_iter().filter(|p| p.kind == "training").collect();
+        let trainings = procs::training_processes(&self.manifest());
         procs::legacy_run_names(&trainings)
             .into_iter()
             .filter(|name| self.settings.legacy_logs.join(name).join("lightning_logs").is_dir())

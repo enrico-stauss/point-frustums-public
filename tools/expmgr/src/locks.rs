@@ -497,7 +497,8 @@ mod tests {
     fn the_margin_is_a_manifest_key() {
         use crate::manifest::Manifest;
         assert_eq!(Manifest::default().locks.disk_margin_gb, 10.0);
-        assert_eq!(Manifest::parse("[locks]\ndisk_margin_gb = 2.5\n").unwrap().locks.disk_margin_gb, 2.5);
+        let train = "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n";
+        assert_eq!(Manifest::parse(&format!("{train}[locks]\ndisk_margin_gb = 2.5\n")).unwrap().locks.disk_margin_gb, 2.5);
         assert!(Manifest::parse("[locks]\ndisk_margin_gb = -1\n").is_err());
         assert!(Manifest::parse("[locks]\nmargin = 1\n").is_err());
     }

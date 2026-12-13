@@ -13,9 +13,8 @@ experiments of this repository, plus a Python side that logs into SQLite.
   metric differences to it, and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
-- **Trainings outside of expmgr block the queue** (any `point_frustums fit` process, see `[external]` in
-  `expmgr.toml`, and queue scripts
-  `training_logs/configs-*/run_*.sh`), so that two trainings never share the GPU by accident. An experiment can be
+- **Trainings outside of expmgr block the queue** (the command lines of `[external]` in `expmgr.toml`, here any
+  `point_frustums fit` process), so that two trainings never share the GPU by accident. An experiment can be
   marked to ignore them (Overview → Options), e.g. a small CPU debug run.
 - **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
   server re-adopts it by pid at the next start. A waiter shell writes the exit code to `run/run.log.exit`, so it is
@@ -49,7 +48,8 @@ state paths (`[project]`), the LightningCLI module, base config and overlay dire
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
 experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
-Datasets). Every key is optional; the defaults are point-frustums' values. Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
+Datasets). The file is required, and so are `train.module` and `train.base_config`; every other key is optional and
+assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
 ### Jobs

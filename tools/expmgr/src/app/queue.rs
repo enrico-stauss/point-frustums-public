@@ -39,7 +39,7 @@ impl App {
         let held = self.db().state(QUEUE_HOLD)?.is_some();
         let mut waiting = None;
         if !active && !held {
-            // Trainings (or queue scripts) outside of expmgr block the queue, except for experiments marked to ignore
+            // Trainings outside of expmgr block the queue, except for experiments marked to ignore
             // them (e.g. a small CPU debug run next to a GPU training)
             let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
             let ignores = |e: &Experiment| e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
