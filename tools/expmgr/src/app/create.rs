@@ -207,8 +207,7 @@ impl App {
                 let path = self.config_path(p)?;
                 std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?
             } else {
-                let conn = metrics::open(Path::new(p.metrics_db.as_deref().context("parent has no metrics")?))?;
-                metrics::meta(&conn)?
+                run_record(p)
                     .get("config")
                     .and_then(Value::as_str)
                     .context("the imported run has no saved config")?
@@ -243,8 +242,7 @@ impl App {
     pub fn read_config(&self, name: &str) -> Result<String> {
         let e = self.get(name)?;
         if e.kind == "imported" {
-            let conn = metrics::open(Path::new(e.metrics_db.as_deref().context("no metrics")?))?;
-            return Ok(metrics::meta(&conn)?.get("config").and_then(Value::as_str).unwrap_or("").to_string());
+            return Ok(run_record(&e).get("config").and_then(Value::as_str).unwrap_or("").to_string());
         }
         Ok(std::fs::read_to_string(self.config_path(&e)?)?)
     }

@@ -838,7 +838,7 @@ async fn manifest_jobs_report_progress_and_results() {
     .await;
     let p = &seen["progress"];
     assert_eq!((p["total"].as_i64(), p["unit"].as_str()), (Some(4), Some("frames")), "{seen}");
-    assert!(p["started"].as_f64().is_some() && p["eta"].as_f64().is_some() && p["seconds_per_frame"] == p["seconds_per_unit"], "{seen}");
+    assert!(p["started"].as_f64().is_some() && p["eta"].as_f64().is_some() && p["seconds_per_unit"].as_f64().is_some(), "{seen}");
     assert_eq!(seen["slot"], "data");
     assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", repo.path().canonicalize().unwrap().display())]));
     let job = h.wait_job(id).await;

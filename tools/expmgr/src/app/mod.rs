@@ -28,7 +28,7 @@ mod storage;
 
 pub use create::{CreateRequest, rewrite_output_paths};
 pub use legacy::IGNORED_RUNS;
-pub use lifecycle::newest_checkpoint;
+pub use lifecycle::{newest_checkpoint, run_record};
 pub use storage::tree_size;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
@@ -121,8 +121,6 @@ impl App {
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
-        // The shared token of earlier versions is no longer accepted
-        let _ = std::fs::remove_file(settings.legacy_token_path());
         let app = Arc::new(Self {
             manifest: RwLock::new(Arc::new(settings.manifest.clone())),
             settings,

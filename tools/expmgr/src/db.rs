@@ -435,11 +435,6 @@ impl Db {
             self.conn.execute("UPDATE jobs SET experiment = ? WHERE experiment = ?", params![id, name])?;
             self.ensure_group(&group)?;
         }
-        for (group, baseline) in [("cmp", "cmp/cmp-max"), ("ot", "ot/ot-baseline")] {
-            if self.get(baseline)?.is_some() {
-                self.conn.execute("UPDATE groups SET baseline = ? WHERE name = ? AND baseline IS NULL", params![baseline, group])?;
-            }
-        }
         Ok(())
     }
 
@@ -981,8 +976,6 @@ mod tests {
         assert!(names.contains(&"cmp/cmp-max".into()) && names.contains(&"default/demo".into()));
         assert_eq!(db.must_get("default/demo").unwrap().parent.as_deref(), Some("cmp/cmp-max"));
         assert_eq!(db.must_get("default/demo").unwrap().config_rel, "experiment.yaml");
-        assert_eq!(db.group("cmp").unwrap().unwrap().baseline.as_deref(), Some("cmp/cmp-max"));
-        assert_eq!(db.group("ot").unwrap().unwrap().baseline.as_deref(), Some("ot/ot-baseline"));
         let demo = db.must_get("default/demo").unwrap();
         assert_eq!((demo.executor.as_str(), demo.executor_state), ("local", None));
         drop(db);

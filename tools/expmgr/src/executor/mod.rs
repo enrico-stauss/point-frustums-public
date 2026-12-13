@@ -59,20 +59,9 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// The handle of an experiment's training: the stored one, else (rows from before the executor) from its pid
+    /// The handle of an experiment's training, as its executor stored it at launch
     pub fn of(e: &Experiment) -> Option<Self> {
-        if let Some(h) = e.executor_state.as_ref().and_then(|v| serde_json::from_value::<Self>(v.clone()).ok()) {
-            return Some(h);
-        }
-        let run_dir = e.run_dir.clone().unwrap_or_default();
-        Some(Self {
-            executor: e.executor.clone(),
-            pid: e.pid?,
-            boot_id: String::new(),
-            started: e.started.unwrap_or(0.0),
-            log: Path::new(&run_dir).join("run.log").display().to_string(),
-            run_dir,
-        })
+        serde_json::from_value(e.executor_state.clone()?).ok()
     }
 
     /// The file the exit code is written to when the process ends

@@ -2,15 +2,20 @@
 
 use super::*;
 
+/// The run's own record (the `meta` table of its metrics store: status, exit code, config, ...); empty without one
+pub fn run_record(e: &Experiment) -> std::collections::BTreeMap<String, Value> {
+    e.metrics_db
+        .as_deref()
+        .filter(|p| Path::new(p).exists())
+        .and_then(|p| metrics::open(Path::new(p)).ok())
+        .and_then(|c| metrics::meta(&c).ok())
+        .unwrap_or_default()
+}
+
 /// The run's own record says it is still running: its process ended without the launcher recording an exit (killed,
 /// machine crash or reboot)
 fn ended_unexpectedly(e: &Experiment) -> bool {
-    let recorded = e
-        .metrics_db
-        .as_deref()
-        .and_then(|p| metrics::open(Path::new(p)).ok())
-        .and_then(|c| metrics::meta(&c).ok())
-        .unwrap_or_default();
+    let recorded = run_record(e);
     let status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
     recorded.get("exit_code").is_none() && matches!(status, "" | "running")
 }
@@ -237,12 +242,7 @@ impl App {
     /// The process is gone: derive the final status from the stop request and the run's own record
     pub(super) fn finalize(&self, name: &str, code: Option<i32>) -> Result<()> {
         let e = self.get(name)?;
-        let recorded = e
-            .metrics_db
-            .as_deref()
-            .and_then(|p| metrics::open(Path::new(p)).ok())
-            .and_then(|c| metrics::meta(&c).ok())
-            .unwrap_or_default();
+        let recorded = run_record(&e);
         let run_status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
         // The launcher's own record first (as before the executor), else the code the executor recorded
         let code = recorded.get("exit_code").and_then(Value::as_i64).or(code.map(i64::from));
