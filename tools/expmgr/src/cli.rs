@@ -83,6 +83,13 @@ pub enum ClientCommand {
     Restart { name: String },
     /// Show the queue, or set its order (all queued experiments, in the new order)
     Queue { order: Vec<String> },
+    /// Hold the queue: nothing new starts (the running training goes on)
+    Hold,
+    /// Continue the queue after a hold; with --resume the interrupted trainings of the hold are resumed first
+    Continue {
+        #[arg(long)]
+        resume: bool,
+    },
     /// Scalar tags with their last values
     Tags { name: String },
     /// Scalar series (JSON: tag -> [[step, wall_time, value], ...])
@@ -161,6 +168,8 @@ pub enum ClientCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// Cancel a job: a waiting one never starts, a running one is stopped
+    JobCancel { id: i64 },
     /// The tail of a job's log (also while it runs)
     JobLog {
         id: i64,
@@ -187,6 +196,42 @@ pub enum ClientCommand {
     Reload,
     /// Groups with their baselines
     Groups,
+    /// Create an (empty) group
+    GroupNew {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Delete an empty group
+    GroupDelete { name: String },
+    /// Disk use per experiment (worktree, run, checkpoints)
+    Storage,
+    /// Show a legacy run removed from expmgr again
+    Restore { run: String },
+    /// Object ledgers: of an experiment, or of all experiments
+    Ledgers { name: Option<String> },
+    /// Build an object ledger of a checkpoint (path relative to the run directory, see `checkpoints`)
+    Ledger {
+        name: String,
+        #[arg(long)]
+        ckpt: String,
+        #[arg(long, default_value = "val")]
+        split: String,
+        #[arg(long, default_value_t = 600)]
+        frames: u32,
+        /// Without the per-object probes
+        #[arg(long)]
+        no_probes: bool,
+        /// Wait until it has been built
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Delete the point clouds of a tag of an experiment's run
+    PointcloudsDelete {
+        name: String,
+        #[arg(long)]
+        tag: String,
+    },
     /// Set (or with --clear unset) the baseline of the experiment's group
     Baseline {
         id: String,
@@ -537,6 +582,30 @@ impl ClientCommand {
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
             }
+            ClientCommand::JobCancel { id } => print(&c.send("POST", &format!("/api/jobs/{id}/cancel"), None)?),
+            ClientCommand::Hold => print(&c.send("POST", "/api/queue/hold", None)?),
+            ClientCommand::Continue { resume } => {
+                print(&c.send("DELETE", &format!("/api/queue/hold{}", if resume { "?resume=1" } else { "" }), None)?)
+            }
+            ClientCommand::GroupNew { name, description } => {
+                print(&c.send("POST", "/api/groups", Some(json!({"name": name, "description": description})))?)
+            }
+            ClientCommand::GroupDelete { name } => print(&c.send("DELETE", &format!("/api/groups/{}", enc(&name)), None)?),
+            ClientCommand::Storage => print(&c.get("/api/storage")?),
+            ClientCommand::Restore { run } => print(&c.send("DELETE", &format!("/api/ignored-runs/{}", enc(&run)), None)?),
+            ClientCommand::Ledgers { name } => match name {
+                Some(name) => print(&c.get(&format!("/api/experiments/{}/ledgers", id_path(&name)))?),
+                None => print(&c.get("/api/ledgers")?),
+            },
+            ClientCommand::Ledger { name, ckpt, split, frames, no_probes, wait } => {
+                let body = json!({"ckpt": ckpt, "split": split, "frames": frames, "probes": !no_probes});
+                let r = c.send("POST", &format!("/api/experiments/{}/ledgers", id_path(&name)), Some(body))?;
+                let id = r["job"].as_i64().context("no job")?;
+                if wait { print(&c.wait_job(id)?) } else { print(&r) }
+            }
+            ClientCommand::PointcloudsDelete { name, tag } => {
+                print(&c.send("DELETE", &format!("/api/experiments/{}/pointclouds?tag={}", id_path(&name), enc(&tag)), None)?)
+            }
             ClientCommand::JobLog { id, tail } => {
                 print!("{}", c.get(&format!("/api/jobs/{id}/log?tail={tail}"))?["text"].as_str().unwrap_or(""))
             }
@@ -587,5 +656,26 @@ impl ClientCommand {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Subcommand;
+
+    /// Every action of the web UI has a CLI command (agents work through the CLI and the API, A7). A new UI action
+    /// adds its command here and in `ClientCommand`
+    #[test]
+    fn every_ui_action_has_a_command() {
+        let ui_actions = [
+            "new", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
+            "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
+            "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
+            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke",
+        ];
+        let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
+        let names: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
+        let missing: Vec<&str> = ui_actions.into_iter().filter(|a| !names.contains(a)).collect();
+        assert!(missing.is_empty(), "UI actions without a CLI command: {missing:?}");
     }
 }
