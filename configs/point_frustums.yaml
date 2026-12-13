@@ -26,6 +26,15 @@ trainer:
         filename: last
         save_on_train_epoch_end: False
         enable_version_counter: False
+    # A rolling checkpoint every 15 min (overwritten in place) and on an exception, so that a crash loses minutes and
+    # not up to an epoch. Resuming from it mid-epoch draws a fresh weighted sample for the rest of the epoch, which
+    # is statistically the same; the epoch keeps its length, so the OneCycle schedule stays aligned.
+    - class_path: ModelCheckpoint
+      init_args:
+        filename: rolling
+        train_time_interval: "0:15:00"
+        save_on_exception: True
+        enable_version_counter: False
   logger:
     - class_path: pytorch_lightning.loggers.TensorBoardLogger
       init_args:
