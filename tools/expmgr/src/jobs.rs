@@ -473,7 +473,8 @@ impl App {
         Ok(())
     }
 
-    /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free
+    /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free. An error with
+    /// one job is logged and the others go on (it would otherwise stop every later job from finishing or starting)
     pub async fn jobs_tick(self: &Arc<Self>) -> Result<()> {
         let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
         let mut pending = vec![];
@@ -482,16 +483,21 @@ impl App {
                 pending.push(j);
                 continue;
             };
-            match self.executor.poll(&h).await {
-                RunState::Gone { exit } => self.finish_job(j, &h, exit).await?,
+            let result = match self.executor.poll(&h).await {
+                RunState::Gone { exit } => self.finish_job(j, &h, exit).await,
                 RunState::Alive => {
                     let kill_after = Self::job_spec(j).map_or(5, |s| s.kill_after_s) as f64;
                     if j.cancelled_at.is_some_and(|t| now() >= t + kill_after) {
-                        self.executor.signal(&h, libc::SIGKILL).await?;
+                        self.executor.signal(&h, libc::SIGKILL).await.map(|_| ())
+                    } else {
+                        Ok(())
                     }
                 }
                 // A host that does not answer keeps its slot; its job is not lost
-                RunState::Unreachable { .. } => {}
+                RunState::Unreachable { .. } => Ok(()),
+            };
+            if let Err(err) = result {
+                tracing::error!("job {}: {err:#}", j.id);
             }
         }
         let starting = self.job_starting.lock().unwrap().clone();
@@ -504,7 +510,9 @@ impl App {
         }
         for j in pending.into_iter().filter(|j| !starting.contains(&j.id)) {
             if j.cancelled_at.is_some() {
-                self.db().job_finish(j.id, "cancelled", "cancelled before it started", None)?;
+                if let Err(err) = self.db().job_finish(j.id, "cancelled", "cancelled before it started", None) {
+                    tracing::error!("job {}: {err:#}", j.id);
+                }
                 continue;
             }
             if let Some(s) = &j.slot {
