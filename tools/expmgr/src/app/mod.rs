@@ -44,8 +44,6 @@ pub struct App {
     pub(crate) executor: Arc<dyn Executor>,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
-    /// Experiments whose process is monitored by a task of this server (others are adopted: polled by pid)
-    owned: Mutex<HashSet<String>>,
     /// Experiments with a creation, validation or preparation in flight
     busy: Mutex<HashSet<String>>,
     wake: tokio::sync::Notify,
@@ -118,7 +116,6 @@ impl App {
             auth,
             executor,
             run_states: Mutex::new(HashMap::new()),
-            owned: Mutex::new(HashSet::new()),
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
