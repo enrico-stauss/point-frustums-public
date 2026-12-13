@@ -1556,6 +1556,9 @@ fn a_job_start_cut_short_by_a_restart_is_adopted() {
         let job = h.wait_job(id).await;
         assert_eq!((job["status"].as_str(), &job["result"]), (Some("done"), &json!({"n": 5, "job": id})), "{job}");
     });
+    drop(h);
+    rt2.shutdown_background();
+}
 
 /// Stop escalates SIGINT -> SIGTERM -> SIGKILL by the age of the request, kept in the DB: a server restart between
 /// the signals continues the escalation instead of leaving a hung training stopping for good
