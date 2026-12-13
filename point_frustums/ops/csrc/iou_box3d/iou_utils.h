@@ -390,6 +390,22 @@ ClipByPlane(IOU_THREAD Polyhedron<T>& poly, const IOU_THREAD Point<T>& normal, c
   return AddCapFace(poly, cap_from, cap_to, num_cap_edges);
 }
 
+// MSVC's <math.h> declares fmin and fmax for double only, so the results are
+// cast back to T: exact, since the minimum is one of the two inputs.
+template <typename T>
+IOU_HOST_DEVICE inline Point<T> PointMin(
+    const IOU_THREAD Point<T>& a,
+    const IOU_THREAD Point<T>& b) {
+  return {T(fmin(a.x, b.x)), T(fmin(a.y, b.y)), T(fmin(a.z, b.z))};
+}
+
+template <typename T>
+IOU_HOST_DEVICE inline Point<T> PointMax(
+    const IOU_THREAD Point<T>& a,
+    const IOU_THREAD Point<T>& b) {
+  return {T(fmax(a.x, b.x)), T(fmax(a.y, b.y)), T(fmax(a.z, b.z))};
+}
+
 template <typename T>
 IOU_HOST_DEVICE inline bool BoxesDisjoint(
     const IOU_THREAD Point<T> corners1[8],
@@ -397,22 +413,10 @@ IOU_HOST_DEVICE inline bool BoxesDisjoint(
   Point<T> lo1 = corners1[0], hi1 = corners1[0];
   Point<T> lo2 = corners2[0], hi2 = corners2[0];
   for (int i = 1; i < 8; ++i) {
-    lo1 = {
-        fmin(lo1.x, corners1[i].x),
-        fmin(lo1.y, corners1[i].y),
-        fmin(lo1.z, corners1[i].z)};
-    hi1 = {
-        fmax(hi1.x, corners1[i].x),
-        fmax(hi1.y, corners1[i].y),
-        fmax(hi1.z, corners1[i].z)};
-    lo2 = {
-        fmin(lo2.x, corners2[i].x),
-        fmin(lo2.y, corners2[i].y),
-        fmin(lo2.z, corners2[i].z)};
-    hi2 = {
-        fmax(hi2.x, corners2[i].x),
-        fmax(hi2.y, corners2[i].y),
-        fmax(hi2.z, corners2[i].z)};
+    lo1 = PointMin(lo1, corners1[i]);
+    hi1 = PointMax(hi1, corners1[i]);
+    lo2 = PointMin(lo2, corners2[i]);
+    hi2 = PointMax(hi2, corners2[i]);
   }
   return hi1.x < lo2.x || hi2.x < lo1.x || hi1.y < lo2.y || hi2.y < lo1.y ||
       hi1.z < lo2.z || hi2.z < lo1.z;
