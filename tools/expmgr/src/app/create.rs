@@ -335,12 +335,12 @@ impl App {
         if then_enqueue && e.status == Status::Queued {
             bail!("{name} is queued already");
         }
-        let guard = self.mark_busy(name)?;
-        std::mem::forget(guard); // released by the task
+        let busy = self.mark_busy_for_task(name)?;
         let job = self.db().job_start(Some(name), if then_enqueue { "start" } else { "validate" })?;
         let app = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
+            let _busy = busy;
             let result = app.validate(&name).await;
             {
                 let db = app.db();
@@ -363,7 +363,7 @@ impl App {
                     }
                 }
             }
-            app.busy.lock().unwrap().remove(&name);
+            drop(_busy);
             app.wake.notify_one();
         });
         Ok(job)

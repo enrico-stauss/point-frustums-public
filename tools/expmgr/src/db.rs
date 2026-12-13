@@ -221,7 +221,10 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         id: row.get(0)?,
         name: row.get(1)?,
         kind: row.get(2)?,
-        status: Status::parse(&status).unwrap_or(Status::Error),
+        status: Status::parse(&status).unwrap_or_else(|_| {
+            tracing::warn!("experiment {:?}: unknown status {status:?} (a newer expmgr wrote it?); shown as error", row.get::<_, String>(1).unwrap_or_default());
+            Status::Error
+        }),
         description: row.get(4)?,
         parent: row.get(5)?,
         base_ref: row.get(6)?,
@@ -239,7 +242,10 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         snapshot_commit: row.get(18)?,
         exit_code: row.get(19)?,
         error: row.get(20)?,
-        options: serde_json::from_str(&options).unwrap_or(serde_json::json!({})),
+        options: serde_json::from_str(&options).unwrap_or_else(|err| {
+            tracing::warn!("experiment {:?}: its options are not valid JSON ({err}); ignored", row.get::<_, String>(1).unwrap_or_default());
+            serde_json::json!({})
+        }),
         stop_requested: row.get::<_, i64>(22)? != 0,
         archived: row.get::<_, i64>(23)? != 0,
         group: row.get(24)?,
@@ -352,7 +358,15 @@ impl Db {
         conn.pragma_update(None, "busy_timeout", 10000)?;
         conn.execute_batch(SCHEMA)?;
         let db = Self { conn };
-        db.migrate()?;
+        // All or nothing: a crash halfway would leave a schema that the checks (has_column) take as migrated
+        db.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match db.migrate() {
+            Ok(()) => db.conn.execute_batch("COMMIT")?,
+            Err(err) => {
+                let _ = db.conn.execute_batch("ROLLBACK");
+                return Err(err.context("migrating the database"));
+            }
+        }
         Ok(db)
     }
 
@@ -601,6 +615,8 @@ impl Db {
     pub fn delete(&self, name: &str) -> Result<()> {
         self.conn.execute("DELETE FROM experiments WHERE name = ?", [name])?;
         self.conn.execute("DELETE FROM view_settings WHERE experiment = ?", [name])?;
+        // No group compares with a missing baseline
+        self.conn.execute("UPDATE groups SET baseline = NULL WHERE baseline = ?", [name])?;
         Ok(())
     }
 
@@ -910,6 +926,15 @@ mod tests {
         assert_eq!(order, ["g/b", "g/a"]);
         let e = db.must_get("g/a").unwrap();
         assert_eq!((e.group.as_str(), e.short(), e.config_rel.as_str()), ("g", "a", "c.yaml"));
+    }
+
+    #[test]
+    fn a_deleted_baseline_is_no_baseline() {
+        let (_dir, db) = db();
+        db.insert_managed("g/a", "c.yaml", "", None, "main", "exp/a", "/w", "/r", &serde_json::json!({})).unwrap();
+        db.set_baseline("g", Some("g/a")).unwrap();
+        db.delete("g/a").unwrap();
+        assert_eq!(db.group("g").unwrap().unwrap().baseline, None);
     }
 
     #[test]

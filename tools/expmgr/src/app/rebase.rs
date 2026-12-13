@@ -76,12 +76,12 @@ impl App {
         self.check_rebase(&self.get(name)?)?;
         let onto = onto.filter(|o| !o.is_empty()).unwrap_or("main").to_string();
         // Busy from now on: the scheduler does not launch a queued experiment while it is rebased
-        std::mem::forget(self.mark_busy(name)?); // released by the task
+        let busy = self.mark_busy_for_task(name)?;
         let job = self.db().job_start(Some(name), "rebase")?;
         let (app, name) = (self.clone(), name.to_string());
         tokio::spawn(async move {
             let result = app.rebase(&name, &onto).await;
-            app.busy.lock().unwrap().remove(&name);
+            drop(busy);
             let _ = match result {
                 Ok(report) => app.db().job_end(job, report["ok"] == true, &rebase_log(&report), Some(&report)),
                 Err(e) => app.db().job_end(job, false, &format!("{e:#}"), None),
