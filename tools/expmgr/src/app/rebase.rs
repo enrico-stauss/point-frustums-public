@@ -246,8 +246,6 @@ impl App {
 
     /// The base config resolved by the code in `worktree` (as at creation)
     async fn resolve_defaults(&self, worktree: &Path) -> Result<String> {
-        let m = self.manifest();
-        let args = ["-m", m.train.module.as_str(), "fit", "--config", m.train.base_config.as_str(), "--print_config"];
-        Ok(self.python(worktree, &args).await?.check("resolving the base config (print_config)")?.stdout)
+        Ok(self.resolve_config(worktree, true, &[]).await?.check("resolving the base config (print_config)")?.stdout)
     }
 }

@@ -215,18 +215,13 @@ impl App {
                     .to_string()
             }
         } else {
-            let mut args = vec!["-m", manifest.train.module.as_str(), "fit", "--config", manifest.train.base_config.as_str()];
             let files: Vec<String> = req
                 .config_files
                 .iter()
                 .map(|f| if Path::new(f).is_absolute() { f.clone() } else { repo.join(f).display().to_string() })
                 .collect();
-            for file in &files {
-                args.extend(["--config", file.as_str()]);
-            }
-            args.push("--print_config");
-            let out = self.python(worktree, &args).await?.check("resolving the config (print_config)")?;
-            out.stdout
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            self.resolve_config(worktree, true, &files).await?.check("resolving the config (print_config)")?.stdout
         };
         let config = rewrite_output_paths(&config, run_dir);
         let path = worktree.join(config_rel);
@@ -276,9 +271,7 @@ impl App {
                     bail!("no such file {file}");
                 }
                 let path = path.display().to_string();
-                let m = self.manifest();
-                let args = ["-m", m.train.module.as_str(), "fit", "--config", m.train.base_config.as_str(), "--config", &path, "--print_config"];
-                self.python(&worktree, &args).await?.check("resolving the config (print_config)")?.stdout
+                self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config (print_config)")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
         };
@@ -322,8 +315,7 @@ impl App {
         let e = self.get(name)?;
         let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
         let config = self.config_path(&e)?.display().to_string();
-        let module = self.manifest().train.module.clone();
-        let out = self.python(&worktree, &["-m", &module, "fit", "--config", &config, "--print_config"]).await?;
+        let out = self.resolve_config(&worktree, false, &[&config]).await?;
         Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
     }
 
