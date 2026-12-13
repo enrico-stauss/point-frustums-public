@@ -213,7 +213,8 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
 - **Restart** (any interrupted, failed or stopped managed experiment, e.g. one that failed before its first
   checkpoint): its run directory is kept aside as `run.<status>-<time>` next to it, and the experiment is a draft
   again with the same branch and code, so that its config can be edited before it is queued.
-- **Resume** (any interrupted, failed or stopped managed experiment that has a checkpoint) queues it first with `EXPMGR_RESUME`: the
+- **Resume** (any interrupted, failed or stopped managed experiment that has a checkpoint; refused if the code in the
+  worktree changed since the run, because the checkpoint belongs to that code: restart or fork instead) queues it first with `EXPMGR_RESUME`: the
   launcher takes the newest checkpoint of the run that loads (a crash can leave the last one half written), passes it
   as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is

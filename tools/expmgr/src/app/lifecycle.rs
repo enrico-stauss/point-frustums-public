@@ -136,6 +136,17 @@ impl App {
         let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
         let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
         std::fs::create_dir_all(&run_dir)?;
+        // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
+        if let (Some(_), Some(previous)) = (e.options.get("resume_from"), e.snapshot_commit.as_deref()) {
+            let now_tree = git::worktree_tree(&worktree).await?;
+            let run_tree = git::git_ok(&worktree, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
+            ensure!(
+                now_tree == run_tree,
+                "the code in the worktree changed since the run that is resumed (its checkpoint belongs to commit {}); \
+                 restart it to train with the new code from the beginning, or fork it",
+                previous.get(..10).unwrap_or(previous)
+            );
+        }
         let commit = git::snapshot(&worktree, &format!("{SNAPSHOT_MESSAGE} {name}")).await?;
         self.db().update(name, &[("snapshot_commit", s(commit.clone()))])?;
 
