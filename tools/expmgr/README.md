@@ -266,7 +266,7 @@ All under `/api`, JSON unless noted:
 |---|---|---|
 | GET | `/experiments[?archived=1]` | list with progress and key metrics |
 | POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options?, group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
 | POST/DELETE | `/queue/hold[?resume=1]` | hold the queue / continue it (with `resume=1`: resume the interrupted trainings of the hold first) |
 | GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
