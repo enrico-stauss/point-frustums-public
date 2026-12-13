@@ -31,6 +31,8 @@ pub struct Settings {
     pub public_url: Option<String>,
     /// The interval of the scheduler loop
     pub tick: std::time::Duration,
+    /// Stop: SIGINT first; SIGTERM if the training still runs after the first duration, SIGKILL after the second
+    pub stop_grace: [std::time::Duration; 2],
     /// Re-import running legacy (TensorBoard) runs at this interval
     pub reimport_every: std::time::Duration,
     /// The command that launches an experiment: the Python module run with `fit --config <experiment.yaml>`
@@ -80,6 +82,7 @@ impl Settings {
             allow: vec![],
             public_url: None,
             tick: std::time::Duration::from_secs(3),
+            stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
             reimport_every: std::time::Duration::from_secs(300),
             launch_module: "expmgr.launch".into(),
             caffeinate: cfg!(target_os = "macos"),

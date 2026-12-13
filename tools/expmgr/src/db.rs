@@ -181,6 +181,8 @@ pub struct Experiment {
     pub error: Option<String>,
     pub options: serde_json::Value,
     pub stop_requested: bool,
+    /// When the stop was requested (the tick sends SIGINT, then SIGTERM and SIGKILL by its age)
+    pub stop_requested_at: Option<f64>,
     pub archived: bool,
     /// The group (first part of the id `<group>/<name>`)
     pub group: String,
@@ -210,7 +212,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel, executor, executor_state";
+    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -244,6 +246,7 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         config_rel: row.get(25)?,
         executor: row.get(26)?,
         executor_state: row.get::<_, Option<String>>(27)?.and_then(|t| serde_json::from_str(&t).ok()),
+        stop_requested_at: row.get(28)?,
     })
 }
 
@@ -362,6 +365,10 @@ impl Db {
                 "ALTER TABLE experiments ADD COLUMN executor TEXT NOT NULL DEFAULT 'local';
                  ALTER TABLE experiments ADD COLUMN executor_state TEXT;",
             )?;
+        }
+        // When a stop was requested: the tick escalates its signals by this age, also after a server restart
+        if !self.has_column("experiments", "stop_requested_at")? {
+            self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN stop_requested_at REAL;")?;
         }
         // Detached jobs (jobs.rs): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {

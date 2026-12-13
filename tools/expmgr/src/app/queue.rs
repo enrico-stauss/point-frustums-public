@@ -25,10 +25,14 @@ impl App {
         // experiment does not stop the others from being polled
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
         for e in active.iter().filter(|e| e.status != Status::Preparing) {
-            if let RunState::Gone { exit } = self.poll(e).await {
-                if let Err(err) = self.finalize(&e.name, exit) {
-                    tracing::error!("finalize {}: {err:#}", e.name);
+            match self.poll(e).await {
+                RunState::Gone { exit } => {
+                    if let Err(err) = self.finalize(&e.name, exit) {
+                        tracing::error!("finalize {}: {err:#}", e.name);
+                    }
                 }
+                _ if e.status == Status::Stopping => self.escalate_stop(e).await,
+                _ => {}
             }
         }
         let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
