@@ -125,7 +125,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(|| async { asset("index.html", INDEX, "text/html; charset=utf-8") }))
         .route("/login", get(login_page).post(login_form))
         .route("/logout", get(logout))
-        .route("/app.js", get(|| async { asset("app.js", APP_JS, "text/javascript") }))
+        .route("/js/{file}", get(js_module))
         .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
         .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
