@@ -478,6 +478,10 @@
         if (!confirm(`Archive the ${list.length} runs of ${name}? They are hidden from the lists and kept (unarchive them on the System page).`)) return;
         for (const e of list) await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { archived: true } });
         toast(`${list.length} runs of ${name} archived`);
+      } else if (act === "restart") {
+        if (!confirm(`Start ${name} over? Its run is kept aside (renamed), and the experiment becomes a draft again: edit its config if you like, then queue it.`)) return;
+        const r = await api(`/experiments/${ep(name)}/restart`, { method: "POST" });
+        toast(r.old_run ? `${name} is a draft again; the old run is in ${r.old_run.split("/").pop()}` : `${name} is a draft again`);
       } else if (act === "resume") {
         const r = await api(`/experiments/${ep(name)}/resume`, { method: "POST" });
         toast(`${name} resumes from ${r.checkpoint} (first in the queue)`);
@@ -755,7 +759,10 @@
     if (managed && ["draft"].includes(e.status)) btns.push(`<button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>▶ Queue</button>`);
     if (e.status === "queued") btns.push(`<button title="Take it out of the queue (back to a draft)" data-act="unqueue" data-name="${esc(name)}">Unqueue</button>`);
     if (managed && ["draft", "queued"].includes(e.status) && !e.snapshot_commit) btns.push(`<button title="Move the base to the newest main, keeping the uncommitted code changes and the config${behindText(e) ? " (" + esc(behindText(e)) + ")" : ""}" data-act="rebase" data-name="${esc(name)}" ${e.busy ? "disabled" : ""}>Rebase onto main</button>`);
-    if (managed && ["interrupted", "failed", "stopped"].includes(e.status)) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
+    if (managed && ["interrupted", "failed", "stopped"].includes(e.status)) {
+      if (e.resumable) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
+      btns.push(`<button ${e.resumable ? "" : 'class="primary" '}data-act="restart" data-name="${esc(name)}" title="Start over: the run is kept aside, the experiment becomes a draft again (same code), to edit its config and queue it">↺ Restart</button>`);
+    }
     if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
     btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
     btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);

@@ -104,6 +104,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/queue", put(reorder))
         .route("/queue/hold", post(queue_hold).delete(queue_release))
         .route("/experiments/{group}/{name}/resume", post(resume))
+        .route("/experiments/{group}/{name}/restart", post(restart))
         .route("/jobs", get(jobs).post(job_run))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/cancel", post(job_cancel))
