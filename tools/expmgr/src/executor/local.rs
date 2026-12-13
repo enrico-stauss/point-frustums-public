@@ -35,6 +35,18 @@ fn boot_id() -> String {
     procs::boot_time().map(|t| format!("{t:.0}")).unwrap_or_default()
 }
 
+/// Whether a boot id recorded at spawn names the current boot. Compared with a tolerance: macOS derives its boot
+/// time from the clock and the uptime, which can move it by a little (e.g. across sleep), and an exact match of the
+/// rounded seconds would then close a live training as interrupted. A real reboot moves it by far more.
+fn same_boot(recorded: &str, current: Option<f64>) -> bool {
+    const TOLERANCE_S: f64 = 60.0;
+    match (recorded.parse::<f64>(), current) {
+        (Ok(recorded), Some(current)) => (recorded - current).abs() <= TOLERANCE_S,
+        // Not recorded, or the boot time is unknown now: no evidence of a reboot
+        _ => true,
+    }
+}
+
 /// The exit code a waiter recorded
 pub fn read_exit(log: &Path) -> Option<i32> {
     std::fs::read_to_string(exit_path(log)).ok()?.trim().parse().ok()
@@ -109,7 +121,7 @@ impl Executor for LocalExecutor {
 
     fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, RunState> {
         Box::pin(async move {
-            let same_boot = h.boot_id.is_empty() || h.boot_id == boot_id();
+            let same_boot = same_boot(&h.boot_id, procs::boot_time());
             if same_boot && procs::training_alive(Some(h.pid), Some(h.started)) {
                 RunState::Alive
             } else {
@@ -220,6 +232,15 @@ mod tests {
         // A process of an earlier boot is gone, whatever runs under its pid now
         let earlier = Handle { boot_id: "1".into(), pid: std::process::id() as i64, ..h };
         assert!(matches!(ex.poll(&earlier).await, RunState::Gone { .. }));
+    }
+
+    #[test]
+    fn boot_ids_match_with_a_tolerance() {
+        assert!(super::same_boot("1795809442", Some(1795809441.7)));
+        assert!(super::same_boot("1795809441", Some(1795809443.2)), "a shift of a few seconds is the same boot");
+        assert!(!super::same_boot("1795809441", Some(1795900000.0)), "a reboot");
+        assert!(super::same_boot("", Some(1795809441.0)), "not recorded");
+        assert!(super::same_boot("1795809441", None), "unknown now");
     }
 
     #[tokio::test]
