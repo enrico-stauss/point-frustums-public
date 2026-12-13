@@ -379,7 +379,11 @@ impl App {
     /// L4: why the queue head waits (a started job writes what it reads), if it does
     pub fn queue_gate(&self, e: &Experiment) -> Option<String> {
         let reads = self.experiment_reads(e);
-        let jobs = self.active_jobs(-1).ok()?;
+        // Unknown which jobs hold what (a DB error): wait, rather than start while a job may write the data
+        let jobs = match self.active_jobs(-1) {
+            Ok(jobs) => jobs,
+            Err(err) => return Some(format!("waiting: the jobs could not be read ({err:#})")),
+        };
         let holdings: Vec<Holding> =
             jobs.into_iter().map(|(id, o)| Holding { holder: Holder::Job(id, o.kind), reads: vec![], writes: o.writes }).collect();
         let b = blockers(&reads, &[], &holdings);
