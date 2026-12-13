@@ -302,7 +302,7 @@ All under `/api`, JSON unless noted:
 
 ```
 tools/expmgr/
-  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app.rs (lifecycle, scheduler), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api.rs (HTTP), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS, embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)

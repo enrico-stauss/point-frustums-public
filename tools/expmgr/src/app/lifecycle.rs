@@ -1,0 +1,358 @@
+//! A training's life: launch, monitor, finalize, stop, resume, and its liveness and progress
+
+use super::*;
+
+/// The run's own record says it is still running: its process ended without the launcher recording an exit (killed,
+/// machine crash or reboot)
+fn ended_unexpectedly(e: &Experiment) -> bool {
+    let recorded = e
+        .metrics_db
+        .as_deref()
+        .and_then(|p| metrics::open(Path::new(p)).ok())
+        .and_then(|c| metrics::meta(&c).ok())
+        .unwrap_or_default();
+    let status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
+    recorded.get("exit_code").is_none() && matches!(status, "" | "running")
+}
+
+/// Bytes and files of a directory tree; `filter` selects the files counted (by path)
+/// Whether an exit without the launcher's record looks like an outside stop that a resume continues (no exit code:
+/// killed hard or a reboot; or a stop signal: hang-up, interrupt, kill, terminate), rather than a crash of the
+/// training itself (a plain non-zero code, or a signal such as SIGSEGV or SIGABRT), which a resume would repeat
+fn stopped_from_outside(code: Option<i64>) -> bool {
+    match code {
+        None => true,
+        Some(c) => [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].iter().any(|&sig| c == 128 + i64::from(sig)),
+    }
+}
+
+/// The newest checkpoint of a run directory (relative path, modification time)
+pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
+    let mut best: Option<(PathBuf, f64)> = None;
+    let mut stack = vec![run_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "ckpt") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0.0, |d| d.as_secs_f64());
+                // Ties (best and last of the same epoch): prefer last.ckpt
+                let last = path.file_name().is_some_and(|n| n == "last.ckpt");
+                let better = best.as_ref().is_none_or(|(p, t)| {
+                    mtime > *t + 1.0 || ((mtime - *t).abs() <= 1.0 && last && p.file_name().is_none_or(|n| n != "last.ckpt"))
+                });
+                if better {
+                    best = Some((path.strip_prefix(run_dir).unwrap_or(&path).to_path_buf(), mtime));
+                }
+            }
+        }
+    }
+    best
+}
+
+impl App {
+    /// Before the first tick: the trainings of a previous server process. A preparation that did not get to start
+    /// its process is queued again; a training that died while no server watched it (crash or reboot of the machine)
+    /// holds the queue, so that the user resumes it first or continues without it (it is finalized by the first tick)
+    pub(super) async fn recover(&self) -> Result<()> {
+        let mut interrupted = vec![];
+        let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+        for e in active {
+            let gone = !matches!(self.poll(&e).await, RunState::Alive | RunState::Unreachable { .. });
+            match e.status {
+                Status::Preparing if gone => self.db().set_status(&e.name, Status::Queued)?,
+                Status::Running | Status::Stopping if !e.stop_requested && gone && ended_unexpectedly(&e) => {
+                    interrupted.push(e.name.clone())
+                }
+                _ => {}
+            }
+        }
+        if !interrupted.is_empty() {
+            self.db()
+                .set_state(QUEUE_HOLD, Some(&json!({"reason": "interrupted", "experiments": interrupted, "since": now()})))?;
+            tracing::warn!("trainings interrupted while the server was down: {interrupted:?}; the queue is on hold");
+        }
+        Ok(())
+    }
+
+    /// The executor's state of an experiment's training (Gone without a process), remembered for `alive`
+    pub(super) async fn poll(&self, e: &Experiment) -> RunState {
+        let state = match Handle::of(e) {
+            Some(h) => self.executor.poll(&h).await,
+            None => RunState::Gone { exit: None },
+        };
+        self.run_states.lock().unwrap().insert(e.name.clone(), state);
+        state
+    }
+
+    /// Snapshot, extension, spawn, monitor
+    pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
+        self.busy.lock().unwrap().insert(name.to_string());
+        let e = self.get(name)?;
+        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        std::fs::create_dir_all(&run_dir)?;
+        let commit = git::snapshot(&worktree, &format!("{SNAPSHOT_MESSAGE} {name}")).await?;
+        self.db().update(name, &[("snapshot_commit", s(commit.clone()))])?;
+
+        // The extension: from the cache, else built in the worktree (and cached)
+        let key = self.ext_key(&worktree, &commit).await;
+        if !key.is_empty() && self.ext_from_cache(&worktree, &commit).await?.is_none() {
+            let argv = self.manifest().build_argv(&self.settings.python.to_string_lossy());
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let env = self.python_env(&worktree, None);
+            let out = procs::run_with(&argv[0], &args, &worktree, &env, self.env_pass().as_deref()).await?;
+            std::fs::write(run_dir.join("build.log"), out.log())?;
+            out.check("building the extension (see run/build.log)")?;
+            self.ext_to_cache(&worktree, &key)?;
+        }
+        if self.get(name)?.stop_requested {
+            self.db().update(name, &[("status", s("stopped")), ("ended", f(now())), ("stop_requested", 0.into())])?;
+            return Ok(());
+        }
+
+        // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
+        // adopted by the next one
+        let log = run_dir.join("run.log");
+        // A resume: the checkpoint (relative to the run directory) for the launcher, used once
+        let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
+        let python = self.settings.python.to_string_lossy().to_string();
+        let config = self.config_path(&e)?.display().to_string();
+        let argv = vec![python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config];
+        let mut env: Vec<(String, String)> = self.python_env(&worktree, Some(&run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        if let Some(ckpt) = &resume {
+            env.push(("EXPMGR_RESUME".into(), ckpt.display().to_string()));
+        }
+        if let Some(options) = e.options.as_object() {
+            for (k, v) in options {
+                if k.starts_with("EXPMGR_") {
+                    env.push((k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
+                }
+            }
+        }
+        let proc = ProcSpec { argv, cwd: worktree.clone(), env, pass: self.env_pass(), log, keep_awake: true };
+        let spec = LaunchSpec { commit: commit.clone(), run_dir: run_dir.clone(), proc };
+        let handle = self.executor.launch(&e, &spec).await?;
+        let pid = handle.pid;
+        self.db().update(
+            name,
+            &[
+                ("status", s("running")),
+                ("pid", pid.into()),
+                ("started", f(handle.started)),
+                ("ended", null()),
+                ("exit_code", null()),
+                ("error", null()),
+                ("stop_requested", 0.into()),
+                ("executor", s(handle.executor.clone())),
+                ("executor_state", s(serde_json::to_string(&handle)?)),
+            ],
+        )?;
+        self.run_states.lock().unwrap().insert(name.to_string(), RunState::Alive);
+        if resume.is_some() {
+            let mut options = self.get(name)?.options;
+            if let Some(o) = options.as_object_mut() {
+                o.remove("resume_from");
+            }
+            self.db().update(name, &[("options", options.to_string().into())])?;
+        }
+        self.owned.lock().unwrap().insert(name.to_string());
+        self.busy.lock().unwrap().remove(name);
+        tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
+        // Not our child (no wait status): poll; an unreachable executor is not an end
+        let exit = loop {
+            if let RunState::Gone { exit } = self.poll(&self.get(name)?).await {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        self.owned.lock().unwrap().remove(name);
+        self.finalize(name, exit)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The process is gone: derive the final status from the stop request and the run's own record
+    pub(super) fn finalize(&self, name: &str, code: Option<i32>) -> Result<()> {
+        let e = self.get(name)?;
+        let recorded = e
+            .metrics_db
+            .as_deref()
+            .and_then(|p| metrics::open(Path::new(p)).ok())
+            .and_then(|c| metrics::meta(&c).ok())
+            .unwrap_or_default();
+        let run_status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
+        // The launcher's own record first (as before the executor), else the code the executor recorded
+        let code = recorded.get("exit_code").and_then(Value::as_i64).or(code.map(i64::from));
+        let status = if e.stop_requested {
+            Status::Stopped
+        } else if run_status == "finished" && code.unwrap_or(0) == 0 {
+            Status::Finished
+        } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
+            Status::Interrupted
+        } else {
+            Status::Failed
+        };
+        let error = if status == Status::Interrupted {
+            Some("interrupted: the training ended without shutting down (machine crash, reboot or killed); resume it from its newest checkpoint".to_string())
+        } else {
+            (status == Status::Failed).then(|| {
+            e.metrics_db
+                .as_deref()
+                .and_then(|p| metrics::open(Path::new(p)).ok())
+                .and_then(|c| metrics::events(&c).ok())
+                .and_then(|ev| ev.into_iter().rev().find(|x| x.kind == "exception"))
+                .and_then(|x| x.data.and_then(|d| d.get("message").and_then(Value::as_str).map(String::from)))
+                .unwrap_or_else(|| {
+                    // No exception recorded (e.g. the config was rejected before training): the end of the log
+                    let log = e.run_dir.as_deref().and_then(|d| std::fs::read_to_string(Path::new(d).join("run.log")).ok());
+                    let last: Vec<&str> = log.as_deref().unwrap_or("").lines().filter(|l| !l.trim().is_empty()).collect();
+                    let last = last[last.len().saturating_sub(3)..].join("\n");
+                    format!("exit code {code:?}: {}", procs::tail(&last, 600))
+                })
+            })
+        };
+        self.db().update(
+            name,
+            &[
+                ("status", s(status.as_str())),
+                ("ended", f(now())),
+                ("exit_code", code.map_or(null(), |c| c.into())),
+                ("error", error.map_or(null(), s)),
+                ("stop_requested", 0.into()),
+            ],
+        )?;
+        self.run_states.lock().unwrap().remove(name);
+        tracing::info!("{name} ended: {} ({code:?})", status.as_str());
+        Ok(())
+    }
+
+    pub fn stop(self: &Arc<Self>, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        match e.status {
+            Status::Queued => {
+                let mut options = e.options.clone();
+                // An unqueued resume is not resumed by a later Start
+                let resumed = options.as_object_mut().and_then(|o| o.remove("resume_from")).is_some();
+                let status = if resumed { "interrupted" } else { "draft" };
+                self.db().update(name, &[("status", s(status)), ("queue_pos", null()), ("options", options.to_string().into())])?;
+                Ok(if resumed { "resume cancelled".into() } else { "unqueued".into() })
+            }
+            Status::Preparing => {
+                self.db().update(name, &[("stop_requested", 1.into())])?;
+                Ok("stop requested (preparing)".into())
+            }
+            Status::Running | Status::Stopping => {
+                let handle = Handle::of(&e).context("no process")?;
+                self.db().update(name, &[("stop_requested", 1.into()), ("status", s("stopping"))])?;
+                let app = self.clone();
+                let name = name.to_string();
+                tokio::spawn(async move {
+                    if let Err(err) = app.executor.signal(&handle, libc::SIGINT).await {
+                        tracing::error!("{name}: SIGINT: {err:#}");
+                    }
+                    // Lightning shuts down gracefully on SIGINT; escalate if it does not exit
+                    for (wait, signal) in [(120, libc::SIGTERM), (30, libc::SIGKILL)] {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        if matches!(app.executor.poll(&handle).await, RunState::Gone { .. }) {
+                            break;
+                        }
+                        tracing::warn!("{name}: still running, sending signal {signal}");
+                        if let Err(err) = app.executor.signal(&handle, signal).await {
+                            tracing::error!("{name}: signal {signal}: {err:#}");
+                        }
+                    }
+                    app.wake.notify_one();
+                });
+                Ok("stopping (SIGINT)".into())
+            }
+            other => bail!("{name} is not queued or running ({})", other.as_str()),
+        }
+    }
+
+    /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
+    /// continues in the same log directory (see expmgr.launch, EXPMGR_RESUME). Returns the checkpoint.
+    pub fn resume(&self, name: &str) -> Result<String> {
+        let e = self.get(name)?;
+        if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
+            bail!("{name} cannot be resumed in status {}", e.status.as_str());
+        }
+        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
+        let (ckpt, _) = newest_checkpoint(&run_dir).with_context(|| format!("{name} has no checkpoint to resume from"))?;
+        let ckpt = ckpt.display().to_string();
+        let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        options["resume_from"] = json!(ckpt);
+        self.db().update(name, &[("options", options.to_string().into())])?;
+        self.db().enqueue_front(name)?;
+        self.wake.notify_one();
+        tracing::info!("{name}: resume from {ckpt} (queued first)");
+        Ok(ckpt)
+    }
+
+    /// Whether the experiment's process is alive (None: unknown, decided by the heartbeat age)
+    pub fn alive(&self, e: &Experiment, legacy_running: &HashSet<String>) -> Option<bool> {
+        match e.kind.as_str() {
+            "imported" => {
+                // Legacy runs are known by the name of their directory (the id carries the group)
+                let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
+                run.is_some_and(|r| legacy_running.contains(&r)).then_some(true)
+            }
+            // The executor's last answer (the scheduler polls every active training); before the first one a running
+            // training counts as alive, a preparation not yet
+            _ if !e.status.active() => Some(false),
+            _ => match self.run_states.lock().unwrap().get(&e.name) {
+                Some(RunState::Alive) => Some(true),
+                Some(RunState::Gone { .. }) => Some(false),
+                Some(RunState::Unreachable { .. }) => None,
+                None => Some(e.status != Status::Preparing && e.pid.is_some()),
+            },
+        }
+    }
+
+    pub fn progress(&self, e: &Experiment, alive: Option<bool>) -> Option<metrics::Progress> {
+        let path = e.metrics_db.as_deref()?;
+        let mtime = |p: &str| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
+        let stamp = mtime(path) ^ mtime(&format!("{path}-wal")).rotate_left(1);
+        if stamp == 0 {
+            return None;
+        }
+        // Cached until the store changes; a running ETA is recomputed at most every 10 s anyway
+        {
+            let cache = self.progress_cache.lock().unwrap();
+            if let Some(((st, al), p)) = cache.get(path) {
+                if *st == stamp && *al == alive {
+                    return Some(p.clone());
+                }
+            }
+        }
+        let conn = metrics::open(Path::new(path)).ok()?;
+        let p = metrics::progress(&conn, alive, now()).ok()?;
+        self.progress_cache.lock().unwrap().insert(path.to_string(), ((stamp, alive), p.clone()));
+        Some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crashes_are_not_interruptions() {
+        use super::stopped_from_outside;
+        assert!(stopped_from_outside(None), "killed hard or a reboot");
+        assert!(stopped_from_outside(Some(143)) && stopped_from_outside(Some(137)), "SIGTERM, SIGKILL");
+        assert!(!stopped_from_outside(Some(1)), "a plain error exit");
+        assert!(!stopped_from_outside(Some(139)) && !stopped_from_outside(Some(134)), "SIGSEGV, SIGABRT");
+    }
+}

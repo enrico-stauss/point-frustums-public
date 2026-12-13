@@ -18,7 +18,7 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 ## Shape
 
-- Branch `expmgr`, worktree `training_logs/code-expmgr`, code in `tools/expmgr/`: `src/` (Rust server: `api.rs`, `app.rs` scheduler, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `ledger.py`, `render.py`, `configdocs.py`).
+- Branch `expmgr`, worktree `training_logs/code-expmgr`, code in `tools/expmgr/`: `src/` (Rust server: `api.rs`, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `ledger.py`, `render.py`, `configdocs.py`).
 - Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
 - Server port 8770; restarting it kills running render/ledger jobs (trainings are detached and survive). Use the CLI with JSON output for agent work.
 - State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
