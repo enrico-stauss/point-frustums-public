@@ -112,3 +112,7 @@ jobs:
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked
       - name: Python tests
         run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
+      # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
+      # run; fails on JavaScript errors. Selects no test until the branch with web_pages_have_no_errors is merged
+      - name: Web UI check
+        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
