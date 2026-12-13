@@ -1,16 +1,16 @@
 ---
 type: object
 cluster: tooling
-universe: leftover
+universe: live
 status: verified
-description: Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger); on branch expmgr, not on main
-verified: 2026-12-08 @ expmgr cbd72a9
-entity: tools/expmgr/README.md (branch expmgr)
+description: Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr
+verified: 2026-12-13 @ 06322dc
+entity: tools/expmgr/README.md
 ---
 
 # expmgr
 
-The experiment manager: creates one git worktree and branch per experiment, queues and runs trainings one at a time, logs metrics to SQLite, and renders point clouds, object ledgers and duels in a web UI. Universe `leftover` only because it is not merged yet: it is the live way to run experiments.
+The experiment manager: creates one git worktree and branch per experiment, queues and runs trainings one at a time, logs metrics to SQLite, and renders point clouds, object ledgers and duels in a web UI. It is the live way to run experiments.
 
 ## Why this shape
 
@@ -18,9 +18,9 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 ## Shape
 
-- Branch `expmgr`, worktree `training_logs/code-expmgr`, code in `tools/expmgr/`: `src/` (Rust server: `api/` HTTP routes, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI: ES modules in `web/js`, one per page), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `ledger.py`, `render.py`, `configdocs.py`).
+- Code in `tools/expmgr/` on `main`: `src/` (Rust server: `api/` HTTP routes, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI: ES modules in `web/js`, one per page), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `ledger.py`, `render.py`, `configdocs.py`).
 - Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
-- Server port 8770; restarting it kills running render/ledger jobs (trainings are detached and survive). Use the CLI with JSON output for agent work.
+- Server port 8770. Trainings and jobs run detached; a restarted server adopts them, and finishes or undoes launches, stops and rebases it was in the middle of. Use the CLI with JSON output for agent work.
 - State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
 
 ## Connected to
@@ -30,6 +30,7 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 ## If you change this
 
+- **Rules:** [code-quality](../../processes/code-quality.md), section expmgr.
 - **Hits:** the queue and every running experiment's monitoring; imported legacy runs depend on their `training_logs/code-*` worktrees to render.
 - **Does not hit:** training numerics (it only adds a logger and a callback).
 
@@ -42,5 +43,6 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 ## See
 
-- Source: `tools/expmgr/README.md` on branch `expmgr` (sections "Workflow", "For agents", "CLI")
+- Source: `tools/expmgr/README.md` (sections "Workflow", "For agents", "CLI")
+- Process: [code-quality](../../processes/code-quality.md)
 - Decision: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md)

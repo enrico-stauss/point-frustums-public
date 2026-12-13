@@ -17,6 +17,7 @@
 | If you are | Go to | Then stop at |
 |---|---|---|
 | starting a code change | [start-a-change](map/processes/start-a-change.md) | its worktree |
+| about to commit or open a PR | [code-quality](map/processes/code-quality.md) | its checklist |
 | orienting, or changing code | [map/AGENTS.md](map/AGENTS.md) | the card for the thing you change |
 | about to change X and asking what else moves | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | the cards it names |
 | asking "why is it like this?" or "was this tried?" | [map/decisions/_index.md](map/decisions/_index.md), [map/findings/_index.md](map/findings/_index.md) | the one record that answers |
