@@ -227,7 +227,7 @@ expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
 expmgr start NAME [--no-validate] [--ignore-external] [--wait]
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
-expmgr stop NAME                            # running: SIGINT; queued: back to draft
+expmgr stop NAME                            # running: SIGINT, SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
 expmgr queue [NAME ...]                     # show / set the order
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME

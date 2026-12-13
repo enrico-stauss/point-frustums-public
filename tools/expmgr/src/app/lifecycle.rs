@@ -148,7 +148,10 @@ impl App {
             self.ext_to_cache(&worktree, &key)?;
         }
         if self.get(name)?.stop_requested {
-            self.db().update(name, &[("status", s("stopped")), ("ended", f(now())), ("stop_requested", 0.into())])?;
+            self.db().update(
+                name,
+                &[("status", s("stopped")), ("ended", f(now())), ("stop_requested", 0.into()), ("stop_requested_at", null())],
+            )?;
             return Ok(());
         }
 
@@ -185,6 +188,7 @@ impl App {
                 ("exit_code", null()),
                 ("error", null()),
                 ("stop_requested", 0.into()),
+                ("stop_requested_at", null()),
                 ("executor", s(handle.executor.clone())),
                 ("executor_state", s(serde_json::to_string(&handle)?)),
             ],
@@ -201,6 +205,33 @@ impl App {
         tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
         // From here on the scheduler's tick polls it, like every running training (also after a server restart)
         Ok(())
+    }
+
+    /// A stopping training that still runs: send the signal its stop request has reached by now (SIGINT at once,
+    /// SIGTERM after the first grace period, SIGKILL after the second), each once per server process
+    pub(super) async fn escalate_stop(&self, e: &Experiment) {
+        let Some(handle) = Handle::of(e) else { return };
+        // Stopping before this field existed: count from now
+        let Some(at) = e.stop_requested_at.or_else(|| self.db().update(&e.name, &[("stop_requested_at", f(now()))]).ok().map(|_| now()))
+        else {
+            return;
+        };
+        let [term, kill] = self.settings.stop_grace;
+        let age = now() - at;
+        let stage = if age >= (term + kill).as_secs_f64() { 2 } else if age >= term.as_secs_f64() { 1 } else { 0 };
+        if self.stop_sent.lock().unwrap().get(&e.name).is_some_and(|&sent| sent >= stage) {
+            return;
+        }
+        let signal = [libc::SIGINT, libc::SIGTERM, libc::SIGKILL][stage];
+        if stage > 0 {
+            tracing::warn!("{}: still running {age:.0} s after the stop, sending signal {signal}", e.name);
+        }
+        match self.executor.signal(&handle, signal).await {
+            Ok(_) => {
+                self.stop_sent.lock().unwrap().insert(e.name.clone(), stage);
+            }
+            Err(err) => tracing::error!("{}: signal {signal}: {err:#}", e.name),
+        }
     }
 
     /// The process is gone: derive the final status from the stop request and the run's own record
@@ -251,9 +282,11 @@ impl App {
                 ("exit_code", code.map_or(null(), |c| c.into())),
                 ("error", error.map_or(null(), s)),
                 ("stop_requested", 0.into()),
+                ("stop_requested_at", null()),
             ],
         )?;
         self.run_states.lock().unwrap().remove(name);
+        self.stop_sent.lock().unwrap().remove(name);
         tracing::info!("{name} ended: {} ({code:?})", status.as_str());
         Ok(())
     }
@@ -274,27 +307,16 @@ impl App {
                 Ok("stop requested (preparing)".into())
             }
             Status::Running | Status::Stopping => {
-                let handle = Handle::of(&e).context("no process")?;
-                self.db().update(name, &[("stop_requested", 1.into()), ("status", s("stopping"))])?;
-                let app = self.clone();
-                let name = name.to_string();
-                tokio::spawn(async move {
-                    if let Err(err) = app.executor.signal(&handle, libc::SIGINT).await {
-                        tracing::error!("{name}: SIGINT: {err:#}");
-                    }
-                    // Lightning shuts down gracefully on SIGINT; escalate if it does not exit
-                    for (wait, signal) in [(120, libc::SIGTERM), (30, libc::SIGKILL)] {
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        if matches!(app.executor.poll(&handle).await, RunState::Gone { .. }) {
-                            break;
-                        }
-                        tracing::warn!("{name}: still running, sending signal {signal}");
-                        if let Err(err) = app.executor.signal(&handle, signal).await {
-                            tracing::error!("{name}: signal {signal}: {err:#}");
-                        }
-                    }
-                    app.wake.notify_one();
-                });
+                Handle::of(&e).context("no process")?;
+                // The tick sends the signals (SIGINT now, SIGTERM and SIGKILL if it does not end), by the age of the
+                // request: a server restart in between continues the escalation. Stop on a stopping training moves
+                // on to SIGTERM at once
+                let at = match e.stop_requested_at {
+                    Some(_) if e.status == Status::Stopping => now() - self.settings.stop_grace[0].as_secs_f64(),
+                    _ => now(),
+                };
+                self.db().update(name, &[("stop_requested", 1.into()), ("stop_requested_at", f(at)), ("status", s("stopping"))])?;
+                self.wake.notify_one();
                 Ok("stopping (SIGINT)".into())
             }
             other => bail!("{name} is not queued or running ({})", other.as_str()),

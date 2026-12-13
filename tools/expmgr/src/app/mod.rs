@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -44,6 +43,9 @@ pub struct App {
     pub(crate) executor: Arc<dyn Executor>,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
+    /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
+    /// one twice; the stage itself follows from `stop_requested_at`, so a restart continues where it was
+    stop_sent: Mutex<HashMap<String, usize>>,
     /// Experiments with a creation, validation or preparation in flight
     busy: Mutex<HashSet<String>>,
     wake: tokio::sync::Notify,
@@ -116,6 +118,7 @@ impl App {
             auth,
             executor,
             run_states: Mutex::new(HashMap::new()),
+            stop_sent: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),

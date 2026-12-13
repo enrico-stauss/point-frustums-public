@@ -152,6 +152,10 @@ async fn harness(repo: &Path) -> Harness {
 }
 
 async fn harness_with(repo: &Path, executor: Option<Arc<dyn Executor>>) -> Harness {
+    harness_tuned(repo, executor, |_| {}).await
+}
+
+async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: impl FnOnce(&mut settings::Settings)) -> Harness {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var("EXPMGR_TEST_PYTHON")
         .map(PathBuf::from)
@@ -163,6 +167,7 @@ async fn harness_with(repo: &Path, executor: Option<Arc<dyn Executor>>) -> Harne
     s.caffeinate = false;
     s.tick = Duration::from_millis(300);
     s.reimport_every = Duration::from_secs(3600);
+    tune(&mut s);
     let app = match executor {
         Some(x) => App::with_executor(s, x).unwrap(),
         None => App::new(s).unwrap(),
@@ -1065,6 +1070,8 @@ struct FakeExecutor {
     spawned: std::sync::Mutex<Vec<ProcSpec>>,
     signals: std::sync::Mutex<Vec<i32>>,
     ended: std::sync::Mutex<Option<i32>>,
+    /// Hangs in its teardown: only SIGKILL ends it
+    stubborn: std::sync::atomic::AtomicBool,
 }
 
 impl Executor for FakeExecutor {
@@ -1090,7 +1097,11 @@ impl Executor for FakeExecutor {
 
     fn signal<'a>(&'a self, _h: &'a Handle, sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
         self.signals.lock().unwrap().push(sig);
-        if sig == libc::SIGINT {
+        if self.stubborn.load(std::sync::atomic::Ordering::SeqCst) {
+            if sig == libc::SIGKILL {
+                *self.ended.lock().unwrap() = Some(128 + libc::SIGKILL);
+            }
+        } else if sig == libc::SIGINT {
             *self.ended.lock().unwrap() = Some(130);
         }
         Box::pin(async { Ok(true) })
@@ -1545,6 +1556,46 @@ fn a_job_start_cut_short_by_a_restart_is_adopted() {
         let job = h.wait_job(id).await;
         assert_eq!((job["status"].as_str(), &job["result"]), (Some("done"), &json!({"n": 5, "job": id})), "{job}");
     });
+
+/// Stop escalates SIGINT -> SIGTERM -> SIGKILL by the age of the request, kept in the DB: a server restart between
+/// the signals continues the escalation instead of leaving a hung training stopping for good
+#[test]
+fn stop_escalation_survives_a_restart() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    fake.stubborn.store(true, std::sync::atomic::Ordering::SeqCst);
+    let grace = |s: &mut settings::Settings| s.stop_grace = [Duration::from_secs(2), Duration::from_secs(2)];
+
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
+    rt1.block_on(async {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
+        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
+        h.wait_status("g/s", &["running"], 60).await;
+        h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
+        for _ in 0..50 {
+            if !fake.signals.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    // The server goes away right after SIGINT, before any escalation
+    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
+    rt2.block_on(async {
+        let e = h.wait_status("g/s", &["stopped", "failed", "interrupted"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
+    });
+    let signals = fake.signals.lock().unwrap().clone();
+    assert_eq!(signals.last(), Some(&libc::SIGKILL), "{signals:?}");
+    assert!(signals.contains(&libc::SIGTERM), "{signals:?}");
+    assert_eq!(signals.iter().filter(|&&s| s == libc::SIGKILL).count(), 1, "{signals:?}");
     drop(h);
     rt2.shutdown_background();
 }
