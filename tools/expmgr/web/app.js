@@ -840,8 +840,9 @@
       const so = $("#save-opts");
       if (so) so.onclick = async () => {
         const o = {};
-        for (const [id, k] of [["o-val", "EXPMGR_VAL_SAMPLES"], ["o-train", "EXPMGR_TRAIN_PC_EVERY"], ["o-max", "EXPMGR_MAX_POINTS"]]) if ($("#" + id).value.trim()) o[k] = $("#" + id).value.trim();
-        if ($("#o-ignore").checked) o.ignore_external = true;
+        // Only the fields shown here; an empty field removes its option (the server keeps the others)
+        for (const [id, k] of [["o-val", "EXPMGR_VAL_SAMPLES"], ["o-train", "EXPMGR_TRAIN_PC_EVERY"], ["o-max", "EXPMGR_MAX_POINTS"]]) o[k] = $("#" + id).value.trim() || null;
+        o.ignore_external = $("#o-ignore").checked || null;
         try { await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { options: o } }); toast("Saved"); } catch (err) { showError(err.message); }
       };
     };

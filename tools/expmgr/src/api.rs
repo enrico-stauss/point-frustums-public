@@ -342,6 +342,20 @@ mod tests {
         }
         assert_eq!(local_target(None), "/");
     }
+
+    #[test]
+    fn options_patch_keeps_the_other_keys() {
+        use super::merge_options;
+        use serde_json::json;
+        let current = json!({"resume_from": "lightning_logs/version_0/checkpoints/last.ckpt", "EXPMGR_MAX_POINTS": "60000"});
+        // The UI sends only its launcher fields; an empty field is null and removes its option
+        let patch = json!({"EXPMGR_VAL_SAMPLES": "0,500", "EXPMGR_MAX_POINTS": null, "ignore_external": null});
+        assert_eq!(
+            merge_options(&current, &patch),
+            json!({"resume_from": "lightning_logs/version_0/checkpoints/last.ckpt", "EXPMGR_VAL_SAMPLES": "0,500"})
+        );
+        assert_eq!(merge_options(&json!({}), &json!({"ignore_external": true})), json!({"ignore_external": true}));
+    }
 }
 
 // --- experiments ---------------------------------------------------------------------------------------------------------
@@ -427,6 +441,20 @@ struct PatchBody {
     options: Option<Value>,
 }
 
+/// A PATCH of `options` changes only the keys it names (a `null` removes one), so a client that knows only some
+/// options (the UI's launcher fields) keeps the others, such as a pending `resume_from`
+fn merge_options(current: &Value, patch: &Value) -> Value {
+    let mut merged = current.as_object().cloned().unwrap_or_default();
+    for (key, value) in patch.as_object().into_iter().flatten() {
+        if value.is_null() {
+            merged.remove(key);
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
 async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
@@ -444,7 +472,7 @@ async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b
         if e.status.active() {
             return Err(ApiError(StatusCode::BAD_REQUEST, "options cannot change while running".into()));
         }
-        set.push(("options", o.to_string().into()));
+        set.push(("options", merge_options(&e.options, &o).to_string().into()));
     }
     app.db().update(&name, &set)?;
     let mut id = name.clone();
