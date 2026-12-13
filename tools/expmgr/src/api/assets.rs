@@ -4,7 +4,26 @@ use super::*;
 
 pub(super) const INDEX: &str = include_str!("../../web/index.html");
 
-pub(super) const APP_JS: &str = include_str!("../../web/app.js");
+/// The UI's ES modules (web/js, entry main.js), served at /js/<file>
+const JS_MODULES: [(&str, &str); 10] = [
+    ("main.js", include_str!("../../web/js/main.js")),
+    ("core.js", include_str!("../../web/js/core.js")),
+    ("experiments.js", include_str!("../../web/js/experiments.js")),
+    ("newexp.js", include_str!("../../web/js/newexp.js")),
+    ("experiment.js", include_str!("../../web/js/experiment.js")),
+    ("metrics.js", include_str!("../../web/js/metrics.js")),
+    ("media.js", include_str!("../../web/js/media.js")),
+    ("compare.js", include_str!("../../web/js/compare.js")),
+    ("data.js", include_str!("../../web/js/data.js")),
+    ("system.js", include_str!("../../web/js/system.js")),
+];
+
+pub(super) async fn js_module(UrlPath(file): UrlPath<String>) -> Response {
+    match JS_MODULES.iter().find(|(name, _)| *name == file) {
+        Some((name, text)) => asset(&format!("js/{name}"), text, "text/javascript"),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
 
 pub(super) const CHARTS_JS: &str = include_str!("../../web/charts.js");
 
