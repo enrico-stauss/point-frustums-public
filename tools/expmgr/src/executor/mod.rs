@@ -120,6 +120,12 @@ pub trait Executor: Send + Sync {
         })
     }
 
+    /// The handle of a process this executor started with `log` at `since` or later, if the caller never stored it
+    /// (the server went down between the spawn and the write). None: nothing was started, or it cannot tell
+    fn adopt<'a>(&'a self, _log: &'a Path, _since: f64) -> BoxFuture<'a, Option<Handle>> {
+        Box::pin(async { None })
+    }
+
     fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, RunState>;
 
     /// Send a signal to the process (and its process group); whether it was delivered. Escalation (INT, TERM, KILL)

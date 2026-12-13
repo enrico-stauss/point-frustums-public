@@ -1471,3 +1471,49 @@ writes = ["{repo}/elsewhere"]
     let (status, body) = h.call(Method::POST, "/api/datasets/refresh", None, true).await;
     assert!(status == StatusCode::BAD_REQUEST && body["error"].as_str().unwrap().contains("[datasets].describe"), "{body}");
 }
+
+/// The server goes down after it spawned a training but before it stored the handle: the next server adopts the
+/// running training from its log's files instead of putting the experiment back in the queue (where it would be
+/// launched a second time into the same run directory)
+#[test]
+fn a_launch_cut_short_by_a_restart_is_adopted() {
+    let repo = project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (run_dir, worktree) = rt1.block_on(async {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "w"})).await;
+        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        let e = h.get("/api/experiments/g/w").await;
+        (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+
+    // As if a server had queued it, started preparing and spawned the training, then died before writing the handle
+    {
+        let db = expmgr::db::Db::open(&db_path).unwrap();
+        db.update("g/w", &[("status", "preparing".to_string().into()), ("queued_at", (expmgr::db::now() - 1.0).into())]).unwrap();
+    }
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let spec = ProcSpec {
+        argv: ["/bin/sh", "-c", "sleep 3; exit 7"].map(String::from).into(),
+        cwd: worktree,
+        log: run_dir.join("run.log"),
+        ..Default::default()
+    };
+    let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let e = h.wait_status("g/w", &["running", "queued", "failed"], 30).await;
+        assert_eq!((e["status"].as_str(), e["pid"].as_i64()), (Some("running"), Some(spawned.pid)), "{e}");
+        // Watched like any training: it ends with its own exit code, and nothing was launched again
+        let e = h.wait_status("g/w", &["failed", "finished", "interrupted"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64(), e["pid"].as_i64()), (Some("failed"), Some(7), Some(spawned.pid)), "{e}");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}

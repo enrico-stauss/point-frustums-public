@@ -15,9 +15,11 @@ use crate::procs;
 /// before the waiter existed), so a TERM to the group stops the process but not the record of its end; KILL ends
 /// both, and the end is then unknown, as after a crash. The waiter also records the pid of the process and of the
 /// process group (the outer shell's, `$$`) in `<log>.pid`: a cancel signals the process alone first, and the group
-/// can still be signalled after the waiter ended.
+/// can still be signalled after the waiter ended. The outer shell writes the waiter's pid (the handle's pid) to
+/// `<log>.waiter` before it reports it: if the server goes down before it stores the handle, the next one adopts the
+/// process from that file (`adopt`).
 const WRAPPER: &str = r#"( "$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & p=$!; echo "$p $$" >"$EXPMGR_LOG.pid"; trap '' TERM HUP; wait "$p"; c=$?; echo "$c" >"$EXPMGR_LOG.exit.tmp" && /bin/mv -f "$EXPMGR_LOG.exit.tmp" "$EXPMGR_LOG.exit" ) </dev/null >/dev/null 2>&1 &
-echo $!"#;
+w=$!; echo "$w" >"$EXPMGR_LOG.waiter"; echo "$w""#;
 
 pub struct LocalExecutor {
     /// Wrap processes that keep the machine awake in `caffeinate -i -s` (macOS)
@@ -58,6 +60,12 @@ fn pid_path(log: &Path) -> std::path::PathBuf {
     p.into()
 }
 
+fn waiter_path(log: &Path) -> std::path::PathBuf {
+    let mut p = log.as_os_str().to_owned();
+    p.push(".waiter");
+    p.into()
+}
+
 /// The pids a waiter recorded: (the process, its process group)
 fn read_pids(log: &Path) -> Option<(i64, i64)> {
     let text = std::fs::read_to_string(pid_path(log)).ok()?;
@@ -76,6 +84,7 @@ impl Executor for LocalExecutor {
             // A record of an earlier run with the same log (a resume appends to it)
             let _ = std::fs::remove_file(exit_path(&p.log));
             let _ = std::fs::remove_file(pid_path(&p.log));
+            let _ = std::fs::remove_file(waiter_path(&p.log));
             let mut argv: Vec<String> = vec![];
             if p.keep_awake && self.caffeinate {
                 argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
@@ -116,6 +125,20 @@ impl Executor for LocalExecutor {
                 run_dir: String::new(),
                 log: p.log.display().to_string(),
             })
+        })
+    }
+
+    fn adopt<'a>(&'a self, log: &'a Path, since: f64) -> BoxFuture<'a, Option<Handle>> {
+        Box::pin(async move {
+            let file = waiter_path(log);
+            let started = std::fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+            // Written by a spawn of this launch, not left over from an earlier run with the same log
+            if started < since {
+                return None;
+            }
+            let pid = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
+            let run_dir = log.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            Some(Handle { executor: self.id().into(), pid, boot_id: boot_id(), started, run_dir, log: log.display().to_string() })
         })
     }
 
