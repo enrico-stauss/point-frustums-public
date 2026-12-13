@@ -8,6 +8,7 @@ pub mod configtree;
 pub mod datasets;
 pub mod db;
 pub mod executor;
+pub mod files;
 pub mod git;
 pub mod jobs;
 pub mod ledger;

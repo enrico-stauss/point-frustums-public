@@ -29,29 +29,15 @@ fn stopped_from_outside(code: Option<i64>) -> bool {
 /// The newest checkpoint of a run directory (relative path, modification time)
 pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
     let mut best: Option<(PathBuf, f64)> = None;
-    let mut stack = vec![run_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|x| x == "ckpt") {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0.0, |d| d.as_secs_f64());
-                // Ties (best and last of the same epoch): prefer last.ckpt
-                let last = path.file_name().is_some_and(|n| n == "last.ckpt");
-                let better = best.as_ref().is_none_or(|(p, t)| {
-                    mtime > *t + 1.0 || ((mtime - *t).abs() <= 1.0 && last && p.file_name().is_none_or(|n| n != "last.ckpt"))
-                });
-                if better {
-                    best = Some((path.strip_prefix(run_dir).unwrap_or(&path).to_path_buf(), mtime));
-                }
-            }
+    for (path, meta) in crate::files::walk([run_dir.to_path_buf()], crate::files::is_checkpoint) {
+        let mtime = crate::files::mtime(&meta);
+        // Ties (best and last of the same epoch): prefer last.ckpt
+        let last = path.file_name().is_some_and(|n| n == "last.ckpt");
+        let better = best.as_ref().is_none_or(|(p, t)| {
+            mtime > *t + 1.0 || ((mtime - *t).abs() <= 1.0 && last && p.file_name().is_none_or(|n| n != "last.ckpt"))
+        });
+        if better {
+            best = Some((path.strip_prefix(run_dir).unwrap_or(&path).to_path_buf(), mtime));
         }
     }
     best
