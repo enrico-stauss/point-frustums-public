@@ -138,23 +138,11 @@ pub(super) async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String,
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let Some(run) = e.run_dir.as_deref() else { return Ok(Json(json!([]))) };
-    let mut out = vec![];
-    let mut stack = vec![PathBuf::from(run)];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|x| x == "ckpt") {
-                let meta = entry.metadata().ok();
-                out.push(json!({
-                    "path": path.strip_prefix(run).unwrap_or(&path),
-                    "bytes": meta.as_ref().map(|m| m.len()),
-                    "modified": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()),
-                }));
-            }
-        }
-    }
+    let out: Vec<Value> = crate::files::walk([PathBuf::from(run)], crate::files::is_checkpoint)
+        .into_iter()
+        .map(|(path, meta)| {
+            json!({"path": path.strip_prefix(run).unwrap_or(&path), "bytes": meta.len(), "modified": crate::files::mtime(&meta)})
+        })
+        .collect();
     Ok(Json(Value::Array(out)))
 }

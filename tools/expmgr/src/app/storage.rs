@@ -3,21 +3,8 @@
 use super::*;
 
 pub fn tree_size(dir: &Path, filter: &dyn Fn(&Path) -> bool) -> (u64, u64) {
-    let (mut bytes, mut files) = (0, 0);
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for entry in entries.flatten() {
-            let Ok(t) = entry.file_type() else { continue };
-            if t.is_dir() {
-                stack.push(entry.path());
-            } else if t.is_file() && filter(&entry.path()) {
-                bytes += entry.metadata().map_or(0, |m| m.len());
-                files += 1;
-            }
-        }
-    }
-    (bytes, files)
+    let files = crate::files::walk([dir.to_path_buf()], |p| filter(p));
+    (files.iter().map(|(_, m)| m.len()).sum(), files.len() as u64)
 }
 
 /// A directory tree without files (only empty directories)

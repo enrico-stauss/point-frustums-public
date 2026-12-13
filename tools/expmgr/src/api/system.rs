@@ -113,21 +113,11 @@ pub(super) async fn refs(State(app): S) -> ApiResult<Json<Value>> {
 /// YAML files that can serve as overlays for new experiments (in the manifest's `train.overlay_dirs`)
 pub(super) async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
     let repo = &app.settings.repo;
-    let mut files = vec![];
-    let mut dirs = app.manifest().overlay_dirs(repo);
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                dirs.push(p);
-            } else if p.extension().is_some_and(|x| x == "yaml" || x == "yml") {
-                if let Ok(rel) = p.strip_prefix(repo) {
-                    files.push(rel.display().to_string());
-                }
-            }
-        }
-    }
+    let yaml = |p: &Path| p.extension().is_some_and(|x| x == "yaml" || x == "yml");
+    let mut files: Vec<String> = crate::files::walk(app.manifest().overlay_dirs(repo), yaml)
+        .into_iter()
+        .filter_map(|(p, _)| p.strip_prefix(repo).ok().map(|rel| rel.display().to_string()))
+        .collect();
     files.sort();
     Ok(Json(json!(files)))
 }

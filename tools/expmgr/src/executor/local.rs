@@ -176,22 +176,14 @@ impl Executor for LocalExecutor {
     fn checkpoints<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
         Box::pin(async move {
             let root = Path::new(&h.run_dir);
-            let mut out = vec![];
-            let mut stack = vec![root.to_path_buf()];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path.extension().is_some_and(|x| x == "ckpt") {
-                        let meta = entry.metadata()?;
-                        let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-                        let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-                        out.push(Ckpt { rel, bytes: meta.len(), mtime });
-                    }
-                }
-            }
+            let mut out: Vec<Ckpt> = crate::files::walk([root.to_path_buf()], crate::files::is_checkpoint)
+                .into_iter()
+                .map(|(path, meta)| Ckpt {
+                    rel: path.strip_prefix(root).unwrap_or(&path).display().to_string(),
+                    bytes: meta.len(),
+                    mtime: crate::files::mtime(&meta),
+                })
+                .collect();
             out.sort_by(|a, b| a.rel.cmp(&b.rel));
             Ok(out)
         })

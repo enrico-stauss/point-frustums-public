@@ -41,13 +41,7 @@ fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub(super) async fn ledger_delete(State(app): S, UrlPath((g, n, file)): UrlPath<(String, String, String)>) -> ApiResult<Json<Value>> {
-    crate::ledger::check_name(&file)?;
-    let e = app.get(&format!("{g}/{n}"))?;
-    let run = e.run_dir.ok_or_else(|| anyhow::anyhow!("no run directory"))?;
-    let path = crate::ledger::dir(Path::new(&run)).join(&file);
-    if !path.is_file() {
-        return Err(anyhow::anyhow!("no ledger {file}").into());
-    }
+    let path = ledger_path(&app, &format!("{g}/{n}"), &file)?;
     std::fs::remove_file(&path).map_err(anyhow::Error::from)?;
     Ok(Json(json!({"deleted": file})))
 }
