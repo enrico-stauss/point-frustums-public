@@ -73,7 +73,10 @@ def test_check_build(tmp_path, check_env):
     argv = result["argv"]
     assert argv[:3] == build_jobs.NICE and argv[4:6] == ["-m", "point_frustums.dataloaders.build_streaming"]
     assert argv[argv.index("--parts") + 1] == "4-5" and argv[argv.index("--output") + 1] == str(output)
-    assert argv[-2:] == [os.path.join(REPO, build_jobs.CONFIG), "--data.dataset.version=v1.0-trainval"]
+    assert argv[-2:] == [
+        os.path.normpath(os.path.join(REPO, build_jobs.CONFIG)),
+        "--data.dataset.version=v1.0-trainval",
+    ]
     assert "--source-dir" not in argv
 
     # A new stream: the default size per part; archives from a directory are read there
