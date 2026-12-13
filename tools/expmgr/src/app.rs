@@ -105,6 +105,16 @@ fn ended_unexpectedly(e: &Experiment) -> bool {
 }
 
 /// Bytes and files of a directory tree; `filter` selects the files counted (by path)
+/// Whether an exit without the launcher's record looks like an outside stop that a resume continues (no exit code:
+/// killed hard or a reboot; or a stop signal: hang-up, interrupt, kill, terminate), rather than a crash of the
+/// training itself (a plain non-zero code, or a signal such as SIGSEGV or SIGABRT), which a resume would repeat
+fn stopped_from_outside(code: Option<i64>) -> bool {
+    match code {
+        None => true,
+        Some(c) => [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].iter().any(|&sig| c == 128 + i64::from(sig)),
+    }
+}
+
 pub fn tree_size(dir: &Path, filter: &dyn Fn(&Path) -> bool) -> (u64, u64) {
     let (mut bytes, mut files) = (0, 0);
     let mut stack = vec![dir.to_path_buf()];
@@ -1321,7 +1331,7 @@ impl App {
             Status::Stopped
         } else if run_status == "finished" && code.unwrap_or(0) == 0 {
             Status::Finished
-        } else if ended_unexpectedly(&e) && e.status != Status::Preparing {
+        } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
             Status::Interrupted
         } else {
             Status::Failed
@@ -1709,6 +1719,15 @@ pub fn rewrite_output_paths(config: &str, run_dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crashes_are_not_interruptions() {
+        use super::stopped_from_outside;
+        assert!(stopped_from_outside(None), "killed hard or a reboot");
+        assert!(stopped_from_outside(Some(143)) && stopped_from_outside(Some(137)), "SIGTERM, SIGKILL");
+        assert!(!stopped_from_outside(Some(1)), "a plain error exit");
+        assert!(!stopped_from_outside(Some(139)) && !stopped_from_outside(Some(134)), "SIGSEGV, SIGABRT");
+    }
+
     use super::*;
 
     #[test]

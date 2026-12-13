@@ -1131,7 +1131,8 @@ async fn trainings_go_through_the_executor() {
 }
 
 /// A training that ends while no server runs: the next server reads its exit code from the `.exit` file its waiter
-/// wrote (the launcher recorded nothing, as when it is killed)
+/// wrote. The launcher recorded nothing (as in a hard crash), and the code is an error, not a stop signal: failed, not
+/// interrupted (a resume would only repeat the crash)
 #[test]
 fn exit_code_is_read_after_a_restart() {
     let repo = project();
@@ -1182,7 +1183,7 @@ fn exit_code_is_read_after_a_restart() {
     let h = rt2.block_on(harness(repo.path()));
     rt2.block_on(async {
         let e = h.wait_status("g/x", &["interrupted", "failed", "finished"], 30).await;
-        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("interrupted"), Some(5)), "{e}");
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("failed"), Some(5)), "{e}");
     });
     drop(h);
     rt2.shutdown_background();
