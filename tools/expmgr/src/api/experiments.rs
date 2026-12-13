@@ -67,13 +67,11 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
     v["jobs"] = jobs_json(&app, jobs);
     // Resume needs a checkpoint; without one, Restart is the way to run it again
     v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| crate::app::newest_checkpoint(Path::new(d)).is_some()));
-    if let Some(path) = e.metrics_db.as_deref().filter(|p| Path::new(p).exists()) {
-        if let Ok(conn) = metrics::open(Path::new(path)) {
-            let mut meta = metrics::meta(&conn).unwrap_or_default();
-            meta.remove("config");
-            meta.remove("hparams");
-            v["meta"] = serde_json::to_value(meta).unwrap();
-        }
+    if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
+        let mut meta = crate::app::run_record(&e);
+        meta.remove("config");
+        meta.remove("hparams");
+        v["meta"] = serde_json::to_value(meta).unwrap();
     }
     Ok(Json(v))
 }

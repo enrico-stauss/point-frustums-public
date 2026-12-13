@@ -181,13 +181,12 @@ pub fn count_commits(repo: &Path, from: &str, to: &str) -> Option<u64> {
 /// The code changes of an experiment: its branch and working tree against the commit it was created from
 pub async fn diff_against(worktree: &Path, base: &str) -> Result<String> {
     // Include new files: an intent-to-add in a temporary index would be cleaner; list them separately instead
-    let tracked = git_ok(worktree, &["diff", base, "--stat", "--patch", "--", ".", ":(exclude)experiment.yaml"]).await?;
+    let tracked = git_ok(worktree, &["diff", base, "--stat", "--patch"]).await?;
     let untracked = git_ok(worktree, &["ls-files", "--others", "--exclude-standard"]).await?;
     let mut out = tracked;
-    let untracked: Vec<&str> = untracked.lines().filter(|l| *l != "experiment.yaml").collect();
     if !untracked.is_empty() {
         out.push_str("\n\nNew files not yet in git (included in the snapshot at start):\n");
-        for f in untracked {
+        for f in untracked.lines() {
             out.push_str(&format!("  {f}\n"));
         }
     }

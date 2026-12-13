@@ -311,6 +311,15 @@ impl App {
         }
     }
 
+    /// Run a check with the parameters in a temporary file (removed after)
+    async fn check_with_params(&self, check: &[String], cwd: &Path, env: &[(String, String)], params: &Value) -> Result<CheckResult> {
+        let file = tempfile_path(&self.jobs_dir(), "check")?;
+        std::fs::write(&file, serde_json::to_vec(params)?)?;
+        let r = self.run_check(check, cwd, env, &file).await;
+        let _ = std::fs::remove_file(&file);
+        r
+    }
+
     /// Check a job without running it: the parameters, and the project's check if it has one (else the command it
     /// would run). Invalid parameters are a result with errors, not an error
     pub async fn check_job(&self, req: &JobRequest) -> Result<CheckResult> {
@@ -323,11 +332,7 @@ impl App {
         };
         let cwd = self.job_cwd(&def, &t);
         if let Some(check) = &def.check {
-            let file = tempfile_path(&self.jobs_dir(), "check")?;
-            std::fs::write(&file, serde_json::to_vec(&params)?)?;
-            let r = self.run_check(&expand_all(check, &vars)?, &cwd, &self.job_base_env(&t), &file).await;
-            let _ = std::fs::remove_file(&file);
-            return r;
+            return self.check_with_params(&expand_all(check, &vars)?, &cwd, &self.job_base_env(&t), &params).await;
         }
         vars.insert("job_id".into(), "{job_id}".into());
         if let Some(out) = &def.out {
@@ -350,11 +355,7 @@ impl App {
         let check = def.check.as_ref().map(|c| expand_all(c, &vars)).transpose()?;
         let checked = match &check {
             Some(c) => {
-                let file = tempfile_path(&self.jobs_dir(), "check")?;
-                std::fs::write(&file, serde_json::to_vec(&params)?)?;
-                let r = self.run_check(c, &cwd, &env, &file).await;
-                let _ = std::fs::remove_file(&file);
-                let r = r?;
+                let r = self.check_with_params(c, &cwd, &env, &params).await?;
                 ensure!(r.ok, "the check refused: {}", r.errors.join("; "));
                 // Locations that are none, or space that is missing now, refuse it; locks only make it wait
                 self.refuse_job(&JobSpec { reads: r.reads.clone(), writes: r.writes.clone(), disk: r.disk.clone(), ..Default::default() })?;
@@ -687,10 +688,6 @@ impl App {
             v["seconds_per_unit"] = json!((rate * 100.0).round() / 100.0);
             if let Some(total) = v["total"].as_f64() {
                 v["eta"] = json!((rate * (total - done).max(0.0)).round());
-            }
-            // The name the ledger UI used
-            if v["unit"] == "frames" {
-                v["seconds_per_frame"] = v["seconds_per_unit"].clone();
             }
         }
         Some(v)

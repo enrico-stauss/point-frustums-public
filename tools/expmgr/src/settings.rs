@@ -100,11 +100,6 @@ impl Settings {
         self.state.join("cli-key")
     }
 
-    /// The obsolete shared token of earlier versions (removed at start)
-    pub fn legacy_token_path(&self) -> PathBuf {
-        self.state.join("token")
-    }
-
     pub fn ext_cache(&self) -> PathBuf {
         self.state.join("ext")
     }
