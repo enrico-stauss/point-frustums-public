@@ -235,11 +235,15 @@ expmgr stop NAME                            # running: SIGINT, SIGTERM after 120
 expmgr resume NAME                          # interrupted/failed/stopped: continue from the newest checkpoint
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
 expmgr queue [NAME ...]                     # show / set the order
+expmgr hold ; expmgr continue [--resume]    # hold the queue / continue it (--resume: the interrupted trainings first)
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
+expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME ; expmgr group-delete NAME
+expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--wait]
+expmgr pointclouds-delete NAME --tag TAG
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
