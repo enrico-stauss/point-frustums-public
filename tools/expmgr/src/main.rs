@@ -154,6 +154,9 @@ async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result
     if settings.caffeinate {
         keep_awake();
     }
+    // Before anything touches the state: refuse a second server on it, and a taken port
+    let _lock = settings::lock_state(&settings.state)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = app::App::new(settings)?;
     let seeded = app.seed_ext_cache().await.unwrap_or(0);
     tracing::info!("extension cache: {seeded} new entries from existing worktrees");
@@ -167,7 +170,6 @@ async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result
         });
     }
     tokio::spawn(app.clone().scheduler());
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     let allowed: Vec<String> = app.settings.allow.iter().map(|n| n.to_string()).collect();
     tracing::info!("listening on http://{bind}  (other devices from: {})  pair a device: expmgr pair",
         if allowed.is_empty() { "none".into() } else { allowed.join(", ") });

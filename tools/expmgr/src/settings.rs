@@ -123,8 +123,46 @@ impl Settings {
     }
 }
 
+/// Hold `server.lock` in the state dir for as long as the returned file lives: two servers on one state dir would run
+/// two schedulers and start the head of the queue twice. The OS releases the lock when the process ends, also on a
+/// crash, so a stale file never blocks a start.
+pub fn lock_state(state: &Path) -> Result<std::fs::File> {
+    use std::io::Write;
+    std::fs::create_dir_all(state).with_context(|| format!("create {state:?}"))?;
+    let path = state.join("server.lock");
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+    if file.try_lock().is_err() {
+        let holder = std::fs::read_to_string(&path).unwrap_or_default();
+        anyhow::bail!(
+            "another expmgr server already uses the state dir {} (pid {}); stop it first, or start this one with \
+             another --state",
+            state.display(),
+            holder.trim()
+        );
+    }
+    file.set_len(0)?;
+    write!(file, "{}", std::process::id())?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_server_per_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = super::lock_state(tmp.path()).unwrap();
+        let err = super::lock_state(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("another expmgr server") && err.contains(&std::process::id().to_string()), "{err}");
+        drop(held);
+        // Free again. Retried briefly: a process another test forks in parallel holds a copy of the descriptor
+        // until its exec closes it (the file is close-on-exec)
+        let free = (0..50).any(|_| super::lock_state(tmp.path()).is_ok() || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        });
+        assert!(free, "the lock is released with its file");
+    }
+
     use super::*;
 
     #[test]
