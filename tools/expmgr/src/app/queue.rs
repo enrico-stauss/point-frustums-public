@@ -21,13 +21,13 @@ impl App {
     }
 
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
-        // Adopted processes (started by a previous server process): finalize when gone
+        // Every started training, whether this server or an earlier one launched it: finalize when gone. One failing
+        // experiment does not stop the others from being polled
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        for e in &active {
-            let owned = self.owned.lock().unwrap().contains(&e.name);
-            if !owned && e.status != Status::Preparing {
-                if let RunState::Gone { exit } = self.poll(e).await {
-                    self.finalize(&e.name, exit)?;
+        for e in active.iter().filter(|e| e.status != Status::Preparing) {
+            if let RunState::Gone { exit } = self.poll(e).await {
+                if let Err(err) = self.finalize(&e.name, exit) {
+                    tracing::error!("finalize {}: {err:#}", e.name);
                 }
             }
         }
