@@ -982,6 +982,53 @@ mod tests {
         Db::open(&path).unwrap(); // idempotent
     }
 
+    /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
+    /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
+    /// detached jobs (6975ded), stop escalation (59371b0)
+    #[test]
+    fn every_older_schema_migrates() {
+        const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
+            ALTER TABLE experiments ADD COLUMN config_rel TEXT NOT NULL DEFAULT 'experiment.yaml';";
+        const EXECUTOR: &str = "ALTER TABLE experiments ADD COLUMN executor TEXT NOT NULL DEFAULT 'local';
+            ALTER TABLE experiments ADD COLUMN executor_state TEXT;";
+        const JOBS: &str = "ALTER TABLE jobs ADD COLUMN spec TEXT; ALTER TABLE jobs ADD COLUMN params TEXT;
+            ALTER TABLE jobs ADD COLUMN executor TEXT NOT NULL DEFAULT 'local'; ALTER TABLE jobs ADD COLUMN executor_state TEXT;
+            ALTER TABLE jobs ADD COLUMN log_path TEXT; ALTER TABLE jobs ADD COLUMN progress_path TEXT;
+            ALTER TABLE jobs ADD COLUMN slot TEXT; ALTER TABLE jobs ADD COLUMN started REAL;
+            ALTER TABLE jobs ADD COLUMN cancelled_at REAL;";
+        for (stage, applied) in [
+            ("before executor", vec![GROUPS]),
+            ("before detached jobs", vec![GROUPS, EXECUTOR]),
+            ("before stop escalation", vec![GROUPS, EXECUTOR, JOBS]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(SCHEMA).unwrap();
+                for sql in &applied {
+                    conn.execute_batch(sql).unwrap();
+                }
+                conn.execute("INSERT INTO groups (name, created) VALUES ('g', 0)", []).unwrap();
+                conn.execute(
+                    "INSERT INTO experiments (name, kind, status, created, grp, config_rel, pid, options, stop_requested)
+                     VALUES ('g/run', 'managed', 'stopping', 1, 'g', 'experiments/g/run/config.yaml', 42, '{\"a\": 1}', 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO jobs (experiment, kind, status, created) VALUES ('g/run', 'validate', 'done', 2)", []).unwrap();
+            }
+            let db = Db::open(&path).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
+            let e = db.must_get("g/run").unwrap();
+            assert_eq!((e.status, e.pid, e.stop_requested, e.stop_requested_at), (Status::Stopping, Some(42), true, None), "{stage}");
+            assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");
+            let jobs = db.jobs(Some("g/run"), 10).unwrap();
+            assert_eq!((jobs.len(), jobs[0].status.as_str(), jobs[0].slot.as_deref()), (1, "done", None), "{stage}");
+            drop(db);
+            Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
+        }
+    }
+
     #[test]
     fn names() {
         for ok in ["cmp-max", "a.b_c-1", "X"] {
