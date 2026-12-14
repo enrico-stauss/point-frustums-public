@@ -1,0 +1,161 @@
+# expmgr architecture
+
+How expmgr is built, what it promises, and where it is meant to grow. For using it, see the
+[README](../README.md); for the rules a change must follow, the agent map's
+[code-quality](../../../map/processes/code-quality.md) card. The diagrams are Mermaid (text in this file), so they
+change in the same commit as the code.
+
+## 1. The idea in one paragraph
+
+An experiment is **code at a commit + one config**. expmgr gives every experiment its own git branch and worktree,
+queues trainings, starts them detached, watches them, survives its own restarts, and records metrics in one SQLite
+file per run. The server is a **control plane**: it never imports project code and never sits in the training loop.
+The same experiment is meant to move from the laptop to a rented GPU VM (and later a cluster) by changing only
+**where** it runs, never **what** it is.
+
+## 2. Layers
+
+```mermaid
+flowchart TB
+    subgraph clients["Clients"]
+        web["Web UI (phone first)"]
+        cli["CLI: expmgr …"]
+        agents["Agents (CLI + JSON)"]
+    end
+    subgraph server["Control plane: expmgr server (Rust)"]
+        api["HTTP JSON API, the only way in<br/>src/api/"]
+        app["Experiments, queue, lifecycle, rebase<br/>src/app/"]
+        jobs["Detached jobs, slots, locks, disk check<br/>src/jobs.rs, src/locks.rs"]
+        db[("Central DB (SQLite)<br/>src/db.rs")]
+        manifest["Project manifest<br/>expmgr.toml, src/manifest.rs"]
+    end
+    subgraph seams["Seams"]
+        exec["Executor: where a process runs<br/>src/executor/ (local today)"]
+        adapter["Framework adapter: what a training is<br/>resolve_config today, package 7 planned"]
+    end
+    subgraph data["Data plane: the training process"]
+        code["Project code at the snapshot commit"]
+        py["expmgr Python package: store writer,<br/>logger and callback, launcher"]
+        store[("metrics.db per run")]
+    end
+    web & cli & agents --> api
+    api --> app & jobs
+    app & jobs --> db
+    app --> manifest
+    app & jobs --> exec
+    app --> adapter
+    exec --> code
+    code --> py --> store
+    app -. reads .-> store
+```
+
+What sits where:
+
+| Layer | Owns | Never does |
+|---|---|---|
+| Clients | display, input | hold state the server lacks (the UI is a client like the CLI) |
+| Control plane | experiments, queue, jobs, locks, the central DB, recovery | import project code, touch weights or gradients |
+| Executor | starting, polling, signalling and adopting processes | decide what to run or when |
+| Adapter | the training's command line, config resolution, checkpoint conventions | scheduling |
+| Data plane | training, writing its own `metrics.db` (one writer: global rank 0) | talk to the server (the server reads the file) |
+
+## 3. An experiment's life
+
+```mermaid
+stateDiagram-v2
+    [*] --> creating: new / fork
+    creating --> draft: worktree, branch, config
+    creating --> error: creation failed
+    error --> queued: start after the config is fixed
+    draft --> queued: start (after validation)
+    queued --> draft: unqueue, or config edited
+    queued --> preparing: queue head, nothing running, no lock, no outside training
+    preparing --> running: snapshot commit, process spawned
+    preparing --> queued: restart found no process
+    preparing --> failed: launch error
+    running --> stopping: stop
+    stopping --> stopped: ended after the stop
+    running --> finished: ended, exit 0, run recorded finished
+    running --> failed: ended with an error
+    running --> interrupted: vanished (crash, reboot, killed)
+    interrupted --> queued: resume (newest checkpoint, same code)
+    failed --> queued: resume
+    stopped --> queued: resume
+    interrupted --> draft: restart (old run kept aside)
+    failed --> draft: restart
+    stopped --> draft: restart
+```
+
+- **Status from the strongest evidence**: the run's own record, then the exit code, then absence
+  (`finalize` in `src/app/lifecycle.rs`).
+- **Resume runs the code the run ran with**: if the worktree changed since the snapshot, resume refuses and points to
+  Restart or Fork.
+- **Imported TensorBoard runs** are read-only rows (`kind = imported`); they have no life cycle.
+
+## 4. Surviving a restart
+
+The server restarts often (rebuilds, reboots). Trainings and jobs run detached (own process group, a waiter shell
+writes the exit code), so they outlive it. Every multi-step change writes its intent to the DB before the side
+effect, and startup (`recover`) finishes or undoes it:
+
+| Window | Intent recorded | At startup |
+|---|---|---|
+| launch: spawned, handle not stored | status `preparing`, `queued_at` | adopt the process by its log's waiter file, else back to `queued` |
+| stop: SIGINT sent, escalation pending | `stop_requested_at` | the tick sends SIGTERM / SIGKILL by the request's age |
+| job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
+| rebase: git steps half done | old and new base | abort the rebase, turn the temporary commit back into changes |
+| training ended while down | the waiter's `.exit` file | finalize with it; vanished ones hold the queue until the user decides |
+
+One server per state directory (`server.lock`); a second refuses to start.
+
+## 5. Jobs and locks
+
+Jobs (builds, dataset syncs, renders, ledgers) are commands of the manifest's `[[jobs]]` or built in. They run
+detached like trainings, in **slots** (`data`, `analysis`, `meta`, …), and declare the **Locations** they read and
+write (`/path`, `s3://…`, `ssh://alias/path`). A job waits while it would write what a training or another job uses;
+the queue head waits while a job writes what it reads; a job without the disk space it needs fails at once.
+
+## 6. Growth path
+
+```mermaid
+flowchart LR
+    laptop["Laptop<br/>tiny model, config search"] --> vm["One VM, N GPUs<br/>scale the winner"]
+    vm --> nodes["Several VMs<br/>multi-node"]
+    nodes --> slurm["Cluster scheduler<br/>(Slurm)"]
+```
+
+Each step adds an **executor** (local → ssh-host → host-group → slurm) behind the same interface; the experiment
+itself does not change. Hardware (devices, strategy, nodes) is a launch overlay, not part of the experiment's config.
+
+Decided ahead, not built yet:
+
+- **Framework-agnostic.** LightningCLI is the first adapter; a JAX setup (Flax/Optax, Orbax checkpoints,
+  `jax.distributed`) must be connectable by an adapter alone. So checkpoints are adapter-defined entries (a file or a
+  directory, with a completeness rule), rank 0 and the multi-process environment are mapped by the adapter, and the
+  store writer imports no framework.
+- **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled
+  by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
+- **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
+  training is the framework's job, supervised by expmgr.
+- **Cost is a record**: executor, GPU type and count, start and end per run; budgets later.
+- **Outbound only, no secrets**: the server connects to hosts, never the reverse; only names of credentials pass
+  through it.
+
+The decision record is [expmgr architecture](../../../map/decisions/2026-12-13-expmgr-architecture.md) in the agent
+map.
+
+## 7. Where to read the code
+
+| Concern | Start at |
+|---|---|
+| HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
+| Creation, config, validation | `src/app/create.rs` |
+| Queue and scheduler tick | `src/app/queue.rs` |
+| Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
+| Rebase onto a newer base | `src/app/rebase.rs` |
+| Executor seam and the local executor | `src/executor/mod.rs`, `src/executor/local.rs` |
+| Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
+| Central DB and migrations | `src/db.rs` |
+| Run stores (reader) | `src/metrics.rs`; writer `python/expmgr/store.py` |
+| Training side | `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
+| Web UI | `web/js/` (one module per page) |

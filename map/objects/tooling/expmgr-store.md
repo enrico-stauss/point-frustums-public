@@ -1,0 +1,47 @@
+---
+type: object
+cluster: tooling
+universe: live
+status: verified
+description: expmgr's per-run metrics store (one SQLite file, one writer) and the Python side that writes it (launcher, logger, callback)
+verified: 2026-12-14 @ 4c7b44b
+entity: tools/expmgr/python/expmgr/store.py
+---
+
+# expmgr store
+
+Each run writes one `metrics.db` (SQLite, WAL): scalars, heartbeats, events, images, point clouds, and meta such as status and schedule. The training process writes it; the server only reads it.
+
+## Why this shape
+
+A file per run keeps runs portable (copy the run dir, keep the history) and keeps the server out of the training loop. One writer (global rank 0) avoids lock contention and double records under DDP.
+
+## Shape
+
+- Writer: `MetricsStore` in `store.py`, framework-free (no torch import); `SCHEMA_VERSION` shared with the Rust reader.
+- Lightning side: `SQLiteLogger` and `ExpmgrCallback` in `lightning.py`; `launch.py` wraps the project's LightningCLI, redirects outputs into `EXPMGR_RUN_DIR` and applies `EXPMGR_RESUME`.
+- Reader: `src/metrics.rs` (progress, ETA, events, scalars per request).
+- A remote run is planned to mirror its store into the same local `run/` (snapshot, then rsync); checkpoints come home by policy or on request.
+
+Citations: `tools/expmgr/python/expmgr/store.py:24` (schema version), `:47` (MetricsStore), `tools/expmgr/python/expmgr/lightning.py:26` (logger), `:98` (callback), `tools/expmgr/src/metrics.rs`
+
+## Connected to
+
+- **owned-by:** [expmgr](expmgr.md)
+- **joins:** [point-frustums-runtime](../model/point-frustums-runtime.md) (logged tag names), [expmgr-lifecycle](expmgr-lifecycle.md) (finalize reads the run's record)
+
+## If you change this
+
+- **Hits:** every chart and the progress/ETA of running trainings; old runs if the schema changes incompatibly (bump `SCHEMA_VERSION`).
+- **Does not hit:** training numerics.
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| training process | writes |
+| server, UI, CLI | read |
+
+## See
+
+- Source: `tools/expmgr/python/expmgr/store.py` docstring

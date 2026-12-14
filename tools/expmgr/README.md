@@ -2,6 +2,7 @@
 
 A small server (Rust) with a web UI, an HTTP API and a CLI to create, schedule, run, monitor and compare training
 experiments of this repository, plus a Python side that logs into SQLite.
+How it is built and where it is meant to grow: [docs/architecture.md](docs/architecture.md).
 
 - **Experiments are worktrees, in groups.** An experiment `<group>/<name>` gets a fresh git worktree and branch
   `exp/<group>/<name>` (`training_logs/experiments/<group>/<name>/{code,run}`) and one complete config file at
