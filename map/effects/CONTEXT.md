@@ -13,12 +13,17 @@ A catalog: if you are changing X, open these cards before you start. First-order
 | dataset, streaming format, sampling | [nuscenes-data](../objects/data/nuscenes-data.md), [augmentations](../objects/data/augmentations.md) | re-export of the stream needs raw data that is not on disk |
 | normalization stats | [augmentations](../objects/data/augmentations.md), [configs](../objects/data/configs.md) | input distribution of every model; comparability |
 | repo configs | [configs](../objects/data/configs.md), [expmgr](../objects/tooling/expmgr.md) | the baseline of every new group; expmgr resolves overlays against the base commit |
+| expmgr statuses, scheduler, recovery | [expmgr-lifecycle](../objects/tooling/expmgr-lifecycle.md) | a new step between two writes needs its restart story and a test that restarts inside it |
+| expmgr executor trait, process handles | [expmgr-executor](../objects/tooling/expmgr-executor.md), [expmgr-lifecycle](../objects/tooling/expmgr-lifecycle.md) | adoption of running trainings and jobs after a restart; the planned remote executor |
+| expmgr jobs, locks, `[[jobs]]` in `expmgr.toml` | [expmgr-jobs-locks](../objects/tooling/expmgr-jobs-locks.md) | the queue gate; a job writing what a running training reads |
+| expmgr store schema, logger, launcher | [expmgr-store](../objects/tooling/expmgr-store.md), [point-frustums-runtime](../objects/model/point-frustums-runtime.md) | old runs' stores (`SCHEMA_VERSION`); progress and ETA of running trainings |
+| expmgr central DB schema | [expmgr](../objects/tooling/expmgr.md) | additive migrations in one transaction, with a test from the schema before |
 | anything in `training_logs/` | [training-logs](../objects/tooling/training-logs.md) | imported runs need their `code-*` worktrees |
 
 ## What points into the repo from outside
 
 Nothing in the tree names these; they break silently.
 
-- expmgr (branch `expmgr`): the extension cache keyed by the git hashes of `point_frustums/ops/csrc` and `setup.py`; the base config `configs/point_frustums.yaml`; the logged tag names (`Metric/NDS/val`, `Loss/sum/val`, `TargetAssignments/...`); `point-frustums fit` process detection.
+- expmgr (`tools/expmgr`, configured by `expmgr.toml`): the extension cache keyed by the git hashes of `point_frustums/ops/csrc` and `setup.py`; the base config `configs/point_frustums.yaml`; the logged tag names (`Metric/NDS/val`, `Loss/sum/val`, `TargetAssignments/...`); outside trainings found by the manifest's `[external]` patterns.
 - Analysis scripts under `training_logs/` (`ot-screen/`, `nms-eval/`, `fpn-eval/`, `layer-usage/`, `object-errors/`, `attention-probe/probe.py`): import `point_frustums` from a pinned worktree and call private methods of `PointFrustums` and the TFE.
 - Imported legacy runs: render only with their `training_logs/code-*` worktree.

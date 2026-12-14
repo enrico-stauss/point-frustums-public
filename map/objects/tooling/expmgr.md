@@ -4,7 +4,7 @@ cluster: tooling
 universe: live
 status: verified
 description: Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr
-verified: 2026-12-13 @ 06322dc
+verified: 2026-12-14 @ 4c7b44b
 entity: tools/expmgr/README.md
 ---
 
@@ -22,6 +22,17 @@ Experiments must record exactly the code and config that ran, never share the GP
 - Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
 - Server port 8770. Trainings and jobs run detached; a restarted server adopts them, and finishes or undoes launches, stops and rebases it was in the middle of. Use the CLI with JSON output for agent work.
 - State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
+
+## Parts
+
+| Card | What |
+|---|---|
+| [expmgr-lifecycle](expmgr-lifecycle.md) | statuses, queue tick, finalize, resume/restart, restart recovery |
+| [expmgr-executor](expmgr-executor.md) | where processes run; the seam for remote hosts and framework adapters |
+| [expmgr-jobs-locks](expmgr-jobs-locks.md) | detached jobs, slots, locks on data Locations, disk check |
+| [expmgr-store](expmgr-store.md) | the per-run metrics store and the Python side that writes it |
+
+For people: `tools/expmgr/docs/architecture.md` (layers, state chart, restart story, growth path).
 
 ## Connected to
 
@@ -45,4 +56,4 @@ Experiments must record exactly the code and config that ran, never share the GP
 
 - Source: `tools/expmgr/README.md` (sections "Workflow", "For agents", "CLI")
 - Process: [code-quality](../../processes/code-quality.md)
-- Decision: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md)
+- Decision: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md), [expmgr architecture](../../decisions/2026-12-13-expmgr-architecture.md), [framework-agnostic](../../decisions/2026-12-14-expmgr-framework-agnostic.md), [remote checkpoints](../../decisions/2026-12-14-expmgr-remote-checkpoints-come-home.md)
