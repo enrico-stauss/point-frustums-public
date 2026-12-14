@@ -333,6 +333,9 @@
       };
       el.addEventListener("contextmenu", (e) => e.preventDefault());
       el.addEventListener("pointerdown", (e) => {
+        // The first finger of a new gesture: forget fingers whose end was never reported (Safari drops pointerup for a
+        // touch that slides off the edge; such a ghost made one finger pinch and two fingers rotate until a reload)
+        if (e.isPrimary) { pointers.clear(); pinch = null; }
         el.setPointerCapture(e.pointerId);
         pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         last = { x: e.clientX, y: e.clientY, button: e.button, shift: e.shiftKey };
@@ -370,6 +373,7 @@
       };
       el.addEventListener("pointerup", up);
       el.addEventListener("pointercancel", up);
+      el.addEventListener("lostpointercapture", up);
       el.addEventListener("wheel", (e) => {
         e.preventDefault();
         this.cam.dist = Math.max(3, Math.min(600, this.cam.dist * Math.exp(e.deltaY * 0.0012)));
