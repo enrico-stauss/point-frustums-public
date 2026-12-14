@@ -22,6 +22,7 @@ Experiments must record exactly the code and config that ran, never share the GP
 - Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
 - Server port 8770. Trainings and jobs run detached; a restarted server adopts them, and finishes or undoes launches, stops and rebases it was in the middle of. Use the CLI with JSON output for agent work.
 - State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
+- Events: every status change of an experiment or job and the queue's hold are rows of `events` (SQLite triggers); agents wait on `expmgr watch --until KINDS` (one JSON line, then exit) through a watcher subagent, see [agents in the loop](../../decisions/2026-12-14-expmgr-agents-in-the-loop.md).
 
 ## Parts
 

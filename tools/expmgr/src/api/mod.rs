@@ -29,6 +29,7 @@ mod analysis;
 mod jobs;
 mod groups;
 mod system;
+mod events;
 
 use assets::*;
 use access::*;
@@ -39,6 +40,7 @@ use analysis::*;
 use jobs::*;
 use groups::*;
 use system::*;
+use events::*;
 
 pub struct ApiError(StatusCode, String);
 
@@ -113,6 +115,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/job-kinds/{kind}/check", post(job_check))
         .route("/import", post(import))
         .route("/system", get(system))
+        .route("/events", get(events_feed))
         .route("/reload", post(reload))
         .route("/refs", get(refs))
         .route("/config-files", get(config_files))

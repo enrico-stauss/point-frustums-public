@@ -82,7 +82,63 @@ CREATE TABLE IF NOT EXISTS view_settings (
     json TEXT NOT NULL,
     updated REAL NOT NULL
 );
+-- What happened, for listeners (GET /api/events, `expmgr watch`): a status change of an experiment or a job, the
+-- queue held or released. Written by triggers, so that no code path that changes a status can forget its event
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,                 -- experiment.<status> | job.<status> | queue.held | queue.released
+    experiment TEXT,
+    job INTEGER,
+    data TEXT NOT NULL DEFAULT '{}'     -- JSON: the status before, the error, the exit code, the job's kind, ...
+);
+CREATE TRIGGER IF NOT EXISTS event_experiment AFTER UPDATE OF status ON experiments
+WHEN NEW.status IS NOT OLD.status BEGIN
+    INSERT INTO events (at, kind, experiment, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
+        'experiment.' || NEW.status, NEW.name,
+        json_object('from', OLD.status, 'error', NEW.error, 'exit_code', NEW.exit_code));
+END;
+CREATE TRIGGER IF NOT EXISTS event_job AFTER UPDATE OF status ON jobs
+WHEN NEW.status IS NOT OLD.status BEGIN
+    INSERT INTO events (at, kind, experiment, job, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
+        'job.' || NEW.status, NEW.experiment, NEW.id, json_object('from', OLD.status, 'job_kind', NEW.kind));
+END;
+CREATE TRIGGER IF NOT EXISTS event_queue_held AFTER INSERT ON state WHEN NEW.key = 'queue_hold' BEGIN
+    INSERT INTO events (at, kind, data) VALUES ((julianday('now') - 2440587.5) * 86400.0, 'queue.held', NEW.value);
+END;
+CREATE TRIGGER IF NOT EXISTS event_queue_released AFTER DELETE ON state WHEN OLD.key = 'queue_hold' BEGIN
+    INSERT INTO events (at, kind) VALUES ((julianday('now') - 2440587.5) * 86400.0, 'queue.released');
+END;
 ";
+
+/// How many events the central DB keeps (the oldest go at startup)
+pub const EVENTS_KEPT: i64 = 20_000;
+
+/// Something that happened (see the `events` table)
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
+    pub id: i64,
+    pub at: f64,
+    pub kind: String,
+    pub experiment: Option<String>,
+    pub job: Option<i64>,
+    pub data: serde_json::Value,
+}
+
+/// Whether an event kind matches a pattern: the kind itself, `<prefix>.*`, `*.<suffix>` or `*`
+pub fn kind_matches(pattern: &str, kind: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return kind.split_once('.').is_some_and(|(p, _)| p == prefix);
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return kind.split_once('.').is_some_and(|(_, s)| s == suffix);
+    }
+    pattern == kind
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -384,7 +440,44 @@ impl Db {
                 return Err(err.context("migrating the database"));
             }
         }
+        db.conn.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", [EVENTS_KEPT])?;
         Ok(db)
+    }
+
+    // --- events ------------------------------------------------------------------------------------------------------
+    /// The id of the newest event (0: none yet)
+    pub fn last_event(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// The events after `after` up to `upto` (both ids), oldest first, that match one of `kinds` (all if empty) and
+    /// belong to `experiment` (if given); at most `limit`
+    pub fn events(&self, after: i64, upto: i64, kinds: &[String], experiment: Option<&str>, limit: usize) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, at, kind, experiment, job, data FROM events WHERE id > ? AND id <= ? AND (?3 IS NULL OR experiment = ?3)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![after, upto, experiment], |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                kind: r.get(2)?,
+                experiment: r.get(3)?,
+                job: r.get(4)?,
+                data: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+            })
+        })?;
+        let mut out = vec![];
+        for e in rows {
+            let e = e?;
+            if kinds.is_empty() || kinds.iter().any(|k| kind_matches(k, &e.kind)) {
+                out.push(e);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Additive migrations of databases of earlier versions
@@ -912,6 +1005,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("x.db")).unwrap();
         (dir, db)
+    }
+
+    /// Every status change is an event, written by the DB itself: experiments (with the status before and the
+    /// error), jobs (with their kind), the queue's hold and release; an UPDATE that keeps the status is none
+    #[test]
+    fn status_changes_are_events() {
+        let (_dir, db) = db();
+        db.insert_managed("g/a", "c.yaml", "", None, "main", "exp/x", "/w", "/r", &serde_json::json!({})).unwrap();
+        let start = db.last_event().unwrap();
+        db.set_status("g/a", Status::Draft).unwrap();
+        db.set_status("g/a", Status::Draft).unwrap();
+        db.update("g/a", &[("status", "failed".to_string().into()), ("error", "boom".to_string().into())]).unwrap();
+        let job = db.job_start(Some("g/a"), "validate").unwrap();
+        db.job_end(job, false, "log", None).unwrap();
+        db.set_state("queue_hold", Some(&serde_json::json!({"reason": "user"}))).unwrap();
+        db.set_state("queue_hold", Some(&serde_json::json!({"reason": "user", "experiments": []}))).unwrap();
+        db.set_state("queue_hold", None).unwrap();
+        db.set_state("queue_hold", None).unwrap();
+        let last = db.last_event().unwrap();
+        let all = db.events(start, last, &[], None, 100).unwrap();
+        let kinds: Vec<&str> = all.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["experiment.draft", "experiment.failed", "job.failed", "queue.held", "queue.released"]);
+        assert_eq!(all[1].experiment.as_deref(), Some("g/a"));
+        assert_eq!((all[1].data["from"].as_str(), all[1].data["error"].as_str()), (Some("draft"), Some("boom")));
+        assert_eq!((all[2].job, all[2].data["job_kind"].as_str()), (Some(job), Some("validate")));
+        assert_eq!(all[3].data["reason"], "user");
+        assert!(all[0].at > 1.7e9 && (all[0].at - now()).abs() < 60.0, "unix seconds: {}", all[0].at);
+        // Filters: patterns, the experiment, the limit
+        let only = |k: &[&str], e: Option<&str>, n| {
+            let k: Vec<String> = k.iter().map(|s| s.to_string()).collect();
+            db.events(start, last, &k, e, n).unwrap().into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(only(&["*.failed"], None, 100), ["experiment.failed", "job.failed"]);
+        assert_eq!(only(&["queue.*", "experiment.draft"], None, 100), ["experiment.draft", "queue.held", "queue.released"]);
+        assert_eq!(only(&[], Some("g/a"), 100), ["experiment.draft", "experiment.failed", "job.failed"]);
+        assert_eq!(only(&[], None, 2), ["experiment.draft", "experiment.failed"]);
+    }
+
+    #[test]
+    fn kind_patterns() {
+        for (pattern, kind, matches) in [
+            ("experiment.failed", "experiment.failed", true),
+            ("experiment.failed", "experiment.finished", false),
+            ("experiment.*", "experiment.running", true),
+            ("experiment.*", "job.failed", false),
+            ("exp.*", "experiment.failed", false),
+            ("*.failed", "job.failed", true),
+            ("*.failed", "job.done", false),
+            ("*", "queue.held", true),
+            (" job.done ", "job.done", true),
+        ] {
+            assert_eq!(kind_matches(pattern, kind), matches, "{pattern} ~ {kind}");
+        }
+    }
+
+    /// The oldest events go at startup, beyond EVENTS_KEPT
+    #[test]
+    fn old_events_are_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let db = Db::open(&path).unwrap();
+        db.conn
+            .execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+                      INSERT INTO events (at, kind) SELECT 0, 'x.y' FROM n", [EVENTS_KEPT + 5])
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let (n, min): (i64, i64) = db.conn.query_row("SELECT COUNT(*), MIN(id) FROM events", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, min), (EVENTS_KEPT, 6));
     }
 
     #[test]
