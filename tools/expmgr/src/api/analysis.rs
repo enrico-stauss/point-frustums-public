@@ -32,8 +32,8 @@ pub(super) async fn render_info(State(app): S, UrlPath((g, n)): UrlPath<(String,
 fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {
     crate::ledger::check_name(file)?;
     let e = app.get(name)?;
-    let run = e.run_dir.ok_or_else(|| anyhow::anyhow!("no run dir"))?;
-    let path = crate::ledger::dir(Path::new(&run)).join(file);
+    let run = e.run_path()?;
+    let path = crate::ledger::dir(&run).join(file);
     if !path.is_file() {
         anyhow::bail!("no ledger {file}");
     }

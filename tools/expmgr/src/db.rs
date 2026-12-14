@@ -1,7 +1,7 @@
 //! The central database: experiments (managed and imported), their place in the queue, and jobs (creation,
 //! validation, rendering, import). Each run's metrics live in a separate store (see metrics.rs).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -105,7 +105,8 @@ pub enum Status {
     Interrupted,
     /// Creation failed
     Error,
-    /// A TensorBoard run imported read-only
+    /// A TensorBoard run imported read-only. Always paired with `kind = "imported"`; checks test the kind, this status
+    /// only labels the row (its live phase is in the progress)
     Imported,
 }
 
@@ -196,6 +197,22 @@ pub struct Experiment {
 }
 
 impl Experiment {
+    /// Its code worktree, or why it has none and what to do
+    pub fn worktree_dir(&self) -> Result<PathBuf> {
+        self.worktree.as_deref().map(PathBuf::from).with_context(|| match self.kind.as_str() {
+            "imported" => format!("{} is a TensorBoard import without code: choose the worktree to run it with, or fork it", self.name),
+            _ => format!("{} has no worktree yet: wait until its creation finished (expmgr show {})", self.name, self.name),
+        })
+    }
+
+    /// Its run directory, or why it has none and what to do
+    pub fn run_path(&self) -> Result<PathBuf> {
+        self.run_dir.as_deref().map(PathBuf::from).with_context(|| match self.kind.as_str() {
+            "imported" => format!("{} is a TensorBoard import without a run directory: fork it to run it", self.name),
+            _ => format!("{} has no run directory yet: wait until its creation finished (expmgr show {})", self.name, self.name),
+        })
+    }
+
     /// The name within the group (second part of the id)
     pub fn short(&self) -> &str {
         self.name.split_once('/').map_or(&self.name, |(_, n)| n)

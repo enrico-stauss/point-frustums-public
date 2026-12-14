@@ -39,7 +39,7 @@ impl App {
             "--indices", &items.join(","), "--split", split,
         ]
         .map(String::from);
-        self.submit_analysis("render", name, t.worktree.context("no worktree")?, &args, None, None)
+        self.submit_analysis("render", name, t.worktree.context("unknown code of this run: choose its worktree")?, &args, None, None)
     }
 
     /// The target of a render or ledger (see job_target); an imported run remembers the code chosen for a render
@@ -91,7 +91,7 @@ impl App {
         }
         let t = self.analysis_target(name, ckpt, code, false).await?;
         let ckpt_path = t.ckpt.clone().context("no checkpoint")?;
-        let run_dir = t.run_dir.clone().context("no run dir")?;
+        let run_dir = t.run_dir.clone().context("this run has no run directory: fork it to run it")?;
         let stem = crate::jobs::ckpt_stem(&ckpt_path);
         let mtime = std::fs::metadata(&ckpt_path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let dir = crate::ledger::dir(&run_dir);
@@ -107,7 +107,7 @@ impl App {
             args.push("--no-probes".into());
         }
         // A cancelled ledger leaves no partial file behind (the runner removes out and out.partial)
-        let job = self.submit_analysis("ledger", name, t.worktree.context("no worktree")?, &args, Some("analysis"), Some(out))?;
+        let job = self.submit_analysis("ledger", name, t.worktree.context("unknown code of this run: choose its worktree")?, &args, Some("analysis"), Some(out))?;
         // Its size is known before the model loads
         if let Some(spec) = self.db().job(job)?.as_ref().and_then(App::job_spec) {
             let _ = std::fs::write(&spec.progress, json!({"done": 0, "total": frames, "unit": "frames"}).to_string());

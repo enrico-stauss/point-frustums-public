@@ -124,8 +124,8 @@ impl App {
     pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
         self.busy.lock().unwrap().insert(name.to_string());
         let e = self.get(name)?;
-        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let worktree = e.worktree_dir()?;
+        let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
         // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
         if let (Some(_), Some(previous)) = (e.options.get("resume_from"), e.snapshot_commit.as_deref()) {
@@ -174,7 +174,8 @@ impl App {
         }
         if let Some(options) = e.options.as_object() {
             for (k, v) in options {
-                if k.starts_with("EXPMGR_") {
+                // The server's own variables (resume, paths) are never overridden by an option
+                if k.starts_with("EXPMGR_") && !env.iter().any(|(n, _)| n == k) {
                     env.push((k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
                 }
             }
@@ -331,7 +332,7 @@ impl App {
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be restarted in status {} (only an interrupted, failed or stopped one)", e.status.as_str());
         }
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
+        let run_dir = e.run_path()?;
         let kept = if run_dir.exists() {
             let mut target = run_dir.with_file_name(format!("run.{}-{}", e.status.as_str(), now() as u64));
             while target.exists() {
@@ -375,7 +376,7 @@ impl App {
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run directory")?);
+        let run_dir = e.run_path()?;
         let (ckpt, _) = newest_checkpoint(&run_dir)
             .with_context(|| format!("{name} has no checkpoint to resume from; restart it to train from the beginning"))?;
         let ckpt = ckpt.display().to_string();

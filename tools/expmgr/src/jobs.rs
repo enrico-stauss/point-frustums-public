@@ -185,7 +185,7 @@ impl App {
             return Ok(Target::default());
         };
         let e = self.get(name)?;
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let run_dir = e.run_path()?;
         let ckpt = match ckpt.filter(|c| !c.is_empty()) {
             Some(c) => {
                 let path = run_dir.join(c).canonicalize().with_context(|| format!("checkpoint {c}"))?;
@@ -199,7 +199,7 @@ impl App {
         let code = code.filter(|c| !c.is_empty());
         let (worktree, config) = if e.kind == "managed" {
             ensure!(code.is_none(), "a managed experiment runs with its own worktree");
-            (Some(PathBuf::from(e.worktree.as_deref().context("no worktree")?)), Some(self.config_path(&e)?))
+            (Some(e.worktree_dir()?), Some(self.config_path(&e)?))
         } else {
             // The config LightningCLI saved next to the checkpoints of this version
             let config = ckpt.as_ref().and_then(|c| c.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file()));
@@ -564,7 +564,7 @@ impl App {
 
     /// Its slot is free: the pre-start hook, the check once more, then the process
     async fn start_job(&self, id: i64) -> Result<()> {
-        let j = self.db().job(id)?.context("job vanished")?;
+        let j = self.db().job(id)?.with_context(|| format!("job {id} was deleted while it was starting"))?;
         if j.status != "running" || j.cancelled_at.is_some() {
             return Ok(()); // the next tick ends it
         }
@@ -585,7 +585,7 @@ impl App {
             }
         }
         self.job_waiting.lock().unwrap().remove(&id);
-        let j = self.db().job(id)?.context("job vanished")?;
+        let j = self.db().job(id)?.with_context(|| format!("job {id} was deleted while it was starting"))?;
         if j.status != "running" || j.cancelled_at.is_some() {
             return Ok(());
         }

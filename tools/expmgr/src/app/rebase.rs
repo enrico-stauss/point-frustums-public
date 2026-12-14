@@ -161,7 +161,7 @@ impl App {
     pub(super) async fn rebase(&self, name: &str, onto: &str) -> Result<Value> {
         let e = self.get(name)?;
         self.check_rebase(&e)?;
-        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let worktree = e.worktree_dir()?;
         let old = e.base_commit.clone().context("no base commit")?;
         let repo = &self.settings.repo;
         let new = git::resolve_commit(repo, onto).await.with_context(|| format!("resolve {onto}"))?;

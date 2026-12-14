@@ -80,7 +80,7 @@ impl Executor for LocalExecutor {
 
     fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, Result<Handle>> {
         Box::pin(async move {
-            anyhow::ensure!(!p.argv.is_empty(), "nothing to run");
+            anyhow::ensure!(!p.argv.is_empty(), "the process has no command line (an empty argv): check the manifest entry that defines it");
             // A record of an earlier run with the same log (a resume appends to it)
             let _ = std::fs::remove_file(exit_path(&p.log));
             let _ = std::fs::remove_file(pid_path(&p.log));
