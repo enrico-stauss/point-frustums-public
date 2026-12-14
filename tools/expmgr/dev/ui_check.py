@@ -66,6 +66,8 @@ def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     proc = subprocess.run([sys.executable, os.path.join(here, "browser.py"), fp.name], capture_output=True, text=True)
     print(proc.stdout)
+    if proc.returncode:
+        print(proc.stderr, file=sys.stderr)  # browser.py's own failure (Chrome missing, no DevTools connection)
     for session in call("/sessions")["sessions"]:
         if session["label"] == "ui_check":
             call(f"/sessions/{session['id']}", "DELETE")
