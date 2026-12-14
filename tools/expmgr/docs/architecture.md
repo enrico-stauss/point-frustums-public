@@ -108,14 +108,35 @@ effect, and startup (`recover`) finishes or undoes it:
 
 One server per state directory (`server.lock`); a second refuses to start.
 
-## 5. Jobs and locks
+## 5. Events: agents in the loop
+
+Every status change of an experiment or a job, and the queue held or released, is an **event** in the central DB,
+written by SQLite triggers (`src/db.rs`), so no code path that changes a status can forget one. `GET /api/events`
+serves them with a cursor (`after`) and long polling (`wait`); `expmgr watch --until experiment.failed,...` blocks
+until the first matching event and exits with it. An agent session starts a watcher subagent with a short brief that
+waits on `watch` in the background and reports only what is significant, so the expensive session wakes rarely.
+
+```mermaid
+flowchart LR
+    change["status change<br/>(any code path)"] -- trigger --> events[("events<br/>central DB")]
+    events --> feed["GET /api/events<br/>cursor + long poll"]
+    feed --> watch["expmgr watch --until …"]
+    watch --> watcher["watcher subagent<br/>(short brief)"]
+    watcher -- significant only --> session["agent session"]
+    events -. planned .-> rule["event rule in expmgr.toml<br/>→ headless agent job"]
+```
+
+Anticipated, not built: an event rule in `expmgr.toml` that starts a headless agent as a job (its own slot, read-only
+tools plus the CLI, a budget per event, a report in the run directory), for reactions while no session is open.
+
+## 6. Jobs and locks
 
 Jobs (builds, dataset syncs, renders, ledgers) are commands of the manifest's `[[jobs]]` or built in. They run
 detached like trainings, in **slots** (`data`, `analysis`, `meta`, …), and declare the **Locations** they read and
 write (`/path`, `s3://…`, `ssh://alias/path`). A job waits while it would write what a training or another job uses;
 the queue head waits while a job writes what it reads; a job without the disk space it needs fails at once.
 
-## 6. Growth path
+## 7. Growth path
 
 ```mermaid
 flowchart LR
@@ -138,13 +159,14 @@ Decided ahead, not built yet:
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
   training is the framework's job, supervised by expmgr.
 - **Cost is a record**: executor, GPU type and count, start and end per run; budgets later.
+- **Agents react without a session**: an event rule starts a headless agent job (section 5).
 - **Outbound only, no secrets**: the server connects to hosts, never the reverse; only names of credentials pass
   through it.
 
 The decision record is [expmgr architecture](../../../map/decisions/2026-12-13-expmgr-architecture.md) in the agent
 map.
 
-## 7. Where to read the code
+## 8. Where to read the code
 
 | Concern | Start at |
 |---|---|
@@ -156,6 +178,7 @@ map.
 | Executor seam and the local executor | `src/executor/mod.rs`, `src/executor/local.rs` |
 | Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs` |
+| Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`; writer `python/expmgr/store.py` |
 | Training side | `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
 | Web UI | `web/js/` (one module per page) |

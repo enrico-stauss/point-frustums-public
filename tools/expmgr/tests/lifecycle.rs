@@ -388,6 +388,70 @@ async fn failed_run_is_reported() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The event feed for listeners: `expmgr watch --until` (the real binary, over TCP) waits for a failed training and
+/// exits with its event; the feed holds the whole run's status changes in order; a long-polling request returns as
+/// soon as a matching event happens; `--timeout` gives up with exit code 3
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_are_fed_to_listeners() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let cli = |args: &[&str]| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_expmgr"))
+            .args(["--url", &url])
+            .args(args)
+            .env("EXPMGR_TOKEN", &h.token)
+            .current_dir(repo.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().replace("fail_at_step: -1", "fail_at_step: 3");
+    h.send(Method::PUT, "/api/experiments/g/f/config", Value::String(config)).await;
+    // From the newest event on (passed explicitly: the listener may connect after the first change)
+    let start = h.get("/api/events").await["last"].as_i64().unwrap();
+    let watcher = cli(&["watch", "--until", "experiment.finished,experiment.failed", "--experiment", "g/f", "--after", &start.to_string()]);
+    h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
+    let out = tokio::time::timeout(Duration::from_secs(120), watcher.wait_with_output()).await.expect("watch did not exit").unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1, "only the --until kinds are printed: {stdout}");
+    assert_eq!((lines[0]["kind"].as_str(), lines[0]["experiment"].as_str()), (Some("experiment.failed"), Some("g/f")));
+    assert!(lines[0]["data"]["error"].as_str().unwrap_or("").contains("toy failure"), "{}", lines[0]);
+
+    // The whole run, in order
+    let feed = h.get(&format!("/api/events?after={start}&experiment=g/f")).await;
+    let kinds: Vec<&str> = feed["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["experiment.queued", "experiment.preparing", "experiment.running", "experiment.failed"]);
+    assert!(feed["last"].as_i64().unwrap() >= feed["events"][3]["id"].as_i64().unwrap());
+
+    // Long polling: the request waits, and returns as soon as the queue is held
+    let after = h.get("/api/events").await["last"].as_i64().unwrap();
+    let t0 = std::time::Instant::now();
+    let poll_path = format!("/api/events?after={after}&kinds=queue.*&wait=30");
+    let (poll, _) = tokio::join!(h.get(&poll_path), async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        h.send(Method::POST, "/api/queue/hold", json!({})).await
+    });
+    assert_eq!(poll["events"][0]["kind"], "queue.held", "{poll}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "returned after {:?}", t0.elapsed());
+    h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+
+    // Nothing matching within the timeout: exit code 3
+    let idle = cli(&["watch", "--until", "experiment.finished", "--experiment", "g/none", "--timeout", "2"]);
+    let out = tokio::time::timeout(Duration::from_secs(30), idle.wait_with_output()).await.unwrap().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty());
+}
+
 /// Other machines: only from allowed networks, only with a paired session (never with the CLI key); pairing only
 /// on this machine
 #[tokio::test]

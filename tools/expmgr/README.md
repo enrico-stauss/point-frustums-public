@@ -245,6 +245,7 @@ expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
+expmgr watch [--until KINDS] [--kinds KINDS] [--experiment ID] [--after ID] [--timeout S]   # events as JSON lines
 expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME ; expmgr group-delete NAME
 expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--wait]
 expmgr pointclouds-delete NAME --tag TAG
@@ -273,6 +274,11 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
 - Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
   progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
 - Do not stop or reorder experiments you did not start unless asked.
+- Wait for what happens with `expmgr watch` instead of polling: `expmgr watch --until
+  experiment.finished,experiment.failed,experiment.interrupted,job.failed` blocks until the first such event, prints
+  it as one JSON line and exits (`--experiment ID` for one experiment, `--timeout S` gives up with exit code 3,
+  `--after ID` catches up on what happened since an earlier event). Run it in the background: the wait costs nothing
+  until something significant happens.
 
 ## HTTP API
 
@@ -331,6 +337,7 @@ All under `/api`, JSON unless noted:
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
+| GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
 | GET | `/config-files` | the config files of the repository |

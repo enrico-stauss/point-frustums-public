@@ -42,4 +42,4 @@ Citations: `tools/expmgr/src/executor/mod.rs:96` (trait), `:80` (RunState), `too
 
 ## See
 
-- Source: `tools/expmgr/docs/architecture.md` §2 and §6
+- Source: `tools/expmgr/docs/architecture.md` §2 and §7

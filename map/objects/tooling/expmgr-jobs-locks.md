@@ -43,4 +43,4 @@ Citations: `tools/expmgr/src/jobs.rs:1` (contract), `:479` (jobs tick), `:566` (
 
 ## See
 
-- Source: `tools/expmgr/README.md` "Jobs", `tools/expmgr/docs/architecture.md` §5
+- Source: `tools/expmgr/README.md` "Jobs", `tools/expmgr/docs/architecture.md` §6

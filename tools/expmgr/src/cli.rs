@@ -190,6 +190,26 @@ pub enum ClientCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// Print events as they happen, one JSON line each: status changes of experiments (`experiment.finished`,
+    /// `experiment.failed`, ...) and jobs (`job.failed`, ...), `queue.held`, `queue.released`. Kinds are names or
+    /// patterns (`experiment.*`, `*.failed`). Rides out server restarts
+    Watch {
+        /// Comma separated kinds to print (default: those of --until, else all)
+        #[arg(long)]
+        kinds: Option<String>,
+        /// Exit after the first event of these kinds (comma separated), printing it
+        #[arg(long)]
+        until: Option<String>,
+        /// Only the events of this experiment
+        #[arg(long)]
+        experiment: Option<String>,
+        /// Start after this event id (the `id` of a printed event) instead of now, to catch up after a gap
+        #[arg(long)]
+        after: Option<i64>,
+        /// Give up after this many seconds without a matching --until event (exit code 3)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
     /// Read expmgr.toml again ([project] paths need a restart of the server)
@@ -357,6 +377,55 @@ impl Client {
                 bail!("job {id} is still running after {} s (it goes on; `expmgr job-log {id}` shows it, `expmgr job-cancel {id}` stops it)", t.as_secs());
             }
             std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    }
+}
+
+/// `expmgr watch`: long-poll the event feed and print each matching event as one JSON line; exit after the first
+/// --until event, or with code 3 after the timeout. A server restart is ridden out for up to ten minutes (the events
+/// are in the DB, so none is lost: the cursor goes on where it was)
+fn watch(c: &Client, kinds: Option<&str>, until: Option<&str>, experiment: Option<&str>, after: Option<i64>, timeout: Option<u64>) -> Result<()> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let until: Vec<&str> = until.unwrap_or("").split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+    let mut query = String::new();
+    if let Some(k) = kinds {
+        query += &format!("&kinds={}", enc(k));
+    }
+    if let Some(e) = experiment {
+        query += &format!("&experiment={}", enc(e));
+    }
+    let start = Instant::now();
+    let mut cursor = after;
+    let mut unreachable_since: Option<Instant> = None;
+    loop {
+        let after_q = cursor.map(|a| format!("&after={a}")).unwrap_or_default();
+        let left = timeout.map_or(50.0, |t| (t as f64 - start.elapsed().as_secs_f64()).clamp(0.0, 50.0));
+        match c.get(&format!("/api/events?wait={left:.1}{after_q}{query}")) {
+            Ok(v) => {
+                unreachable_since = None;
+                for e in v["events"].as_array().into_iter().flatten() {
+                    println!("{e}");
+                    let kind = e["kind"].as_str().unwrap_or("");
+                    if until.iter().any(|u| crate::db::kind_matches(u, kind)) {
+                        return Ok(());
+                    }
+                }
+                std::io::stdout().flush()?;
+                cursor = v["last"].as_i64().or(cursor);
+            }
+            Err(e) if e.downcast_ref::<ureq::Error>().is_some() => {
+                let since = *unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(600) {
+                    return Err(e.context("the server stayed unreachable for 10 minutes; `expmgr watch --after <last id>` catches up"));
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+        if let Some(t) = timeout.filter(|t| start.elapsed() > Duration::from_secs(*t)) {
+            eprintln!("no matching event within {t} s");
+            std::process::exit(3);
         }
     }
 }
@@ -637,6 +706,9 @@ impl ClientCommand {
                 let r = c.send("POST", &format!("/api/datasets/refresh{}", if full { "?full=1" } else { "" }), None)?;
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
+            }
+            ClientCommand::Watch { kinds, until, experiment, after, timeout } => {
+                watch(c, kinds.or(until.clone()).as_deref(), until.as_deref(), experiment.as_deref(), after, timeout)?
             }
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),

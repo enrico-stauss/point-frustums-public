@@ -18,6 +18,7 @@ A catalog: if you are changing X, open these cards before you start. First-order
 | expmgr jobs, locks, `[[jobs]]` in `expmgr.toml` | [expmgr-jobs-locks](../objects/tooling/expmgr-jobs-locks.md) | the queue gate; a job writing what a running training reads |
 | expmgr store schema, logger, launcher | [expmgr-store](../objects/tooling/expmgr-store.md), [point-frustums-runtime](../objects/model/point-frustums-runtime.md) | old runs' stores (`SCHEMA_VERSION`); progress and ETA of running trainings |
 | expmgr central DB schema | [expmgr](../objects/tooling/expmgr.md) | additive migrations in one transaction, with a test from the schema before |
+| expmgr statuses or the `events` triggers | [expmgr](../objects/tooling/expmgr.md), [expmgr-lifecycle](../objects/tooling/expmgr-lifecycle.md) | the event kinds agents wait on (`expmgr watch --until`); a renamed status silently stops a waiting watcher |
 | anything in `training_logs/` | [training-logs](../objects/tooling/training-logs.md) | imported runs need their `code-*` worktrees |
 
 ## What points into the repo from outside
