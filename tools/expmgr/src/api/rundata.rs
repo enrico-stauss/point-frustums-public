@@ -68,7 +68,9 @@ pub(super) async fn events(State(app): S, UrlPath((g, n)): UrlPath<(String, Stri
 
 pub(super) async fn pointclouds(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let list = blocking(move || {
-        let Ok(conn) = store(&app, &format!("{g}/{n}")) else { return Ok(json!([])) };
+        let name = format!("{g}/{n}");
+        app.get(&name)?; // an unknown experiment is a 404; one without a store yet has none
+        let Ok(conn) = store(&app, &name) else { return Ok(json!([])) };
         Ok(serde_json::to_value(metrics::pointclouds(&conn)?)?)
     });
     Ok(Json(list.await?))
@@ -96,7 +98,9 @@ pub(super) async fn pointcloud_boxes(State(app): S, UrlPath((g, n, id)): UrlPath
 
 pub(super) async fn images(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let list = blocking(move || {
-        let Ok(conn) = store(&app, &format!("{g}/{n}")) else { return Ok(json!([])) };
+        let name = format!("{g}/{n}");
+        app.get(&name)?; // an unknown experiment is a 404; one without a store yet has none
+        let Ok(conn) = store(&app, &name) else { return Ok(json!([])) };
         Ok(serde_json::to_value(metrics::images(&conn)?)?)
     });
     Ok(Json(list.await?))

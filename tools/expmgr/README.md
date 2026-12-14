@@ -277,40 +277,66 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET | `/experiments[?archived=1]` | list with progress and key metrics |
-| POST | `/experiments` | create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET/PATCH/DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
+| GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
+| POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
+| POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`) |
+| POST | `/experiments/{group}/{name}/stop` | SIGINT, then SIGTERM and SIGKILL by age |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
-| POST/DELETE | `/queue/hold[?resume=1]` | hold the queue / continue it (with `resume=1`: resume the interrupted trainings of the hold first) |
-| GET/PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
-| GET | `/experiments/{group}/{name}/config-from?source=ID` or `?file=PATH` | a config to start from (output paths rewritten; not saved) |
-| GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
-| POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
-| GET/POST, PATCH | `/groups`, `/groups/{group}` | groups / `{name, description?}` / `{baseline?: ID or "", description?}` |
-| POST | `/experiments/{group}/{name}/validate`, `/start[?validate=0][&ignore_external=1]`, `/stop` | |
-| GET | `/experiments/{group}/{name}/diff`, `/log?bytes=`, `/tags`, `/scalars?tags=a,b&max_points=`, `/events`, `/checkpoints` | |
-| GET | `/experiments/{group}/{name}/pointclouds`, `/pointclouds/{id}/points` (zlib, `Content-Encoding: deflate`), `/pointclouds/{id}/boxes` | |
-| GET | `/experiments/{group}/{name}/images`, `/images/{id}` | imported TensorBoard images |
+| POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
+| GET | `/experiments/{group}/{name}/diff` | the code diff against its base |
+| GET | `/experiments/{group}/{name}/log` | the tail of the training log (`?bytes=`) |
+| GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
+| GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
+| GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |
+| GET | `/experiments/{group}/{name}/checkpoints` | its checkpoints |
+| GET, DELETE | `/experiments/{group}/{name}/pointclouds` | the point cloud frames / delete those of `?tag=` |
+| DELETE | `/experiments/{group}/{name}/pointclouds/{id}` | delete one frame |
+| GET | `/experiments/{group}/{name}/pointclouds/{id}/points` | its points (zlib, `Content-Encoding: deflate`) |
+| GET | `/experiments/{group}/{name}/pointclouds/{id}/boxes` | its boxes |
+| GET | `/experiments/{group}/{name}/images` | imported TensorBoard images |
+| GET | `/experiments/{group}/{name}/images/{id}` | one image |
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
 | GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
-| GET/POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
-| GET | `/experiments/{group}/{name}/ledgers/{file}`, `/frames/{idx}`, `/frames/{idx}/points` | objects and detections as columns / one frame's boxes / its points (deflate) |
+| GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
+| GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections as columns / delete it |
+| GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |
+| GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points` | its points (deflate) |
+| GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved) |
+| GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
+| POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
 | GET | `/ledgers` | the ledgers of all experiments |
-| POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
-| GET, DELETE | `/sessions`, `/sessions/{id}` | paired devices and the CLI key / end a device's session |
+| GET | `/camera-file` | a camera image a ledger frame names (`?path=`) |
+| GET, POST | `/groups` | groups / `{name, description?}` |
+| PATCH, DELETE | `/groups/{group}` | `{baseline?: ID or "", description?}` / delete an empty group |
+| POST | `/groups/{group}/rebase` | rebase the group's drafts and queued experiments |
+| GET | `/storage` | sizes per experiment, ignored legacy runs, free disk |
+| DELETE | `/ignored-runs/{run}` | import a removed legacy run again |
 | PUT | `/queue` | `{order: [all queued names]}` |
-| GET | `/jobs[?experiment=]`, `/jobs/{id}` | creation, validation, rendering, ledgers, import, manifest jobs (`progress` while running; `/jobs/{id}` with its `spec`) |
-| POST | `/jobs` | `{kind, experiment?, ckpt?, params}` → `{job}` (a job of the manifest; its check must pass) |
-| GET | `/jobs/{id}/log?tail=` | the tail of a job's log (also while it runs) |
+| POST, DELETE | `/queue/hold` | hold the queue / continue it (`?resume=1`: resume the interrupted trainings of the hold first) |
+| GET, POST | `/jobs` | creation, validation, rendering, ledgers, import, manifest jobs (`?experiment=`; `progress` while running) / `{kind, experiment?, ckpt?, params}` → `{job}` (a job of the manifest; its check must pass) |
+| GET | `/jobs/{id}` | one job with its `spec` |
+| GET | `/jobs/{id}/log` | the tail of a job's log (`?tail=`, also while it runs) |
+| POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | GET | `/job-kinds` | the manifest's `[[jobs]]` |
 | POST | `/job-kinds/{kind}/check` | `{experiment?, ckpt?, params}` → the check result (a dry run) with `blocked_by` (the locks it would wait for) and `disk_check` |
-| POST | `/jobs/{id}/cancel` | cancel a detached job: a waiting one never starts, a running one gets SIGTERM, its process group SIGKILL after `kill_after_s`; `out` and `out.partial` are removed → `{status: cancelled \| stopping}` |
 | POST | `/import` | `{runs?, if_changed?}` |
-| GET | `/datasets`, `/datasets/{family}/{version}` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) / one with its `descriptor` and `snapshots` |
-| POST | `/datasets/refresh[?full=1]` | run `[datasets].describe` (job `datasets.describe`) → `{job}` |
-| GET | `/system`, `/refs`, `/config-files`, `/compare?names=a,b&tags=x,y` | |
+| GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
+| POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
+| GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` |
+| GET | `/system` | trainings outside of expmgr, versions, disk |
 | POST | `/reload` | read `expmgr.toml` again |
+| GET | `/refs` | branches and commits to create from |
+| GET | `/config-files` | the config files of the repository |
+| GET | `/compare` | `?names=a,b&tags=x,y` |
+| POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
+| GET | `/sessions` | paired devices and the CLI key |
+| DELETE | `/sessions/{id}` | end a device's session |
+
+A test (`every_api_route_is_documented_and_guarded`) compares this table with the router.
 
 ## Layout
 

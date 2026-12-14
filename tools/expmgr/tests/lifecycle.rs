@@ -539,6 +539,13 @@ async fn housekeeping() {
     let runs = h.get("/api/experiments").await;
     let old = runs.as_array().unwrap().iter().find(|e| e["run_dir"].as_str().is_some_and(|d| d.ends_with("old-run"))).cloned().expect("imported");
     let old_name = old["name"].as_str().unwrap().to_string();
+    // Two imports of the same run at once run one after the other and leave a complete store (361cdde: they left an
+    // empty one)
+    let (first, second) = tokio::join!(h.app.import(None, false), h.app.import(None, false));
+    (first.unwrap(), second.unwrap());
+    let store = rusqlite::Connection::open(old["metrics_db"].as_str().unwrap()).unwrap();
+    let n: i64 = store.query_row("SELECT COUNT(*) FROM scalars", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 3);
 
     // A finished experiment with a point cloud and a ledger
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "hk", "name": "a"})).await;
@@ -567,13 +574,17 @@ async fn housekeeping() {
     assert!(h.get("/api/ledgers").await.as_array().unwrap().is_empty());
     assert!(run.join("metrics.db").exists());
 
-    // Storage: sizes per experiment, largest first
+    // Storage: sizes per experiment, largest first. An imported run names a shared code directory (the code chosen
+    // for its renders), which is not its own and does not count (be3d053)
+    h.app.db().update(&old_name, &[("worktree", rusqlite::types::Value::Text(repo.path().display().to_string()))]).unwrap();
     let st = h.get("/api/storage").await;
     let rows = st["experiments"].as_array().unwrap();
     let a_row = rows.iter().find(|r| r["name"] == "hk/a").unwrap();
     assert!(a_row["run"].as_u64().unwrap() > 0 && a_row["n_checkpoints"].as_u64().unwrap() >= 1, "{a_row}");
     let old_row = rows.iter().find(|r| r["name"] == old_name.as_str()).unwrap();
     assert_eq!((old_row["checkpoints"].as_u64(), old_row["deletable_files"].as_bool()), (Some(1000), Some(true)), "{old_row}");
+    assert_eq!(old_row["worktree"], 0, "{old_row}");
+    assert_eq!(old_row["total"].as_u64(), Some(old_row["run"].as_u64().unwrap() + old_row["store"].as_u64().unwrap()));
     assert!(rows.windows(2).all(|w| w[0]["total"].as_u64() >= w[1]["total"].as_u64()));
 
     // Groups: deleted only when empty
@@ -760,6 +771,112 @@ async fn jobs_are_cancelled() {
     // A finished job cannot be cancelled
     let (status, _) = h.call(Method::POST, &format!("/api/jobs/{running}/cancel"), None, true).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// One job whose end cannot be recorded (here: the DB refuses it) does not stop the tick: the other jobs still end
+/// and start (T5, R4). The failure is injected with a trigger, the way a locked or corrupt row would behave
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_job_tick_goes_on_past_a_failing_job() {
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let conn = rusqlite::Connection::open(h.app.settings.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER broken BEFORE UPDATE OF status ON jobs WHEN NEW.kind = 'toy.sh' AND NEW.status != 'running'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    let stuck = run_job(&h, "toy.sh", json!({"script": "exit 0"})).await;
+    let first = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0.2})).await;
+    assert_eq!(h.wait_job(first).await["status"], "done");
+    // The data slot is free again: the next job starts and ends, while the broken one is retried every tick
+    let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0.2})).await;
+    let job = h.wait_job(second).await;
+    assert_eq!((job["status"].as_str(), job["result"]["n"].as_i64()), (Some("done"), Some(2)), "{job}");
+    assert_eq!(h.get(&format!("/api/jobs/{stuck}")).await["status"], "running");
+    // Repaired, it ends on the next tick
+    conn.execute_batch("DROP TRIGGER broken;").unwrap();
+    assert_eq!(h.wait_job(stuck).await["status"], "done");
+}
+
+/// The API routes of the router, as (method, path), read from its source
+fn api_routes() -> std::collections::BTreeSet<(String, String)> {
+    let src = include_str!("../src/api/mod.rs");
+    let api = &src[src.find("let api = Router::new()").unwrap()..];
+    let api = &api[..api.find(".layer(").unwrap()];
+    let mut routes = std::collections::BTreeSet::new();
+    for line in api.lines().map(str::trim).filter(|l| l.starts_with(".route(\"")) {
+        let path = line[8..].split('"').next().unwrap();
+        for method in ["get", "post", "put", "patch", "delete"] {
+            let call = format!("{method}(");
+            if line.match_indices(&call).any(|(i, _)| !line[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')) {
+                routes.insert((method.to_uppercase(), path.to_string()));
+            }
+        }
+    }
+    routes
+}
+
+/// The routes the README's HTTP API table documents
+fn documented_routes() -> std::collections::BTreeSet<(String, String)> {
+    let readme = include_str!("../README.md");
+    let table = &readme[readme.find("## HTTP API").unwrap()..readme.find("## Layout").unwrap()];
+    let mut routes = std::collections::BTreeSet::new();
+    for row in table.lines().filter(|l| l.starts_with("| ") && l.contains("| `/")) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let path = cells[2].trim_matches('`');
+        for method in cells[1].split(',') {
+            routes.insert((method.trim().to_string(), path.to_string()));
+        }
+    }
+    routes
+}
+
+/// Y3, T9 for the API: the README documents exactly the routes the router serves; every route refuses a request
+/// without credentials; with them, no route fails with a server error on a draft, and the experiment routes answer
+/// 404 for an unknown experiment
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_api_route_is_documented_and_guarded() {
+    let routes = api_routes();
+    assert!(routes.len() > 50, "{routes:?}");
+    let documented = documented_routes();
+    let missing: Vec<_> = routes.difference(&documented).collect();
+    let stale: Vec<_> = documented.difference(&routes).collect();
+    assert!(missing.is_empty() && stale.is_empty(), "undocumented: {missing:?}\ndocumented but not served: {stale:?}");
+
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let fill = |path: &str, experiment: &str| {
+        path.replace("{group}/{name}", experiment)
+            .replace("{id}", "1")
+            .replace("{file}", "x.db")
+            .replace("{idx}", "0")
+            .replace("{family}/{version}", "f/v")
+            .replace("{run}", "r")
+            .replace("{kind}", "toy.py")
+            .replace("{group}", "g")
+            + if path.ends_with("/scalars") { "?tags=x" } else { "" }
+    };
+    let mut not_found = vec![];
+    for (method, path) in &routes {
+        let m = Method::from_bytes(method.as_bytes()).unwrap();
+        let url = format!("/api{}", fill(path, "g/a"));
+        let (status, body) = h.call(m.clone(), &url, None, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {url} without credentials: {body}");
+        if method == "GET" {
+            let (status, body) = h.call(m.clone(), &url, None, true).await;
+            assert!(!status.is_server_error(), "{method} {url}: {status} {body}");
+            if path.starts_with("/experiments/{group}/{name}") {
+                let url = format!("/api{}", fill(path, "g/nothing"));
+                let (status, body) = h.call(m, &url, None, true).await;
+                if status != StatusCode::NOT_FOUND {
+                    not_found.push(format!("{method} {url}: {status} {body}"));
+                }
+            }
+        }
+    }
+    assert!(not_found.is_empty(), "unknown experiment not refused with 404:\n{}", not_found.join("\n"));
 }
 
 /// SIGTERM goes to the job's process alone (it stops at a safe point, exit code 3); one that ignores it is killed with
