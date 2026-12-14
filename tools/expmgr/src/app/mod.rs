@@ -26,7 +26,7 @@ mod legacy;
 mod analysis;
 mod storage;
 
-pub use create::{CreateRequest, rewrite_output_paths};
+pub use create::{CreateRequest, check_client_options, rewrite_output_paths};
 pub use legacy::IGNORED_RUNS;
 pub use lifecycle::{newest_checkpoint, run_record};
 pub use storage::tree_size;

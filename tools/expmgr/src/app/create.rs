@@ -3,6 +3,20 @@
 use super::storage::only_empty_dirs;
 use super::*;
 
+/// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
+pub const SERVER_OPTIONS: [&str; 5] = ["resume_from", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB"];
+
+/// Refuse options a client may not touch (see SERVER_OPTIONS)
+pub fn check_client_options(options: &Value) -> Result<()> {
+    for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
+        ensure!(
+            !SERVER_OPTIONS.contains(&key.as_str()),
+            "the option {key} is set by expmgr itself; to continue from a checkpoint use `expmgr resume <experiment>`"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Debug, Default)]
 pub struct CreateRequest {
     /// The name within the group
@@ -85,6 +99,7 @@ impl App {
                 db.must_get(parent)?;
             }
             let base = req.base_ref.clone().or_else(|| req.parent.clone()).unwrap_or_else(|| "main".into());
+            check_client_options(&req.options)?;
             let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
             db.insert_managed(
                 &id,
@@ -270,15 +285,18 @@ impl App {
     /// target's run directory
     pub async fn config_from(&self, target: &str, source: Option<&str>, file: Option<&str>) -> Result<String> {
         let e = self.get(target)?;
-        let run_dir = PathBuf::from(e.run_dir.as_deref().context("no run dir")?);
+        let run_dir = e.run_path()?;
         let text = match (source, file) {
             (Some(source), _) => self.read_config(source)?,
             (None, Some(file)) => {
-                let worktree = PathBuf::from(e.worktree.as_deref().context("resolving files needs a worktree")?);
-                let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { self.settings.repo.join(file) };
-                if !path.exists() {
-                    bail!("no such file {file}");
-                }
+                let worktree = e.worktree_dir()?;
+                // Only files of the repository (its worktrees included): the path ends up in the trainer's command line
+                let path = self.settings.repo.join(file).canonicalize().with_context(|| format!("no such file {file}"))?;
+                ensure!(
+                    path.starts_with(&self.settings.repo),
+                    "{file} is outside the repository {}: configs are read from the repository only",
+                    self.settings.repo.display()
+                );
                 let path = path.display().to_string();
                 self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config (print_config)")?.stdout
             }
@@ -322,7 +340,7 @@ impl App {
     /// Validate the config with LightningCLI (--print_config parses and type-checks all of it)
     pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
         let e = self.get(name)?;
-        let worktree = PathBuf::from(e.worktree.as_deref().context("no worktree")?);
+        let worktree = e.worktree_dir()?;
         let config = self.config_path(&e)?.display().to_string();
         let out = self.resolve_config(&worktree, false, &[&config]).await?;
         Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))

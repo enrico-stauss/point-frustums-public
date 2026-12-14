@@ -278,6 +278,16 @@ async fn experiment_lifecycle() {
     assert!(from["text"].as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
     let from = h.get("/api/experiments/g/b/config-from?file=overlay.yaml").await;
     assert!(from["text"].as_str().unwrap().contains("max_epochs: 2"));
+    // Files outside the repository are refused (their path would reach the trainer's command line)
+    let (status, body) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=/etc/hosts", None, true).await;
+    assert!(status.is_client_error() && body.to_string().contains("outside the repository"), "{body}");
+    let (status, _) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=../../../../etc/hosts", None, true).await;
+    assert!(status.is_client_error());
+    // Server-owned options can be neither set nor removed by a client
+    for patch in [json!({"resume_from": "x.ckpt"}), json!({"EXPMGR_RESUME": "/x.ckpt"}), json!({"resume_from": null})] {
+        let (status, body) = h.call(Method::PATCH, "/api/experiments/g/b", Some(json!({"options": patch})), true).await;
+        assert!(status.is_client_error() && body.to_string().contains("set by expmgr itself"), "{body}");
+    }
     let docs = h.get("/api/experiments/g/b/config-docs").await;
     assert!(docs["trainer.max_epochs"].as_str().unwrap().to_lowercase().contains("epoch"), "{docs}");
     assert_eq!(docs["model.init_args.fail_at_step"], "Raise an exception at this global step (a failing training)");

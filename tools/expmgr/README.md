@@ -121,6 +121,8 @@ that a job writes, or waits to write, shows that job; the page warns while it ru
   logging out. A session ends 90 days after its last use. Devices can only be paired on this machine.
 - **No secrets on the server.** The central database stores SHA-256 hashes of the session secrets and of the CLI key;
   pairing codes are hashed and kept in memory only. 20 wrong codes within 10 minutes discard all pending codes.
+  Any device on an allowed network can use this to cancel a pairing in progress (it cannot pair itself); accepted,
+  since the allowed networks are your own: pair again if a code stops working.
 - **The CLI key** (`training_logs/expmgr/cli-key`, mode 600, created by the server) is the CLI's credential. It is only
   accepted from this machine (loopback, not through a proxy), so it is useless on the network; delete it and restart
   the server to replace it.
