@@ -1,26 +1,41 @@
 """
 The catalog of a split of a litdata stream, <split>/catalog.json: one entry per chunk that the copy holds, with what is
-needed to compare copies by content and to regenerate the index.json and target_counts.pt of any subset of the chunks
-(map/decisions/2026-12-15-streams-as-chunk-sets.md):
+needed to compare copies by content, to regenerate the index.json and target_counts.pt of any subset of the chunks and
+to trace every chunk to the build and the sources it came from (map/decisions/2026-12-15-streams-as-chunk-sets.md,
+map/decisions/2026-12-16-data-governance-cornerstone.md):
 
-    {"schema": 1, "config": <"config" of the litdata index.json>,
-     "chunks": {"chunk-0-0.bin": {"sha256": "...", "bytes": 60942777, "items": 15, "dim": null, "part": "1-5",
-                                  "seq": 0, "tokens": [...], "counts": [[...], ...]}, ...}}
+    {"schema": 2, "config": <"config" of the litdata index.json>,
+     "dataset": {"id": "nuscenes/v1.0-trainval", "terms": {"license": ..., "restriction": ..., "url": ...}} | null,
+     "builds": {"<build id>": {"commit": ..., "build_config_sha256": ..., "sources": [{"name": ..., "sha256": null}],
+                               "built_at": ..., "host": ...}},
+     "chunks": {"chunk-0-0.bin": {"sha256": "...", "bytes": 60942777, "items": 15, "dim": null, "group": "1-5",
+                                  "seq": 0, "build": "<build id>" | null, "tokens": [...], "counts": [[...], ...]}}}
 
-"part" is the nuScenes trainval part the chunk was built from: an int, a group label such as "1-5" where only the
-group is known, or null for a build without parts (e.g. v1.0-mini). "seq" is the position of the chunk in the
-index.json it was built into; a regenerated index orders the chunks by (first part of the label, seq), the build order.
-"tokens" and "counts" are the sample token and the targets per class of every item of the chunk.
+"group" is a neutral label of where a chunk came from (a nuScenes trainval part such as "6", "1-5" where only the range
+of parts is known, a shard, a corpus source), null where there is none (e.g. v1.0-mini). "seq" is the position of the
+chunk in the index.json it was built into; a regenerated index orders the chunks by (first number of the group, seq),
+the build order. "build" names the entry of "builds" that wrote the chunk, null where that is unknown (chunks of a
+catalog of schema 1, upgraded on read). "tokens" and "counts" (the item ids and targets per class of the items) are
+optional; target_counts.pt is regenerated only if every chunk has them. Catalogs of schema 1 ("part" instead of
+"group") are read as schema 2 and written as such on the next write.
+
+A build id is the sha256 of (commit, build_config_sha256, sources, built_at), cut to 12 hex digits. The terms of a
+dataset come from its dataset code (e.g. point_frustums.dataloaders.nuscenes.NUSCENES_TERMS), never from a config.
+
+The fingerprint of a set of chunks is "sha256:" + sha256 over the sorted lines "<name> <sha256>": equal for every copy
+that holds the same chunks, whatever their index.json looks like. It identifies the data a run reads (a selection).
 
 An entry is written only after its chunk is complete, so a catalog read at any time names complete chunks only. Every
-copy holds its catalogs; build_state.json stays the bookkeeping of the copy that is built.
+copy holds its catalogs; build_state.json stays the bookkeeping of the copy that is built. Before a catalog is
+overwritten with other content, the old one is kept as <split>/catalog-history/<sha256 of its bytes>.json, so that the
+selection of an older run still resolves; the history belongs to its copy and is never synced.
 
 A stream built before catalogs is converted once (hashes every chunk; an s3:// stream reuses the sha256 that its
 stream_manifest.json records for an object of the same size):
 
     AWS_PROFILE=<profile> python -m point_frustums.utils.catalog init --stream <dir or s3://...> [--part LABEL]
 
-Without --part, the labels come from build_state.json: its "parts" entries (chunks per split, in build order), else
+Without --part, the groups come from build_state.json: its "parts" entries (chunks per split, in build order), else
 the range of "parts_done" (e.g. "1-5") for all chunks.
 """
 
@@ -30,9 +45,11 @@ import hashlib
 import io
 import json
 import logging
+import posixpath
+import random
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Optional
 
 import torch
@@ -42,36 +59,92 @@ from point_frustums.utils import storage
 log = logging.getLogger(__name__)
 
 CATALOG_FILE = "catalog.json"
-SCHEMA = 1
+HISTORY_DIR = "catalog-history"
+SCHEMA = 2
 INDEX_FILE = "index.json"
 COUNTS_FILE = "target_counts.pt"
 STATE_FILE = "build_state.json"
 MANIFEST_FILE = "stream_manifest.json"
 
-Part = Optional[int | str]
+
+def empty() -> dict:
+    return {"schema": SCHEMA, "config": None, "dataset": None, "builds": {}, "chunks": {}}
 
 
 def loads(data: Optional[bytes]) -> dict:
-    """Parse a catalog.json; None (no file) is an empty catalog."""
-    return json.loads(data) if data else {"schema": SCHEMA, "config": None, "chunks": {}}
+    """Parse a catalog.json, upgraded to the current schema; None (no file) is an empty catalog."""
+    if not data:
+        return empty()
+    catalog = json.loads(data)
+    if catalog.get("schema", 1) == 1:
+        for entry in catalog["chunks"].values():
+            part = entry.pop("part", None)
+            entry["group"] = None if part is None else str(part)
+            entry["build"] = None
+        catalog = {**empty(), "config": catalog.get("config"), "chunks": catalog["chunks"]}
+    return catalog
 
 
 def dumps(catalog: dict) -> bytes:
     return json.dumps(catalog, separators=(",", ":"), sort_keys=True).encode()
 
 
-def parse_label(label: str) -> Part:
-    return int(label) if label.isdigit() else label
+def save(
+    catalog: dict, split: str, read: Callable[[str], Optional[bytes]], write: Callable[[str, bytes], None]
+) -> None:
+    """
+    Write <split>/catalog.json, keeping the catalog it replaces in the history if its content differs.
+    :param read: Reads a file of the stream by its relative path (None if there is none)
+    :param write: Writes a file of the stream by its relative path
+    """
+    data = dumps(catalog)
+    old = read(posixpath.join(split, CATALOG_FILE))
+    if old is not None and old != data:
+        write(posixpath.join(split, HISTORY_DIR, f"{hashlib.sha256(old).hexdigest()}.json"), old)
+    write(posixpath.join(split, CATALOG_FILE), data)
+
+
+def save_at(catalog: dict, stream: str, split: str) -> None:
+    """save() for a stream addressed by a local path or s3:// URL (see point_frustums.utils.storage)."""
+
+    def read(rel: str) -> Optional[bytes]:
+        path = storage.join(stream, rel)
+        return storage.read_bytes(path) if storage.exists(path) else None
+
+    save(catalog, split, read, lambda rel, data: storage.write_bytes(data, storage.join(stream, rel)))
+
+
+def build_id(build: dict) -> str:
+    key = [build["commit"], build["build_config_sha256"], build["sources"], build["built_at"]]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def fingerprint(chunks: Iterable[tuple[str, str]]) -> str:
+    """The fingerprint of a set of chunks given as (filename, sha256)."""
+    lines = "\n".join(f"{name} {sha256}" for name, sha256 in sorted(chunks))
+    return "sha256:" + hashlib.sha256(lines.encode()).hexdigest()
+
+
+def chunk_list(entries: dict[str, dict]) -> list[list[str]]:
+    """[[filename, sha256], ...] of catalog entries, sorted: what a run records of the chunks it reads."""
+    return [[name, entries[name]["sha256"]] for name in sorted(entries)]
 
 
 def add_chunks(
-    catalog: dict, index: bytes, counts: dict, parts: Sequence[Part], sha256: Callable[[str], str], workers: int = 8
+    catalog: dict,
+    index: bytes,
+    counts: Optional[dict],
+    groups: Sequence[Optional[str]],
+    sha256: Callable[[str], str],
+    build: Optional[str] = None,
+    workers: int = 8,
 ) -> list[str]:
     """
     Add an entry for every chunk of the index that the catalog does not hold yet.
-    :param counts: The content of the target_counts.pt that belongs to the index
-    :param parts: The part label of every chunk of the index, in index order
+    :param counts: The content of the target_counts.pt that belongs to the index; None: entries without tokens/counts
+    :param groups: The group of every chunk of the index, in index order
     :param sha256: The sha256 of a chunk by its filename
+    :param build: The id of the build (an entry of catalog["builds"]) that wrote the new chunks
     :return: The filenames of the added chunks
     """
     parsed = json.loads(index)
@@ -80,31 +153,39 @@ def add_chunks(
     with cf.ThreadPoolExecutor(max_workers=workers) as pool:
         hashes = dict(zip(new, pool.map(sha256, new)))
     offset = 0
-    for seq, (chunk, part) in enumerate(zip(parsed["chunks"], parts, strict=True)):
+    for seq, (chunk, group) in enumerate(zip(parsed["chunks"], groups, strict=True)):
         name, n = chunk["filename"], chunk["chunk_size"]
         if name in hashes:
-            catalog["chunks"][name] = {
+            entry = {
                 "sha256": hashes[name],
                 "bytes": chunk["chunk_bytes"],
                 "items": n,
                 "dim": chunk["dim"],
-                "part": part,
+                "group": group,
                 "seq": seq,
-                "tokens": counts["sample_tokens"][offset : offset + n],
-                "counts": counts["counts"][offset : offset + n].tolist(),
+                "build": build,
             }
+            if counts is not None:
+                entry["tokens"] = counts["sample_tokens"][offset : offset + n]
+                entry["counts"] = counts["counts"][offset : offset + n].tolist()
+            catalog["chunks"][name] = entry
         offset += n
     return new
 
 
-def part_order(part: Part) -> int:
-    match = re.match(r"\d+", str(part)) if part is not None else None
+def group_order(group: Optional[str]) -> int:
+    match = re.match(r"\d+", group) if group is not None else None
     return int(match.group()) if match else 0
 
 
-def regenerate(catalog: dict) -> tuple[bytes, bytes]:
-    """The index.json and target_counts.pt of the chunks of the catalog, in build order."""
-    chunks = sorted(catalog["chunks"].items(), key=lambda item: (part_order(item[1]["part"]), item[1]["seq"]))
+def ordered(entries: dict[str, dict]) -> list[tuple[str, dict]]:
+    """The chunks in build order, as a regenerated index lists them."""
+    return sorted(entries.items(), key=lambda item: (group_order(item[1]["group"]), item[1]["seq"]))
+
+
+def regenerate(catalog: dict) -> tuple[bytes, Optional[bytes]]:
+    """The index.json and target_counts.pt (None unless every chunk has tokens and counts) of the catalog's chunks."""
+    chunks = ordered(catalog["chunks"])
     # litdata names its cache of a remote dataset after updated_at: it has to change whenever the chunks do
     content = hashlib.sha256("".join(entry["sha256"] for _, entry in chunks).encode()).hexdigest()
     index = {
@@ -116,6 +197,8 @@ def regenerate(catalog: dict) -> tuple[bytes, bytes]:
         "updated_at": content[:16],
     }
     index_bytes = json.dumps(index, sort_keys=True).encode()
+    if not all("tokens" in e and "counts" in e for _, e in chunks):
+        return index_bytes, None
     counts = {
         "fingerprint": hashlib.sha1(index_bytes).hexdigest(),  # as point_frustums.dataloaders.sampling._fingerprint
         "counts": torch.tensor([c for _, e in chunks for c in e["counts"]], dtype=torch.int64),
@@ -126,12 +209,58 @@ def regenerate(catalog: dict) -> tuple[bytes, bytes]:
     return index_bytes, buffer.getvalue()
 
 
-def labels_from_state(state: dict, split: str, n_chunks: int) -> list[Part]:
-    """The part label of every chunk of a split by the build_state.json of a stream built before catalogs."""
+def select(entries: dict[str, dict], selection: Optional[dict], split: str = "") -> dict[str, dict]:
+    """
+    The entries a selection names (all without one):
+        {"fraction": 0.25, "seed": 0}: a share of the chunks, stratified over the groups and rounded to whole chunks
+            (largest remainder; at least one chunk), drawn with the seed
+        {"groups": ["1-5"], "chunks": ["chunk-0-0.bin"]}: the chunks of these groups and these chunks (either optional)
+    """
+    if not selection:
+        return dict(entries)
+    if "fraction" in selection:
+        fraction = float(selection["fraction"])
+        if not 0 < fraction <= 1:
+            raise ValueError(f"selection of {split}: fraction {fraction} is not in (0, 1]")
+        by_group: dict[str, list[str]] = {}
+        for name, entry in sorted(entries.items()):
+            by_group.setdefault(str(entry["group"]), []).append(name)
+        total = max(1, round(fraction * len(entries)))
+        shares = {group: fraction * len(names) for group, names in by_group.items()}
+        n = {group: int(share) for group, share in shares.items()}
+        by_remainder = sorted(shares, key=lambda group: (n[group] - shares[group], group))
+        for group in by_remainder[: max(0, total - sum(n.values()))]:
+            n[group] += 1
+        rng = random.Random(selection.get("seed", 0))
+        names = [name for group in sorted(by_group) for name in rng.sample(by_group[group], n[group])]
+        return {name: entries[name] for name in names}
+    groups, chunks = set(selection.get("groups") or ()), set(selection.get("chunks") or ())
+    known = {str(entry["group"]) for entry in entries.values()}
+    if unknown := sorted(groups - known) + sorted(chunks - set(entries)):
+        raise ValueError(
+            f"selection of {split}: {', '.join(unknown)} not in the catalog (groups: {', '.join(sorted(known))}); "
+            "sync the chunks to this copy first or fix the selection"
+        )
+    return {name: e for name, e in entries.items() if name in chunks or str(e["group"]) in groups}
+
+
+def read_selection(stream: str, split: str, selection: Optional[dict] = None) -> Optional[dict[str, dict]]:
+    """The entries of the chunks a selection names in the catalog of a split of a stream; None without catalog."""
+    path = storage.join(stream, split, CATALOG_FILE)
+    if not storage.exists(path):
+        if selection:
+            raise ValueError(
+                f"{split} of {stream} has no {CATALOG_FILE} to select from; write it with "
+                f"python -m point_frustums.utils.catalog init --stream {stream}"
+            )
+        return None
+    return select(loads(storage.read_bytes(path))["chunks"], selection, split)
+
+
+def labels_from_state(state: dict, split: str, n_chunks: int) -> list[str]:
+    """The group of every chunk of a split by the build_state.json of a stream built before catalogs."""
     if entries := state.get("parts"):
-        labels = [
-            parse_label(key) for key, entry in entries.items() for _ in range((entry.get(split) or {}).get("chunks", 0))
-        ]
+        labels = [key for key, entry in entries.items() for _ in range((entry.get(split) or {}).get("chunks", 0))]
         if len(labels) != n_chunks:
             raise ValueError(
                 f"The parts of {STATE_FILE} account for {len(labels)} {split} chunks, the index has {n_chunks}; "
@@ -143,10 +272,10 @@ def labels_from_state(state: dict, split: str, n_chunks: int) -> list[Part]:
     # build_streaming imports this module through stream_sync
     from point_frustums.dataloaders.build_streaming import format_parts  # pylint: disable=import-outside-toplevel
 
-    return [parse_label(format_parts(state["parts_done"]))] * n_chunks
+    return [format_parts(state["parts_done"])] * n_chunks
 
 
-def init(stream: str, part: Part = None, client: Any = None) -> dict[str, int]:
+def init(stream: str, group: Optional[str] = None, client: Any = None) -> dict[str, int]:
     """
     Write the catalogs of the splits of a stream that have none (see the module docstring).
     :return: The number of chunks cataloged per split
@@ -176,10 +305,10 @@ def init(stream: str, part: Part = None, client: Any = None) -> dict[str, int]:
         if counts["fingerprint"] != hashlib.sha1(index).hexdigest():
             raise ValueError(f"{split}/{COUNTS_FILE} does not belong to {split}/{INDEX_FILE} of {stream}")
         n_chunks = len(json.loads(index)["chunks"])
-        labels = [part] * n_chunks if part is not None else labels_from_state(state, split, n_chunks)
-        catalog = loads(None)
+        labels = [group] * n_chunks if group is not None else labels_from_state(state, split, n_chunks)
+        catalog = empty()
         add_chunks(catalog, index, counts, labels, lambda name, split=split: sha256(f"{split}/{name}"))
-        storage.write_bytes(dumps(catalog), storage.join(stream, split, CATALOG_FILE))
+        save_at(catalog, stream, split)
         done[split] = n_chunks
         log.info("%s: cataloged %d chunks", split, n_chunks)
     return done
@@ -190,10 +319,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     init_parser = commands.add_parser("init", help="Write the catalogs of a stream built before catalogs")
     init_parser.add_argument("--stream", required=True, help="Local directory or s3:// URL of the stream")
-    init_parser.add_argument("--part", default=None, help="The part label of all chunks, e.g. 6 or 1-5")
+    init_parser.add_argument("--part", default=None, help="The group of all chunks, e.g. 6 or 1-5")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
-    init(args.stream, parse_label(args.part) if args.part else None)
+    init(args.stream, args.part)
     return 0
 
 
