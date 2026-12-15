@@ -2048,8 +2048,13 @@ async fn argv_adapter_runs_a_numpy_loop() {
     std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
     for args in [
         vec!["git", "init", "-q", "-b", "main"],
-        vec!["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "add", "."],
-        vec!["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        // In the repository's config, not per command: expmgr's own commits (the start snapshot) need it too, and a CI
+        // runner has no global identity
+        vec!["git", "config", "user.email", "test@example.com"],
+        vec!["git", "config", "user.name", "Test"],
+        vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "add", "."],
+        vec!["git", "commit", "-q", "-m", "init"],
     ] {
         sh(p, &args);
     }
