@@ -130,7 +130,7 @@ class ExpmgrWriter(Writer):
                 "n_points_raw": frame.n_points_raw,
                 "region": frame.region,
                 "dataset": frame.dataset,
-            },  # fmt: skip
+            },
             # Region and dataset go in the meta and the default channels unnamed: an expmgr package before the named
             # channels (a server not yet deployed) stores the meta as it is and takes no `channels`
             **({} if tuple(frame.channels) == ("intensity",) else {"channels": list(frame.channels)}),
