@@ -41,8 +41,10 @@ class ToyModel(LightningModule):
 
 
 class ToyData(LightningDataModule):
-    def __init__(self, n: int = 64, batch_size: int = 8):
+    def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None):
+        """:param stream: a litdata stream directory, only named (expmgr records the datasets from the config)"""
         super().__init__()
+        self.stream = stream
         generator = torch.Generator().manual_seed(0)
         x = torch.randn(n, 4, generator=generator)
         self.data = TensorDataset(x, x.sum(1, keepdim=True))
@@ -91,10 +93,12 @@ TOY_FRAMES = """  callbacks:
 
 
 def write_config(path: str, run_dir: str, max_epochs: int = 2, sleep: float = 0.0, fail_at_step: int = -1,
-                 loggers: str = TENSORBOARD, callbacks: str = "") -> str:  # fmt: skip
-    """:param loggers: the entries of trainer.logger (TENSORBOARD, EXPMGR_LOGGER), :param callbacks: trainer.callbacks"""
+                 loggers: str = TENSORBOARD, callbacks: str = "", stream: str | None = None) -> str:  # fmt: skip
+    """:param loggers: the entries of trainer.logger (TENSORBOARD, EXPMGR_LOGGER), :param callbacks: trainer.callbacks,
+    :param stream: data.init_args.stream"""
     with open(path, "w", encoding="utf-8") as fp:
-        fp.write(f"""seed_everything: 0
+        fp.write(
+            f"""seed_everything: 0
 trainer:
   accelerator: cpu
   max_epochs: {max_epochs}
@@ -110,6 +114,8 @@ trainer:
     fail_at_step: {fail_at_step}
 data:
   class_path: toy.ToyData
-""")
+"""
+            + (f"  init_args:\n    stream: {stream}\n" if stream else "")
+        )
     os.makedirs(run_dir, exist_ok=True)
     return path

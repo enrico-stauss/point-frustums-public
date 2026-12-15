@@ -1595,6 +1595,50 @@ async fn datasets_are_read_from_their_descriptors() {
     assert_eq!(d["error"], "the descriptor file is gone");
 }
 
+/// A run's datasets (store meta `datasets`, written by the ExpmgrCallback): the experiment shows them with whether each
+/// split is still the current snapshot (also after a restart of the server: nothing is kept but the run's own record),
+/// one without the record shows null, and the dataset lists the runs that trained on it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_show_the_datasets_they_trained_on() {
+    let repo = project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n")).unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    std::fs::create_dir_all(&stream).unwrap();
+    std::fs::write(stream.join("dataset.json"), nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
+    let fp = |n: u64| format!("sha1:{n:040x}");
+    let run = |name: &str, datasets: Option<Value>| {
+        let dir = root.join("training_logs").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("metrics.db")).unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        if let Some(d) = datasets {
+            conn.execute("INSERT INTO meta VALUES ('datasets', ?)", [d.to_string()]).unwrap();
+        }
+        (dir.display().to_string(), dir.join("metrics.db").display().to_string())
+    };
+    let (on, untracked) = {
+        let h = harness(repo.path()).await;
+        let (d, m) = run("on", Some(json!([{"id": null, "stream": null, "uri": stream, "splits": {"train": fp(8617), "val": fp(1828)}, "weight": 1.0}])));
+        let on = h.app.db().upsert_imported("on", &d, &m).unwrap();
+        let (d, m) = run("untracked", None);
+        let untracked = h.app.db().upsert_imported("untracked", &d, &m).unwrap();
+        let e = h.get(&format!("/api/experiments/{on}")).await;
+        assert_eq!((&e["datasets"][0]["id"], &e["datasets"][0]["resolved"]), (&json!("nuscenes/v1.0-trainval"), &json!(true)), "{e}");
+        assert_eq!(e["datasets"][0]["current"], json!({"train": true, "val": true}));
+        assert!(h.get(&format!("/api/experiments/{untracked}")).await["datasets"].is_null(), "not recorded");
+        (on, untracked)
+    };
+    // The stream grows while the server is down: the run's train split is no longer the current one
+    std::fs::write(stream.join("dataset.json"), nuscenes_descriptor(&stream, &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
+    let h = harness(repo.path()).await;
+    let e = h.get(&format!("/api/experiments/{on}")).await;
+    assert_eq!(e["datasets"][0]["current"], json!({"train": false, "val": true}), "{e}");
+    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    assert_eq!(d["runs"], json!([{"name": on, "stream": "lidar", "splits": {"train": fp(8617), "val": fp(1828)}}]), "{d}");
+    assert!(h.get(&format!("/api/experiments/{untracked}")).await["datasets"].is_null());
+}
+
 /// The describe command runs as the built-in job datasets.describe (slot meta) on request and after a job that wrote a
 /// copy a descriptor names; the descriptors it prints are read at once (also outside `descriptors`); it gets the
 /// profile of the remote copy as AWS_PROFILE and, with [env].pass, nothing else of the server's environment; the copy

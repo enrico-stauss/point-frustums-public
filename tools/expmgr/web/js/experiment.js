@@ -66,6 +66,16 @@ export async function experimentPage(main, name, tab) {
 }
 
 // Overview
+/* The datasets the run trained on (recorded at train start): id, splits with short fingerprints and whether each is
+   still the dataset's current snapshot, weight */
+function dataBlock(ds) {
+  if (!ds) return `<div class="faint small">Not recorded.</div>`;
+  const fp = (f) => esc(String(f || "").replace(/^sha1:/, "").slice(0, 10));
+  const flag = (c) => (c === true ? `<span class="faint">current</span>` : c === false ? `<span class="tag" title="the dataset has another snapshot of this split now">changed since</span>` : `<span class="faint">unknown</span>`);
+  return ds.map((d) => `<div class="small" style="margin-bottom:4px">${d.id ? `<a href="#/data/${ep(d.id)}">${esc(d.id)}</a>` : `<span class="mono">${esc(d.uri || "?")}</span>`}${d.stream ? ` <span class="faint">${esc(d.stream)}</span>` : ""} · weight ${num(d.weight, 2)}
+    ${Object.entries(d.splits || {}).map(([s, f]) => `<div>${esc(s)} <span class="mono" title="${esc(f)}">${fp(f)}</span> ${flag(d.current?.[s])}</div>`).join("")}</div>`).join("");
+}
+
 export async function overviewTab(el, e) {
   // The project's jobs that run on an experiment or one of its checkpoints
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global");
@@ -101,6 +111,7 @@ export async function overviewTab(el, e) {
           <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
           ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
         </div></div>
+      ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>` : ""}
       ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
       ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
     el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind], e.name)));

@@ -139,6 +139,15 @@ and locks would hold it behind the build it reports on). It prints the paths of 
 for their remote copies, it gets that as `AWS_PROFILE` (a name; credentials come from the AWS configuration). A copy
 that a job writes, or waits to write, shows that job; the page warns while it runs, the locks decide.
 
+A run records the datasets it trains on: at train start the `ExpmgrCallback` (rank 0) writes the store meta
+`datasets`, `[{"id", "stream", "uri", "splits": {"<split>": "sha1:<index.json>"}, "weight"}]` (`expmgr/rundata.py`).
+It finds the streams without project code: every string of the resolved config's `data` block that names a local
+directory with litdata splits (`<dir>/<split>/index.json`); id and stream come from a descriptor `<dir>/dataset.json`
+that names the directory, else the server resolves them by fingerprint. A remote (`s3://`) stream is not recorded. A
+resume keeps the first record; if the data changed since, the event `datasets_changed` holds the new one. The
+experiment's Overview shows the datasets with short fingerprints and whether each split is still the dataset's current
+snapshot ("Not recorded" for older runs); a dataset's snapshot table lists the runs that trained on each snapshot.
+
 ### Access and devices
 
 - **Pairing instead of a shared password.** `expmgr pair` (or System → Pair a device, in a browser on this machine)
@@ -321,7 +330,7 @@ All under `/api`, JSON unless noted:
 | Method | Path | |
 |---|---|---|
 | GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
@@ -369,7 +378,7 @@ All under `/api`, JSON unless noted:
 | POST | `/import` | `{runs?, if_changed?}` |
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
-| GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` |
+| GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |

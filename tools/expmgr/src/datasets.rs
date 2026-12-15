@@ -11,6 +11,9 @@
 //!   It declares no reads or writes: the descriptor is informational, and locks would make it wait for the very build
 //!   whose progress it shows. The files it reports are read at once.
 //! - Locks: a copy that a job writes (or waits to write) shows that job; the page warns, the locks decide (locks.rs).
+//! - Runs: the ExpmgrCallback records the streams a run trains on (store meta `datasets`: id, stream, splits with their
+//!   fingerprints, weight; `expmgr/rundata.py`). They are resolved here, on request: an entry without id by its
+//!   fingerprints, each split with whether it is still the current snapshot of the dataset. Nothing is stored.
 
 use std::path::{Path, PathBuf};
 
@@ -110,6 +113,33 @@ pub fn summary(d: &Value) -> Value {
         "locations": locations,
         "warnings": d["warnings"].as_array().cloned().unwrap_or_default(),
     })
+}
+
+/// A run's record of its datasets (store meta `datasets`) as shown: an entry without id gets the dataset and stream of a
+/// snapshot with one of its fingerprints (`resolved`); `current` says per split whether its fingerprint is a current
+/// snapshot of the dataset (null: the dataset is not described here). Null for a run without the record
+pub fn run_datasets(record: Option<&Value>, current: &[DatasetSnapshot], seen: &[DatasetSnapshot]) -> Value {
+    let Some(entries) = record.and_then(Value::as_array) else { return Value::Null };
+    let entries = entries.iter().map(|entry| {
+        let mut e = entry.clone();
+        let fps: Vec<(String, String)> =
+            entry["splits"].as_object().into_iter().flatten().filter_map(|(s, f)| Some((s.clone(), f.as_str()?.to_string()))).collect();
+        if e["id"].is_null()
+            && let Some(s) = seen.iter().find(|s| fps.iter().any(|(_, f)| *f == s.fingerprint))
+        {
+            (e["id"], e["stream"], e["resolved"]) = (json!(s.dataset), json!(s.stream), json!(true));
+        }
+        let (id, stream) = (e["id"].as_str().unwrap_or_default().to_string(), e["stream"].as_str().map(String::from));
+        let ours = |c: &&DatasetSnapshot| c.dataset == id && stream.as_ref().is_none_or(|s| *s == c.stream);
+        let known = current.iter().any(|c| ours(&c));
+        let flags = fps.iter().map(|(split, fp)| {
+            let now = current.iter().filter(ours).any(|c| c.split == *split && c.fingerprint == *fp);
+            (split.clone(), if known { json!(now) } else { Value::Null })
+        });
+        e["current"] = Value::Object(flags.collect());
+        e
+    });
+    Value::Array(entries.collect())
 }
 
 /// The descriptors a describe job wrote: `descriptors` of its result, else the lines of its output that are absolute
@@ -312,7 +342,44 @@ impl App {
         v["snapshots"] = serde_json::to_value(self.db().dataset_snapshots(id)?)?;
         // Other files with the same id (a copy, an old output path)
         v["also_at"] = json!(rows.iter().filter(|r| r.id.as_deref() == Some(id) && r.path != row.path).map(|r| &r.path).collect::<Vec<_>>());
+        v["runs"] = json!(self.runs_on(id)?);
         Ok(Some(v))
+    }
+
+    /// The snapshots of the descriptors as they are now, and every snapshot seen so far
+    fn snapshot_sets(&self) -> Result<(Vec<DatasetSnapshot>, Vec<DatasetSnapshot>)> {
+        self.datasets_scan(&[])?;
+        let rows = self.db().datasets()?;
+        let current = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(|d| snapshots(d, 0.0)).collect();
+        let mut ids: Vec<&String> = rows.iter().filter_map(|r| r.id.as_ref()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut seen = vec![];
+        for id in ids {
+            seen.extend(self.db().dataset_snapshots(id)?);
+        }
+        Ok((current, seen))
+    }
+
+    /// A run's datasets as shown (see `run_datasets`), from the meta of its store
+    pub fn run_datasets(&self, record: Option<&Value>) -> Result<Value> {
+        let (current, seen) = self.snapshot_sets()?;
+        Ok(run_datasets(record, &current, &seen))
+    }
+
+    /// The runs that trained on a dataset: name and the fingerprints of its splits per stream entry
+    fn runs_on(&self, id: &str) -> Result<Vec<Value>> {
+        let (current, seen) = self.snapshot_sets()?;
+        let mut out = vec![];
+        for e in self.db().list(true)? {
+            let record = crate::app::run_record(&e);
+            for entry in run_datasets(record.get("datasets"), &current, &seen).as_array().into_iter().flatten() {
+                if entry["id"] == id {
+                    out.push(json!({"name": e.name, "stream": entry["stream"], "splits": entry["splits"]}));
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -325,6 +392,27 @@ mod tests {
         let log = "cwd: /r\n$ python -m describe\nloading\n/r/litdata/a/dataset.json\n  /x/b.json \nrelative.json\n";
         assert_eq!(described_paths(log, None), [PathBuf::from("/r/litdata/a/dataset.json"), PathBuf::from("/x/b.json")]);
         assert_eq!(described_paths(log, Some(&json!({"descriptors": ["/c.json"]}))), [PathBuf::from("/c.json")]);
+    }
+
+    #[test]
+    fn a_run_record_is_resolved_against_the_snapshots() {
+        let snap = |dataset: &str, split: &str, fp: &str| DatasetSnapshot {
+            dataset: dataset.into(), stream: "lidar".into(), location: "local".into(), split: split.into(), fingerprint: fp.into(),
+            items: None, parts: vec![], first_seen: 0.0, last_seen: 0.0,
+        };
+        let current = [snap("a/v1", "train", "sha1:new"), snap("a/v1", "val", "sha1:val")];
+        let seen = [current[0].clone(), current[1].clone(), snap("a/v1", "train", "sha1:old")];
+        assert_eq!(run_datasets(None, &current, &seen), Value::Null, "not recorded");
+        let record = json!([
+            {"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:old", "val": "sha1:val"}, "weight": 1.0},
+            {"id": null, "stream": null, "splits": {"train": "sha1:new"}, "weight": 1.0},
+            {"id": "b/v1", "stream": "lidar", "splits": {"train": "sha1:x"}, "weight": 1.0},
+        ]);
+        let shown = run_datasets(Some(&record), &current, &seen);
+        assert_eq!(shown[0]["current"], json!({"train": false, "val": true}));
+        assert_eq!((&shown[1]["id"], &shown[1]["stream"], &shown[1]["resolved"]), (&json!("a/v1"), &json!("lidar"), &json!(true)));
+        assert_eq!(shown[1]["current"], json!({"train": true}));
+        assert_eq!(shown[2]["current"], json!({"train": null}), "a dataset not described here");
     }
 
     #[test]
