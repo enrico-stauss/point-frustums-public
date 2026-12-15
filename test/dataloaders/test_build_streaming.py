@@ -1,4 +1,5 @@
 import dataclasses
+import io
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig
 from point_frustums.dataloaders import build_streaming, describe
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.dataloaders.nuscenes import NuScenesStreamingDataset, compact_lidar, expand_lidar
-from point_frustums.utils import storage, stream_sync
+from point_frustums.utils import catalog, storage, stream_sync
 from point_frustums.dataloaders.sampling import (
     count_targets_streaming,
     num_streaming_items,
@@ -170,7 +171,8 @@ def test_part_url_prefers_source_dir(tmp_path):
 def _write_split(split_dir, chunk_sizes: list[int], counts: bool = True):
     split_dir.mkdir(parents=True, exist_ok=True)
     chunks = [
-        {"filename": f"chunk-0-{i}.bin", "chunk_size": n, "chunk_bytes": 10 * n} for i, n in enumerate(chunk_sizes)
+        {"filename": f"chunk-0-{i}.bin", "chunk_size": n, "chunk_bytes": 10 * n, "dim": None}
+        for i, n in enumerate(chunk_sizes)
     ]
     for chunk in chunks:
         (split_dir / chunk["filename"]).write_bytes(b"")
@@ -235,9 +237,6 @@ def test_build_state_backfill_and_part_entries(tmp_path, stored, backfill):
         "val": {"items": 0, "chunks": 0, "bytes": 0},
     }
     assert written["parts"]["6"]["source"] == "mirror" and "commit" in written["parts"]["6"]
-    # stream_sync accepts the totals as consistent with the indices
-    snapshot = stream_sync.take_snapshot(stream_sync._Location(str(tmp_path), None))
-    assert snapshot.state["totals"] == written["totals"]
 
 
 def test_build_state_of_remote_output(tmp_path, bucket):
@@ -247,7 +246,8 @@ def test_build_state_of_remote_output(tmp_path, bucket):
     _write_split(local / "train", [2, 4])
     _write_split(local / "val", [5])
     (local / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1, 2]}))
-    stream_sync.sync(str(local), bucket)
+    for rel in storage.list_files(str(local)):
+        storage.write_file(str(local / rel), storage.join(bucket, rel))
 
     state = build_streaming.StreamingBuild(_fake_datamodule(), bucket)
     assert state.totals == build_streaming.stream_totals(str(local))
@@ -257,30 +257,35 @@ def test_build_state_of_remote_output(tmp_path, bucket):
     state.mark_done(3)
     reloaded = build_streaming.StreamingBuild(_fake_datamodule(), bucket)
     assert reloaded.state() == state.state() and list(reloaded.parts) == ["1-2", "3"]
-    snapshot = stream_sync.take_snapshot(stream_sync._Location(bucket, storage.s3_client()))
-    assert snapshot.state["totals"] == state.totals
+    # The catalog of a bucket output hashes the objects
+    reloaded.update_catalog("train", 3)
+    entries = catalog.loads(storage.read_bytes(storage.join(bucket, "train", catalog.CATALOG_FILE)))["chunks"]
+    assert entries["chunk-0-0.bin"]["sha256"] == storage.sha256_file(str(local / "train" / "chunk-0-0.bin"))
 
 
-def test_check_mirror(tmp_path, bucket):
-    local = tmp_path / "local"
-    _write_split(local / "train", [2, 4])
-    _write_split(local / "val", [5])
-    build_streaming.check_mirror(str(local), bucket)  # Empty mirror
-    stream_sync.sync(str(local), bucket)
-    _write_split(local / "train", [2, 4, 3])
-    build_streaming.check_mirror(str(local), bucket)  # Behind the local stream
-    # The mirror is ahead of an empty or shorter local stream
-    with pytest.raises(stream_sync.Refused, match="ahead"):
-        build_streaming.check_mirror(str(tmp_path / "empty"), bucket)
-    shorter = tmp_path / "shorter"
-    _write_split(shorter / "train", [2])
-    _write_split(shorter / "val", [5])
-    with pytest.raises(stream_sync.Refused, match="ahead"):
-        build_streaming.check_mirror(str(shorter), bucket)
-    other = tmp_path / "other"
-    _write_split(other / "train", [3, 4])
-    with pytest.raises(stream_sync.Refused, match="diverged"):
-        build_streaming.check_mirror(str(other), bucket)
+def test_catalog_tags_the_chunks_of_each_part(tmp_path):
+    """Ensure that the catalog gets an entry per new chunk, tagged with the part that added it."""
+    _write_split(tmp_path / "train", [2, 4])
+    (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1]}))
+    state = build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path))
+    assert state.uncataloged_splits() == ["train"]
+    state.update_catalog("train", 1)
+    state.update_catalog("val", 1)  # no index, no catalog
+    assert state.uncataloged_splits() == [] and not (tmp_path / "val" / catalog.CATALOG_FILE).exists()
+    _write_split(tmp_path / "train", [2, 4, 3])
+    state = build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path))
+    state.update_catalog("train", 2)
+    entries = catalog.loads((tmp_path / "train" / catalog.CATALOG_FILE).read_bytes())["chunks"]
+    assert {name: (e["part"], e["seq"], e["items"]) for name, e in entries.items()} == {
+        "chunk-0-0.bin": (1, 0, 2), "chunk-0-1.bin": (1, 1, 4), "chunk-0-2.bin": (2, 2, 3)
+    }  # fmt: skip
+    assert entries["chunk-0-2.bin"]["tokens"] == ["token-6", "token-7", "token-8"]
+    # A chunk that a cancelled sync cataloged but did not index yet is not an orphan
+    entries["chunk-0-9.bin"] = entries["chunk-0-2.bin"]
+    (tmp_path / "train" / catalog.CATALOG_FILE).write_bytes(catalog.dumps({"config": {}, "chunks": entries}))
+    (tmp_path / "train" / "chunk-0-9.bin").write_bytes(b"")
+    (tmp_path / "train" / "chunk-0-8.bin").write_bytes(b"")
+    assert build_streaming.remove_orphaned_chunks(str(tmp_path / "train")) == ["chunk-0-8.bin"]
 
 
 def test_restore_split_after_interrupted_part(tmp_path):
@@ -601,6 +606,17 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     for split in ("train", "val"):
         referenced, present = chunks(os.path.join(output, split))
         assert referenced == present
+        # Every chunk is cataloged with its part; the catalog regenerates the index in build order and the counts
+        with open(os.path.join(output, split, catalog.CATALOG_FILE), "rb") as f:
+            entries = catalog.loads(f.read())
+        assert set(entries["chunks"]) == referenced and {e["part"] for e in entries["chunks"].values()} <= {1, 2}
+        index, counts = catalog.regenerate(entries)
+        with open(os.path.join(output, split, "index.json"), encoding="utf-8") as f:
+            assert json.loads(index)["chunks"] == json.load(f)["chunks"]
+        stored = read_target_counts(os.path.join(output, split))
+        regenerated = torch.load(io.BytesIO(counts), weights_only=True)
+        assert regenerated["sample_tokens"] == stored["sample_tokens"]
+        assert torch.equal(regenerated["counts"], stored["counts"])
 
     # Restore the raw files (removed by the build) to compare the stored with the original point clouds
     fetch_part(1)
@@ -640,15 +656,13 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
     datamodule, fetch_part, _ = _mini_build(tmp_path, monkeypatch)
     kwargs = {"num_workers": 2, "chunk_bytes": "16MB", "fetch_part": fetch_part}
 
-    def remote_tree(url: str) -> dict[str, bytes]:
+    def tree(url: str) -> dict[str, bytes]:
+        """The chunks and catalogs of a copy."""
         return {
             rel: storage.read_bytes(storage.join(url, rel))
             for rel in storage.list_files(url)
-            if rel.endswith((".json", ".pt", ".yaml")) and rel != stream_sync.MANIFEST_FILE
+            if rel.endswith((".bin", catalog.CATALOG_FILE))
         }
-
-    def local_tree(path: str) -> dict[str, bytes]:
-        return {rel: (tmp_path / path / rel).read_bytes() for rel in remote_tree(mirror)}
 
     # A mirror: copied after each part; SIGTERM while copying exits, the next run copies the rest first
     mirror, output = bucket, str(tmp_path / "local")
@@ -663,9 +677,10 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
         build_streaming.build(datamodule, output, parts=[1], mirror=mirror, **kwargs)
     assert exit_info.value.code == build_streaming.EXIT_TERMINATED
     monkeypatch.setattr(stream_sync, "sync", sync)
-    assert not storage.exists(storage.join(mirror, build_streaming.STATE_FILE))
+    assert not storage.exists(storage.join(mirror, "train", build_streaming.INDEX_FILE))
     build_streaming.build(datamodule, output, parts=[1], mirror=mirror, **kwargs)
-    assert remote_tree(mirror) == local_tree("local")
+    assert tree(mirror) == tree(output)
+    assert not storage.exists(storage.join(mirror, build_streaming.STATE_FILE))
 
     # A describe that fails does not fail the build
     def fail(*args, **kwargs):
@@ -674,27 +689,20 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
     describe_ok = describe.describe
     monkeypatch.setattr(describe, "describe", fail)
     build_streaming.build(datamodule, output, parts=[1, 2], mirror=mirror, **kwargs)
-    assert json.loads(storage.read_bytes(storage.join(mirror, build_streaming.STATE_FILE)))["parts_done"] == [1, 2]
-    assert remote_tree(mirror) == local_tree("local")
+    assert tree(mirror) == tree(output)
     assert not os.path.exists(os.path.join(output, stream_sync.DESCRIPTOR_FILE))
     monkeypatch.setattr(describe, "describe", describe_ok)
     # What the hook writes after a part with a mirror
     build_streaming.refresh_descriptor(output, mirror, datamodule)
     with open(os.path.join(output, stream_sync.DESCRIPTOR_FILE), encoding="utf-8") as f:
         descriptor = json.load(f)
-    state = json.loads((tmp_path / "local" / build_streaming.STATE_FILE).read_text())
     local, remote = descriptor["streams"][0]["locations"]
-    assert local["prefix_of"] == "remote" and remote["uri"] == mirror and remote["status"] == "ok"
-    assert local["part_entries"] == remote["part_entries"] == state["parts"]
+    assert remote["uri"] == mirror and remote["status"] == "ok" and local["parts"] == remote["parts"] == ["1", "2"]
+    assert all(not split["conflicts"] and not split["only_here"] for split in remote["compare"].values())
     # The descriptor describes the local copy only and is never copied to the mirror
     stream_sync.sync(output, mirror)
     assert not storage.exists(storage.join(mirror, stream_sync.DESCRIPTOR_FILE))
 
-    # A local stream behind its mirror refuses to build, the mirror is not touched
-    behind = str(tmp_path / "behind")
-    with pytest.raises(RuntimeError, match="--output"):
-        build_streaming.build(datamodule, behind, parts=[1], mirror=mirror, **kwargs)
-    assert not os.path.exists(os.path.join(behind, "train"))
     with pytest.raises(ValueError):
         build_streaming.build(datamodule, mirror, parts=[1], mirror=mirror, **kwargs)
 

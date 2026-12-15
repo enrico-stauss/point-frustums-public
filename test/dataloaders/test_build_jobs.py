@@ -132,7 +132,9 @@ def test_check_build_into_a_bucket_with_a_local_copy(tmp_path, check_env, bucket
     # The bucket holds no part yet: the local copy is ahead, a build into the bucket would break the prefix
     result = build_jobs.check_build(params, local_streams=str(tmp_path / "litdata"))
     assert not result["ok"] and "holds parts 1-2" in result["errors"][0]
-    stream_sync.sync(str(local), bucket)
+    # A copy that holds the parts, with the build_state.json of a build into the bucket
+    for rel in storage.list_files(str(local)):
+        storage.write_file(str(local / rel), storage.join(bucket, rel))
     result = build_jobs.check_build(params, local_streams=str(tmp_path / "litdata"))
     assert result["ok"] and result["writes"] == [bucket] and len(result["disk"]) == 1
     assert any("falls behind" in warning for warning in result["warnings"])

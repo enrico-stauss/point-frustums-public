@@ -10,11 +10,14 @@ metadata, the scenes covered by the stream and panels (objects by range, objects
     # Full mode loads the metadata of the dataset of the training config (on trainval: minutes and GBs of RAM)
     python -m point_frustums.dataloaders.describe --stream ... --full --config configs/point_frustums.yaml
 
-Quick mode reads only index.json, target_counts.pt, build_state.json and build_config.yaml of each location; the
-metadata totals and panels are carried over from the previous descriptor (a panel holds the fingerprint it was computed
-for, so a reader can mark it stale once the stream grew). A location that cannot be read keeps its last values with
-status "unreachable", a one-line error and the time it was last read. The local stream must hold a prefix of the remote
-one (the same parts and chunks, D5); a violation is reported as a warning, not an error.
+Quick mode reads only index.json, target_counts.pt, catalog.json, build_state.json and build_config.yaml of each
+location; the metadata totals and panels are carried over from the previous descriptor (a panel holds the fingerprint
+it was computed for, so a reader can mark it stale once the stream grew). A location that cannot be read keeps its last
+values with status "unreachable", a one-line error and the time it was last read. The parts of a location are the part
+tags of its catalogs (point_frustums.utils.catalog). The remote is compared with the local copy by the sha256 of the
+chunks per split ("compare": chunks in both, only in the remote, only local, conflicts); copies may hold any subset, so
+only a conflict (a chunk of the same name with other content) is a warning. A location without catalog is described
+from build_state.json with the note "no catalog" and not compared.
 
 Credentials for the remote come only from the AWS configuration chain (AWS_PROFILE or --profile, see
 point_frustums.utils.storage); the descriptor holds URLs, the profile name and error messages, never a secret.
@@ -50,7 +53,7 @@ from point_frustums.dataloaders.build_streaming import (
     part_archive,
 )
 from point_frustums.dataloaders.sampling import TARGET_COUNTS_FILE
-from point_frustums.utils import storage, stream_sync
+from point_frustums.utils import catalog, storage
 
 SCHEMA = "expmgr.dataset/1"
 DESCRIPTOR_FILE = "dataset.json"
@@ -97,11 +100,12 @@ class _Reader:
 
 @dataclass
 class LocationRead:
-    """The descriptor entry of a location plus the raw files that the prefix check and full mode need."""
+    """The descriptor entry of a location plus what the comparison and full mode need."""
 
     location: dict
     indices: dict[str, bytes] = field(default_factory=dict)
     counts: dict[str, dict] = field(default_factory=dict)
+    hashes: dict[str, dict[str, str]] = field(default_factory=dict)  # per split: chunk filename -> sha256
 
 
 def read_location(
@@ -120,7 +124,7 @@ def read_location(
         state_bytes = reader.read(STATE_FILE)
         # build_state.json with or without the per-part bookkeeping: only parts_done is required
         state = json.loads(state_bytes) if state_bytes else {}
-        splits = {}
+        splits, tags, uncataloged = {}, set(), False
         for split in SPLITS:
             index = reader.read(f"{split}/{INDEX_FILE}")
             if index is None:
@@ -140,6 +144,13 @@ def read_location(
                     "bytes_mean": round(sum(chunk["chunk_bytes"] for chunk in chunks) / max(1, len(chunks))),
                 },
             }
+            catalog_bytes = reader.read(f"{split}/{catalog.CATALOG_FILE}")
+            if catalog_bytes is None:
+                uncataloged = True
+            else:
+                entries = catalog.loads(catalog_bytes)["chunks"]
+                result.hashes[split] = {name: entry["sha256"] for name, entry in entries.items()}
+                tags |= {entry["part"] for entry in entries.values() if entry["part"] is not None}
             counts_bytes = reader.read(f"{split}/{TARGET_COUNTS_FILE}")
             if counts_bytes is not None:
                 content = torch.load(io.BytesIO(counts_bytes), weights_only=True)
@@ -156,7 +167,13 @@ def read_location(
     if not splits and not state:
         location.update(status="absent", error=None, as_of=_now())
         return result
-    location.update(status="ok", error=None, as_of=_now(), parts=[str(p) for p in sorted(state.get("parts_done", []))])
+    if uncataloged:
+        result.hashes = {}
+        parts = [str(p) for p in sorted(state.get("parts_done", []))]
+        location["note"] = "no catalog"
+    else:
+        parts = [str(p) for p in sorted(tags, key=lambda tag: (catalog.part_order(tag), str(tag)))]
+    location.update(status="ok", error=None, as_of=_now(), parts=parts)
     if state.get("parts"):
         location["part_entries"] = state["parts"]
     if state.get("in_progress"):
@@ -165,24 +182,27 @@ def read_location(
     return result
 
 
-def check_prefix(local: LocationRead, remote: LocationRead) -> Optional[str]:
+def compare(local: LocationRead, remote: LocationRead) -> tuple[dict, list[str]]:
     """
-    None if the local stream holds a prefix of the parts and chunks of the remote one, else a warning. Only the splits
-    both hold are compared: a copy may hold some splits only (`stream_sync --splits`).
+    Compare the chunks of two copies per split by sha256 (only the splits both hold).
+    :return: Per split the number of chunks in both, only in the remote, only local and the conflicting filenames; the
+        warnings
     """
-    remote_id = remote.location["id"]
-    local_parts, remote_parts = local.location.get("parts", []), remote.location.get("parts", [])
-    if local_parts != remote_parts[: len(local_parts)]:
-        return f"local diverges from {remote_id}: parts {local_parts} are not a prefix of {remote_parts}"
-    for split, index in local.indices.items():
-        if split not in remote.indices:
-            continue
-        try:
-            stream_sync.check_prefix(remote.indices[split], index, split)
-        except stream_sync.Refused as err:
-            # stream_sync's wording names the copy that should be the prefix "destination"
-            return f"local diverges from {remote_id}: {str(err).replace('Destination', 'local')}"
-    return None
+    splits, warnings = {}, []
+    for split in sorted(set(local.hashes) & set(remote.hashes)):
+        here, there = remote.hashes[split], local.hashes[split]
+        conflicts = sorted(name for name in here.keys() & there.keys() if here[name] != there[name])
+        splits[split] = {
+            "same": len(here.keys() & there.keys()) - len(conflicts),
+            "only_here": len(here.keys() - there.keys()),
+            "only_local": len(there.keys() - here.keys()),
+            "conflicts": conflicts,
+        }
+        if conflicts:
+            warnings.append(
+                f"{remote.location['id']} and local differ on {len(conflicts)} {split} chunks, e.g. {conflicts[0]}"
+            )
+    return splits, warnings
 
 
 def full_stats(datamodule, local: LocationRead, stream_id: str) -> tuple[dict, dict[str, int], list[dict]]:
@@ -321,13 +341,8 @@ def describe(
         elif read.location["status"] == "unreachable":
             read.location["as_of"] = None
     local = reads[0]
-    if remote is not None:
-        local.location["prefix_of"] = None
-        if local.location["status"] == "ok" and reads[1].location["status"] == "ok":
-            if (warning := check_prefix(local, reads[1])) is None:
-                local.location["prefix_of"] = remote_id
-            else:
-                warnings.append(warning)
+    if remote is not None and local.hashes and reads[1].hashes:
+        reads[1].location["compare"], warnings = compare(local, reads[1])
 
     same_classes = (previous.get("taxonomy") or {}).get("classes") == classes
     splits, panels, scenes = previous.get("splits") if same_classes else None, previous.get("panels", []), {}

@@ -85,7 +85,7 @@
       }
     },
     "location": {
-      "description": "A copy of a stream. A local copy holds a prefix of the parts of the remote one; the producer checks it (prefix_of).",
+      "description": "A copy of a stream: a set of chunks. A remote copy is compared with the local one by chunk hashes (compare).",
       "type": "object",
       "required": ["id", "kind", "uri", "status"],
       "properties": {
@@ -96,10 +96,11 @@
         "status": {"enum": ["ok", "unreachable", "absent"]},
         "error": {"type": ["string", "null"]},
         "as_of": {"anyOf": [{"$ref": "#/$defs/time"}, {"type": "null"}], "description": "When the values were read; the last successful read if unreachable"},
-        "parts": {"type": "array", "items": {"type": "string"}, "description": "The parts that are done (build_state.json parts_done)"},
+        "parts": {"type": "array", "items": {"type": "string"}, "description": "The part tags of the chunks it holds (catalog.json); without catalog the parts done (build_state.json)"},
+        "note": {"type": "string", "description": "E.g. \"no catalog\": described from build_state.json and not compared"},
+        "compare": {"type": "object", "description": "Per split, compared with the local copy by sha256: same, only_here, only_local (counts) and conflicts (filenames)"},
         "part_entries": {"type": "object", "description": "build_state.json parts, verbatim"},
         "in_progress": {"type": ["object", "null"], "description": "Informational, from build_state.json"},
-        "prefix_of": {"type": ["string", "null"], "description": "The id of the location this one was checked to be a prefix of"},
         "splits": {
           "type": "object",
           "additionalProperties": {
