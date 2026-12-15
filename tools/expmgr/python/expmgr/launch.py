@@ -3,7 +3,9 @@ Entry point of an expmgr experiment: the LightningCLI of point-frustums (`python
 - all output (trainer.default_root_dir and the save_dir of the configured loggers) redirected into EXPMGR_RUN_DIR,
 - the ExpmgrLogger appended to the configured loggers unless the config lists one (as appended, TensorBoard stays the
   first logger, so checkpoints and the saved config.yaml land where they always did),
-- the ExpmgrCallback appended to the callbacks unless the config lists one.
+- the ExpmgrCallback appended to the callbacks unless the config lists one,
+- the config saved as config.yaml into the first logger's version directory whatever that logger is
+  (`SaveConfigToLoggerDir`).
 
     EXPMGR_RUN_DIR=<run dir> python -m expmgr.launch fit --config <worktree>/experiment.yaml
 
@@ -31,7 +33,7 @@ import re
 import sys
 import time
 
-from pytorch_lightning.cli import LightningCLI
+from pytorch_lightning.cli import LightningCLI, SaveConfigCallback
 
 from .lightning import ExpmgrCallback, ExpmgrLogger
 from .store import MetricsStore
@@ -126,6 +128,33 @@ def continue_in(config, resume: dict) -> None:
                 store.close()
 
 
+class SaveConfigToLoggerDir(SaveConfigCallback):
+    """Saves config.yaml into the first logger's own directory (`<save_dir>/<name>/version_N`) whatever its type.
+    Lightning's `Trainer.log_dir` is that directory only for a TensorBoardLogger or CSVLogger first, for any other logger
+    its save_dir: with an ExpmgrLogger first, config.yaml would land in the run directory, out of reach of the importer,
+    and the next fit into the same directory would refuse to overwrite it. Without a logger directory, as Lightning."""
+
+    def setup(self, trainer, pl_module, stage: str) -> None:
+        log_dir = getattr(trainer.logger, "log_dir", None)
+        if log_dir is None:
+            super().setup(trainer, pl_module, stage)
+            return
+        # Rank 0's directory for all ranks, as `Trainer.log_dir` does; SaveConfigCallback reads only `log_dir` from the
+        # view and the rest from the trainer
+        super().setup(_LogDirView(trainer, trainer.strategy.broadcast(log_dir)), pl_module, stage)
+
+
+class _LogDirView:
+    """A trainer whose `log_dir` is the given one"""
+
+    def __init__(self, trainer, log_dir: str):
+        self._trainer = trainer
+        self.log_dir = log_dir
+
+    def __getattr__(self, name: str):
+        return getattr(self._trainer, name)
+
+
 class ExpmgrCLI(LightningCLI):
     resume: dict | None = None
 
@@ -168,7 +197,7 @@ def main(args: list[str] | None = None) -> int:
         # A DDP rank > 0: the same checkpoint and version as rank 0, nothing written into the store
         if os.environ.get("EXPMGR_RESUME"):
             ExpmgrCLI.resume = resume_checkpoint(os.environ["EXPMGR_RESUME"])
-        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args,
+        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args, save_config_callback=SaveConfigToLoggerDir,
                   **({"save_config_kwargs": {"overwrite": True}} if ExpmgrCLI.resume else {}))  # fmt: skip
         return 0
     warn_deprecated_env()
@@ -202,7 +231,8 @@ def main(args: list[str] | None = None) -> int:
     store.close()
     code = 0
     try:
-        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args, **kwargs)
+        ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args, save_config_callback=SaveConfigToLoggerDir,
+                  **kwargs)  # fmt: skip
     except SystemExit as exit_:
         code = exit_.code if isinstance(exit_.code, int) else (0 if exit_.code is None else 1)
         raise

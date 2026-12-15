@@ -10,7 +10,7 @@ entity: point_frustums/models/point_frustums.py
 
 # PointFrustums runtime
 
-`PointFrustums` (a `LightningModule`) wraps `PointFrustumsModel` (backbone, neck, head) with the output encoding, target assignment, losses, postprocessing and the optimizer. The CLI entry `point-frustums` is a plain `LightningCLI` (`point_frustums/__main__.py:9`).
+`PointFrustums` (a `LightningModule`) wraps `PointFrustumsModel` (backbone, neck, head) with the output encoding, target assignment, losses, postprocessing and the optimizer. The CLI entry `point-frustums` is a plain `LightningCLI` (`point_frustums/__main__.py:19`) whose config.yaml goes into the first logger's version directory through expmgr's `SaveConfigToLoggerDir` when expmgr is importable (Lightning's own callback otherwise; the same path with TensorBoard first).
 
 ## Why this shape
 
