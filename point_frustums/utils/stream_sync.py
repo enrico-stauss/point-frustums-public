@@ -5,11 +5,12 @@ in either direction. A stream holds one litdata dataset per split (train/, val/)
 chunks: the sync copies the chunks of the source catalogs that the destination lacks, compared by filename and sha256,
 and never deletes any (map/decisions/2026-12-15-streams-as-chunk-sets.md).
 
-    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--splits val ...] [--parts 6 1-5 ...]
-        [--dry-run]
+    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--splits val ...] [--groups 6 1-5 ...]
+        [--chunks chunk-0-0.bin ...] [--dry-run]
 
---splits and --parts select the chunks by split and by the exact part tag of their catalog entries ("1-5" selects the
-chunks tagged "1-5", 3 selects none of them).
+--splits selects the chunks by split; --groups (alias --parts) by the exact group of their catalog entries ("1-5"
+selects the chunks of the group "1-5", 3 selects none of them) and --chunks by filename; a chunk named by --groups or by
+--chunks is selected (both empty: all).
 
 Refused before anything is copied: a source split without catalog (write it with `python -m point_frustums.utils.
 catalog init`), a destination split with index.json but without catalog (the same), a chunk that the destination holds
@@ -21,8 +22,14 @@ of the destination whose chunk is gone are dropped (the chunk is copied again if
 Commit order, so that a reader sees complete files only: the chunks (the destination catalogs are checkpointed every
 CHECKPOINT_FILES chunks or CHECKPOINT_S seconds, so a rerun after a cancel resumes), build_config.yaml, then per split
 catalog.json, target_counts.pt and index.json, the latter two regenerated from the destination catalog with the
-chunks in build order. The source is read through its catalogs only, so it may be built while it is copied. The build
-bookkeeping (build_state.json, *.prev) and the expmgr descriptor (dataset.json) of a copy are never copied.
+chunks in build order; the destination catalog takes the dataset, terms and builds of the source catalog. The source
+is read through its catalogs only, so it may be built while it is copied. The build bookkeeping (build_state.json,
+*.prev), the catalog history and the expmgr descriptor (dataset.json) of a copy are never copied.
+
+remove() (the expmgr job data.remove, point_frustums.dataloaders.build_jobs) deletes chunks from one copy: it writes the
+catalog without them, regenerates index.json and target_counts.pt (a split without chunks keeps only its catalog) and
+then deletes the chunk files, so that a reader never sees an index naming a deleted chunk. It refuses to delete the last
+copy of a chunk (no other copy holds the chunk with the same sha256) unless allow_last_copy is set.
 
 Exit codes: 0 done, 1 failed, 2 refused, 3 cancelled (SIGTERM/SIGINT; the chunks that are complete are recorded, a
 rerun resumes).
@@ -154,13 +161,46 @@ def _held_catalogs(target: _Location, splits: Sequence[str], listing: dict[str, 
     return held
 
 
+def _take_builds(cat: dict, source: dict) -> None:
+    """Keep exactly the build entries that the chunks of cat name, from cat or the source catalog."""
+    builds = {**cat["builds"], **source["builds"]}
+    cat["builds"] = {e["build"]: builds[e["build"]] for e in cat["chunks"].values() if e["build"] in builds}
+
+
+def is_selected(split: str, name: str, entry: dict, groups: Sequence[str], chunks: Sequence[str]) -> bool:
+    """Whether --groups and --chunks select a chunk; a chunk is named by its filename or as <split>/<filename>."""
+    if not groups and not chunks:
+        return True
+    return str(entry["group"]) in groups or name in chunks or posixpath.join(split, name) in chunks
+
+
+def write_split(location: "_Location", split: str, cat: dict) -> int:
+    """Commit a split from its catalog: catalog.json, then target_counts.pt and index.json if they change.
+    :return: The number of files written"""
+    catalog.save(cat, split, location.read, location.write)
+    if not cat["chunks"]:
+        location.delete(posixpath.join(split, INDEX_FILE))
+        location.delete(posixpath.join(split, COUNTS_FILE))
+        return 1
+    index, counts = catalog.regenerate(cat)
+    if location.read(posixpath.join(split, INDEX_FILE)) == index:
+        return 1
+    if counts is None:
+        location.delete(posixpath.join(split, COUNTS_FILE))
+    else:
+        location.write(posixpath.join(split, COUNTS_FILE), counts)
+    location.write(posixpath.join(split, INDEX_FILE), index)
+    return 2 if counts is None else 3
+
+
 def sync(
     src: str,
     dst: str,
     dry_run: bool = False,
     workers: int = 16,
     splits: Optional[Sequence[str]] = None,
-    parts: Optional[Sequence[str]] = None,
+    groups: Optional[Sequence[str]] = None,
+    chunks: Optional[Sequence[str]] = None,
     stop: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[dict], None]] = None,
     client: Any = None,
@@ -168,10 +208,12 @@ def sync(
     """
     Copy the chunks of the stream at src that dst lacks (one local, the other s3://), see the module docstring.
     :param splits: Copy only the chunks of these splits (e.g. ["val"]); None: all
-    :param parts: Copy only the chunks with these part tags (e.g. ["6", "1-5"]); None: all
+    :param groups: Copy only the chunks of these groups (e.g. ["6", "1-5"]) or named by chunks; both None: all
+    :param chunks: Copy only the chunks with these filenames (or <split>/<filename>) or of groups
     :param stop: Set to cancel at the next safe point (raises Cancelled)
     :param on_progress: Called with {done, total, unit, phase, safe_to_cancel} after every chunk
-    :return: {"files": transferred files, "bytes": transferred bytes, "skipped": selected chunks that dst holds}
+    :return: {"files": transferred files, "bytes": transferred bytes, "skipped": selected chunks that dst holds}; a dry
+        run gives the chunks it would transfer and their bytes
     """
     if storage.is_remote(src) == storage.is_remote(dst):
         raise ValueError("Exactly one of SRC and DST has to be an s3:// URL")
@@ -199,7 +241,7 @@ def sync(
     for split, cat in sources.items():
         selected[split] = {}
         for name, entry in cat["chunks"].items():
-            if parts is not None and str(entry["part"]) not in parts:
+            if not is_selected(split, name, entry, groups or (), chunks or ()):
                 continue
             if posixpath.join(split, name) not in source_listing:
                 log.warning("%s is in the catalog of %s but gone, not copying it", name, source.path(split))
@@ -215,6 +257,7 @@ def sync(
     held = _held_catalogs(target, list(selected), listing)
     for split, cat in held.items():
         cat["config"] = cat["config"] or sources[split]["config"]
+        cat["dataset"] = sources[split]["dataset"] or cat["dataset"]
     unknown = [
         (posixpath.dirname(rel), posixpath.basename(rel))
         for rel in listing
@@ -247,7 +290,7 @@ def sync(
     stats = {"files": 0, "bytes": 0, "skipped": sum(map(len, selected.values())) - len(todo)}
     log.info("%s -> %s: %d chunks to copy (%.2f GB), %d held", src, dst, len(todo), total / 1e9, stats["skipped"])
     if dry_run:
-        return stats
+        return {**stats, "files": len(todo), "bytes": total}
 
     def progress(phase: str) -> None:
         if on_progress is not None:
@@ -255,8 +298,9 @@ def sync(
 
     def checkpoint() -> None:
         for split, cat in held.items():
+            _take_builds(cat, sources[split])
             if cat["chunks"]:
-                target.write(posixpath.join(split, catalog.CATALOG_FILE), catalog.dumps(cat))
+                catalog.save(cat, split, target.read, target.write)
 
     def copy_chunk(split: str, name: str) -> bool:
         if stop.is_set():
@@ -301,17 +345,99 @@ def sync(
         target.write(BUILD_CONFIG_FILE, build_config)
         stats["files"] += 1
     for split, cat in held.items():
-        if not cat["chunks"]:
-            continue
-        target.write(posixpath.join(split, catalog.CATALOG_FILE), catalog.dumps(cat))
-        index, counts = catalog.regenerate(cat)
-        if target.read(posixpath.join(split, INDEX_FILE)) != index:
-            target.write(posixpath.join(split, COUNTS_FILE), counts)
-            target.write(posixpath.join(split, INDEX_FILE), index)
-            stats["files"] += 2
+        _take_builds(cat, sources[split])
+        if cat["chunks"]:
+            stats["files"] += write_split(target, split, cat) - 1
     progress("metadata")
     log.info("Synced %d files (%.2f GB), %d chunks held", stats["files"], stats["bytes"] / 1e9, stats["skipped"])
     return stats
+
+
+def remove(
+    location: str,
+    splits: Optional[Sequence[str]] = None,
+    groups: Optional[Sequence[str]] = None,
+    chunks: Optional[Sequence[str]] = None,
+    others: Sequence[tuple[str, Optional[str]]] = (),
+    allow_last_copy: bool = False,
+    dry_run: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    """
+    Delete the selected chunks from the copy at location, see the module docstring.
+    :param others: The other copies of the stream as (location, AWS profile to read it with or None)
+    :return: {"removed": {split: [filename, ...]}, "bytes": ..., "last_copies": [<split>/<filename>, ...],
+        "unreadable": [location of another copy that could not be read: its chunks count as absent]}
+    """
+    target = _Location(location, client or storage.s3_client())
+    listing = target.list()
+    cataloged = sorted(posixpath.dirname(rel) for rel in listing if posixpath.basename(rel) == catalog.CATALOG_FILE)
+    indexed = {posixpath.dirname(rel) for rel in listing if posixpath.basename(rel) == INDEX_FILE}
+    if uncataloged := sorted(indexed.difference(cataloged).intersection(splits or indexed)):
+        raise Refused(
+            f"{target.path(uncataloged[0])} has no {catalog.CATALOG_FILE}; write it first with "
+            f"python -m point_frustums.utils.catalog init --stream {location}"
+        )
+    cats = {split: catalog.loads(target.read(posixpath.join(split, catalog.CATALOG_FILE))) for split in cataloged}
+    cats = {split: cat for split, cat in cats.items() if not splits or split in splits}
+    doomed = {
+        split: {name for name, e in cat["chunks"].items() if is_selected(split, name, e, groups or (), chunks or ())}
+        for split, cat in cats.items()
+    }
+    held, unreadable = set(), []
+    for uri, profile in others:
+        other = _Location(uri, storage.s3_client(profile=profile) if storage.is_remote(uri) else None)
+        try:
+            for split in doomed:
+                entries = catalog.loads(other.read(posixpath.join(split, catalog.CATALOG_FILE)))["chunks"]
+                held |= {(split, name, e["sha256"]) for name, e in entries.items()}
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            log.warning("Cannot read the catalogs of %s, its chunks count as absent: %s", uri, err)
+            unreadable.append(uri)
+    last = sorted(
+        f"{split}/{name}"
+        for split, names in doomed.items()
+        for name in names
+        if (split, name, cats[split]["chunks"][name]["sha256"]) not in held
+    )
+    result = {
+        "removed": {split: sorted(names) for split, names in doomed.items() if names},
+        "bytes": sum(cats[split]["chunks"][name]["bytes"] for split, names in doomed.items() for name in names),
+        "last_copies": last,
+        "unreadable": unreadable,
+    }
+    if last and not allow_last_copy:
+        raise Refused(
+            f"{len(last)} chunks of {location} have no other copy, e.g. {last[0]}; copy them first (data.sync, "
+            f"python -m point_frustums.utils.stream_sync {location} <other copy>) or allow deleting the last copy"
+        )
+    if dry_run or not result["removed"]:
+        return result
+    for split, names in doomed.items():
+        if not names:
+            continue
+        cat = cats[split]
+        cat["chunks"] = {name: e for name, e in cat["chunks"].items() if name not in names}
+        _take_builds(cat, cat)
+        write_split(target, split, cat)
+    for split, names in doomed.items():
+        for name in names:
+            target.delete(posixpath.join(split, name))
+    state = target.read(catalog.STATE_FILE)
+    if state is not None:
+        # The totals of the bookkeeping equal the sums over the index of every split
+        state = json.loads(state)
+        for split, cat in cats.items():
+            if split in state.get("totals", {}):
+                entries = cat["chunks"].values()
+                state["totals"][split] = {
+                    "items": sum(e["items"] for e in entries),
+                    "chunks": len(entries),
+                    "bytes": sum(e["bytes"] for e in entries),
+                }
+        target.write(catalog.STATE_FILE, json.dumps(state, indent=1).encode())
+    log.info("Removed %d chunks (%.2f GB) from %s", sum(map(len, doomed.values())), result["bytes"] / 1e9, location)
+    return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -319,7 +445,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("src", help="Local directory or s3:// URL of the stream")
     parser.add_argument("dst", help="Local directory or s3:// URL (the other kind than SRC)")
     parser.add_argument("--splits", nargs="+", help="Copy only the chunks of these splits (e.g. val)")
-    parser.add_argument("--parts", nargs="+", help="Copy only the chunks with these part tags (e.g. 6 or 1-5)")
+    # TEMPORARY: see map/temporary.md (--parts)
+    parser.add_argument("--groups", "--parts", nargs="+", help="Copy only the chunks of these groups (e.g. 6 or 1-5)")
+    parser.add_argument("--chunks", nargs="+", help="Copy only these chunks (filename or <split>/<filename>)")
     parser.add_argument("--dry-run", action="store_true", help="Only report what would be copied")
     parser.add_argument("--workers", type=int, default=16, help="Files that are transferred concurrently")
     args = parser.parse_args(argv)
@@ -340,7 +468,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGINT, on_signal)
     try:
         sync(
-            args.src, args.dst, dry_run=args.dry_run, workers=args.workers, splits=args.splits, parts=args.parts,
+            args.src, args.dst, dry_run=args.dry_run, workers=args.workers, splits=args.splits, groups=args.groups,
+            chunks=args.chunks,
             stop=stop, on_progress=on_progress,
         )  # fmt: skip
     except Refused as err:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -56,19 +57,19 @@ def test_round_trip(tmp_path, bucket):
     assert stream_sync.sync(bucket, str(back)) == {"files": 0, "bytes": 0, "skipped": 6}
 
 
-def test_subsets_by_split_and_part_in_both_directions(tmp_path, bucket):
-    """Ensure that --splits and --parts copy only the chunks with that split and part tag, up and down."""
+def test_subsets_by_split_and_group_in_both_directions(tmp_path, bucket):
+    """Ensure that splits and groups copy only the chunks with that split and group, up and down."""
     src = make_stream(tmp_path / "src")
-    stream_sync.sync(str(src), bucket, splits=["val"], parts=["1"])
+    stream_sync.sync(str(src), bucket, splits=["val"], groups=["1"])
     assert remote_chunks(bucket) == {"val/chunk-0-0.bin"}
-    stream_sync.sync(str(src), bucket, parts=["2"])
+    stream_sync.sync(str(src), bucket, groups=["2"])
     part_2 = {"val/chunk-0-1.bin", "train/chunk-0-2.bin", "train/chunk-0-3.bin"}
     assert remote_chunks(bucket) == {"val/chunk-0-0.bin"} | part_2
     val = catalog.loads(storage.read_bytes(storage.join(bucket, "val", catalog.CATALOG_FILE)))
     assert set(val["chunks"]) == {"chunk-0-0.bin", "chunk-0-1.bin"}
 
     down = tmp_path / "down"
-    stream_sync.sync(bucket, str(down), parts=["2"], splits=["train"])
+    stream_sync.sync(bucket, str(down), groups=["2"], splits=["train"])
     assert set(chunks(read_tree(down))) == {"train/chunk-0-2.bin", "train/chunk-0-3.bin"}
     assert_loads(down, "train")
     assert torch.load(down / "train" / "target_counts.pt")["sample_tokens"] == [f"train-{i}" for i in (4, 5, 6, 7)]
@@ -84,14 +85,14 @@ def test_a_part_only_in_the_bucket_after_the_local_chunks_are_gone(tmp_path, buc
         os.remove(src / "train" / name)
     assert stream_sync.sync(str(src), bucket)["files"] == 0
     assert remote_chunks(bucket) == CHUNKS
-    stream_sync.sync(bucket, str(src), parts=["2"])
+    stream_sync.sync(bucket, str(src), groups=["2"])
     assert set(chunks(read_tree(src))) == CHUNKS
     assert_loads(src, "train")
 
 
 def test_conflict_is_refused(tmp_path, bucket):
     """Ensure that a chunk of the same name with another hash in the destination refuses the sync before any copy."""
-    stream_sync.sync(str(make_stream(tmp_path / "other", seed=7)), bucket, splits=["val"], parts=["1"])
+    stream_sync.sync(str(make_stream(tmp_path / "other", seed=7)), bucket, splits=["val"], groups=["1"])
     before = storage.list_files(bucket)
     src = make_stream(tmp_path / "src")
     assert stream_sync.main([str(src), bucket]) == stream_sync.EXIT_REFUSED
@@ -212,3 +213,90 @@ def test_no_secret_in_logs(tmp_path, bucket, capsys, caplog):
     out = capsys.readouterr()
     assert caplog.text and secret not in caplog.text + out.out + out.err
     assert secret not in json.dumps(catalog.loads(storage.read_bytes(storage.join(bucket, "val", "catalog.json"))))
+
+
+def test_subsets_by_chunk(tmp_path, bucket):
+    """Ensure that --chunks copies the named chunks, a bare filename in every split and split/filename in that one."""
+    src = make_stream(tmp_path / "src", big=False)
+    assert stream_sync.main([str(src), bucket, "--chunks", "chunk-0-1.bin", "train/chunk-0-3.bin"]) == 0
+    assert remote_chunks(bucket) == {"train/chunk-0-1.bin", "val/chunk-0-1.bin", "train/chunk-0-3.bin"}
+    assert stream_sync.main([str(src), bucket, "--parts", "1", "--chunks", "val/chunk-0-1.bin"]) == 0
+    assert remote_chunks(bucket) == {"train/chunk-0-0.bin", "val/chunk-0-0.bin"} | {
+        "train/chunk-0-1.bin",
+        "val/chunk-0-1.bin",
+        "train/chunk-0-3.bin",
+    }
+
+
+def test_copies_get_identical_catalogs_and_keep_their_history(tmp_path, bucket):
+    """Ensure that a full copy has the source's catalog byte for byte (dataset, builds) and no catalog history."""
+    src = make_stream(tmp_path / "src", big=False)
+    build = {"commit": "c", "build_config_sha256": "h", "sources": [], "built_at": "t", "host": "local"}
+    for split in ("train", "val"):
+        cat = catalog.loads((src / split / catalog.CATALOG_FILE).read_bytes())
+        cat["dataset"] = {"id": "toy/v1", "terms": {"license": "L"}}
+        cat["builds"] = {"b1": build, "unused": build}
+        for entry in cat["chunks"].values():
+            entry["build"] = "b1"
+        catalog.save_at(cat, str(src), split)
+    assert (src / "val" / catalog.HISTORY_DIR).is_dir()
+    stream_sync.sync(str(src), bucket)
+    assert not any(catalog.HISTORY_DIR in rel for rel in storage.list_files(bucket))
+    for split in ("train", "val"):
+        remote = catalog.loads(storage.read_bytes(storage.join(bucket, split, catalog.CATALOG_FILE)))
+        assert remote["dataset"] == {"id": "toy/v1", "terms": {"license": "L"}} and remote["builds"] == {"b1": build}
+
+
+def _remove_fixture(tmp_path, bucket):
+    src = make_stream(tmp_path / "src", big=False)
+    state = {"parts_done": [1, 2], "totals": {"train": {"items": 8, "chunks": 4, "bytes": 0}}}
+    (src / "build_state.json").write_text(json.dumps(state))
+    stream_sync.sync(str(src), bucket, groups=["2"])
+    return src
+
+
+def test_remove_deletes_chunks_and_rewrites_the_copy(tmp_path, bucket):
+    """Ensure that remove deletes the selected chunks held elsewhere and regenerates catalog, index and counts."""
+    src = _remove_fixture(tmp_path, bucket)
+    old_catalog = (src / "train" / catalog.CATALOG_FILE).read_bytes()
+    result = stream_sync.remove(str(src), groups=["2"], splits=["train"], others=[(bucket, None)])
+    assert result["removed"] == {"train": ["chunk-0-2.bin", "chunk-0-3.bin"]} and result["last_copies"] == []
+    assert set(chunks(read_tree(src))) == CHUNKS - {"train/chunk-0-2.bin", "train/chunk-0-3.bin"}
+    entries = catalog.loads((src / "train" / catalog.CATALOG_FILE).read_bytes())["chunks"]
+    assert set(entries) == {"chunk-0-0.bin", "chunk-0-1.bin"}
+    assert_loads(src, "train")
+    assert len(StreamingDataset(input_dir=str(src / "train"))) == 4
+    history = src / "train" / catalog.HISTORY_DIR / f"{hashlib.sha256(old_catalog).hexdigest()}.json"
+    assert history.read_bytes() == old_catalog
+    # The bookkeeping's totals follow the index; a sync brings the chunks back
+    totals = json.loads((src / "build_state.json").read_text())["totals"]
+    assert totals == {"train": {"items": 4, "chunks": 2, "bytes": sum(e["bytes"] for e in entries.values())}}
+    stream_sync.sync(bucket, str(src), splits=["train"])
+    assert set(chunks(read_tree(src))) == CHUNKS
+
+
+def test_remove_refuses_the_last_copy(tmp_path, bucket):
+    """Ensure that remove refuses chunks no other copy holds (by name and hash) unless the last copy may go."""
+    src = _remove_fixture(tmp_path, bucket)
+    before = read_tree(src)
+    with pytest.raises(stream_sync.Refused, match="2 chunks .* no other copy, e.g. train/chunk-0-0.bin.*data.sync"):
+        stream_sync.remove(str(src), splits=["train"], others=[(bucket, None)])
+    assert read_tree(src) == before
+    dry = stream_sync.remove(str(src), splits=["train"], others=[(bucket, None)], allow_last_copy=True, dry_run=True)
+    assert dry["last_copies"] == ["train/chunk-0-0.bin", "train/chunk-0-1.bin"] and read_tree(src) == before
+    # All chunks of val, one of them only here: the split keeps only its catalog
+    stream_sync.remove(str(src), splits=["val"], others=[(bucket, None)], allow_last_copy=True)
+    assert not (src / "val" / "index.json").exists() and not (src / "val" / "target_counts.pt").exists()
+    assert catalog.loads((src / "val" / catalog.CATALOG_FILE).read_bytes())["chunks"] == {}
+    # A copy that cannot be read holds nothing
+    result = stream_sync.remove(str(src), chunks=["train/chunk-0-2.bin"], others=[("s3://no-such-bucket/x", None)],
+                                dry_run=True, allow_last_copy=True)  # fmt: skip
+    assert result["unreadable"] == ["s3://no-such-bucket/x"] and result["last_copies"] == ["train/chunk-0-2.bin"]
+
+
+def test_remove_from_the_bucket(tmp_path, bucket):
+    """Ensure that remove works on an s3:// copy, with the local copy as the other one."""
+    src = _remove_fixture(tmp_path, bucket)
+    stream_sync.remove(bucket, chunks=["val/chunk-0-1.bin"], others=[(str(src), None)])
+    assert remote_chunks(bucket) == {"train/chunk-0-2.bin", "train/chunk-0-3.bin"}
+    assert not storage.exists(storage.join(bucket, "val", "index.json"))
