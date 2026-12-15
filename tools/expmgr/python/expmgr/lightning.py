@@ -10,6 +10,7 @@ callback of its own; without one the UI shows progress and scalars only.
 
 import functools
 import os
+import sys
 import time
 import traceback
 from argparse import Namespace
@@ -22,6 +23,7 @@ from pytorch_lightning.loggers import Logger
 from pytorch_lightning.utilities import rank_zero_only
 
 from .pointcloud import encode_boxes, encode_points
+from .rundata import datasets_record
 from .store import MetricsStore
 
 
@@ -301,6 +303,23 @@ class ExpmgrCallback(Callback):
                 "start_step": trainer.global_step,
             },
         )
+        self._record_datasets(trainer)
+
+    def _record_datasets(self, trainer: Trainer):
+        """Meta `datasets`: the streams of the config's data block (`expmgr.rundata`). A resume keeps the record of the
+        first start; if the data changed since, an event `datasets_changed` holds what it continues on"""
+        try:
+            record = datasets_record(self.store.get_meta("config"))
+        except Exception as error:  # pylint: disable=broad-except
+            print(f"expmgr: the datasets of the run are not recorded: {error!r}", file=sys.stderr)
+            return
+        if not record:
+            return
+        before = self.store.get_meta("datasets")
+        if before is None:
+            self.store.set_meta("datasets", record)
+        elif before != record:
+            self.store.add_event("datasets_changed", trainer.global_step, trainer.current_epoch, {"datasets": record})
 
     @_global_zero_only
     def on_train_epoch_start(self, trainer: Trainer, pl_module: LightningModule):
