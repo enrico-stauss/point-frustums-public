@@ -25,11 +25,10 @@ def denormalized_points(points: torch.Tensor, metadata: Mapping) -> torch.Tensor
     return points
 
 
-# TEMPORARY: see map/temporary.md (repeats the ledger's dataset_identity until both share one function)
 def dataset_id(datamodule) -> str | None:
     """
     The id of the data a frame is from: the id in the stream's expmgr descriptor (`<stream>/dataset.json`) if the
-    stream is local and has one, else `<name>/<version>` of the dataset config (as expmgr's ledger names it)
+    stream is local and has one, else `<name>/<version>` of the dataset config; the ledger names its data the same way
     """
     stream = getattr(datamodule, "streaming_data_root", None)
     if stream and os.path.isdir(stream):
