@@ -2013,3 +2013,82 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
             .unwrap();
     }
 }
+
+/// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
+/// directory checkpoints that are complete once their marker exists and a resume by step
+const NUMPY_MANIFEST: &str = r#"
+[project]
+name = "numpy-toy"
+[train]
+base_config = "toy.json"
+[build]
+key_paths = []
+[adapter]
+kind = "argv"
+train = ["{python}", "-P", "loop.py", "--config", "{config}"]
+resume_args = ["--resume-step", "{step}"]
+stop_signal = "TERM"
+[adapter.checkpoints]
+pattern = "step_*"
+directory = true
+complete = "COMMITTED"
+step_after = "step_"
+newest = "step"
+"#;
+
+/// The numpy loop is launched, checkpointed, stopped (with the adapter's signal) and resumed from its newest complete
+/// checkpoint (an incomplete newer one is skipped), and finishes by its exit code, every step logged once
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn argv_adapter_runs_a_numpy_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n__pycache__/\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
+    std::fs::write(p.join("loop.py"), include_str!("../python/tests/numpy_loop.py")).unwrap();
+    std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
+    for args in [
+        vec!["git", "init", "-q", "-b", "main"],
+        vec!["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "add", "."],
+        vec!["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+    ] {
+        sh(p, &args);
+    }
+    let h = harness(p).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": "a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    // Stored as given (the response is the file's text, here JSON)
+    assert_eq!(h.get("/api/experiments/n/a/config").await["every"], 10);
+    // Without a resolver nothing combines configs
+    let (status, body) = h.call(Method::POST, "/api/experiments", Some(json!({"group": "n", "name": "b", "config_files": ["toy.json"]})), true).await;
+    let refused = if status.is_success() { h.wait_job(body["job"].as_i64().unwrap()).await.to_string() } else { body.to_string() };
+    assert!(refused.contains("no config resolver"), "{refused}");
+
+    h.send(Method::POST, "/api/experiments/n/a/start?validate=1", json!({})).await;
+    let e = h.wait_status("n/a", &["running", "failed"], 60).await;
+    assert_eq!(e["status"], "running", "{e}");
+    let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
+    wait_until("a checkpoint", async || !h.get("/api/experiments/n/a/checkpoints").await.as_array().unwrap().is_empty()).await;
+    let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
+    assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
+
+    assert!(h.send(Method::POST, "/api/experiments/n/a/stop", json!({})).await.to_string().contains("SIGTERM"));
+    let e = h.wait_status("n/a", &["stopped", "failed", "finished"], 30).await;
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
+    let events = h.get("/api/experiments/n/a/events").await;
+    let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
+    assert_eq!(stopped["data"]["signal"], libc::SIGTERM, "the adapter's stop signal");
+    let at = stopped["step"].as_i64().unwrap();
+    // A newer checkpoint still being written (no marker) is not resumed from
+    std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
+    std::fs::write(run_dir.join("ckpt/step_999/weights.npy"), "partial").unwrap();
+
+    let resumed = h.send(Method::POST, "/api/experiments/n/a/resume", json!({})).await;
+    assert_eq!(resumed["checkpoint"], format!("ckpt/step_{at}"), "{resumed}");
+    let e = h.wait_status("n/a", &["finished", "failed", "interrupted"], 60).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    let events = h.get("/api/experiments/n/a/events").await;
+    assert!(events.as_array().unwrap().iter().any(|x| x["kind"] == "resume" && x["step"] == at), "{events}");
+    let scalars = h.get("/api/experiments/n/a/scalars?tags=loss").await;
+    let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
+    assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
+}

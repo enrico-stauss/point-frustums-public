@@ -21,6 +21,17 @@ def rows(db: str, sql: str, *args):
         return con.execute(sql, args).fetchall()
 
 
+def test_store_needs_no_framework(tmp_path):
+    """A JAX or plain numpy loop writes the store: importing it pulls in neither torch nor Lightning"""
+    blocked = ("torch", "lightning", "pytorch_lightning", "jax")
+    code = (f"import sys\nfor n in {blocked!r}: sys.modules[n] = None\n"
+            "from expmgr.store import MetricsStore\n"
+            f"s = MetricsStore({str(tmp_path / 'm.db')!r}, flush_secs=0)\ns.add_scalars({{'loss': 1.0}}, 1)\ns.close()\n")  # fmt: skip
+    env = {**os.environ, "PYTHONPATH": os.path.dirname(HERE)}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    assert rows(str(tmp_path / "m.db"), "SELECT value FROM scalars") == [(1.0,)]
+
+
 def test_store_buffers_until_flush_and_keeps_order(tmp_path):
     db = str(tmp_path / "m.db")
     store = MetricsStore(db, flush_secs=1e9)
