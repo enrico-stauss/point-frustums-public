@@ -160,7 +160,14 @@ else chosen in the UI, and remembered). Rendered frames are kept when a run is r
 checkpoint (built in the Duel tab or `POST .../ledgers`; `python -m expmgr.ledger`, CPU, one at a time, ~1–2 s per
 frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
 detection that claims it (nuScenes matching, 2 m), and every detection. Ledgers with the same split and frame count
-cover the same samples; the duel joins the objects by sample, class and centre.
+cover the same samples; the duel joins the objects by sample, class name and centre.
+
+A ledger names what it was built on (schema `expmgr.ledger/2`, in its meta): `classes` (the names of its class
+indices), `dataset` (the id of the stream's descriptor, the stream and the fingerprint of the split) and `evaluation`
+(the matching rule, its distance, the evaluated classes, the model → eval class mapping and the evaluated region). The
+duel numbers B's classes like A's by name, compares only the classes both have, and warns when the datasets, the data
+(fingerprints), the splits, the frame counts, the rules or the regions differ. Ledgers without these keys (schema 1)
+count as nuScenes centre distance, 2 m.
 
 An object is *found* by a run if its score reaches the run's operating threshold for the class: by default the
 threshold of the best F1 of the class for each run (models with differently calibrated scores meet at their own best

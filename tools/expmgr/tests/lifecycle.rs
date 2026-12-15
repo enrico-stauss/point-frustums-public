@@ -1957,6 +1957,10 @@ async fn web_pages_have_no_errors() {
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
     assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    // Two ledgers for the duel: B numbers its classes differently and has one A lacks
+    let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
+    duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
+    duel_ledger(&Path::new(&run).join("ledgers/b.db"), &["bus", "car", "bicycle"], &[(1, 1.0, 2.0), (0, 5.0, 5.0), (2, 9.0, 9.0)]);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1975,4 +1979,37 @@ async fn web_pages_have_no_errors() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "ui_check failed:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
+    // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
+    // (either ledger may be A)
+    let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
+    assert!(duel.contains(": bicycle") && !duel.contains("same frames"), "{stdout}");
+}
+
+/// A ledger (schema expmgr.ledger/2) of one frame: one object per (class, x, y), each found by a detection
+fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE frames (idx INTEGER PRIMARY KEY, sample TEXT, scene TEXT, n_points INTEGER, points BLOB);
+         CREATE TABLE objects (frame INTEGER, k INTEGER, cls INTEGER, x REAL, y REAL, z REAL, w REAL, l REAL, h REAL,
+             yaw REAL, npts INTEGER, score REAL, dist REAL, det INTEGER, score_ghost REAL, score_solo REAL, score_void REAL);
+         CREATE TABLE dets (frame INTEGER, k INTEGER, cls INTEGER, score REAL, x REAL, y REAL, z REAL, w REAL, l REAL,
+             h REAL, yaw REAL, obj INTEGER);
+         INSERT INTO frames VALUES (0, 'tok', 'scene-1', 0, x'');",
+    )
+    .unwrap();
+    let evaluation = json!({"rule": "center_distance", "max_distance_m": 2.0, "classes": classes, "region": null});
+    let meta = json!({"schema": "expmgr.ledger/2", "experiment": "g/a", "model": "Toy", "ckpt": "last.ckpt", "epoch": 0,
+                      "step": 1, "split": "val", "frames": 1, "classes": classes, "probes": false, "created": 1.0,
+                      "dataset": {"id": "toy/v1", "stream": null, "fingerprint": "sha1:0"}, "evaluation": evaluation});
+    for (k, v) in meta.as_object().unwrap() {
+        conn.execute("INSERT INTO meta VALUES (?, ?)", rusqlite::params![k, v.to_string()]).unwrap();
+    }
+    for (k, (cls, x, y)) in objects.iter().enumerate() {
+        conn.execute("INSERT INTO objects VALUES (0, ?1, ?2, ?3, ?4, 0, 1, 2, 1, 0, 10, 0.9, 0.1, ?1, NULL, NULL, NULL)",
+                     rusqlite::params![k as i64, cls, x, y]).unwrap();
+        conn.execute("INSERT INTO dets VALUES (0, ?1, ?2, 0.9, ?3, ?4, 0, 1, 2, 1, 0, ?1)", rusqlite::params![k as i64, cls, x, y])
+            .unwrap();
+    }
 }

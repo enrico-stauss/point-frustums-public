@@ -42,6 +42,10 @@ def main() -> int:
         pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
     if pc:
         pages += [("pointclouds", f"#/exp/{pc}/pointclouds"), ("code", f"#/exp/{pc}/code")]
+    ledgers = call("/ledgers")
+    if len(ledgers) >= 2:
+        a, b = (urllib.parse.quote(f"{led['experiment']}|{led['file']}", safe="") for led in ledgers[:2])
+        pages += [("duel", f"#/duel?a={a}&b={b}")]
     steps = []
     for device in ("phone", "desktop"):
         steps.append({"device": device})
@@ -55,6 +59,11 @@ def main() -> int:
                 }
             )
             steps.append({"shot": os.path.join(out, f"{device}-{label}.png")})
+            if label == "duel":
+                # The duel's warnings (two ledgers that differ in data, rule or classes), for the caller to check
+                steps.append(
+                    {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
+                )
             if label == "system" and any(k["scope"] == "global" for k in kinds):
                 # The form of the first job of the project: open, check, close
                 steps.append({"eval": "document.querySelector('#sys [data-kind]').click(); 1", "settle": 1.5})
