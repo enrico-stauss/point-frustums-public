@@ -1,29 +1,34 @@
 """
-Copy a litdata stream between a local directory and S3-compatible object storage (e.g. Cloudflare R2), in either
-direction. A stream is a directory holding one or more optimized litdata datasets (every directory with an index.json,
-e.g. train/ and val/), their sidecars (e.g. target_counts.pt) and root files (e.g. build_state.json).
+Copy the chunks of a litdata stream between a local directory and S3-compatible object storage (e.g. Cloudflare R2),
+in either direction. A stream holds one litdata dataset per split (train/, val/), each with its chunks, catalog.json
+(point_frustums.utils.catalog), index.json and target_counts.pt, and build_config.yaml at the root. A copy is a set of
+chunks: the sync copies the chunks of the source catalogs that the destination lacks, compared by filename and sha256,
+and never deletes any (map/decisions/2026-12-15-streams-as-chunk-sets.md).
 
-    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--splits val ...] [--verify size|sha256]
+    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--splits val ...] [--parts 6 1-5 ...]
         [--dry-run]
+
+--splits and --parts select the chunks by split and by the exact part tag of their catalog entries ("1-5" selects the
+chunks tagged "1-5", 3 selects none of them).
+
+Refused before anything is copied: a source split without catalog (write it with `python -m point_frustums.utils.
+catalog init`), a destination split with index.json but without catalog (the same), a chunk that the destination holds
+under the same filename with another sha256 (a conflict), and a build_config.yaml that differs. Chunks of the
+destination without catalog entry, left by an interrupted sync, are hashed and kept if they match the source. Every
+copied chunk is checked against its catalog entry with the sha256 computed while it is transferred. Catalog entries
+of the destination whose chunk is gone are dropped (the chunk is copied again if selected).
+
+Commit order, so that a reader sees complete files only: the chunks (the destination catalogs are checkpointed every
+CHECKPOINT_FILES chunks or CHECKPOINT_S seconds, so a rerun after a cancel resumes), build_config.yaml, then per split
+catalog.json, target_counts.pt and index.json, the latter two regenerated from the destination catalog with the
+chunks in build order. The source is read through its catalogs only, so it may be built while it is copied. The build
+bookkeeping (build_state.json, *.prev) and the expmgr descriptor (dataset.json) of a copy are never copied.
+
+Exit codes: 0 done, 1 failed, 2 refused, 3 cancelled (SIGTERM/SIGINT; the chunks that are complete are recorded, a
+rerun resumes).
 
 Credentials and the endpoint come only from the AWS configuration chain (see point_frustums.utils.storage), never
 from arguments, and nothing is logged but URLs.
-
-The source may be appended to while the sync runs: all index.json, sidecars and root files are read once at the start
-and checked against each other (the fingerprint of target_counts.pt, the totals of build_state.json). Chunks are
-immutable once an index lists them, so the snapshot is a consistent prefix that is copied from memory, index.json byte
-for byte. Only the chunks listed in the snapshot are copied, those that the destination already holds with the size
-recorded in its stream_manifest.json are skipped (an interrupted sync resumes there). The destination is refused if
-its chunk list is not a prefix of the source's (diverged or ahead). Files are committed in an order such that a reader
-sees the old or the new state, or fails loudly on a fingerprint mismatch: chunks, then per dataset the sidecars and
-index.json, then stream_manifest.json, then the root files with build_state.json last.
-
-`--splits` copies only the named datasets (with the root files): the whole source is still checked, the totals in
-build_state.json are cut to the copied datasets, and other datasets the destination already holds are kept. A bucket
-can so hold a part of a stream, e.g. only val to stay within a free tier.
-
-Exit codes: 0 done, 1 failed, 2 refused (inconsistent source or diverged destination), 3 cancelled (SIGTERM/SIGINT;
-the files that are complete are kept and recorded, a rerun resumes).
 
 Licence: the nuScenes terms forbid redistribution and a stream derived from it is a copy; keep the bucket private and
 the access tokens scoped to it.
@@ -31,9 +36,6 @@ the access tokens scoped to it.
 
 import argparse
 import concurrent.futures as cf
-import datetime
-import hashlib
-import io
 import json
 import logging
 import os
@@ -43,62 +45,29 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import torch
 from botocore.exceptions import ClientError
 
-from point_frustums.utils import storage
+from point_frustums.utils import catalog, storage
 
 log = logging.getLogger(__name__)
 
 EXIT_DONE, EXIT_FAILED, EXIT_REFUSED, EXIT_CANCELLED = 0, 1, 2, 3
 INDEX_FILE = "index.json"
 COUNTS_FILE = "target_counts.pt"
-STATE_FILE = "build_state.json"
-MANIFEST_FILE = "stream_manifest.json"
+BUILD_CONFIG_FILE = "build_config.yaml"
 # The expmgr descriptor of a local copy (point_frustums.dataloaders.describe) describes that copy only
 DESCRIPTOR_FILE = "dataset.json"
-# Leftovers of interrupted writes (ours and litdata's) are never part of a stream
-TEMP_SUFFIXES = (".tmp", ".part", ".lock", ".cnt")
-SNAPSHOT_RETRIES, SNAPSHOT_RETRY_DELAY_S = 3, 10.0
 CHECKPOINT_FILES, CHECKPOINT_S = 50, 30.0
 
 
 class Refused(Exception):
-    """The source is inconsistent or the destination diverged; nothing was written (exit code 2)."""
-
-
-class _MidCommit(Refused):
-    """The source metadata does not fit together, probably because a writer is between two files of a commit."""
+    """The source or the destination cannot be synced as they are; nothing was written (exit code 2)."""
 
 
 class Cancelled(Exception):
     """Stopped at a safe point between files (exit code 3)."""
-
-
-def _rel(tree: str, name: str) -> str:
-    return posixpath.join(tree, name) if tree else name
-
-
-def _fingerprint(index: bytes) -> str:
-    # The same as point_frustums.dataloaders.sampling: sidecars are tagged with the sha1 of the index they belong to
-    return hashlib.sha1(index).hexdigest()
-
-
-def _chunks(index: bytes) -> list[dict]:
-    return json.loads(index)["chunks"]
-
-
-def check_prefix(source_index: bytes, destination_index: bytes, name: str = "") -> None:
-    """Raise Refused unless the chunks of the destination index.json are a prefix of those of the source index.json."""
-    src = [(c["filename"], c["chunk_bytes"]) for c in _chunks(source_index)]
-    dst = [(c["filename"], c["chunk_bytes"]) for c in _chunks(destination_index)]
-    if len(dst) > len(src) and dst[: len(src)] == src:
-        raise Refused(f"Destination {name or 'stream'} is ahead of the source ({len(dst)} > {len(src)} chunks)")
-    if dst != src[: len(dst)]:
-        raise Refused(f"Destination {name or 'stream'} diverged from the source")
 
 
 class _Location:
@@ -140,141 +109,69 @@ class _Location:
             f.write(data)
         os.replace(f"{path}.tmp", path)
 
+    def delete(self, rel: str) -> None:
+        if self.remote:
+            self.client.delete_object(**self._object(rel))
+        elif os.path.exists(self.path(rel)):
+            os.remove(self.path(rel))
+
     def sha256(self, rel: str) -> str:
-        if not self.remote:
-            return storage.sha256_file(self.path(rel))
-        sha = hashlib.sha256()
-        for block in self.client.get_object(**self._object(rel))["Body"].iter_chunks(2**20):
-            sha.update(block)
-        return sha.hexdigest()
+        return storage.sha256(self.path(rel), self.client)
 
     def _object(self, rel: str) -> dict[str, str]:
         bucket, key = storage.split_url(self.path(rel))
         return {"Bucket": bucket, "Key": key}
 
 
-@dataclass
-class Snapshot:
-    indices: dict[str, bytes]  # per dataset directory ("" for the root)
-    metadata: dict[str, bytes]  # sidecars and root files, build_state.json last
-    chunks: dict[str, int]  # the chunks listed in the indices with their size, in index order
-    state: dict = field(default_factory=dict)  # the parsed build_state.json
-
-
-def _is_metadata(rel: str) -> bool:
-    name = posixpath.basename(rel)
-    return not (
-        name in (INDEX_FILE, MANIFEST_FILE, DESCRIPTOR_FILE) or name.endswith(".bin") or name.endswith(TEMP_SUFFIXES)
-    )
-
-
-def take_snapshot(src: _Location) -> Snapshot:
-    """Read the metadata of the source once and check it for consistency; raise Refused if it is mid-commit."""
-    listing = src.list()
-    trees = sorted(posixpath.dirname(rel) for rel in listing if posixpath.basename(rel) == INDEX_FILE)
-    if not trees:
-        raise Refused(f"No {INDEX_FILE} below {src.root}")
-    # The indices first: a writer commits an index before its sidecars and root files, so these are at least as new
-    indices = {tree: src.read(_rel(tree, INDEX_FILE)) for tree in trees}
-    names = sorted((rel for rel in listing if _is_metadata(rel)), key=lambda rel: posixpath.basename(rel) == STATE_FILE)
-    metadata = {rel: src.read(rel) for rel in names}
-    if any(data is None for data in (*indices.values(), *metadata.values())):
-        raise _MidCommit("A metadata file disappeared while reading the source")
-    # Listed after reading the indices, so every chunk they name has been written completely
-    sizes = src.list()
-    chunks = {}
-    for tree, index in indices.items():
-        for chunk in _chunks(index):
-            rel = _rel(tree, chunk["filename"])
-            if rel not in sizes:
-                raise _MidCommit(f"{rel} is listed in the index but missing in the source")
-            chunks[rel] = sizes[rel]
-
-    for tree, index in indices.items():
-        counts = metadata.get(_rel(tree, COUNTS_FILE))
-        if counts is not None:
-            if torch.load(io.BytesIO(counts), weights_only=True).get("fingerprint") != _fingerprint(index):
-                raise _MidCommit(f"{_rel(tree, COUNTS_FILE)} does not belong to {_rel(tree, INDEX_FILE)}")
-    state = json.loads(metadata[STATE_FILE]) if STATE_FILE in metadata else {}
-    for tree, expected in (state.get("totals") or {}).items():
-        if tree not in indices:
-            raise _MidCommit(f"{STATE_FILE} has totals for {tree} but the source has no such dataset")
-        found = _chunks(indices[tree])
-        actual = {
-            "items": sum(c["chunk_size"] for c in found),
-            "chunks": len(found),
-            "bytes": sum(c["chunk_bytes"] for c in found),
-        }
-        if any(actual[key] != expected[key] for key in actual if key in expected):
-            raise _MidCommit(f"The totals of {STATE_FILE} do not match {_rel(tree, INDEX_FILE)}")
-    return Snapshot(indices=indices, metadata=metadata, chunks=chunks, state=state)
-
-
-def take_consistent_snapshot(src: _Location) -> Snapshot:
-    for attempt in range(SNAPSHOT_RETRIES + 1):
-        try:
-            return take_snapshot(src)
-        except _MidCommit as err:
-            if attempt == SNAPSHOT_RETRIES:
-                raise Refused(f"Inconsistent source {src.root}: {err}") from err
-            log.warning("Inconsistent source (%s), retrying in %.0fs", err, SNAPSHOT_RETRY_DELAY_S)
-            time.sleep(SNAPSHOT_RETRY_DELAY_S)
-    raise AssertionError("unreachable")
-
-
-def only_splits(snapshot: Snapshot, splits: Sequence[str]) -> Snapshot:
-    """The part of the snapshot that belongs to the given datasets, plus the root files (build_state.json cut to them)"""
-    missing = sorted(set(splits) - set(snapshot.indices))
-    if missing:
-        raise Refused(f"The source has no dataset {', '.join(missing)} (it has {', '.join(sorted(snapshot.indices))})")
-    trees = set(splits)
-
-    def in_tree(rel: str) -> bool:
-        return posixpath.dirname(rel) in trees
-
-    roots = {rel: data for rel, data in snapshot.metadata.items() if posixpath.dirname(rel) not in snapshot.indices}
-    metadata = {rel: data for rel, data in snapshot.metadata.items() if in_tree(rel)} | roots
-    state = snapshot.state
-    if state.get("totals") and set(state["totals"]) - trees:
-        # A reader of the copy checks the totals against its indices: keep only those of the copied datasets
-        state = {**state, "totals": {tree: t for tree, t in state["totals"].items() if tree in trees}}
-        metadata[STATE_FILE] = json.dumps(state, indent=1).encode()
-        metadata = {rel: metadata[rel] for rel in sorted(metadata, key=lambda rel: rel == STATE_FILE)}
-    return Snapshot(
-        indices={tree: index for tree, index in snapshot.indices.items() if tree in trees},
-        metadata=metadata,
-        chunks={rel: size for rel, size in snapshot.chunks.items() if in_tree(rel)},
-        state=state,
-    )
-
-
-def _transfer(src: _Location, dst: _Location, rel: str) -> str:
-    """Copy one file and return its sha256, computed while it is read or written."""
+def _transfer(src: _Location, dst: _Location, rel: str, sha256: str) -> None:
+    """Copy one chunk; keep it only if its sha256, computed while it is read or written, is the expected one."""
     if dst.remote:
-        sha = src.sha256(rel)
-        storage.upload_file(src.path(rel), dst.path(rel), dst.client)
-        return sha
-    return storage.download_file(src.path(rel), dst.path(rel), src.client)
+        actual = src.sha256(rel)
+        if actual == sha256:
+            storage.upload_file(src.path(rel), dst.path(rel), dst.client)
+    else:
+        actual = storage.download_file(src.path(rel), dst.path(rel), src.client)
+        if actual != sha256:
+            dst.delete(rel)
+    if actual != sha256:
+        raise RuntimeError(f"{src.path(rel)} has sha256 {actual}, its catalog entry {sha256}; rebuild it")
+
+
+def _held_catalogs(target: _Location, splits: Sequence[str], listing: dict[str, int]) -> dict[str, dict]:
+    """The catalogs of the destination, without the entries whose chunk is gone."""
+    held = {}
+    for split in splits:
+        rel = posixpath.join(split, catalog.CATALOG_FILE)
+        if rel not in listing and posixpath.join(split, INDEX_FILE) in listing:
+            raise Refused(
+                f"{target.path(split)} has no {catalog.CATALOG_FILE}; write it first with "
+                f"python -m point_frustums.utils.catalog init --stream {target.root}"
+            )
+        held[split] = catalog.loads(target.read(rel))
+        for name in [name for name in held[split]["chunks"] if posixpath.join(split, name) not in listing]:
+            log.warning("%s is in the catalog of %s but gone, dropping its entry", name, target.path(split))
+            del held[split]["chunks"][name]
+    return held
 
 
 def sync(
     src: str,
     dst: str,
-    verify: str = "size",
     dry_run: bool = False,
     workers: int = 16,
-    allow_in_progress: bool = False,
     splits: Optional[Sequence[str]] = None,
+    parts: Optional[Sequence[str]] = None,
     stop: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[dict], None]] = None,
     client: Any = None,
 ) -> dict[str, int]:
     """
-    Copy the stream at src to dst (one local, the other s3://), see the module docstring.
-    :param splits: Copy only these datasets (e.g. ["val"]) and the root files; None: all
+    Copy the chunks of the stream at src that dst lacks (one local, the other s3://), see the module docstring.
+    :param splits: Copy only the chunks of these splits (e.g. ["val"]); None: all
+    :param parts: Copy only the chunks with these part tags (e.g. ["6", "1-5"]); None: all
     :param stop: Set to cancel at the next safe point (raises Cancelled)
-    :param on_progress: Called with {done, total, unit, phase, safe_to_cancel} after every file
-    :return: {"files": transferred files, "bytes": transferred bytes, "skipped": files that were up to date}
+    :param on_progress: Called with {done, total, unit, phase, safe_to_cancel} after every chunk
+    :return: {"files": transferred files, "bytes": transferred bytes, "skipped": selected chunks that dst holds}
     """
     if storage.is_remote(src) == storage.is_remote(dst):
         raise ValueError("Exactly one of SRC and DST has to be an s3:// URL")
@@ -282,39 +179,73 @@ def sync(
     client = client or storage.s3_client(max_pool_connections=workers * storage.TRANSFER_CONFIG.max_concurrency + 4)
     source, target = _Location(src, client), _Location(dst, client)
 
-    snapshot = take_consistent_snapshot(source)
-    if snapshot.state.get("in_progress"):
-        if target.remote and not allow_in_progress:
-            raise Refused(f"A build is in progress in {src} (pass --allow-in-progress to upload its last commit)")
-        log.warning("A build is in progress in %s, copying its last commit", src)
-    source_trees = set(snapshot.indices)
-    if splits:
-        snapshot = only_splits(snapshot, splits)
+    source_splits = sorted(posixpath.dirname(rel) for rel in source.list() if posixpath.basename(rel) == INDEX_FILE)
+    if not source_splits:
+        raise Refused(f"No <split>/{INDEX_FILE} below {src}")
+    if missing := sorted(set(splits or ()) - set(source_splits)):
+        raise Refused(f"The source has no split {', '.join(missing)} (it has {', '.join(source_splits)})")
+    sources = {}
+    for split in splits or source_splits:
+        data = source.read(posixpath.join(split, catalog.CATALOG_FILE))
+        if data is None:
+            raise Refused(
+                f"{source.path(split)} has no {catalog.CATALOG_FILE}; write it first with "
+                f"python -m point_frustums.utils.catalog init --stream {src}"
+            )
+        sources[split] = catalog.loads(data)
+    # Listed after reading the catalogs: every chunk they name is complete, a chunk missing now was deleted
+    source_listing = source.list()
+    selected: dict[str, dict[str, dict]] = {}
+    for split, cat in sources.items():
+        selected[split] = {}
+        for name, entry in cat["chunks"].items():
+            if parts is not None and str(entry["part"]) not in parts:
+                continue
+            if posixpath.join(split, name) not in source_listing:
+                log.warning("%s is in the catalog of %s but gone, not copying it", name, source.path(split))
+                continue
+            selected[split][name] = entry
+
+    build_config = source.read(BUILD_CONFIG_FILE)
+    target_config = target.read(BUILD_CONFIG_FILE)
+    if build_config is not None and target_config is not None and build_config != target_config:
+        raise Refused(f"{target.path(BUILD_CONFIG_FILE)} differs from {source.path(BUILD_CONFIG_FILE)}: other samples")
 
     listing = target.list()
-    for tree, index in snapshot.indices.items():
-        if _rel(tree, INDEX_FILE) in listing:
-            check_prefix(index, target.read(_rel(tree, INDEX_FILE)), name=_rel(tree, INDEX_FILE))
-    for rel in listing:
-        if posixpath.basename(rel) == INDEX_FILE and posixpath.dirname(rel) not in source_trees:
-            raise Refused(f"Destination holds {rel}, which the source does not have")
-    manifest = json.loads(target.read(MANIFEST_FILE) or b'{"schema": 1, "files": {}, "fingerprints": {}}')
-    files: dict[str, dict] = manifest["files"]
-
-    def up_to_date(rel: str, size: int, sha: Optional[str] = None) -> bool:
-        entry = files.get(rel, {})
-        return listing.get(rel) == size and entry.get("size") == size and (sha is None or entry.get("sha256") == sha)
-
-    # Complete local files that the manifest misses (e.g. a checkpoint was lost) are hashed instead of downloaded
-    rehash = [rel for rel, size in snapshot.chunks.items() if not target.remote and listing.get(rel) == size]
-    rehash = [rel for rel in rehash if rel not in files or files[rel].get("size") != snapshot.chunks[rel]]
-    todo = [rel for rel, size in snapshot.chunks.items() if not up_to_date(rel, size) and rel not in rehash]
-    total = sum(snapshot.chunks[rel] for rel in todo)
-    stats = {"files": 0, "bytes": 0, "skipped": len(snapshot.chunks) - len(todo) - len(rehash)}
-    log.info(
-        "%s -> %s: %d of %d chunks to copy (%.2f GB), %d to hash",
-        src, dst, len(todo), len(snapshot.chunks), total / 1e9, len(rehash),
-    )  # fmt: skip
+    held = _held_catalogs(target, list(selected), listing)
+    for split, cat in held.items():
+        cat["config"] = cat["config"] or sources[split]["config"]
+    unknown = [
+        (posixpath.dirname(rel), posixpath.basename(rel))
+        for rel in listing
+        if posixpath.dirname(rel) in held and rel.endswith(".bin")
+        and posixpath.basename(rel) not in held[posixpath.dirname(rel)]["chunks"]
+    ]  # fmt: skip
+    if strangers := [f"{split}/{name}" for split, name in unknown if name not in sources[split]["chunks"]]:
+        raise Refused(f"{dst} holds chunks that no catalog describes, e.g. {strangers[0]}; remove them or catalog them")
+    conflicts = []
+    with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        hashes = pool.map(target.sha256, [posixpath.join(split, name) for split, name in unknown])
+        for (split, name), sha in zip(unknown, hashes):
+            if sha == sources[split]["chunks"][name]["sha256"]:
+                held[split]["chunks"][name] = sources[split]["chunks"][name]
+            else:
+                conflicts.append(f"{split}/{name}")
+    conflicts += [
+        f"{split}/{name}"
+        for split, entries in selected.items()
+        for name, entry in entries.items()
+        if name in held[split]["chunks"] and held[split]["chunks"][name]["sha256"] != entry["sha256"]
+    ]
+    if conflicts:
+        raise Refused(
+            f"{len(conflicts)} chunks of {dst} have the filename but not the sha256 of those of {src}, e.g. "
+            f"{conflicts[0]}: the copies were built apart; copy into another destination or remove the chunks"
+        )
+    todo = [(split, name) for split, chunks in selected.items() for name in chunks if name not in held[split]["chunks"]]
+    total = sum(selected[split][name]["bytes"] for split, name in todo)
+    stats = {"files": 0, "bytes": 0, "skipped": sum(map(len, selected.values())) - len(todo)}
+    log.info("%s -> %s: %d chunks to copy (%.2f GB), %d held", src, dst, len(todo), total / 1e9, stats["skipped"])
     if dry_run:
         return stats
 
@@ -322,101 +253,64 @@ def sync(
         if on_progress is not None:
             on_progress({"done": stats["bytes"], "total": total, "unit": "B", "phase": phase, "safe_to_cancel": True})
 
-    def write_manifest(fingerprints: dict[str, str], keep: Optional[Sequence[str]] = None) -> None:
-        content = {
-            "schema": 1,
-            "files": files if keep is None else {rel: files[rel] for rel in keep if rel in files},
-            "fingerprints": fingerprints,
-            "synced_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-            "source": src,
-        }
-        target.write(MANIFEST_FILE, json.dumps(content, indent=1).encode())
+    def checkpoint() -> None:
+        for split, cat in held.items():
+            if cat["chunks"]:
+                target.write(posixpath.join(split, catalog.CATALOG_FILE), catalog.dumps(cat))
 
-    def copy_chunk(rel: str) -> Optional[str]:
+    def copy_chunk(split: str, name: str) -> bool:
         if stop.is_set():
-            return None
-        return target.sha256(rel) if rel in rehash else _transfer(source, target, rel)
+            return False
+        _transfer(source, target, posixpath.join(split, name), selected[split][name]["sha256"])
+        return True
 
     errors = []
     with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {pool.submit(copy_chunk, rel): rel for rel in rehash + todo}
+        pending = {pool.submit(copy_chunk, split, name): (split, name) for split, name in todo}
         last_checkpoint, since_checkpoint = time.monotonic(), 0
         while pending:
             finished, _ = cf.wait(pending, timeout=1.0, return_when=cf.FIRST_COMPLETED)
             for future in finished:
-                rel = pending.pop(future)
+                split, name = pending.pop(future)
                 try:
-                    sha = future.result()
+                    copied = future.result()
                 except Exception as err:  # pylint: disable=broad-exception-caught
                     errors.append(err)
                     stop.set()
                     continue
-                if sha is None:
+                if not copied:
                     continue
-                files[rel] = {"size": snapshot.chunks[rel], "sha256": sha}
+                held[split]["chunks"][name] = selected[split][name]
                 since_checkpoint += 1
-                if rel not in rehash:
-                    stats["files"] += 1
-                    stats["bytes"] += snapshot.chunks[rel]
+                stats["files"] += 1
+                stats["bytes"] += selected[split][name]["bytes"]
                 progress("chunks")
             if since_checkpoint and (
                 since_checkpoint >= CHECKPOINT_FILES or time.monotonic() - last_checkpoint > CHECKPOINT_S
             ):
-                write_manifest(manifest["fingerprints"])
+                checkpoint()
                 last_checkpoint, since_checkpoint = time.monotonic(), 0
     if since_checkpoint:
-        write_manifest(manifest["fingerprints"])
+        checkpoint()
     if errors:
         raise errors[0]
     if stop.is_set():
-        raise Cancelled(f"Cancelled after {stats['files']} files")
+        raise Cancelled(f"Cancelled after {stats['files']} chunks")
 
-    def commit(rel: str, data: bytes) -> None:
-        sha = hashlib.sha256(data).hexdigest()
-        if up_to_date(rel, len(data), sha):
-            return
-        target.write(rel, data)
-        files[rel] = {"size": len(data), "sha256": sha}
+    if build_config is not None and target_config is None:
+        target.write(BUILD_CONFIG_FILE, build_config)
         stats["files"] += 1
-        stats["bytes"] += len(data)
-
-    roots = {rel: data for rel, data in snapshot.metadata.items() if posixpath.dirname(rel) not in snapshot.indices}
-    for tree, index in snapshot.indices.items():
-        for rel, data in snapshot.metadata.items():
-            if rel not in roots and posixpath.dirname(rel) == tree:
-                commit(rel, data)
-        commit(_rel(tree, INDEX_FILE), index)
-    fingerprints = {tree or ".": f"sha1:{_fingerprint(index)}" for tree, index in snapshot.indices.items()}
-    expected = [*snapshot.chunks, *(rel for rel in snapshot.metadata if rel not in roots)]
-    expected += [_rel(tree, INDEX_FILE) for tree in snapshot.indices]
-    if splits:
-        # Datasets the destination holds besides the copied ones stay recorded
-        others = source_trees - set(snapshot.indices)
-        fingerprints = {k: v for k, v in manifest["fingerprints"].items() if k in others} | fingerprints
-        expected += [rel for rel in files if posixpath.dirname(rel) in others]
-    write_manifest(fingerprints, keep=expected)
-    for rel, data in roots.items():  # build_state.json is the last of them
-        commit(rel, data)
-    expected += list(roots)
-    write_manifest(fingerprints, keep=expected)
+    for split, cat in held.items():
+        if not cat["chunks"]:
+            continue
+        target.write(posixpath.join(split, catalog.CATALOG_FILE), catalog.dumps(cat))
+        index, counts = catalog.regenerate(cat)
+        if target.read(posixpath.join(split, INDEX_FILE)) != index:
+            target.write(posixpath.join(split, COUNTS_FILE), counts)
+            target.write(posixpath.join(split, INDEX_FILE), index)
+            stats["files"] += 2
     progress("metadata")
-
-    sizes = {rel: files[rel]["size"] for rel in expected}
-    if verify == "size":
-        listing = target.list()
-        bad = [rel for rel, size in sizes.items() if listing.get(rel) != size]
-    elif verify == "sha256":
-        with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            hashes = dict(zip(expected, pool.map(target.sha256, expected)))
-        bad = [rel for rel in expected if hashes[rel] != files[rel]["sha256"]]
-    else:
-        raise ValueError(f"Unknown verification '{verify}'")
-    progress("verify")
-    if bad:
-        # Forget the bad files, so that a rerun copies them again
-        write_manifest(fingerprints, keep=[rel for rel in expected if rel not in bad])
-        raise RuntimeError(f"Verification ({verify}) failed for {len(bad)} files in {dst}, e.g. {bad[0]}")
-    log.info("Synced %d files (%.2f GB), %d up to date", stats["files"], stats["bytes"] / 1e9, stats["skipped"])
+    log.info("Synced %d files (%.2f GB), %d chunks held", stats["files"], stats["bytes"] / 1e9, stats["skipped"])
     return stats
 
 
@@ -424,13 +318,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("src", help="Local directory or s3:// URL of the stream")
     parser.add_argument("dst", help="Local directory or s3:// URL (the other kind than SRC)")
-    parser.add_argument("--splits", nargs="+", help="Copy only these datasets (e.g. val) and the root files")
-    parser.add_argument("--verify", choices=("size", "sha256"), default="size")
+    parser.add_argument("--splits", nargs="+", help="Copy only the chunks of these splits (e.g. val)")
+    parser.add_argument("--parts", nargs="+", help="Copy only the chunks with these part tags (e.g. 6 or 1-5)")
     parser.add_argument("--dry-run", action="store_true", help="Only report what would be copied")
     parser.add_argument("--workers", type=int, default=16, help="Files that are transferred concurrently")
-    parser.add_argument(
-        "--allow-in-progress", action="store_true", help="Upload the last commit of a source that is still built"
-    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
 
@@ -449,8 +340,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGINT, on_signal)
     try:
         sync(
-            args.src, args.dst, verify=args.verify, dry_run=args.dry_run, workers=args.workers,
-            allow_in_progress=args.allow_in_progress, splits=args.splits, stop=stop, on_progress=on_progress,
+            args.src, args.dst, dry_run=args.dry_run, workers=args.workers, splits=args.splits, parts=args.parts,
+            stop=stop, on_progress=on_progress,
         )  # fmt: skip
     except Refused as err:
         log.error("Refused: %s", err)

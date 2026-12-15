@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import socket
 import uuid
 
@@ -9,7 +10,7 @@ import torch
 import yaml
 
 from point_frustums.dataloaders import build_streaming, describe
-from point_frustums.utils import storage, stream_sync
+from point_frustums.utils import catalog, storage, stream_sync
 
 from .test_build_streaming import CONFIG, _mini_root
 
@@ -18,8 +19,11 @@ CLASSES = ["car", "pedestrian", "barrier"]
 SECRET = "pf-test-secret-7d2e4b"
 
 
-def append_chunk(root, split, items=4, size=1000, tokens=None):
-    """Append a chunk to a synthetic litdata split, with target counts (item i has i % 3 + 1 cars) and sample tokens."""
+def append_chunk(root, split, items=4, size=1000, tokens=None, part=1):
+    """
+    Append a chunk to a synthetic litdata split, with target counts (item i has i % 3 + 1 cars), sample tokens and a
+    catalog entry tagged with the part (None: no catalog).
+    """
     split_dir = root / split
     split_dir.mkdir(parents=True, exist_ok=True)
     index_path = split_dir / "index.json"
@@ -35,6 +39,12 @@ def append_chunk(root, split, items=4, size=1000, tokens=None):
     tokens = tokens or [f"{split}-{i}" for i in range(n)]
     content = {"fingerprint": hashlib.sha1(index.encode()).hexdigest(), "counts": counts, "sample_tokens": tokens[:n]}
     torch.save(content, split_dir / "target_counts.pt")
+    if part is not None:
+        path = split_dir / catalog.CATALOG_FILE
+        entries = catalog.loads(path.read_bytes() if path.exists() else None)
+        labels = [entries["chunks"].get(c["filename"], {}).get("part", part) for c in chunks]
+        catalog.add_chunks(entries, index.encode(), content, labels, lambda n: storage.sha256_file(str(split_dir / n)))
+        path.write_bytes(catalog.dumps(entries))
 
 
 def write_state(root, parts, e1=False):
@@ -141,7 +151,7 @@ def test_unreachable_remote_keeps_last_values(stream, tmp_path, monkeypatch):
     r2 = locations(first)["r2"]
     assert r2["status"] == "unreachable" and r2["as_of"] is None and r2["profile"] == "pf-missing"
     assert "ProfileNotFound" in r2["error"]
-    assert locations(first)["local"]["prefix_of"] is None and not first["warnings"]
+    assert "compare" not in locations(first)["r2"] and not first["warnings"]
 
     # The last values read stay, with their time, when the remote cannot be read now
     previous = json.loads(json.dumps(first))
@@ -152,41 +162,40 @@ def test_unreachable_remote_keeps_last_values(stream, tmp_path, monkeypatch):
     assert r2["status"] == "unreachable" and r2["as_of"] == "2026-12-01T00:00:00Z" and r2["parts"] == ["1", "2"]
 
 
-def test_check_prefix(stream, tmp_path):
-    def read(root):
-        return describe.read_location("x", str(root), n_classes=len(CLASSES))
+def test_compare_by_chunk_hashes(stream, tmp_path):
+    """Ensure that copies are compared per split by chunk hash and that only a conflict is a warning."""
+
+    def read(root, location_id):
+        return describe.read_location(location_id, str(root), n_classes=len(CLASSES))
 
     local = tmp_path / "local"
-    append_chunk(local, "train")
-    append_chunk(local, "val", items=3)
-    write_state(local, [1])
-    remote = read(stream)
-    remote.location["id"] = "r2"
-    # The chunk names and sizes of the local copy are a prefix of the remote ones
-    assert describe.check_prefix(read(local), remote) is None
-    write_state(local, [2])
-    assert "parts ['2'] are not a prefix" in describe.check_prefix(read(local), remote)
-    write_state(local, [1])
-    for _ in range(2):
-        append_chunk(local, "train")
-    assert "local train is ahead" in describe.check_prefix(read(local), remote)
-    other = tmp_path / "other"
-    append_chunk(other, "train", size=999)
-    write_state(other, [1])
-    assert "local diverges from r2" in describe.check_prefix(read(other), remote)
+    append_chunk(local, "train", part=2)
+    remote = read(stream, "r2")
+    assert remote.location["parts"] == ["1"] and read(local, "local").location["parts"] == ["2"]
+    splits, warnings = describe.compare(read(local, "local"), remote)
+    # The local train chunk-0-0.bin has other content than the remote one
+    assert splits == {"train": {"same": 0, "only_here": 1, "only_local": 0, "conflicts": ["chunk-0-0.bin"]}}
+    assert warnings == ["r2 and local differ on 1 train chunks, e.g. chunk-0-0.bin"]
+
+    same = tmp_path / "same"
+    shutil.copytree(stream, same)
+    append_chunk(same, "train", part=2)
+    splits, warnings = describe.compare(read(same, "local"), remote)
+    assert splits["train"] == {"same": 2, "only_here": 0, "only_local": 1, "conflicts": []} and not warnings
+    assert splits["val"] == {"same": 1, "only_here": 0, "only_local": 0, "conflicts": []}
 
 
-def test_a_copy_with_fewer_splits_is_compared_on_the_splits_it_has(stream, tmp_path):
-    """Ensure that a remote copy holding only some splits is not reported as diverging from the local stream."""
-    local = tmp_path / "local"
-    append_chunk(local, "train")
-    append_chunk(local, "val", items=3)
-    write_state(local, [1])
-    only_val = tmp_path / "only_val"
-    append_chunk(only_val, "val", items=3)
-    write_state(only_val, [1])
-    remote = describe.read_location("r2", str(only_val), n_classes=len(CLASSES))
-    assert describe.check_prefix(describe.read_location("x", str(local), n_classes=len(CLASSES)), remote) is None
+def test_a_location_without_catalog_is_described_but_not_compared(stream, tmp_path):
+    """Ensure that a copy without catalog keeps the parts of build_state.json, a note and no comparison."""
+    old = tmp_path / "old"
+    append_chunk(old, "train", part=None)
+    write_state(old, [1, 2])
+    write_build_config(old)
+    read = describe.read_location("local", str(old), n_classes=len(CLASSES))
+    assert read.location["note"] == "no catalog" and read.location["parts"] == ["1", "2"] and not read.hashes
+    descriptor = describe.describe(str(old), remote=str(stream), remote_id="r2")
+    validate(descriptor)
+    assert "compare" not in locations(descriptor)["r2"] and not descriptor["warnings"]
 
 
 def test_quick_keeps_full_results_until_the_stream_changes(stream):
@@ -268,31 +277,31 @@ def bucket(endpoint, monkeypatch, tmp_path):
     return f"s3://{name}/stream"
 
 
-def test_remote_prefix_ok_and_diverged(stream, bucket, tmp_path):
+def test_remote_compared_by_hash(stream, bucket, tmp_path):
+    """Ensure that a remote copy is read with its catalogs and compared with the local copy by chunk hash."""
     assert stream_sync.main([str(stream), bucket]) == 0
     local = tmp_path / "local"
     assert stream_sync.main([bucket, str(local)]) == 0
     # The remote grew by one part
-    append_chunk(stream, "train")
-    write_state(stream, [1, 2], e1=True)
+    append_chunk(stream, "train", part=2)
     assert stream_sync.main([str(stream), bucket]) == 0
 
     descriptor = describe.describe(str(local), remote=bucket, remote_id="r2")
     validate(descriptor)
-    r2, loc = locations(descriptor)["r2"], locations(descriptor)["local"]
-    assert r2["status"] == "ok" and r2["kind"] == "s3" and r2["parts"] == ["1", "2"] and "part_entries" in r2
+    r2 = locations(descriptor)["r2"]
+    assert r2["status"] == "ok" and r2["kind"] == "s3" and r2["parts"] == ["1", "2"] and "note" not in r2
     assert r2["splits"]["train"]["items"] == 12 and r2["splits"]["train"]["objects"][0] == 4 * (1 + 2 + 3)
-    assert loc["prefix_of"] == "r2" and not descriptor["warnings"]
-    assert SECRET not in json.dumps(descriptor)
+    assert r2["compare"]["train"] == {"same": 2, "only_here": 1, "only_local": 0, "conflicts": []}
+    assert not descriptor["warnings"] and SECRET not in json.dumps(descriptor)
 
     # A local chunk that differs from the remote one
     (local / "train" / "chunk-0-1.bin").write_bytes(b"x")
-    index = json.loads((local / "train" / "index.json").read_text())
-    index["chunks"][1]["chunk_bytes"] = 1
-    (local / "train" / "index.json").write_text(json.dumps(index))
+    entries = catalog.loads((local / "train" / catalog.CATALOG_FILE).read_bytes())
+    entries["chunks"]["chunk-0-1.bin"]["sha256"] = hashlib.sha256(b"x").hexdigest()
+    (local / "train" / catalog.CATALOG_FILE).write_bytes(catalog.dumps(entries))
     descriptor = describe.describe(str(local), remote=bucket, remote_id="r2")
-    assert locations(descriptor)["local"]["prefix_of"] is None
-    assert descriptor["warnings"] and descriptor["warnings"][0].startswith("local diverges from r2")
+    assert locations(descriptor)["r2"]["compare"]["train"]["conflicts"] == ["chunk-0-1.bin"]
+    assert descriptor["warnings"][0].startswith("r2 and local differ on 1 train chunks")
 
 
 def test_remote_absent_and_unreachable(stream, bucket, monkeypatch):

@@ -9,9 +9,12 @@ metadata and one part of raw data at a time (~15-20GB for the lidar of one part)
 litdata uploads every chunk as soon as it is written and removes it locally.
 
 Next to the index.json of each split, target_counts.pt holds the number of targets per class of every item (in the
-order of the litdata indices) for weighted sampling and the sample tokens of the items. build_state.json in the output
-directory lists the parts that are done. Both are rewritten after each part, so an interrupted build resumes with the
-first part that is not done; samples that are already stored are skipped.
+order of the litdata indices) for weighted sampling and the sample tokens of the items, and catalog.json an entry per
+chunk tagged with the part it was built from (point_frustums.utils.catalog; written after the target counts, it also
+catches up on chunks that an interrupted run of the part stored). build_state.json in the output directory lists the
+parts that are done. All are rewritten after each part, so an interrupted build resumes with the first part that is not
+done; samples that are already stored are skipped. A stream built before catalogs is refused until it is converted
+with `python -m point_frustums.utils.catalog init`.
 
 build_state.json (schema 1) also holds per part the items, chunks and bytes it added per split, when, from which
 commit and source it was built, and the totals, which always equal the sums over the index.json of the splits:
@@ -33,10 +36,9 @@ An interrupted build is safe to resume:
 - build_config.yaml in the output directory pins the dataset settings that change the stored samples
   (STORED_SAMPLE_FIELDS); an append with different settings is refused.
 
-With --mirror s3://..., a local build copies the stream to the bucket after each part (point_frustums.utils.
-stream_sync). The local stream must stay a prefix of the mirror: the build refuses to start if the mirror holds chunks
-that the local stream does not (then build the next parts straight into the bucket with --output s3://...), and first
-copies what an earlier run failed to copy.
+With --mirror s3://..., a local build copies the chunks the bucket lacks after each part (point_frustums.utils.
+stream_sync), and first copies what an earlier run failed to copy. The bucket may hold chunks that the local stream
+does not; a chunk of the same name with other content is a conflict and stops the build.
 
 Started as an expmgr job (EXPMGR_PROGRESS set), the build reports its progress there: the archive bytes read, the
 phase ("part 4: download|optimize|cleanup|mirror") and whether a cancel stops it at once (safe_to_cancel).
@@ -88,7 +90,7 @@ from point_frustums.dataloaders.sampling import (
     read_target_counts,
     write_target_counts,
 )
-from point_frustums.utils import storage, stream_sync
+from point_frustums.utils import catalog, storage, stream_sync
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
 NUSCENES_URL = "https://d36yt3mvayqw5m.cloudfront.net/public/v1.0"
@@ -399,6 +401,11 @@ def remove_orphaned_chunks(split_dir: str, allow_unindexed: bool = False) -> lis
     if os.path.exists(index_path):
         with open(index_path, encoding="utf-8") as f:
             referenced = {chunk["filename"] for chunk in json.load(f)["chunks"]}
+    # A sync that was cancelled before it regenerated the index has cataloged its chunks already
+    catalog_path = os.path.join(split_dir, catalog.CATALOG_FILE)
+    if os.path.exists(catalog_path):
+        with open(catalog_path, "rb") as f:
+            referenced |= set(catalog.loads(f.read())["chunks"])
     orphaned = sorted(name for name in os.listdir(split_dir) if name.startswith("chunk-") and name not in referenced)
     if orphaned and not referenced and not allow_unindexed:
         raise RuntimeError(
@@ -437,17 +444,6 @@ def _unaccounted(totals: dict[str, dict[str, int]], entries: Iterable[dict]) -> 
 
 def _now() -> str:
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def check_mirror(output_dir: str, mirror: str) -> None:
-    """Raise stream_sync.Refused unless the chunks of every split of the mirror are a prefix of the local ones."""
-    for split in SPLITS:
-        remote = storage.join(mirror, split, INDEX_FILE)
-        if not storage.exists(remote):
-            continue
-        local = storage.join(output_dir, split, INDEX_FILE)
-        local_index = storage.read_bytes(local) if storage.exists(local) else b'{"chunks": []}'
-        stream_sync.check_prefix(local_index, storage.read_bytes(remote), name=remote)
 
 
 def mirror_stream(output_dir: str, mirror: str) -> None:
@@ -687,9 +683,10 @@ class StreamingBuild:
         self.in_progress = None
         self.write_state()
 
-    def add_available_samples(self) -> dict[str, int]:
+    def add_available_samples(self, part: catalog.Part = None) -> dict[str, int]:
         """
         Optimize and append all samples whose sensor data files are on disk and that are not yet in the dataset.
+        :param part: The part label of the new chunks in the catalog
         :return: The number of added samples per split
         """
         added = {}
@@ -721,8 +718,37 @@ class StreamingBuild:
                 self.tokens[split].extend(tokens)
                 self.counts[split] = torch.cat([self.counts[split], self.all_counts(split)[indices]])
                 write_target_counts(split_dir, self.counts[split], self.tokens[split])
+            self.update_catalog(split, part)
             added[split] = len(indices)
         return added
+
+    def update_catalog(self, split: str, part: catalog.Part) -> None:
+        """Add the chunks of the index that the catalog lacks, tagged with the part (after the target counts)."""
+        split_dir = storage.join(self.output_dir, split)
+        if not storage.exists(storage.join(split_dir, INDEX_FILE)):
+            return
+        path = storage.join(split_dir, catalog.CATALOG_FILE)
+        entries = catalog.loads(storage.read_bytes(path) if storage.exists(path) else None)
+        index = storage.read_bytes(storage.join(split_dir, INDEX_FILE))
+        counts = {"counts": self.counts[split], "sample_tokens": self.tokens[split]}
+        labels = [part] * len(json.loads(index)["chunks"])
+        client = storage.s3_client() if storage.is_remote(split_dir) else None
+
+        def sha256(name: str) -> str:
+            return storage.sha256(storage.join(split_dir, name), client)
+
+        if catalog.add_chunks(entries, index, counts, labels, sha256):
+            storage.write_bytes(catalog.dumps(entries), path)
+
+    def uncataloged_splits(self) -> list[str]:
+        """The splits with chunks of parts that are done but without catalog: built before catalogs."""
+        return [
+            split
+            for split in SPLITS
+            if self.parts_done
+            and storage.exists(storage.join(self.output_dir, split, INDEX_FILE))
+            and not storage.exists(storage.join(self.output_dir, split, catalog.CATALOG_FILE))
+        ]
 
     def all_counts(self, split: str) -> torch.Tensor:
         """The targets per class of all samples of the split (from the metadata, no sensor data required)."""
@@ -755,7 +781,7 @@ def build(
     :param source_url: Base URL of the nuScenes archives
     :param source_dir: A directory with (manually) downloaded archives, used instead of source_url where present
     :param fetch_part: Override how the raw files of a part are obtained (returns the paths of the files to delete)
-    :param mirror: An s3:// URL to copy the (local) stream to after each part; it must hold a prefix of the stream
+    :param mirror: An s3:// URL to copy the chunks of the (local) stream to after each part
     """
     if mirror is not None and (storage.is_remote(output_dir) or not storage.is_remote(mirror)):
         raise ValueError(f"A mirror needs a local output directory and an s3:// URL, not {output_dir} and {mirror}")
@@ -765,6 +791,11 @@ def build(
     if parts is not None:
         ensure_metadata(data_root, dataset_config.version, dataset_config.load_can, source_url)
     state = StreamingBuild(datamodule, output_dir, num_workers=num_workers, chunk_bytes=chunk_bytes)
+    if uncataloged := state.uncataloged_splits():
+        raise RuntimeError(
+            f"{output_dir} has no catalog for {', '.join(uncataloged)} (built before catalogs); convert it first with "
+            f"python -m point_frustums.utils.catalog init --stream {output_dir}"
+        )
 
     if parts is None:
         added = state.add_available_samples()
@@ -772,16 +803,8 @@ def build(
         return
     if state.state() != state.stored_state:  # The backfill of a file from before schema 1, or a stale in_progress
         state.write_state()
-    if mirror is not None:
-        try:
-            check_mirror(output_dir, mirror)
-        except stream_sync.Refused as err:
-            raise RuntimeError(
-                f"{err}: {mirror} holds chunks that {output_dir} does not, a local build would diverge from it. Build "
-                f"the next parts straight into it with --output {mirror} (without --mirror)."
-            ) from err
-        if state.totals:
-            mirror_stream(output_dir, mirror)  # Catch up on a copy that failed or was interrupted
+    if mirror is not None and state.totals:
+        mirror_stream(output_dir, mirror)  # Catch up on a copy that failed or was interrupted
 
     progress = JobProgress(n_parts=sum(not state.is_done(part) for part in parts))
 
@@ -825,7 +848,7 @@ def build(
             # A cancel now waits until the part is done (see Termination)
             progress.update(f"part {part}: optimize", safe_to_cancel=False)
             with termination:
-                added = state.add_available_samples()
+                added = state.add_available_samples(part)
                 state.mark_done(part, source=part_source(part))
                 progress.update(f"part {part}: cleanup", safe_to_cancel=False)
                 clean_up(part, files)
