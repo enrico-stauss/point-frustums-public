@@ -10,6 +10,7 @@ A catalog: if you are changing X, open these cards before you start. First-order
 | box encoding, losses, detections | [point-frustums-runtime](../objects/model/point-frustums-runtime.md), [nds-metric](../objects/model/nds-metric.md) | old checkpoints decode wrongly; NMS changes mAP directly |
 | OT config or solver | [target-assignment](../objects/model/target-assignment.md), [sinkhorn](../objects/ops/sinkhorn.md) | positives count vs quality trade-off; float32 underflow |
 | FPN levels, head sharing | [fpn-neck-head](../objects/model/fpn-neck-head.md), [target-assignment](../objects/model/target-assignment.md) | level eligibility set by RF bounds, not learned |
+| sample format, class aliases, a second dataset | [sample-format](../objects/data/sample-format.md), [nuscenes-data](../objects/data/nuscenes-data.md), [nds-metric](../objects/model/nds-metric.md) | the label scope (classes and region a dataset annotates); evaluation rules come from the eval dataset; class indices differ per dataset |
 | dataset, streaming format, sampling | [nuscenes-data](../objects/data/nuscenes-data.md), [augmentations](../objects/data/augmentations.md) | re-export of the stream needs raw data that is not on disk |
 | normalization stats | [augmentations](../objects/data/augmentations.md), [configs](../objects/data/configs.md) | input distribution of every model; comparability |
 | repo configs | [configs](../objects/data/configs.md), [expmgr](../objects/tooling/expmgr.md) | the baseline of every new group; expmgr resolves overlays against the base commit |

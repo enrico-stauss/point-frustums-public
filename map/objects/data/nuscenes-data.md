@@ -31,7 +31,7 @@ Raw trainval lidar is too large to keep on disk, so it is converted part by part
 
 ## Connected to
 
-- **owns:** the sample dict format consumed by [augmentations](augmentations.md) and the model.
+- **produces:** the [sample format](sample-format.md) (canonical across datasets), consumed by [augmentations](augmentations.md) and the model.
 - **joins:** [configs](configs.md); the local streams under `litdata/` (mini stream in the EGO frame, trainval stream in LIDAR_TOP).
 - **looks-like-but-is-not:** `scripts/prepare_nuscenes_dataset.py` (downloads raw archives; not the streaming build).
 

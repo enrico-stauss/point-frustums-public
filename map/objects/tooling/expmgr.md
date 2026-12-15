@@ -39,6 +39,7 @@ For people: `tools/expmgr/docs/architecture.md` (layers, state chart, restart st
 
 - **joins:** [configs](../data/configs.md) (validation with `--print_config`, config diff vs baseline), [training-logs](training-logs.md) (worktrees, imported runs), [point-frustums-runtime](../model/point-frustums-runtime.md) (logged tag names, checkpoints for ledgers and renders).
 - **looks-like-but-is-not:** the older status dashboard `training_logs/dashboard/` (port 8765, gitignored), which expmgr supersedes.
+- **decided:** expmgr owns the media types (frame, image, camera view, ledger), their writers and views; producers live in the project ([decision](../../decisions/2026-12-15-media-types-and-canonical-sample.md)).
 
 ## If you change this
 
