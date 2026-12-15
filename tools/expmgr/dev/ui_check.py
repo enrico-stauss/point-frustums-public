@@ -64,6 +64,9 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+            if label == "pointclouds":
+                # The frame's dataset and annotated region, for the caller to check
+                steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})
             if label == "system" and any(k["scope"] == "global" for k in kinds):
                 # The form of the first job of the project: open, check, close
                 steps.append({"eval": "document.querySelector('#sys [data-kind]').click(); 1", "settle": 1.5})

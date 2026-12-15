@@ -1,8 +1,11 @@
+import json
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from point_frustums.augmentations.augmentations_other import NormalizationParameters, Normalize, de_normalize
-from point_frustums.logging.frames import build_frame, top_detections
+from point_frustums.logging.frames import build_frame, dataset_id, top_detections
 
 
 def normalized_sample(n: int = 500, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -47,3 +50,11 @@ def test_top_detections():
     top = top_detections(detections, max_detections=2, min_score=0.05)
     assert top["score"].tolist() == pytest.approx([0.9, 0.6]) and top["class"].tolist() == [1, 3]
     assert top_detections(None) is None
+
+
+def test_dataset_id_from_the_stream_descriptor_else_the_config(tmp_path):
+    config = SimpleNamespace(name="nuScenes", version="v1.0-trainval")
+    assert dataset_id(SimpleNamespace(dataset=config, streaming_data_root=None)) == "nuscenes/v1.0-trainval"
+    (tmp_path / "dataset.json").write_text(json.dumps({"id": "nuscenes-trainval-lidar"}))
+    assert dataset_id(SimpleNamespace(dataset=config, streaming_data_root=str(tmp_path))) == "nuscenes-trainval-lidar"
+    assert dataset_id(None) is None

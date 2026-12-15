@@ -36,8 +36,10 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
   movable) and re-imported every 5 min while their training runs; that discovery is specific to this repository, the
   event import itself is not.
-- **Point clouds** are logged compactly (≤ 60k points, int16 cm + intensity, ~220 kB per frame compressed) and rendered
-  with WebGL; the browser inflates and uploads them to the GPU without per-point JavaScript.
+- **Point clouds** are logged compactly (≤ 60k points, int16 cm + a byte per named channel, by default the intensity,
+  ~220 kB per frame compressed) and rendered with WebGL; the browser inflates and uploads them to the GPU without
+  per-point JavaScript. The viewer colours by any stored channel; a frame's optional annotated region (`region`, e.g.
+  an azimuth range for a front-camera-only dataset) is drawn, and points and boxes outside it are dimmed.
 
 ## Running it
 

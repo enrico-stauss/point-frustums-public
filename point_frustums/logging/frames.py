@@ -3,6 +3,8 @@ Build a Frame from one sample of a batch: the points are de-normalized once here
 parameters from the sample's metadata), all loggers then share the same frame.
 """
 
+import json
+import os
 from collections.abc import Mapping, Sequence
 
 import torch
@@ -21,6 +23,22 @@ def denormalized_points(points: torch.Tensor, metadata: Mapping) -> torch.Tensor
         std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)
         points[:, channels] = points[:, channels] * std + mean
     return points
+
+
+def dataset_id(datamodule) -> str | None:
+    """
+    The id of the data a frame is from: the id in the stream's expmgr descriptor (`<stream>/dataset.json`) if the
+    stream is local and has one, else `<name>/<version>` of the dataset config (as expmgr's ledger names it)
+    """
+    stream = getattr(datamodule, "streaming_data_root", None)
+    if stream and os.path.isdir(stream):
+        try:
+            with open(os.path.join(stream, "dataset.json"), encoding="utf-8") as fp:
+                return json.load(fp)["id"]
+        except (OSError, ValueError, KeyError):
+            pass
+    name = getattr(getattr(datamodule, "dataset", None), "name", None)
+    return None if name is None else f"{name}/{getattr(datamodule.dataset, 'version', '')}".lower()
 
 
 def lower_z_threshold(coos: str | None, metadata: Mapping) -> float:
@@ -72,11 +90,13 @@ def build_frame(
     max_points: int | None = None,
     max_detections: int = 300,
     min_score: float = 0.05,
+    dataset: str | None = None,
 ) -> Frame:
     """
     :param points: the (normalized) points of the sample as the model received them
     :param metadata: the sample's metadata (sample token, scene, augmentations log, sensor calibration)
     :param coos: the frame of the annotations ("EGO", "LIDAR_TOP"), for the ground height
+    :param dataset: the id of the dataset (`dataset_id`)
     """
     points = denormalized_points(points, metadata)
     return Frame(
@@ -91,4 +111,5 @@ def build_frame(
         epoch=epoch,
         lower_z_threshold=lower_z_threshold(coos, metadata),
         n_points_raw=len(points),
+        dataset=dataset,
     )

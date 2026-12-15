@@ -11,7 +11,9 @@ Tables
 - events(wall_time, kind, step, epoch, data): fit/epoch/validation boundaries and exceptions
 - images(id, tag, step, wall_time, mime, data)
 - pointclouds(id, tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes): `points` is a zlib
-  compressed array of N records [x, y, z: int16 in cm, intensity: uint8, pad: uint8], `boxes` JSON with box corners
+  compressed array of N records [x, y, z: int16 in cm, one uint8 per channel, pad to an even size] (see
+  pointcloud.py), `meta` JSON (`channels`: their names, default ["intensity"]; `region`: the annotated region, null =
+  everything; `dataset`: the dataset id), `boxes` JSON with box corners
 """
 
 import json

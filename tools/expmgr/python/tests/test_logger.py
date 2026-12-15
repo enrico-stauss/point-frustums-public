@@ -115,8 +115,29 @@ def test_media(tmp_path, no_expmgr_env):
     assert np.allclose(decode_points(blob), points.numpy(), atol=0.01)
     meta, boxes = json.loads(meta), json.loads(boxes)
     assert meta["classes"] == ["a", "b", "c"] and meta["sample_token"] == "token" and meta["n_points_raw"] == 2
+    assert meta["channels"] == ["intensity"] and meta["region"] is None and meta["dataset"] is None
     assert boxes["gt"] == [{"c": 2, "k": [100] * 24}]
     assert boxes["det"] == [{"c": 1, "k": [100] * 24, "s": 0.9, "v": [100, -200]}]
+
+
+def test_pointcloud_channels_region_and_dataset(tmp_path, no_expmgr_env):
+    logger = ExpmgrLogger(path=str(tmp_path / "m.db"), save_dir=str(tmp_path))
+    points = np.array([[1.0, 2.0, 3.0, 100.0, 20.0, 9.0], [-1.0, 0.5, 0.0, 7.0, 40.0, 9.0]])
+    region = {"kind": "azimuth_range", "min_deg": -40, "max_deg": 40}
+    logger.log_pointcloud("val/0", 1, points, source="val", channels=["intensity", "age"], region=region,
+                          dataset="kitti/object")  # fmt: skip
+    # Region and dataset in the meta (as a writer for older packages passes them) count the same
+    logger.log_pointcloud("val/1", 1, points[:, :3], source="val", meta={"region": region, "dataset": "kitti/object"})
+    with pytest.raises(ValueError, match="2 channels named"):
+        logger.log_pointcloud("val/2", 1, points[:, :4], source="val", channels=["intensity", "age"])
+    logger.save()
+    (meta0, blob0), (meta1, blob1) = rows(logger.path, "SELECT meta, points FROM pointclouds ORDER BY tag")
+    meta0, meta1 = json.loads(meta0), json.loads(meta1)
+    assert meta0["channels"] == ["intensity", "age"] and meta1["channels"] == []
+    for meta in (meta0, meta1):
+        assert meta["region"] == region and meta["dataset"] == "kitti/object"
+    assert np.allclose(decode_points(blob0, 2), points[:, :5], atol=0.01)
+    assert np.allclose(decode_points(blob1, 0), points[:, :3], atol=0.01)
 
 
 @pytest.mark.parametrize("frames", [True, False])

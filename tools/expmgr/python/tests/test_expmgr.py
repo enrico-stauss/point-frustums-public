@@ -54,6 +54,29 @@ def test_pointcloud_roundtrip_and_subsampling():
     assert boxes[0] == {"c": 3, "k": [123] * 24, "s": 0.912}
 
 
+def test_pointcloud_default_bytes_are_unchanged_and_channels_are_stored():
+    import zlib
+
+    rng = np.random.default_rng(1)
+    xyz = rng.uniform(-50, 50, size=(300, 3)).astype(np.float32)
+    values = rng.uniform(0, 255, size=(300, 3)).astype(np.float32)
+    # The records before the named channels: x, y, z int16 cm, intensity uint8, pad
+    legacy = np.zeros(300, dtype=[("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("i", "u1"), ("pad", "u1")])
+    q = np.round(xyz * 100).astype(np.int16)
+    legacy["x"], legacy["y"], legacy["z"], legacy["i"] = q[:, 0], q[:, 1], q[:, 2], values[:, 0].astype(np.uint8)
+    assert encode_points(xyz, values[:, 0], 1000)[0] == zlib.compress(legacy.tobytes(), level=6)
+    assert encode_points(xyz, values[:, :1], 1000)[0] == zlib.compress(legacy.tobytes(), level=6)
+    legacy["i"] = 0
+    assert encode_points(xyz, None, 1000)[0] == zlib.compress(legacy.tobytes(), level=6)
+    # Two channels fill the pad byte, three need one: records of 8 and 10 bytes
+    for n_channels, size in ((2, 8), (3, 10)):
+        blob, n = encode_points(xyz, values[:, :n_channels], 1000)
+        assert len(zlib.decompress(blob)) == n * size
+        decoded = decode_points(blob, n_channels)
+        assert decoded.shape == (300, 3 + n_channels)
+        assert np.array_equal(decoded[:, 3:], values[:, :n_channels].astype(np.uint8))
+
+
 def launch(tmp_path, env: dict | None = None, **kwargs):
     run_dir = str(tmp_path / "run")
     config = write_config(str(tmp_path / "experiment.yaml"), run_dir, **kwargs)

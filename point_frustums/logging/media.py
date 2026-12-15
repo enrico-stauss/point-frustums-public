@@ -22,6 +22,9 @@ class Frame:
     :param epoch: the training epoch the frame was logged in
     :param lower_z_threshold: points below this height are the ground (hidden by the 3D viewers)
     :param n_points_raw: the number of points before the subsampling to max_points
+    :param channels: the names of the point columns after x, y, z that are logged (in this order, values in 0..255)
+    :param region: the annotated region (None: everything), e.g. {"kind": "azimuth_range", "min_deg", "max_deg"}
+    :param dataset: the id of the dataset the sample is from
     """
 
     points: torch.Tensor
@@ -35,6 +38,9 @@ class Frame:
     epoch: int | None = None
     lower_z_threshold: float = 0.0
     n_points_raw: int = 0
+    channels: tuple[str, ...] = ("intensity",)
+    region: dict | None = None
+    dataset: str | None = None
 
     kind = "frame"
 
