@@ -54,7 +54,7 @@ import yaml
 from expmgr import job
 from expmgr.pointcloud import encode_points
 
-from point_frustums.logging.frames import denormalized_points
+from point_frustums.logging.frames import dataset_id, denormalized_points
 
 from .cameras import camera_views, coos_of
 from .render import class_names
@@ -95,24 +95,13 @@ def in_boxes(xyz: np.ndarray, center: np.ndarray, wlh: np.ndarray, orientation: 
 
 def dataset_identity(dm, split: str) -> dict:
     """
-    The data the ledger's frames come from: the id of the stream's expmgr descriptor (`<stream>/dataset.json`) if there
-    is one, else `<name>/<version>` of the dataset config, the stream, and the sha1 of the split's index.json (the
-    frames of two ledgers with the same fingerprint, split and frame count are the same samples)
+    The data the ledger's frames come from: its id (as the logged frames name it), the stream, and the sha1 of the
+    split's index.json (the frames of two ledgers with the same fingerprint, split and frame count are the same samples)
     """
-    config = getattr(dm, "dataset", None)
-    ident = {
-        "id": f"{getattr(config, 'name', 'unknown')}/{getattr(config, 'version', '')}".lower(),
-        "stream": None,
-        "fingerprint": None,
-    }
+    ident = {"id": dataset_id(dm), "stream": None, "fingerprint": None}
     stream = getattr(dm, "streaming_data_root", None)
     if stream and os.path.isdir(stream):
         ident["stream"] = stream
-        try:
-            with open(os.path.join(stream, "dataset.json"), encoding="utf-8") as fp:
-                ident["id"] = json.load(fp)["id"]
-        except (OSError, ValueError, KeyError):
-            pass
         try:
             with open(os.path.join(stream, split, "index.json"), "rb") as fp:
                 ident["fingerprint"] = "sha1:" + hashlib.sha1(fp.read()).hexdigest()
