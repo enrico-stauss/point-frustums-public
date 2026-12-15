@@ -3,7 +3,8 @@ Copy a litdata stream between a local directory and S3-compatible object storage
 direction. A stream is a directory holding one or more optimized litdata datasets (every directory with an index.json,
 e.g. train/ and val/), their sidecars (e.g. target_counts.pt) and root files (e.g. build_state.json).
 
-    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--verify size|sha256] [--dry-run]
+    AWS_PROFILE=<profile> python -m point_frustums.utils.stream_sync SRC DST [--splits val ...] [--verify size|sha256]
+        [--dry-run]
 
 Credentials and the endpoint come only from the AWS configuration chain (see point_frustums.utils.storage), never
 from arguments, and nothing is logged but URLs.
@@ -16,6 +17,10 @@ recorded in its stream_manifest.json are skipped (an interrupted sync resumes th
 its chunk list is not a prefix of the source's (diverged or ahead). Files are committed in an order such that a reader
 sees the old or the new state, or fails loudly on a fingerprint mismatch: chunks, then per dataset the sidecars and
 index.json, then stream_manifest.json, then the root files with build_state.json last.
+
+`--splits` copies only the named datasets (with the root files): the whole source is still checked, the totals in
+build_state.json are cut to the copied datasets, and other datasets the destination already holds are kept. A bucket
+can so hold a part of a stream, e.g. only val to stay within a free tier.
 
 Exit codes: 0 done, 1 failed, 2 refused (inconsistent source or diverged destination), 3 cancelled (SIGTERM/SIGINT;
 the files that are complete are kept and recorded, a rerun resumes).
@@ -217,6 +222,32 @@ def take_consistent_snapshot(src: _Location) -> Snapshot:
     raise AssertionError("unreachable")
 
 
+def only_splits(snapshot: Snapshot, splits: Sequence[str]) -> Snapshot:
+    """The part of the snapshot that belongs to the given datasets, plus the root files (build_state.json cut to them)"""
+    missing = sorted(set(splits) - set(snapshot.indices))
+    if missing:
+        raise Refused(f"The source has no dataset {', '.join(missing)} (it has {', '.join(sorted(snapshot.indices))})")
+    trees = set(splits)
+
+    def in_tree(rel: str) -> bool:
+        return posixpath.dirname(rel) in trees
+
+    roots = {rel: data for rel, data in snapshot.metadata.items() if posixpath.dirname(rel) not in snapshot.indices}
+    metadata = {rel: data for rel, data in snapshot.metadata.items() if in_tree(rel)} | roots
+    state = snapshot.state
+    if state.get("totals") and set(state["totals"]) - trees:
+        # A reader of the copy checks the totals against its indices: keep only those of the copied datasets
+        state = {**state, "totals": {tree: t for tree, t in state["totals"].items() if tree in trees}}
+        metadata[STATE_FILE] = json.dumps(state, indent=1).encode()
+        metadata = {rel: metadata[rel] for rel in sorted(metadata, key=lambda rel: rel == STATE_FILE)}
+    return Snapshot(
+        indices={tree: index for tree, index in snapshot.indices.items() if tree in trees},
+        metadata=metadata,
+        chunks={rel: size for rel, size in snapshot.chunks.items() if in_tree(rel)},
+        state=state,
+    )
+
+
 def _transfer(src: _Location, dst: _Location, rel: str) -> str:
     """Copy one file and return its sha256, computed while it is read or written."""
     if dst.remote:
@@ -233,12 +264,14 @@ def sync(
     dry_run: bool = False,
     workers: int = 16,
     allow_in_progress: bool = False,
+    splits: Optional[Sequence[str]] = None,
     stop: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[dict], None]] = None,
     client: Any = None,
 ) -> dict[str, int]:
     """
     Copy the stream at src to dst (one local, the other s3://), see the module docstring.
+    :param splits: Copy only these datasets (e.g. ["val"]) and the root files; None: all
     :param stop: Set to cancel at the next safe point (raises Cancelled)
     :param on_progress: Called with {done, total, unit, phase, safe_to_cancel} after every file
     :return: {"files": transferred files, "bytes": transferred bytes, "skipped": files that were up to date}
@@ -254,13 +287,16 @@ def sync(
         if target.remote and not allow_in_progress:
             raise Refused(f"A build is in progress in {src} (pass --allow-in-progress to upload its last commit)")
         log.warning("A build is in progress in %s, copying its last commit", src)
+    source_trees = set(snapshot.indices)
+    if splits:
+        snapshot = only_splits(snapshot, splits)
 
     listing = target.list()
     for tree, index in snapshot.indices.items():
         if _rel(tree, INDEX_FILE) in listing:
             check_prefix(index, target.read(_rel(tree, INDEX_FILE)), name=_rel(tree, INDEX_FILE))
     for rel in listing:
-        if posixpath.basename(rel) == INDEX_FILE and posixpath.dirname(rel) not in snapshot.indices:
+        if posixpath.basename(rel) == INDEX_FILE and posixpath.dirname(rel) not in source_trees:
             raise Refused(f"Destination holds {rel}, which the source does not have")
     manifest = json.loads(target.read(MANIFEST_FILE) or b'{"schema": 1, "files": {}, "fingerprints": {}}')
     files: dict[str, dict] = manifest["files"]
@@ -353,6 +389,11 @@ def sync(
     fingerprints = {tree or ".": f"sha1:{_fingerprint(index)}" for tree, index in snapshot.indices.items()}
     expected = [*snapshot.chunks, *(rel for rel in snapshot.metadata if rel not in roots)]
     expected += [_rel(tree, INDEX_FILE) for tree in snapshot.indices]
+    if splits:
+        # Datasets the destination holds besides the copied ones stay recorded
+        others = source_trees - set(snapshot.indices)
+        fingerprints = {k: v for k, v in manifest["fingerprints"].items() if k in others} | fingerprints
+        expected += [rel for rel in files if posixpath.dirname(rel) in others]
     write_manifest(fingerprints, keep=expected)
     for rel, data in roots.items():  # build_state.json is the last of them
         commit(rel, data)
@@ -383,6 +424,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("src", help="Local directory or s3:// URL of the stream")
     parser.add_argument("dst", help="Local directory or s3:// URL (the other kind than SRC)")
+    parser.add_argument("--splits", nargs="+", help="Copy only these datasets (e.g. val) and the root files")
     parser.add_argument("--verify", choices=("size", "sha256"), default="size")
     parser.add_argument("--dry-run", action="store_true", help="Only report what would be copied")
     parser.add_argument("--workers", type=int, default=16, help="Files that are transferred concurrently")
@@ -408,7 +450,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         sync(
             args.src, args.dst, verify=args.verify, dry_run=args.dry_run, workers=args.workers,
-            allow_in_progress=args.allow_in_progress, stop=stop, on_progress=on_progress,
+            allow_in_progress=args.allow_in_progress, splits=args.splits, stop=stop, on_progress=on_progress,
         )  # fmt: skip
     except Refused as err:
         log.error("Refused: %s", err)

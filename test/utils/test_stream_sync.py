@@ -233,3 +233,38 @@ def test_no_secret_in_logs(tmp_path, bucket, capsys, caplog, monkeypatch):
     out = capsys.readouterr()
     assert caplog.text and secret not in caplog.text + out.out + out.err
     assert secret not in json.dumps(json.loads(storage.read_bytes(storage.join(bucket, "stream_manifest.json"))))
+
+
+def test_splits_copies_only_those_datasets_and_cuts_the_totals(tmp_path, bucket):
+    """Ensure that --splits uploads only the named dataset, with totals a later download accepts."""
+    src = make_stream(tmp_path / "src")
+    stream_sync.sync(str(src), bucket, workers=4, splits=["val"])
+    uploaded = set(storage.list_files(bucket))
+    assert not any(rel.startswith("train/") for rel in uploaded)
+    assert {"val/index.json", "val/target_counts.pt", "build_config.yaml", "build_state.json"} <= uploaded
+    state = json.loads(storage.read_bytes(storage.join(bucket, "build_state.json")))
+    assert set(state["totals"]) == {"val"}
+    back = tmp_path / "back"
+    stream_sync.sync(bucket, str(back), workers=4, verify="sha256")
+    assert {rel: data for rel, data in read_tree(back).items() if rel.startswith("val/")} == {
+        rel: data for rel, data in read_tree(src).items() if rel.startswith("val/")
+    }
+
+
+def test_splits_keeps_the_other_datasets_of_the_destination(tmp_path, bucket):
+    """Ensure that syncing one split into a full copy keeps the other split and its manifest entries."""
+    src = make_stream(tmp_path / "src")
+    stream_sync.sync(str(src), bucket, workers=4)
+    append_chunk(src, "val", size=1500, seed=7)
+    stream_sync.sync(str(src), bucket, workers=4, splits=["val"])
+    manifest = json.loads(storage.read_bytes(storage.join(bucket, "stream_manifest.json")))
+    assert "train" in manifest["fingerprints"] and "val" in manifest["fingerprints"]
+    assert any(rel.startswith("train/") for rel in manifest["files"])
+    assert any(rel.startswith("train/") for rel in storage.list_files(bucket))
+
+
+def test_splits_refuses_an_unknown_dataset(tmp_path, bucket):
+    """Ensure that --splits names the datasets the source has when asked for one it lacks."""
+    src = make_stream(tmp_path / "src")
+    with pytest.raises(stream_sync.Refused, match="no dataset test .*has train, val"):
+        stream_sync.sync(str(src), bucket, splits=["test"])

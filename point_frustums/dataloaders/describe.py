@@ -166,14 +166,17 @@ def read_location(
 
 
 def check_prefix(local: LocationRead, remote: LocationRead) -> Optional[str]:
-    """None if the local stream holds a prefix of the parts and chunks of the remote one, else a warning."""
+    """
+    None if the local stream holds a prefix of the parts and chunks of the remote one, else a warning. Only the splits
+    both hold are compared: a copy may hold some splits only (`stream_sync --splits`).
+    """
     remote_id = remote.location["id"]
     local_parts, remote_parts = local.location.get("parts", []), remote.location.get("parts", [])
     if local_parts != remote_parts[: len(local_parts)]:
         return f"local diverges from {remote_id}: parts {local_parts} are not a prefix of {remote_parts}"
     for split, index in local.indices.items():
         if split not in remote.indices:
-            return f"local diverges from {remote_id}: {split} is not there"
+            continue
         try:
             stream_sync.check_prefix(remote.indices[split], index, split)
         except stream_sync.Refused as err:
