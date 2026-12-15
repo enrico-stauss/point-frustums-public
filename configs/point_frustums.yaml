@@ -42,6 +42,7 @@ trainer:
         val_samples: [0, 1000, 2000]
         max_points: 60000
     - point_frustums.logging.LogLayout
+  # TEMPORARY: see map/temporary.md (ExpmgrLogger is appended by the launcher until 6-L4)
   logger:
     - class_path: pytorch_lightning.loggers.TensorBoardLogger
       init_args:
