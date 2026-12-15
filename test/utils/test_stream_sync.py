@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 
 import pytest
@@ -102,13 +103,13 @@ def test_conflict_is_refused(tmp_path, bucket):
 def test_refusals_name_the_fix(tmp_path, bucket):
     """Ensure that copies without catalog and another build_config.yaml are refused with what to do."""
     old = make_stream(tmp_path / "old", cataloged=False, big=False)
-    with pytest.raises(stream_sync.Refused, match=f"catalog init --stream {old}"):
+    with pytest.raises(stream_sync.Refused, match=re.escape(f"catalog init --stream {old}")):
         stream_sync.sync(str(old), bucket)
     raw = bucket.replace("/nuscenes", "/raw")
     for rel in storage.list_files(str(old)):
         storage.write_file(str(old / rel), storage.join(raw, rel))
     src = make_stream(tmp_path / "src", big=False)
-    with pytest.raises(stream_sync.Refused, match=f"catalog init --stream {raw}"):
+    with pytest.raises(stream_sync.Refused, match=re.escape(f"catalog init --stream {raw}")):
         stream_sync.sync(str(src), raw)
 
     stream_sync.sync(str(src), bucket)
