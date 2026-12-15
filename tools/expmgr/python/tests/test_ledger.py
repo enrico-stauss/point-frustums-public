@@ -96,3 +96,30 @@ def test_boxes_carry_their_finite_velocity():
     boxes = encode_boxes(corners, [0, 1, 2], velocities=velocities)
     assert boxes[0]["v"] == [123, -50] and "v" not in boxes[1] and boxes[2]["v"] == [0, 200]
     assert "v" not in encode_boxes(corners, [0, 1, 2])[0]
+
+
+def test_the_ledger_names_its_data_and_rule(tmp_path):
+    import json as _json
+    import types
+
+    from expmgr.ledger import dataset_identity, evaluation_rule
+
+    stream = tmp_path / "stream"
+    (stream / "val").mkdir(parents=True)
+    (stream / "val" / "index.json").write_bytes(b'{"chunks": []}')
+    (stream / "dataset.json").write_text(_json.dumps({"id": "nuscenes/v1.0-trainval"}))
+    dm = types.SimpleNamespace(
+        dataset=types.SimpleNamespace(name="NuScenes", version="v1.0-mini"), streaming_data_root=str(stream)
+    )
+    ident = dataset_identity(dm, "val")
+    # The stream's descriptor names the data, not the config's metadata version
+    assert ident["id"] == "nuscenes/v1.0-trainval" and ident["stream"] == str(stream)
+    assert ident["fingerprint"] == "sha1:" + __import__("hashlib").sha1(b'{"chunks": []}').hexdigest()
+    # Without a stream (devkit data): the config's name and version, no fingerprint
+    plain = dataset_identity(types.SimpleNamespace(dataset=dm.dataset, streaming_data_root=None), "val")
+    assert plain == {"id": "nuscenes/v1.0-mini", "stream": None, "fingerprint": None}
+
+    rule = evaluation_rule(["car", "bus"])
+    assert rule["rule"] == "center_distance" and rule["max_distance_m"] == 2.0
+    assert rule["classes"] == ["car", "bus"] and rule["class_map"] == {"car": "car", "bus": "bus"}
+    assert rule["region"] is None

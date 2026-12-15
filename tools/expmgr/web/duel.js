@@ -17,6 +17,42 @@
   const SIZE_BINS = [0, 0.75, 1.5, 3, 5, 8, Infinity];
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
 
+  /* The rule a ledger's scores were matched by. Ledgers of schema expmgr.ledger/1 carry none: they were matched by
+     nuScenes centre distance (2 m) over their own classes, everywhere around the vehicle */
+  function ruleOf(meta) {
+    return meta.evaluation || { rule: "center_distance", max_distance_m: 2, classes: meta.classes, region: null };
+  }
+
+  /* Number B's classes like A's, by name (two ledgers may order or choose their classes differently). Returns B's index
+     -> A's index; a class A does not have maps to -1 */
+  function alignClasses(A, B) {
+    const index = new Map(A.meta.classes.map((name, i) => [name, i]));
+    const map = B.meta.classes.map((name) => index.get(name) ?? -1);
+    for (const t of [B.objects, B.dets]) t.cls = t.cls.map((c) => map[c] ?? -1);
+    B.meta.ownClasses = B.meta.classes;
+    B.meta.classes = A.meta.classes;
+    return map;
+  }
+
+  /* Why the scores of two ledgers do not compare one to one (empty: they do) */
+  function differences(A, B) {
+    const a = A.meta, b = B.meta, ra = ruleOf(a), rb = ruleOf(b), out = [];
+    const da = a.dataset || {}, db = b.dataset || {};
+    if (da.id && db.id && da.id !== db.id) out.push(`different datasets (${da.id} / ${db.id})`);
+    else if (da.fingerprint && db.fingerprint && da.fingerprint !== db.fingerprint)
+      out.push("the data changed between the two ledgers (different fingerprints of the split): the frames may differ");
+    if (a.split !== b.split) out.push(`different splits (${a.split} / ${b.split})`);
+    if (a.frames !== b.frames) out.push(`different frame counts (${a.frames} / ${b.frames}): the frames differ`);
+    if (ra.rule !== rb.rule || ra.max_distance_m !== rb.max_distance_m)
+      out.push(`different matching rules (${ra.rule} ${ra.max_distance_m ?? ""} / ${rb.rule} ${rb.max_distance_m ?? ""})`);
+    if (JSON.stringify(ra.region ?? null) !== JSON.stringify(rb.region ?? null)) out.push("different evaluated regions");
+    const own = b.ownClasses || b.classes;
+    const onlyA = a.classes.filter((c) => !own.includes(c)), onlyB = own.filter((c) => !a.classes.includes(c));
+    if (onlyA.length) out.push(`classes only in A (left out): ${onlyA.join(", ")}`);
+    if (onlyB.length) out.push(`classes only in B (left out): ${onlyB.join(", ")}`);
+    return out;
+  }
+
   function DuelPage(main, query, h) {
     const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every } = h;
     const st = {
@@ -31,6 +67,7 @@
     };
     let ledgers = [];
     let A = null, B = null, D = null; // the two ledgers and the joined duel
+    let bClass = []; // B's class index -> A's (alignClasses)
     let viewer = null, cams = null;
     let classProbes = false; // whether the ledgers have the context probes (the class table shows them)
     const charts = [];
@@ -96,11 +133,13 @@
       const key = (s, o, i) => `${s}|${o.cls[i]}|${Math.round(o.x[i] * 100)}|${Math.round(o.y[i] * 100)}`;
       const ob = new Map();
       const oB = B.objects;
-      for (let i = 0; i < oB.cls.length; i++) ob.set(key(sampleB.get(oB.frame[i]), oB, i), i);
+      for (let i = 0; i < oB.cls.length; i++) if (oB.cls[i] >= 0) ob.set(key(sampleB.get(oB.frame[i]), oB, i), i);
       const tA = thresholds(A), tB = thresholds(B);
       const oA = A.objects, rows = [];
+      const shared = new Set(bClass.filter((c) => c >= 0)); // A's classes that B has too: only those are compared
       let onlyInA = 0;
       for (let i = 0; i < oA.cls.length; i++) {
+        if (!shared.has(oA.cls[i])) continue;
         const j = ob.get(key(sampleA.get(oA.frame[i]), oA, i));
         if (j === undefined) { onlyInA++; continue; }
         ob.delete(key(sampleA.get(oA.frame[i]), oA, i));
@@ -275,6 +314,7 @@
       if (!st.a || !st.b) return;
       body.innerHTML = `<div class="empty">Loading the ledgers…</div>`;
       [A, B] = await Promise.all([loadLedger(st.a), loadLedger(st.b)]);
+      bClass = alignClasses(A, B);
       recompute();
     }
 
@@ -296,7 +336,7 @@
       const s = stats(D.rows);
       const classes = A.meta.classes;
       const warn = [];
-      if (A.meta.split !== B.meta.split) warn.push(`different splits (${A.meta.split} / ${B.meta.split})`);
+      warn.push(...differences(A, B));
       if (D.onlyInA + D.onlyInB > 0.2 * (D.rows.length + 1)) warn.push(`only ${D.rows.length} objects are in both ledgers (A alone ${D.onlyInA}, B alone ${D.onlyInB}): were they built on the same frames?`);
       if (A.experiment === B.experiment && A.file === B.file) warn.push("A and B are the same ledger");
       const hasProbes = s.ghostA === s.ghostA && D.rows.length && D.rows[0].gB !== undefined;
@@ -305,7 +345,7 @@
         <div class="duel-meta faint small">
           <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · precision ${pct(D.pA)}</span>
           <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · precision ${pct(D.pB)}</span>
-          <span>${D.rows.length} objects in ${A.meta.frames} frames · found = matched within 2 m at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
+          <span>${D.rows.length} objects in ${A.meta.frames} frames · found = ${ruleOf(A.meta).rule === "center_distance" ? `matched within ${ruleOf(A.meta).max_distance_m} m` : `matched by ${esc(ruleOf(A.meta).rule)}`} at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
         </div>
         <div class="tiles">
           ${tile("Both find", s.both, s.n, "var(--ink-3)")}
@@ -590,11 +630,12 @@
         const me = o.k[i] === A.objects.k[r.i];
         gt.push({ c: o.cls[i], k: corners(o.x[i], o.y[i], o.z[i], o.w[i], o.l[i], o.h[i], o.yaw[i]), col: me ? "#ffffff" : "#2fd65a", a: me ? 1 : 0.55 });
       }
-      for (const [f, t, col] of [[fa, D.tA, color(0)], [fb, D.tB, color(1)]]) {
+      for (const [f, t, col, cmap] of [[fa, D.tA, color(0), null], [fb, D.tB, color(1), bClass]]) {
         const d = f.dets;
         for (let i = 0; i < d.k.length; i++) {
-          if (d.score[i] < t[d.cls[i]]) continue;
-          det.push({ c: d.cls[i], s: d.score[i], col, k: corners(d.x[i], d.y[i], d.z[i], d.w[i], d.l[i], d.h[i], d.yaw[i]) });
+          const c = cmap ? cmap[d.cls[i]] ?? -1 : d.cls[i];
+          if (c < 0 || d.score[i] < t[c]) continue;
+          det.push({ c, s: d.score[i], col, k: corners(d.x[i], d.y[i], d.z[i], d.w[i], d.l[i], d.h[i], d.yaw[i]) });
         }
       }
       const points = await res.arrayBuffer();

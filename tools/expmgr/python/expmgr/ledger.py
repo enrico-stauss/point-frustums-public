@@ -23,7 +23,12 @@ without points) logs a warning and leaves its scores empty (NULL); the ledger co
 the frames per probe.
 
 The ledger is a SQLite file:
-- meta(key, value): JSON (model, checkpoint, epoch, step, split, frames, classes, probes, created)
+- meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, probes, dataset, evaluation,
+  created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
+  ledgers may order them differently). `dataset` = {id, stream, fingerprint} names the data the frames come from;
+  `evaluation` = {rule, max_distance_m, classes, class_map, region} the rule the scores were matched by. Two ledgers are
+  comparable if their dataset, split, frame count and evaluation agree (schema expmgr.ledger/2; ledgers without these
+  keys are expmgr.ledger/1, matched by the same rule on nuScenes).
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
 - objects(frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, det, score_ghost, score_solo, score_void)
 - dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj): obj = the claimed object's k, -1 for a false positive
@@ -31,6 +36,7 @@ The ledger is a SQLite file:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -81,6 +87,49 @@ def in_boxes(xyz: np.ndarray, center: np.ndarray, wlh: np.ndarray, orientation: 
     local = np.einsum("nmk,mkj->nmj", xyz[:, None, :] - center[None], orientation)  # R^T (p - c) per box
     half = np.stack([wlh[:, 1], wlh[:, 0], wlh[:, 2]], axis=1) / 2 + margin
     return np.all(np.abs(local) <= half[None], axis=-1)
+
+
+def dataset_identity(dm, split: str) -> dict:
+    """
+    The data the ledger's frames come from: the id of the stream's expmgr descriptor (`<stream>/dataset.json`) if there
+    is one, else `<name>/<version>` of the dataset config, the stream, and the sha1 of the split's index.json (the
+    frames of two ledgers with the same fingerprint, split and frame count are the same samples)
+    """
+    config = getattr(dm, "dataset", None)
+    ident = {
+        "id": f"{getattr(config, 'name', 'unknown')}/{getattr(config, 'version', '')}".lower(),
+        "stream": None,
+        "fingerprint": None,
+    }
+    stream = getattr(dm, "streaming_data_root", None)
+    if stream and os.path.isdir(stream):
+        ident["stream"] = stream
+        try:
+            with open(os.path.join(stream, "dataset.json"), encoding="utf-8") as fp:
+                ident["id"] = json.load(fp)["id"]
+        except (OSError, ValueError, KeyError):
+            pass
+        try:
+            with open(os.path.join(stream, split, "index.json"), "rb") as fp:
+                ident["fingerprint"] = "sha1:" + hashlib.sha1(fp.read()).hexdigest()
+        except OSError:
+            pass
+    return ident
+
+
+def evaluation_rule(classes: list[str]) -> dict:
+    """
+    How the scores were matched (see `match`): nuScenes centre distance over all classes of the model, each model class
+    evaluated as itself, everywhere around the vehicle (region None). Another dataset's evaluation (e.g. KITTI: 3D IoU,
+    only in the front camera's view) states its own rule.
+    """
+    return {
+        "rule": "center_distance",
+        "max_distance_m": MATCH_DISTANCE,
+        "classes": list(classes),
+        "class_map": {c: c for c in classes},
+        "region": None,
+    }
 
 
 def match(det_cls, det_score, det_xy, obj_cls, obj_xy):
@@ -214,7 +263,9 @@ def main(argv: list[str] | None = None) -> int:
         os.remove(tmp)
     db = sqlite3.connect(tmp)
     db.executescript(SCHEMA)
+    classes = class_names(model)
     meta = {
+        "schema": "expmgr.ledger/2",
         "experiment": args.experiment,
         "model": type(model).__name__,
         "checkpoint": os.path.abspath(args.ckpt),
@@ -224,9 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         "split": args.split,
         "frames": len(indices),
         "frame_stride": step,
-        "classes": class_names(model),
+        "classes": classes,
         "probes": args.probes,
-        "match_distance": MATCH_DISTANCE,
+        "dataset": dataset_identity(dm, args.split),
+        "evaluation": evaluation_rule(classes),
         "margin": MARGIN,
         "created": time.time(),
     }
