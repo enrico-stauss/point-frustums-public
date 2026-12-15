@@ -29,11 +29,11 @@ The line count of expmgr grew fast with its features, and the quality review of 
 3. **Delete in the same PR.** Code a change makes unused (paths, options, fallbacks, compatibility shims) goes with it. A deprecation carries a removal condition (S7). Anything kept temporary by intent (a fallback, a shim, a deferred step) gets a line in
    [temporary](../temporary.md) with its removal condition, and a `TEMPORARY: see map/temporary.md` comment at the spot,
    in the same PR.
-4. **No speculative generality.** No option, trait or parameter without a current caller. The interfaces decided in `training_logs/plans-2026-12/ARCHITECTURE.md` are the only allowed shapes ahead of need.
+4. **No speculative generality, as little abstraction as the code needs.** No option, trait or parameter without a current caller. The interfaces decided in `training_logs/plans-2026-12/ARCHITECTURE.md` are the only allowed shapes ahead of need. Prefer direct, concrete code: a function, class or layer exists because it has more than one caller or names a real concept of the domain, not to wrap a single call; a change that leaves an abstraction with one trivial use inlines it.
 5. **The standard library and existing dependencies first.** A new dependency needs one sentence in the PR on why.
-6. **Readable first.** Names say what a thing is; a function does one thing at one level of abstraction; comments say why, not what; three plain lines beat a clever one-liner; lines with logic stay under ~120 characters (Y2).
+6. **Readable first.** Names say what a thing is; a function does one thing at one level of abstraction; comments state intent (why it is so, what must hold, what was ruled out) and never restate what the code does; three plain lines beat a clever one-liner; lines with logic stay under ~120 characters (Y2).
 7. **Size in the PR.** The PR description states lines added and removed; growth needs a feature behind it. A plan names its expected size, and a PR past ~1.5x of it stops and explains before it goes on.
-8. **Tests.** Every behaviour change ships a test that fails without it; every bug fix ships the test that reproduces the bug. Where that is not possible yet (no web tests), the PR says so.
+8. **Tests.** Every behaviour change ships a test that fails without it; every bug fix ships the test that reproduces the bug. Where that is not possible yet (no web tests), the PR says so. A Python test has a short docstring that starts with "Ensure that" and names the behaviour it expects (`"""Ensure that a resumed run keeps its first dataset record."""`).
 9. **Errors explain the fix** in one sentence: what was refused, for which id, and the next command (Y1, B9).
 10. **Docs move with code.** A change to a mapped object updates its card, and a changed CLI command or route updates the README, in the same PR.
 
