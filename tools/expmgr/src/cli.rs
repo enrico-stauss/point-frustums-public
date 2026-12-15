@@ -75,7 +75,7 @@ pub enum ClientCommand {
         #[arg(long, default_value = "main")]
         onto: String,
     },
-    /// Stop a running experiment (SIGINT), or take a queued one back to draft
+    /// Stop a running experiment (the adapter's stop signal, SIGINT by default), or take a queued one back to draft
     Stop { name: String },
     /// Continue an interrupted, failed or stopped training from its newest checkpoint (first in the queue)
     Resume { name: String },

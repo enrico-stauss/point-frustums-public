@@ -26,6 +26,9 @@ pub struct Manifest {
     pub slots: BTreeMap<String, u32>,
     pub locks: Locks,
     pub datasets: Datasets,
+    /// What a training is: its command, config resolution, checkpoints, stop signal (adapter.rs)
+    #[serde(deserialize_with = "crate::adapter::deserialize")]
+    pub adapter: crate::adapter::Adapter,
     // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
     #[serde(skip_serializing)]
     pub file_roots: Option<toml::Value>,
@@ -45,6 +48,7 @@ impl Default for Manifest {
             slots: BTreeMap::new(),
             locks: Locks::default(),
             datasets: Datasets::default(),
+            adapter: crate::adapter::Adapter::defaults(crate::adapter::Kind::LightningCli),
             file_roots: None,
         }
     }
@@ -77,7 +81,8 @@ impl Default for Project {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Train {
-    /// The module whose LightningCLI resolves and validates configs (`python -m <module> fit ... --print_config`)
+    /// The project's training module (`{module}` of `[adapter]`; the lightning-cli adapter resolves configs with its
+    /// LightningCLI: `python -m <module> fit ... --print_config`)
     pub module: String,
     /// The config new experiments are resolved from (relative to the experiment's worktree)
     pub base_config: String,
@@ -545,7 +550,7 @@ impl Manifest {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(!self.train.module.is_empty(), "train.module is empty");
+        self.adapter.validate(&self.train.module)?;
         ensure!(!self.train.base_config.is_empty(), "train.base_config is empty");
         if !self.build.key_paths.is_empty() {
             ensure!(!self.build.command.is_empty(), "build.command is empty, but build.key_paths name sources");

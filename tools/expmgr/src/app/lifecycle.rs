@@ -31,23 +31,6 @@ fn stopped_from_outside(code: Option<i64>) -> bool {
     }
 }
 
-/// The newest checkpoint of a run directory (relative path, modification time)
-pub fn newest_checkpoint(run_dir: &Path) -> Option<(PathBuf, f64)> {
-    let mut best: Option<(PathBuf, f64)> = None;
-    for (path, meta) in crate::files::walk([run_dir.to_path_buf()], crate::files::is_checkpoint) {
-        let mtime = crate::files::mtime(&meta);
-        // Ties (best and last of the same epoch): prefer last.ckpt
-        let last = path.file_name().is_some_and(|n| n == "last.ckpt");
-        let better = best.as_ref().is_none_or(|(p, t)| {
-            mtime > *t + 1.0 || ((mtime - *t).abs() <= 1.0 && last && p.file_name().is_none_or(|n| n != "last.ckpt"))
-        });
-        if better {
-            best = Some((path.strip_prefix(run_dir).unwrap_or(&path).to_path_buf(), mtime));
-        }
-    }
-    best
-}
-
 impl App {
     /// Before the first tick: the trainings of a previous server process. A preparation that did not get to start
     /// its process is queued again; a training that died while no server watched it (crash or reboot of the machine)
@@ -165,13 +148,14 @@ impl App {
         let log = run_dir.join("run.log");
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
         let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
-        let python = self.settings.python.to_string_lossy().to_string();
-        let config = self.config_path(&e)?.display().to_string();
-        let argv = vec![python, "-P".into(), "-m".into(), self.settings.launch_module.clone(), "fit".into(), "--config".into(), config];
+        let adapter = &self.manifest().adapter;
+        let mut vars = self.adapter_vars(&worktree);
+        vars.insert("config".into(), self.config_path(&e)?.display().to_string());
+        vars.insert("run_dir".into(), run_dir.display().to_string());
+        let step = resume.as_deref().and_then(|c| adapter.checkpoints.step(&c.to_string_lossy()));
+        let (argv, resume_env) = adapter.train_argv(&vars, resume.as_deref().map(|c| (c, step)))?;
         let mut env: Vec<(String, String)> = self.python_env(&worktree, Some(&run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        if let Some(ckpt) = &resume {
-            env.push(("EXPMGR_RESUME".into(), ckpt.display().to_string()));
-        }
+        env.extend(resume_env);
         if let Some(options) = e.options.as_object() {
             for (k, v) in options {
                 // The server's own variables (resume, paths) are never overridden by an option
@@ -213,7 +197,7 @@ impl App {
         Ok(())
     }
 
-    /// A stopping training that still runs: send the signal its stop request has reached by now (SIGINT at once,
+    /// A stopping training that still runs: send the signal its stop request has reached by now (the adapter's at once,
     /// SIGTERM after the first grace period, SIGKILL after the second), each once per server process
     pub(super) async fn escalate_stop(&self, e: &Experiment) {
         let Some(handle) = Handle::of(e) else { return };
@@ -228,7 +212,7 @@ impl App {
         if self.stop_sent.lock().unwrap().get(&e.name).is_some_and(|&sent| sent >= stage) {
             return;
         }
-        let signal = [libc::SIGINT, libc::SIGTERM, libc::SIGKILL][stage];
+        let signal = [self.manifest().adapter.stop_signal.number(), libc::SIGTERM, libc::SIGKILL][stage];
         if stage > 0 {
             tracing::warn!("{}: still running {age:.0} s after the stop, sending signal {signal}", e.name);
         }
@@ -245,11 +229,12 @@ impl App {
         let e = self.get(name)?;
         let recorded = run_record(&e);
         let run_status = recorded.get("status").and_then(Value::as_str).unwrap_or("");
-        // The launcher's own record first (as before the executor), else the code the executor recorded
+        // The launcher's own record first (as before the executor), else the code the executor recorded. A training
+        // that records no status of its own (an argv adapter's plain loop) finishes by its exit code
         let code = recorded.get("exit_code").and_then(Value::as_i64).or(code.map(i64::from));
         let status = if e.stop_requested {
             Status::Stopped
-        } else if run_status == "finished" && code.unwrap_or(0) == 0 {
+        } else if (run_status == "finished" && code.unwrap_or(0) == 0) || (run_status.is_empty() && code == Some(0)) {
             Status::Finished
         } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
             Status::Interrupted
@@ -309,7 +294,7 @@ impl App {
             }
             Status::Running | Status::Stopping => {
                 Handle::of(&e).context("no process")?;
-                // The tick sends the signals (SIGINT now, SIGTERM and SIGKILL if it does not end), by the age of the
+                // The tick sends the signals (the adapter's now, SIGTERM and SIGKILL if it does not end), by the age of the
                 // request: a server restart in between continues the escalation. Stop on a stopping training moves
                 // on to SIGTERM at once
                 let at = match e.stop_requested_at {
@@ -318,7 +303,7 @@ impl App {
                 };
                 self.db().update(name, &[("stop_requested", 1.into()), ("stop_requested_at", f(at)), ("status", s("stopping"))])?;
                 self.wake.notify_one();
-                Ok("stopping (SIGINT)".into())
+                Ok(format!("stopping (SIG{:?})", self.manifest().adapter.stop_signal))
             }
             other => bail!("{name} is not queued or running ({})", other.as_str()),
         }
@@ -370,16 +355,25 @@ impl App {
     }
 
     /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
-    /// continues in the same log directory (see expmgr.launch, EXPMGR_RESUME). Returns the checkpoint.
+    /// gets it as the adapter says (lightning-cli: EXPMGR_RESUME, continued in the same log directory by expmgr.launch).
+    /// Returns the checkpoint.
     pub fn resume(&self, name: &str) -> Result<String> {
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
         let run_dir = e.run_path()?;
-        let (ckpt, _) = newest_checkpoint(&run_dir)
-            .with_context(|| format!("{name} has no checkpoint to resume from; restart it to train from the beginning"))?;
-        let ckpt = ckpt.display().to_string();
+        let adapter = &self.manifest().adapter;
+        let ckpt = adapter
+            .checkpoints
+            .newest(&run_dir)
+            .with_context(|| format!("{name} has no complete checkpoint to resume from; restart it to train from the beginning"))?;
+        ensure!(
+            ckpt.step.is_some() || !adapter.resume_needs_step(),
+            "{name}: the adapter resumes by step, but the checkpoint {} names none (see [adapter.checkpoints].step_after)",
+            ckpt.rel
+        );
+        let ckpt = ckpt.rel;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
         options["resume_from"] = json!(ckpt);
         self.db().update(name, &[("options", options.to_string().into())])?;

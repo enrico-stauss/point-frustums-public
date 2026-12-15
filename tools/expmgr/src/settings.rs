@@ -35,8 +35,6 @@ pub struct Settings {
     pub stop_grace: [std::time::Duration; 2],
     /// Re-import running legacy (TensorBoard) runs at this interval
     pub reimport_every: std::time::Duration,
-    /// The command that launches an experiment: the Python module run with `fit --config <experiment.yaml>`
-    pub launch_module: String,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
     pub caffeinate: bool,
     /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
@@ -84,7 +82,6 @@ impl Settings {
             tick: std::time::Duration::from_secs(3),
             stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
             reimport_every: std::time::Duration::from_secs(300),
-            launch_module: "expmgr.launch".into(),
             caffeinate: cfg!(target_os = "macos"),
             manifest,
             repo,

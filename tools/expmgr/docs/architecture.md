@@ -31,7 +31,7 @@ flowchart TB
     end
     subgraph seams["Seams"]
         exec["Executor: where a process runs<br/>src/executor/ (local today)"]
-        adapter["Framework adapter: what a training is<br/>resolve_config today, package 7 planned"]
+        adapter["Framework adapter: what a training is<br/>src/adapter.rs, [adapter] in expmgr.toml"]
     end
     subgraph data["Data plane: the training process"]
         code["Project code at the snapshot commit"]
@@ -56,7 +56,7 @@ What sits where:
 | Clients | display, input | hold state the server lacks (the UI is a client like the CLI) |
 | Control plane | experiments, queue, jobs, locks, the central DB, recovery | import project code, touch weights or gradients |
 | Executor | starting, polling, signalling and adopting processes | decide what to run or when |
-| Adapter | the training's command line, config resolution, checkpoint conventions | scheduling |
+| Adapter | the training's command line, config resolution, checkpoint entries, resume argument, stop signal | scheduling |
 | Data plane | training, writing its own `metrics.db` (one writer: global rank 0) | talk to the server (the server reads the file) |
 
 ## 3. An experiment's life
@@ -150,10 +150,11 @@ itself does not change. Hardware (devices, strategy, nodes) is a launch overlay,
 
 Decided ahead, not built yet:
 
-- **Framework-agnostic.** LightningCLI is the first adapter; a JAX setup (Flax/Optax, Orbax checkpoints,
-  `jax.distributed`) must be connectable by an adapter alone. So checkpoints are adapter-defined entries (a file or a
-  directory, with a completeness rule), rank 0 and the multi-process environment are mapped by the adapter, and the
-  store writer imports no framework.
+- **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
+  adapter-defined entries (a file or a directory, with a completeness marker and a step), the store writer imports no
+  framework, and a numpy loop runs, stops and resumes in the tests. Declared, not used yet: the multi-process
+  environment (members) and the hardware overlay, for the remote executor. A JAX setup (Flax/Optax, Orbax,
+  `jax.distributed`) must stay connectable by an adapter alone.
 - **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled
   by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
@@ -176,6 +177,7 @@ map.
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
 | Executor seam and the local executor | `src/executor/mod.rs`, `src/executor/local.rs` |
+| Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |

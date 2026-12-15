@@ -65,8 +65,8 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "queue_waiting": app.queue_waiting().map(|(name, reason)| json!({"experiment": name, "reason": reason})),
         // Interrupted trainings (resumable) with their newest checkpoint
         "interrupted": app.db().with_status(Status::Interrupted)?.into_iter().filter(|e| !e.archived).map(|e| {
-            let ckpt = e.run_dir.as_deref().and_then(|d| crate::app::newest_checkpoint(Path::new(d)));
-            json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.0.display().to_string()), "checkpoint_time": ckpt.map(|c| c.1)})
+            let ckpt = e.run_dir.as_deref().and_then(|d| app.manifest().adapter.checkpoints.newest(Path::new(d)));
+            json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.rel.clone()), "checkpoint_time": ckpt.map(|c| c.mtime)})
         }).collect::<Vec<_>>(),
         "disk_free": procs::disk_free_bytes(&app.settings.experiments),
         "repo": app.settings.repo,
@@ -96,6 +96,7 @@ fn project(app: &App) -> Value {
         "jobs": m.jobs,
         "slots": m.slots(),
         "datasets": m.datasets,
+        "adapter": m.adapter,
     })
 }
 

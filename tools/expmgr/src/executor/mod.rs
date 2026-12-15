@@ -85,12 +85,15 @@ pub enum RunState {
     Unreachable { since: f64 },
 }
 
-/// A checkpoint of a run (path relative to the run directory)
+/// A checkpoint entry of a run, as the adapter defines it: a file or a directory (path relative to the run directory;
+/// a directory's bytes and newest mtime of its files), its step if the name has one, and whether it is complete
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Ckpt {
     pub rel: String,
     pub bytes: u64,
     pub mtime: f64,
+    pub step: Option<u64>,
+    pub complete: bool,
 }
 
 pub trait Executor: Send + Sync {
@@ -127,5 +130,6 @@ pub trait Executor: Send + Sync {
         self.signal(h, sig)
     }
 
-    fn checkpoints<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Result<Vec<Ckpt>>>;
+    /// The checkpoint entries of a run, by the adapter's rule
+    fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>>;
 }

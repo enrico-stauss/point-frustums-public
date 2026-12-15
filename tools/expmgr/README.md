@@ -53,13 +53,36 @@ dashboard becomes unreachable.
 ### The project manifest (`expmgr.toml`)
 
 What expmgr knows about the project lives in `expmgr.toml` at the root of the main checkout: the interpreter and
-state paths (`[project]`), the LightningCLI module, base config and overlay directories (`[train]`), files linked into
+state paths (`[project]`), the training module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
 experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
-Datasets). The file is required, and so are `train.module` and `train.base_config`; every other key is optional and
+Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); every other key is optional and
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
+
+### The framework adapter (`[adapter]`)
+
+The core speaks "command + resolved config + run dir"; `[adapter]` says what a training is. `kind = "lightning-cli"`
+(the default, today's behaviour: nothing to write for a LightningCLI project) or `kind = "argv"` (a plain command:
+a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key below overrides one
+(`src/adapter.rs`; `GET /system` shows the effective adapter under `project.adapter`):
+
+| Key | lightning-cli default | What |
+|---|---|---|
+| `train` | `{python} -P -m expmgr.launch fit --config {config}` | the training, run in the worktree (`{python}`, `{module}`, `{config}`, `{run_dir}`, `{worktree}`); required for `argv` |
+| `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time, and validation only reads it |
+| `config_arg` | `--config {file}` | the arguments of one file |
+| `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
+| `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`. Listing, storage and resume use it |
+| `resume_args`, `resume_env` | env `EXPMGR_RESUME = "{ckpt}"` | how a resume passes the checkpoint: `{ckpt}` (absolute path) or `{step}` |
+| `stop_signal` | `INT` | `INT`, `TERM` or `HUP`: asks the training to checkpoint and exit; SIGTERM and SIGKILL follow after the grace periods |
+| `members` | `MASTER_ADDR`, `MASTER_PORT`, `NODE_RANK` | variable names for a multi-process launch (`coordinator`, `port`, `count`, `id`): declared for the remote executor, not used yet |
+| `hardware_args` | `--config {overlay}` | how a placement reaches the training (lightning-cli writes a `trainer` overlay file): declared, not used yet |
+
+A training without the launcher records no status in its store: it finishes by its exit code (0), and a stop is
+`stopped` whatever the code. The store (`python/expmgr/store.py`) imports no framework. Example: the numpy loop
+`python/tests/numpy_loop.py` with its manifest in `tests/lifecycle.rs` (`argv_adapter_runs_a_numpy_loop`).
 
 ### Jobs
 
@@ -203,7 +226,7 @@ own points suffice), *void* without any points (the learned prior).
    experiment's code before and after) and the validation: a queued experiment keeps its place if its config is still
    valid, else it goes back to draft. Saving a changed config of a queued experiment takes it out of the queue
    (back to draft: it was validated with the old config); queue it again.
-3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends SIGINT (Lightning shuts down gracefully), escalating to SIGTERM
+3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends the adapter's stop signal (SIGINT: Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
@@ -233,7 +256,7 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
   checkpoint): its run directory is kept aside as `run.<status>-<time>` next to it, and the experiment is a draft
   again with the same branch and code, so that its config can be edited before it is queued.
 - **Resume** (any interrupted, failed or stopped managed experiment that has a checkpoint; refused if the code in the
-  worktree changed since the run, because the checkpoint belongs to that code: restart or fork instead) queues it first with `EXPMGR_RESUME`: the
+  worktree changed since the run, because the checkpoint belongs to that code: restart or fork instead) queues it first with the newest complete checkpoint, passed as the adapter says (lightning-cli: `EXPMGR_RESUME`): the
   launcher takes the newest checkpoint of the run that loads (a crash can leave the last one half written), passes it
   as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
@@ -250,7 +273,7 @@ expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
 expmgr start NAME [--no-validate] [--ignore-external] [--wait]
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
-expmgr stop NAME                            # running: SIGINT, SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
+expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
 expmgr resume NAME                          # interrupted/failed/stopped: continue from the newest checkpoint
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
 expmgr queue [NAME ...]                     # show / set the order
@@ -307,7 +330,7 @@ All under `/api`, JSON unless noted:
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`) |
-| POST | `/experiments/{group}/{name}/stop` | SIGINT, then SIGTERM and SIGKILL by age |
+| POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
 | POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
@@ -316,7 +339,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
 | GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
 | GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |
-| GET | `/experiments/{group}/{name}/checkpoints` | its checkpoints |
+| GET | `/experiments/{group}/{name}/checkpoints` | its checkpoint entries (path, bytes, modified, step, complete) |
 | GET, DELETE | `/experiments/{group}/{name}/pointclouds` | the point cloud frames / delete those of `?tag=` |
 | DELETE | `/experiments/{group}/{name}/pointclouds/{id}` | delete one frame |
 | GET | `/experiments/{group}/{name}/pointclouds/{id}/points` | its points (zlib, `Content-Encoding: deflate`) |
