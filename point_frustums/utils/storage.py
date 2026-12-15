@@ -75,6 +75,14 @@ def write_file(local_path: str, path: str, storage_options: Optional[dict[str, A
     os.replace(tmp, path)
 
 
+def write_bytes(data: bytes, path: str, storage_options: Optional[dict[str, Any]] = None) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        local = os.path.join(tmp, posixpath.basename(path))
+        with open(local, "wb") as f:
+            f.write(data)
+        write_file(local, path, storage_options)
+
+
 def split_url(url: str) -> tuple[str, str]:
     """Split s3://bucket/key into (bucket, key)."""
     if not url.startswith("s3://"):
@@ -116,6 +124,17 @@ def sha256_file(path: str) -> str:
         while block := f.read(2**20):
             sha.update(block)
     return sha.hexdigest()
+
+
+def sha256(path: str, client: Any = None) -> str:
+    """The sha256 hex digest of a local file or of a remote object, streamed without a temporary file."""
+    if not is_remote(path):
+        return sha256_file(path)
+    bucket, key = split_url(path)
+    digest = hashlib.sha256()
+    for block in (client or s3_client()).get_object(Bucket=bucket, Key=key)["Body"].iter_chunks(2**20):
+        digest.update(block)
+    return digest.hexdigest()
 
 
 def upload_file(
