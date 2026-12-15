@@ -9,7 +9,6 @@ met; the cleanup removes the entry and its markers.
 | Since | What | Where | Remove when |
 |---|---|---|---|
 | 2026-12-15 | The base config lists only TensorBoard; the launcher appends ExpmgrLogger (6-L4 waits) | `configs/point_frustums.yaml` (trainer.logger) | #102 is merged and the live server is deployed: then 6-L4 lists ExpmgrLogger first |
-| 2026-12-15 | The live server runs expmgr from 171cd50 (deploy deferred by the user) | `training_logs/code-expmgr-main` | the user asks for the deploy |
-| 2026-12-15 | `ExpmgrWriter` passes `channels` only when not the default, so an undeployed server's package keeps working (#101) | `point_frustums/logging/writers.py` | the live server is deployed with #101 |
 | 2026-12-15 | The CLI falls back to Lightning's SaveConfigCallback when expmgr is not importable (#102) | `point_frustums/__main__.py` | expmgr is a dependency of point-frustums |
 | 2026-12-15 | The analysis tests put `tools/expmgr/python` on `sys.path` (#103) | `test/analysis/conftest.py` | expmgr is installed in the venv (#102's pyproject) |
+| 2026-12-15 | expmgr's analysis code of 171cd50 is kept to build max-b2's ledger (its code predates `point_frustums.analysis`) | `training_logs/code-expmgr-legacy-analysis` | max-b2 has its ledger |
