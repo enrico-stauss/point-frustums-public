@@ -22,7 +22,7 @@ The user decided (2026-12-13): "build it to fit my needs for now, but make the a
 | A5 | Metrics: SQLite per run, one writer (global rank 0) | ranks > 0 silent; stores copied by snapshot, never read over a network share |
 | A6 | Fault tolerance in levels; expmgr supervises, the framework does the math | restart policy field; rolling checkpoints; no training state in the control plane |
 | A7 | Agent-native by contract | every UI action in CLI and API; dry runs; refusals explain the fix; no prompts |
-| A8 | Data by Location and fingerprint | locks on Locations; versioning later |
+| A8 | Data by Location and fingerprint | locks on Locations; a selection of chunk hashes is the version, builds record provenance and terms ([governance](2026-12-16-data-governance-cornerstone.md)) |
 | A9 | The control plane runs anywhere, connects outbound only | nothing macOS-only in the core |
 | A10 | Secrets never pass through expmgr | only names of credentials |
 | A11 | Cost is a record | run meta records executor, GPU type and count, start and end |

@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-15
 description: a litdata stream is a set of content-addressed chunks with a catalog; copies are compared by hash, with no origin or replica; training selects chunks by part, by fraction or one by one through a generated view index
-related: [2026-12-15-media-types-and-canonical-sample.md, ../objects/data/nuscenes-data.md, ../objects/data/sample-format.md]
+related: [2026-12-15-media-types-and-canonical-sample.md, 2026-12-16-data-governance-cornerstone.md, ../objects/data/nuscenes-data.md, ../objects/data/sample-format.md]
 superseded_by:
 ---
 
