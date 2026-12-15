@@ -273,6 +273,6 @@ impl App {
 
     /// The base config resolved by the code in `worktree` (as at creation)
     async fn resolve_defaults(&self, worktree: &Path) -> Result<String> {
-        Ok(self.resolve_config(worktree, true, &[]).await?.check("resolving the base config (print_config)")?.stdout)
+        Ok(self.resolve_config(worktree, true, &[]).await?.check("resolving the base config")?.stdout)
     }
 }

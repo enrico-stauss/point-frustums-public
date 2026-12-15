@@ -1298,7 +1298,7 @@ impl Executor for FakeExecutor {
         Box::pin(async { Ok(true) })
     }
 
-    fn checkpoints<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+    fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
         Box::pin(async { Ok(vec![]) })
     }
 }

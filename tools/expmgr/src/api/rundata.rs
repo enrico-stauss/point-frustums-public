@@ -137,11 +137,12 @@ pub(super) async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String,
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let Some(run) = e.run_dir.as_deref() else { return Ok(Json(json!([]))) };
-    let out: Vec<Value> = crate::files::walk([PathBuf::from(run)], crate::files::is_checkpoint)
+    let rule = app.manifest().adapter.checkpoints.clone();
+    let run = PathBuf::from(run);
+    let entries = blocking(move || Ok(rule.list(&run))).await?;
+    let out: Vec<Value> = entries
         .into_iter()
-        .map(|(path, meta)| {
-            json!({"path": path.strip_prefix(run).unwrap_or(&path), "bytes": meta.len(), "modified": crate::files::mtime(&meta)})
-        })
+        .map(|c| json!({"path": c.rel, "bytes": c.bytes, "modified": c.mtime, "step": c.step, "complete": c.complete}))
         .collect();
     Ok(Json(Value::Array(out)))
 }

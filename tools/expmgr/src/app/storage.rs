@@ -22,7 +22,8 @@ impl App {
             let run = e.run_dir.as_deref().map(PathBuf::from);
             let size = |f: &dyn Fn(&Path) -> bool| run.as_ref().map_or((0, 0), |r| tree_size(r, f));
             let (run_bytes, _) = size(&|_| true);
-            let (ckpt_bytes, ckpts) = size(&|p| p.extension().is_some_and(|x| x == "ckpt"));
+            let entries = run.as_ref().map(|r| self.manifest().adapter.checkpoints.list(r)).unwrap_or_default();
+            let (ckpt_bytes, ckpts) = (entries.iter().map(|c| c.bytes).sum::<u64>(), entries.len());
             let (ledger_bytes, ledgers) = size(&|p| p.extension().is_some_and(|x| x == "db") && p.parent().is_some_and(|d| d.ends_with("ledgers")));
             // The metrics store (imported runs: in the state directory; managed: inside the run directory)
             let store_bytes = match e.kind.as_str() {

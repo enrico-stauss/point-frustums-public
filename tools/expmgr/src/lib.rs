@@ -1,5 +1,6 @@
 //! expmgr: experiment manager for point-frustums (see README.md).
 
+pub mod adapter;
 pub mod api;
 pub mod app;
 pub mod auth;

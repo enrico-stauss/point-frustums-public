@@ -40,32 +40,6 @@ pub struct CreateRequest {
     pub options: Value,
 }
 
-/// Point `default_root_dir` and every `save_dir` of the config at the run directory (the launcher enforces this as
-/// well; rewriting keeps the stored config truthful)
-pub fn rewrite_output_paths(config: &str, run_dir: &Path) -> String {
-    let run = run_dir.display().to_string();
-    let mut out: Vec<String> = config
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            for key in ["default_root_dir:", "save_dir:"] {
-                if let Some(rest) = trimmed.strip_prefix(key) {
-                    let value = rest.trim();
-                    if !value.is_empty() && value != "null" {
-                        let indent = &line[..line.len() - trimmed.len()];
-                        return format!("{indent}{key} {run}");
-                    }
-                }
-            }
-            line.to_string()
-        })
-        .collect();
-    if config.ends_with('\n') {
-        out.push(String::new());
-    }
-    out.join("\n")
-}
-
 impl App {
     /// Register the experiment and prepare it in the background; returns the job id
     pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
@@ -235,9 +209,9 @@ impl App {
                 .map(|f| if Path::new(f).is_absolute() { f.clone() } else { repo.join(f).display().to_string() })
                 .collect();
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
-            self.resolve_config(worktree, true, &files).await?.check("resolving the config (print_config)")?.stdout
+            self.resolve_config(worktree, true, &files).await?.check("resolving the config")?.stdout
         };
-        let config = rewrite_output_paths(&config, run_dir);
+        let config = self.manifest().adapter.rewrite_output_paths(&config, run_dir);
         let path = worktree.join(config_rel);
         std::fs::create_dir_all(path.parent().context("config path")?)?;
         std::fs::write(&path, config)?;
@@ -298,14 +272,14 @@ impl App {
                     self.settings.repo.display()
                 );
                 let path = path.display().to_string();
-                self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config (print_config)")?.stdout
+                self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
         };
         if text.trim().is_empty() {
             bail!("the source has no config");
         }
-        Ok(rewrite_output_paths(&text, &run_dir))
+        Ok(self.manifest().adapter.rewrite_output_paths(&text, &run_dir))
     }
 
     /// Parameter descriptions of an experiment's config, derived from its own code (python/expmgr/configdocs.py),
@@ -337,7 +311,8 @@ impl App {
         Ok(value)
     }
 
-    /// Validate the config with LightningCLI (--print_config parses and type-checks all of it)
+    /// Validate the config with the adapter's resolver (LightningCLI's --print_config parses and type-checks all of it;
+    /// without a resolver the config is only read)
     pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
         let e = self.get(name)?;
         let worktree = e.worktree_dir()?;
@@ -400,20 +375,5 @@ impl App {
         self.db().enqueue(name)?;
         self.wake.notify_one();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_paths_are_rewritten() {
-        let config = "trainer:\n  default_root_dir: /old\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /old/x\n      sub_dir: null\n  other: null\n";
-        let out = rewrite_output_paths(config, Path::new("/new/run"));
-        assert_eq!(
-            out,
-            "trainer:\n  default_root_dir: /new/run\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /new/run\n      sub_dir: null\n  other: null\n"
-        );
     }
 }

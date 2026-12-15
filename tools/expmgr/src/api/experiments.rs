@@ -70,7 +70,7 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
     // Resume needs a checkpoint; without one, Restart is the way to run it again
-    v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| crate::app::newest_checkpoint(Path::new(d)).is_some()));
+    v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| app.manifest().adapter.checkpoints.newest(Path::new(d)).is_some()));
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;

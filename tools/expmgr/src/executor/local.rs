@@ -173,20 +173,8 @@ impl Executor for LocalExecutor {
         })
     }
 
-    fn checkpoints<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
-        Box::pin(async move {
-            let root = Path::new(&h.run_dir);
-            let mut out: Vec<Ckpt> = crate::files::walk([root.to_path_buf()], crate::files::is_checkpoint)
-                .into_iter()
-                .map(|(path, meta)| Ckpt {
-                    rel: path.strip_prefix(root).unwrap_or(&path).display().to_string(),
-                    bytes: meta.len(),
-                    mtime: crate::files::mtime(&meta),
-                })
-                .collect();
-            out.sort_by(|a, b| a.rel.cmp(&b.rel));
-            Ok(out)
-        })
+    fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
+        Box::pin(async move { Ok(rule.list(Path::new(&h.run_dir))) })
     }
 }
 
@@ -272,7 +260,8 @@ mod tests {
             run_dir: dir.path().display().to_string(),
             log: String::new(),
         };
-        let c = LocalExecutor::new(false).checkpoints(&h).await.unwrap();
+        let rule = crate::adapter::Adapter::defaults(crate::adapter::Kind::LightningCli).checkpoints;
+        let c = LocalExecutor::new(false).checkpoints(&h, &rule).await.unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].rel.as_str(), c[0].bytes), ("lightning_logs/version_0/checkpoints/last.ckpt", 3));
     }

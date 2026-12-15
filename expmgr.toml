@@ -15,6 +15,11 @@ base_config = "configs/point_frustums.yaml"
 # Searched recursively for overlay configs (`*` and `?` within one path component)
 overlay_dirs = ["configs", "training_logs/configs*"]
 
+# What a training is (tools/expmgr/README.md, "The framework adapter"): point-frustums uses the defaults of
+# kind = "lightning-cli" (python -m expmgr.launch fit --config ..., *.ckpt checkpoints, resume via EXPMGR_RESUME, SIGINT)
+# [adapter]
+# kind = "lightning-cli"
+
 [worktree]
 # Machine specific files of the main checkout (ignored by git), symlinked into every experiment worktree
 link = [".data-root.yaml"]

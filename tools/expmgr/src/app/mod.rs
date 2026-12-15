@@ -26,9 +26,9 @@ mod legacy;
 mod analysis;
 mod storage;
 
-pub use create::{CreateRequest, check_client_options, rewrite_output_paths};
+pub use create::{CreateRequest, check_client_options};
 pub use legacy::IGNORED_RUNS;
-pub use lifecycle::{newest_checkpoint, run_record};
+pub use lifecycle::run_record;
 pub use storage::tree_size;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
@@ -205,20 +205,31 @@ impl App {
         env
     }
 
-    /// Resolve config files with the project's trainer, in order, on top of its base config if `on_base`: the
-    /// complete config (stdout), or why it is invalid (stderr). The one place that knows the trainer's command line
-    /// (LightningCLI's `fit --config ... --print_config`), and so the seam of a framework adapter
+    /// The placeholders every adapter command knows
+    fn adapter_vars(&self, worktree: &Path) -> HashMap<String, String> {
+        HashMap::from([
+            ("python".to_string(), self.settings.python.display().to_string()),
+            ("module".into(), self.manifest().train.module.clone()),
+            ("worktree".into(), worktree.display().to_string()),
+        ])
+    }
+
+    /// Resolve config files with the adapter's resolver, in order, on top of the base config if `on_base`: the
+    /// complete config (stdout), or why it is invalid (stderr). Without a resolver a single file is taken as given
     async fn resolve_config(&self, worktree: &Path, on_base: bool, files: &[&str]) -> Result<Output> {
         let m = self.manifest();
-        let mut args = vec!["-m", m.train.module.as_str(), "fit"];
-        if on_base {
-            args.extend(["--config", m.train.base_config.as_str()]);
-        }
-        for file in files {
-            args.extend(["--config", file]);
-        }
-        args.push("--print_config");
-        self.python(worktree, &args).await
+        let all: Vec<&str> = on_base.then_some(m.train.base_config.as_str()).into_iter().chain(files.iter().copied()).collect();
+        let Some(argv) = m.adapter.resolve_argv(&self.adapter_vars(worktree), &all)? else {
+            let [file] = all[..] else {
+                bail!("the adapter has no config resolver ([adapter].resolve), so configs cannot be combined: start from \
+                       one config file, another experiment's config or a config text")
+            };
+            let text = std::fs::read_to_string(worktree.join(file)).with_context(|| format!("read the config {file}"))?;
+            return Ok(Output { ok: true, code: Some(0), stdout: text, stderr: String::new() });
+        };
+        let env = self.python_env(worktree, None);
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        procs::run_with(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await
     }
 
     async fn python(&self, worktree: &Path, args: &[&str]) -> Result<Output> {

@@ -30,10 +30,6 @@ pub fn mtime(meta: &Metadata) -> f64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
 }
 
-pub fn is_checkpoint(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x == "ckpt")
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -44,7 +40,7 @@ mod tests {
         std::fs::write(dir.path().join("a/other.txt"), "yy").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path(), dir.path().join("a/loop")).unwrap();
-        let ckpts = super::walk([dir.path().to_path_buf()], super::is_checkpoint);
+        let ckpts = super::walk([dir.path().to_path_buf()], |p| p.extension().is_some_and(|x| x == "ckpt"));
         assert_eq!(ckpts.len(), 1, "{ckpts:?}");
         assert_eq!(ckpts[0].1.len(), 1);
         assert_eq!(super::walk([dir.path().to_path_buf()], |_| true).len(), 3, "the link is listed, not followed");
