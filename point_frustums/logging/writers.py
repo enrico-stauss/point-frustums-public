@@ -131,6 +131,7 @@ class ExpmgrWriter(Writer):
                 "region": frame.region,
                 "dataset": frame.dataset,
             },
+            # TEMPORARY: see map/temporary.md (until the live server is deployed with these channels)
             # Region and dataset go in the meta and the default channels unnamed: an expmgr package before the named
             # channels (a server not yet deployed) stores the meta as it is and takes no `channels`
             **({} if tuple(frame.channels) == ("intensity",) else {"channels": list(frame.channels)}),
