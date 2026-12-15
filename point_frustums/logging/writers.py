@@ -124,7 +124,16 @@ class ExpmgrWriter(Writer):
             source=frame.source,
             sample=frame.sample,
             epoch=frame.epoch,
-            meta={"classes": frame.class_names, "scene": frame.scene, "n_points_raw": frame.n_points_raw},
+            meta={
+                "classes": frame.class_names,
+                "scene": frame.scene,
+                "n_points_raw": frame.n_points_raw,
+                "region": frame.region,
+                "dataset": frame.dataset,
+            },  # fmt: skip
+            # Region and dataset go in the meta and the default channels unnamed: an expmgr package before the named
+            # channels (a server not yet deployed) stores the meta as it is and takes no `channels`
+            **({} if tuple(frame.channels) == ("intensity",) else {"channels": list(frame.channels)}),
         )
         if frame.targets is not None and hasattr(self.logger, "log_image"):
             fig = plot_pointcloud_bev(points=frame.points, targets=frame.targets, detections=frame.detections)

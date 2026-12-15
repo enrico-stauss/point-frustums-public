@@ -75,9 +75,10 @@ class FakeExpmgrLogger(Logger):
         self.images.append((tag, image, step))
 
     def log_pointcloud(self, tag, step, points, boxes=None, *, source, sample=None, epoch=None, max_points=60000,
-                       meta=None):  # fmt: skip
+                       meta=None, **named):  # fmt: skip
+        """The signature of the expmgr packages before the named channels, plus `named` (channels) to record them"""
         self.pointclouds.append({"tag": tag, "step": step, "points": points, "boxes": boxes, "source": source,
-                                 "sample": sample, "epoch": epoch, "meta": meta})  # fmt: skip
+                                 "sample": sample, "epoch": epoch, "meta": meta, **named})  # fmt: skip
 
 
 def test_lookup_by_class_name_and_media_api():
@@ -113,6 +114,8 @@ def test_expmgr_writer():
     (pc,) = logger.pointclouds
     assert pc["tag"] == "val/7" and pc["step"] == 11 and pc["source"] == "val" and pc["sample"] == "token"
     assert pc["epoch"] == 2 and pc["meta"]["classes"] == ["car", "ped", "cone"]
+    # Region and dataset in the meta, the default channel unnamed: what an expmgr package before them takes as well
+    assert pc["meta"]["region"] is None and pc["meta"]["dataset"] is None and "channels" not in pc
     assert isinstance(pc["points"], np.ndarray) and np.allclose(pc["points"], f.points.numpy())
     assert pc["boxes"]["gt"]["corners"].shape == (3, 8, 3) and "scores" not in pc["boxes"]["gt"]
     assert pc["boxes"]["det"]["corners"].shape == (5, 8, 3) and len(pc["boxes"]["det"]["scores"]) == 5
@@ -123,6 +126,11 @@ def test_expmgr_writer():
     empty.detections = None
     log_media([logger], empty)
     assert logger.pointclouds[-1]["tag"] == "train" and set(logger.pointclouds[-1]["boxes"]) == {"gt"}
+    region = {"kind": "azimuth_range", "min_deg": -40, "max_deg": 40}
+    log_media([logger], Frame(**{**vars(f), "channels": ("intensity", "timestamp"), "region": region, "dataset": "k"}))
+    pc = logger.pointclouds[-1]
+    assert pc["channels"] == ["intensity", "timestamp"]
+    assert pc["meta"]["region"] == region and pc["meta"]["dataset"] == "k"
     # Layouts are not for expmgr (yet)
     assert log_media([logger], Layout({})) == 0
 

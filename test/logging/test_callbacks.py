@@ -40,7 +40,9 @@ class DataModule(pl.LightningDataModule):
     def __init__(self):
         super().__init__()
         self.dataset = SimpleNamespace(
-            annotations=Annotations("LIDAR_TOP", 0.0, list(NUSCENES_CLASS_RANGES), {}, {}, {})
+            name="nuScenes",
+            version="v1.0-mini",
+            annotations=Annotations("LIDAR_TOP", 0.0, list(NUSCENES_CLASS_RANGES), {}, {}, {}),
         )
         self.samples = [sample(k) for k in range(N_SAMPLES)]
 
@@ -101,4 +103,6 @@ def test_fit_with_expmgr_like_logger(tmp_path):
     expected = torch.cat([c + torch.zeros(1, 3) for c in targets(seed=0)["center"]])
     assert torch.cdist(torch.as_tensor(first[:60, :3]), expected).min(dim=0).values.max() < 1.5
     assert all(pc["boxes"]["gt"]["corners"].shape == (3, 8, 3) for pc in logger.pointclouds)
+    # The dataset id from the dataset config (no local stream with an expmgr descriptor here)
+    assert all(pc["meta"]["dataset"] == "nuscenes/v1.0-mini" for pc in logger.pointclouds)
     assert len(logger.images) == 4

@@ -44,7 +44,8 @@
       this.el.innerHTML = "";
     }
 
-    /* frame: {cameras: [view], boxes: {gt, det}, points?: ArrayBuffer (8-byte records)} */
+    /* frame: {cameras: [view], boxes: {gt, det}, points?: ArrayBuffer (records as in viewer.js), meta?: the frame's
+       meta (channels, region)} */
     async set(frame, settings = {}) {
       Object.assign(this.settings, settings);
       this.frame = frame;
@@ -67,7 +68,9 @@
     }
 
     update(settings) {
+      const channel = this.settings.channel;
       Object.assign(this.settings, settings);
+      if (this.settings.channel !== channel) this.decodePoints();
       this.redraw();
     }
 
@@ -75,17 +78,20 @@
       this.xyz = null;
       const buf = this.frame && this.frame.points;
       if (!buf) return;
-      const view = new DataView(buf), n = buf.byteLength / 8;
+      const layout = PointColors.layout(this.frame.meta), size = layout.stride;
+      const channel = Math.max(0, Math.min(this.settings.channel || 0, layout.channels.length - 1));
+      const view = new DataView(buf), n = buf.byteLength / size;
       const xyz = new Float32Array(n * 3), intensity = new Float32Array(n);
       for (let i = 0; i < n; i++) {
-        xyz[i * 3] = view.getInt16(i * 8, true) / 100;
-        xyz[i * 3 + 1] = view.getInt16(i * 8 + 2, true) / 100;
-        xyz[i * 3 + 2] = view.getInt16(i * 8 + 4, true) / 100;
-        intensity[i] = view.getUint8(i * 8 + 6) / 255;
+        xyz[i * 3] = view.getInt16(i * size, true) / 100;
+        xyz[i * 3 + 1] = view.getInt16(i * size + 2, true) / 100;
+        xyz[i * 3 + 2] = view.getInt16(i * size + 4, true) / 100;
+        intensity[i] = view.getUint8(i * size + 6 + channel) / 255;
       }
       this.xyz = xyz;
       this.intensity = intensity;
-      this.ranges = PointColors.ranges(buf);
+      this.region = PointColors.region(this.frame.meta);
+      this.ranges = PointColors.ranges(buf, layout, channel);
     }
 
     redraw() {
@@ -114,7 +120,8 @@
           if (d < NEAR) continue;
           const px = (u / d) * s, py = (v / d) * s;
           if (px < 0 || py < 0 || px >= w || py >= h) continue;
-          ctx.fillStyle = PointColors.css(st.mode, this.ranges, xyz[i], xyz[i + 1], xyz[i + 2], this.intensity[i / 3]);
+          const outside = !PointColors.inside(this.region, xyz[i], xyz[i + 1]);
+          ctx.fillStyle = PointColors.css(st.mode, this.ranges, xyz[i], xyz[i + 1], xyz[i + 2], this.intensity[i / 3], outside);
           ctx.fillRect(px - r / 2, py - r / 2, r, r);
         }
         ctx.globalAlpha = 1;

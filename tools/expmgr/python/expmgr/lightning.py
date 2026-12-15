@@ -13,6 +13,7 @@ import os
 import time
 import traceback
 from argparse import Namespace
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -117,27 +118,42 @@ class ExpmgrLogger(Logger):
     @rank_zero_only
     def log_pointcloud(self, tag: str, step: int, points, boxes: dict[str, dict] | None = None, *, source: str,
                        sample: str | None = None, epoch: int | None = None, max_points: int = 60000,
-                       meta: dict | None = None):  # fmt: skip
+                       meta: dict | None = None, channels: Sequence[str] | None = None, region: dict | None = None,
+                       dataset: str | None = None):  # fmt: skip
         """
         A point cloud frame for the web viewer, encoded by `expmgr.pointcloud` (see there for the format).
 
-        :param points: [N, >=3] (numpy or torch) x, y, z in m and optionally the intensity (0..255) as fourth column;
-            uniformly subsampled to max_points
+        :param points: [N, >=3] (numpy or torch) x, y, z in m and then the channels (values in 0..255); uniformly
+            subsampled to max_points
         :param boxes: per group ("gt", "det", ...) a dict with "corners" [M, 8, 3] in m (pytorch3d corner order),
             "classes" [M], optionally "scores" [M] and "velocities" [M, 2+] in m/s
         :param source: what the frame is from, e.g. "train" or "val"
         :param sample: the sample's identifier (e.g. the nuScenes sample token)
         :param meta: stored with the frame, e.g. {"classes": [names of the class indices]}
+        :param channels: the names of the stored columns after x, y, z (the viewer colours by any of them); default:
+            ["intensity"] if there is a fourth column; further columns are not stored
+        :param region: the annotated region (None: everything), e.g. {"kind": "azimuth_range", "min_deg": -40,
+            "max_deg": 40} (degrees from x towards y); the viewer dims the points and boxes outside
+        :param dataset: the id of the dataset the frame is from
         """
         points = _numpy(points)
-        blob, n_points = encode_points(points[:, :3], points[:, 3] if points.shape[1] > 3 else None, max_points)
+        if channels is None:
+            channels = ["intensity"] if points.shape[1] > 3 else []
+        if points.shape[1] < 3 + len(channels):
+            raise ValueError(
+                f"log_pointcloud({tag!r}): {len(channels)} channels named but the points have "
+                f"{points.shape[1] - 3} columns after x, y, z; name as many channels as there are"
+            )
+        values = points[:, 3 : 3 + len(channels)] if channels else None
+        blob, n_points = encode_points(points[:, :3], values, max_points)
         encoded = {}
         for group, b in (boxes or {}).items():
             optional = {k: _numpy(b[k]) for k in ("scores", "velocities") if b.get(k) is not None}
             encoded[group] = encode_boxes(_numpy(b["corners"]), _numpy(b["classes"]).astype(int).tolist(),
                                           optional.get("scores"), optional.get("velocities"))  # fmt: skip
         meta = {"corner_order": "pytorch3d", "quant": 100, "n_points_raw": int(points.shape[0]),
-                "sample_token": sample, **(meta or {})}  # fmt: skip
+                "sample_token": sample, "region": region, "dataset": dataset, **(meta or {}),
+                "channels": list(channels)}  # fmt: skip
         self.experiment.add_pointcloud(tag=tag, step=int(step), epoch=epoch, source=source, sample=sample,
                                        n_points=n_points, meta=meta, points=blob, boxes=encoded)  # fmt: skip
 

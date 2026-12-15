@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from loguru import logger
 from pytorch_lightning import Callback, LightningModule, Trainer
 
-from .frames import build_frame
+from .frames import build_frame, dataset_id
 from .media import Layout, Watch
 from .writers import log_media, writer_for
 
@@ -88,6 +88,7 @@ class LogFrames(Callback):
                 max_points=self.max_points,
                 max_detections=self.max_detections,
                 min_score=self.min_score,
+                dataset=dataset_id(trainer.datamodule),
             )
             log_media(trainer.loggers, frame, trainer.global_step)
         except Exception as error:  # pylint: disable=broad-except

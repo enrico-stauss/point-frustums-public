@@ -1,10 +1,12 @@
 """
 Compact point cloud frames for the web viewer.
 
-Points: at most `max_points` (uniformly subsampled with a fixed seed), records of 8 bytes [x, y, z: int16 in cm,
-intensity: uint8, pad], zlib compressed (served as HTTP `Content-Encoding: deflate`, so the browser inflates natively).
-A frame of 60k points is ~480 kB raw and typically 250-350 kB compressed. Boxes: the 8 corners (pytorch3d order) per
-box in cm (integers), the class index and for detections the score.
+Points: at most `max_points` (uniformly subsampled with a fixed seed), records of [x, y, z: int16 in cm, one uint8 per
+channel (default: the intensity), a pad byte if the record would be odd], zlib compressed (served as HTTP
+`Content-Encoding: deflate`, so the browser inflates natively). With one channel a record has 8 bytes: a frame of 60k
+points is ~480 kB raw and typically 250-350 kB compressed. The frame's meta names the channels (`channels`, absent in
+old frames: ["intensity"]). Boxes: the 8 corners (pytorch3d order) per box in cm (integers), the class index and for
+detections the score.
 """
 
 import zlib
@@ -16,10 +18,20 @@ QUANT = 100.0  # cm
 LIMIT = 32767 / QUANT  # +- 327 m
 
 
+def _record(n_channels: int) -> np.dtype:
+    """x, y, z, the channels (at least one byte) and a pad byte to an even record size (8 bytes for one channel)"""
+    n_bytes = max(1, n_channels)
+    fields = [("x", "<i2"), ("y", "<i2"), ("z", "<i2")] + [(f"c{k}", "u1") for k in range(n_bytes)]
+    if n_bytes % 2:
+        fields.append(("pad", "u1"))
+    return np.dtype(fields)
+
+
 def encode_points(xyz: np.ndarray, intensity: np.ndarray | None, max_points: int, seed: int = 0) -> tuple[bytes, int]:
     """
     :param xyz: [N, 3] in m
-    :param intensity: [N] (nuScenes: 0..255) or None
+    :param intensity: [N] (nuScenes: 0..255), [N, C] for C channels (each stored as uint8, clipped to 0..255: scale
+        a channel into that range first) or None
     :return: the compressed records and the number of points
     """
     xyz = np.asarray(xyz, dtype=np.float32)
@@ -27,22 +39,20 @@ def encode_points(xyz: np.ndarray, intensity: np.ndarray | None, max_points: int
     idx = np.nonzero(keep)[0]
     if len(idx) > max_points:
         idx = np.sort(np.random.default_rng(seed).choice(idx, size=max_points, replace=False))
-    records = np.zeros(len(idx), dtype=[("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("i", "u1"), ("pad", "u1")])
+    values = None if intensity is None else np.asarray(intensity, dtype=np.float32).reshape(len(xyz), -1)
+    records = np.zeros(len(idx), dtype=_record(0 if values is None else values.shape[1]))
     q = np.round(xyz[idx] * QUANT).astype(np.int16)
     records["x"], records["y"], records["z"] = q[:, 0], q[:, 1], q[:, 2]
-    if intensity is not None:
-        records["i"] = np.clip(np.asarray(intensity, dtype=np.float32)[idx], 0, 255).astype(np.uint8)
+    for k in range(0 if values is None else values.shape[1]):
+        records[f"c{k}"] = np.clip(values[idx, k], 0, 255).astype(np.uint8)
     return zlib.compress(records.tobytes(), level=6), len(idx)
 
 
-def decode_points(blob: bytes) -> np.ndarray:
-    """Inverse of encode_points: [N, 4] float32 (x, y, z in m, intensity)"""
-    records = np.frombuffer(
-        zlib.decompress(blob), dtype=[("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("i", "u1"), ("pad", "u1")]
-    )
-    return np.stack([records["x"] / QUANT, records["y"] / QUANT, records["z"] / QUANT, records["i"]], 1).astype(
-        np.float32
-    )
+def decode_points(blob: bytes, n_channels: int = 1) -> np.ndarray:
+    """Inverse of encode_points: [N, 3 + n_channels] float32 (x, y, z in m, the channels, e.g. the intensity)"""
+    records = np.frombuffer(zlib.decompress(blob), dtype=_record(n_channels))
+    columns = [records[a] / QUANT for a in "xyz"] + [records[f"c{k}"] for k in range(n_channels)]
+    return np.stack(columns, 1).astype(np.float32)
 
 
 def encode_boxes(corners: np.ndarray, classes: Sequence[int], scores: Sequence[float] | None = None,

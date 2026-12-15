@@ -29,7 +29,7 @@ export async function pointcloudsTab(el, e) {
     loadView(e.name),
   ]);
   // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
-  const PC = { mode: 1, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
+  const PC = { mode: 1, channel: 0, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
   const pcSaved = vs.pc && typeof vs.pc === "object" ? vs.pc : {};
   const pc = Object.fromEntries(Object.entries(PC).map(([k, d]) => [k, typeof pcSaved[k] === typeof d ? pcSaved[k] : d]));
   const keepPc = (changes) => setView(e.name, { pc: { ...pcSaved, ...Object.assign(pc, changes) } });
@@ -53,7 +53,7 @@ export async function pointcloudsTab(el, e) {
           <div class="small faint" id="pc-info" style="margin-top:6px"></div>
           ${list.length ? `<div class="row" style="margin-top:8px"><button class="icon" id="pc-del" title="Delete this frame">Delete frame</button><button class="icon" id="pc-del-tag" title="Delete every frame of this tag">Delete all of this tag</button></div>` : ""}</div>
         <div class="card"><h3>Display</h3>
-          <label class="field">Color by <select id="pc-mode">${[[1, "Intensity"], [0, "Height"], [2, "Range"], [3, "Gray"]].map(([v, l]) => `<option value="${v}" ${pc.mode === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field">Color by <select id="pc-mode"></select></label>
           <label class="field" style="margin-top:6px">Point size <input type="range" id="pc-size" min="1" max="6" step="0.5" value="${pc.size}"></label>
           <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" id="pc-gt" ${pc.gt ? "checked" : ""}><span class="swatch" style="background:#2fd65a"></span>Targets</label>
             <label class="check"><input type="checkbox" id="pc-det" ${pc.det ? "checked" : ""}><span class="swatch" style="background:#ff8a3d"></span>Detections</label>
@@ -83,6 +83,14 @@ export async function pointcloudsTab(el, e) {
   $("#v-3d").onclick = () => viewer.setView("3d");
   $("#v-bev").onclick = () => viewer.setView("bev");
   const ov = $("#ov");
+  /* The colour modes: one per stored channel of the frame (mode 1 with the channel's index), height, range, gray */
+  const colorOptions = (meta) => {
+    const names = PointColors.layout(meta).channels;
+    const options = [...names.map((c, k) => [`1:${k}`, c.charAt(0).toUpperCase() + c.slice(1)]), ["0", "Height"], ["2", "Range"], ["3", "Gray"]];
+    const s = viewer.settings, current = s.mode === 1 ? `1:${Math.min(s.channel, Math.max(0, names.length - 1))}` : String(s.mode);
+    $("#pc-mode").innerHTML = options.map(([v, l]) => `<option value="${v}" ${v === current ? "selected" : ""}>${esc(l)}</option>`).join("");
+  };
+  colorOptions({});
   let classesShown = null, frame = null;
   const counts = () => { const c = viewer.counts(); $("#pc-counts").textContent = `${c.gt} targets · ${c.det} detections shown`; };
   const show = async () => {
@@ -96,7 +104,8 @@ export async function pointcloudsTab(el, e) {
     ov.textContent = "loading…";
     frame = await loadFrame(e.name, f.id);
     viewer.setFrame(frame);
-    cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points }, { ...viewer.settings });
+    cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points, meta: frame.meta }, { ...viewer.settings });
+    colorOptions(frame.meta);
     const classes = frame.meta.classes || [];
     if (!classesShown) classesShown = new Set(classes.map((_, i) => i));
     $("#pc-classes").innerHTML = classes.map((c, i) => `<label class="check"><input type="checkbox" data-c="${i}" ${classesShown.has(i) ? "checked" : ""}>${esc(c)}</label>`).join("");
@@ -106,12 +115,16 @@ export async function pointcloudsTab(el, e) {
     }));
     viewer.update({ classes: classes.length ? classesShown : null });
     ov.textContent = `${f.n_points.toLocaleString()} points · ${(f.bytes / 1024).toFixed(0)} kB · ${f.source}`;
-    $("#pc-info").innerHTML = `${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}`;
+    const region = frame.meta.region ? ` · annotated: ${frame.meta.region.kind === "azimuth_range" ? `azimuth ${esc(String(frame.meta.region.min_deg))}° to ${esc(String(frame.meta.region.max_deg))}°` : esc(frame.meta.region.kind)} (outside dimmed, not evaluated)` : "";
+    $("#pc-info").innerHTML = `${frame.meta.dataset ? esc(frame.meta.dataset) + " · " : ""}${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}${region}`;
     counts();
   };
   $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
   $("#pc-step").oninput = show;
-  $("#pc-mode").onchange = (ev) => { viewer.update({ mode: +ev.target.value }); keepPc({ mode: +ev.target.value }); };
+  $("#pc-mode").onchange = (ev) => {
+    const [mode, channel] = ev.target.value.split(":").map(Number), changes = { mode, channel: channel || 0 };
+    viewer.update(changes); keepPc(changes);
+  };
   const current = () => { const frames = byTag.get($("#pc-tag").value) || []; return frames[Math.min(+$("#pc-step").value, frames.length - 1)]; };
   if ($("#pc-del")) $("#pc-del").onclick = async () => {
     const f = current();

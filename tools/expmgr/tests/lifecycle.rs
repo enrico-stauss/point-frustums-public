@@ -1961,6 +1961,17 @@ async fn web_pages_have_no_errors() {
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
     duel_ledger(&Path::new(&run).join("ledgers/b.db"), &["bus", "car", "bicycle"], &[(1, 1.0, 2.0), (0, 5.0, 5.0), (2, 9.0, 9.0)]);
+    // A frame with two named channels and an annotated region (a front-camera dataset): 4 points (x, y, z, intensity,
+    // timestamp as from expmgr.pointcloud.encode_points), a target inside the region and a detection outside it
+    let corners = |x: i64| json!((0..8).flat_map(|i| [x + [0, 100, 100, 0][i % 4], [0, 0, 100, 100][i % 4], (i / 4) as i64 * 100]).collect::<Vec<_>>());
+    let boxes = json!({"gt": [{"c": 0, "k": corners(1000)}], "det": [{"c": 0, "s": 0.9, "k": corners(-1000)}]});
+    let meta = json!({"classes": ["car"], "channels": ["intensity", "timestamp"], "dataset": "toy/front",
+                      "region": {"kind": "azimuth_range", "min_deg": -40, "max_deg": 40}});
+    let points = hex("789c7bc1cc000427b85e307f616460304a91f803e2579c606078c16cc420f70b008b7a08bd");
+    rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap().execute(
+        "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) VALUES ('val/0', 1, 0, 0, 'val', 's', 4, ?, ?, ?)",
+        rusqlite::params![meta.to_string(), points, boxes.to_string()],
+    ).unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1983,6 +1994,13 @@ async fn web_pages_have_no_errors() {
     // (either ledger may be A)
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
     assert!(duel.contains(": bicycle") && !duel.contains("same frames"), "{stdout}");
+    // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
+    let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
+    assert!(stdout.lines().any(shown), "{stdout}");
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
 /// A ledger (schema expmgr.ledger/2) of one frame: one object per (class, x, y), each found by a detection

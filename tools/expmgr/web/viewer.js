@@ -1,29 +1,47 @@
-/* WebGL point cloud viewer. The frame's point records (8 bytes: x, y, z int16 in cm, intensity uint8, pad) are
-   uploaded to the GPU as they arrive (the browser inflates the HTTP deflate encoding), so a 60k point frame costs
+/* WebGL point cloud viewer. The frame's point records (x, y, z int16 in cm, a uint8 per channel named in the meta's
+   `channels`, default the intensity, pad to an even size: 8 bytes for one or two channels) are uploaded to the GPU as they arrive (the browser inflates the HTTP deflate encoding), so a 60k point frame costs
    ~480 kB of GPU memory and no per-point JavaScript. Boxes are drawn as lines. Rendering happens only on change
    (camera, settings), not in a loop. Controls: drag = orbit, shift/right drag or two fingers = pan, wheel/pinch = zoom. */
 (function () {
   "use strict";
 
   /* The point colors of the viewer, shared with the camera views (the shader below implements the same): the ramp,
-     the robust value ranges of a frame and the ramp position of a point per mode (0 height, 1 intensity, 2 range,
-     3 gray) */
+     the robust value ranges of a frame and the ramp position of a point per mode (0 height, 1 the channel
+     `settings.channel`, 2 range, 3 gray); points outside the frame's annotated region are dimmed */
   const PointColors = {
+    // The records of a frame: the names of its channels and the bytes per point
+    layout(meta) {
+      const channels = Array.isArray(meta && meta.channels) ? meta.channels : ["intensity"];
+      const n = Math.max(1, channels.length);
+      return { channels, stride: 6 + n + (n % 2) };
+    },
+    // The annotated region as an azimuth sector (start and width in rad, counter-clockwise from x), or null (all)
+    region(meta) {
+      const r = meta && meta.region;
+      if (!r || r.kind !== "azimuth_range") return null;
+      const start = (r.min_deg * Math.PI) / 180, span = (((r.max_deg - r.min_deg) % 360) + 360) % 360;
+      return { start, span: (span * Math.PI) / 180 };
+    },
+    inside(region, x, y) {
+      if (!region) return true;
+      const a = (((Math.atan2(y, x) - region.start) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+      return a <= region.span;
+    },
     ramp(t) { // dark blue -> cyan -> yellow -> white
       t = Math.max(0, Math.min(1, t));
       const a = [0.15, 0.25, 0.65], b = [0.10, 0.75, 0.85], c = [0.98, 0.85, 0.25], d = [1, 1, 1];
       const mix = (p, q, f) => p.map((v, k) => v + (q[k] - v) * f);
       return t < 0.4 ? mix(a, b, t / 0.4) : t < 0.8 ? mix(b, c, (t - 0.4) / 0.4) : mix(c, d, (t - 0.8) / 0.2);
     },
-    // z range for the height coloring and intensity range (lidar intensities are heavily skewed towards low values):
-    // robust percentiles of a sample of the records
-    ranges(buffer) {
-      const view = new DataView(buffer), n = buffer.byteLength / 8;
+    // z range for the height coloring and the channel's range (lidar intensities are heavily skewed towards low
+    // values): robust percentiles of a sample of the records
+    ranges(buffer, layout = { stride: 8 }, channel = 0) {
+      const size = layout.stride, view = new DataView(buffer), n = buffer.byteLength / size;
       const zs = [], is = [];
-      const stride = Math.max(1, Math.floor(n / 4000));
-      for (let i = 0; i < n; i += stride) {
-        zs.push(view.getInt16(i * 8 + 4, true) / 100);
-        is.push(view.getUint8(i * 8 + 6) / 255);
+      const every = Math.max(1, Math.floor(n / 4000));
+      for (let i = 0; i < n; i += every) {
+        zs.push(view.getInt16(i * size + 4, true) / 100);
+        is.push(view.getUint8(i * size + 6 + channel) / 255);
       }
       zs.sort((a, b) => a - b);
       is.sort((a, b) => a - b);
@@ -34,9 +52,9 @@
       if (z1 - z0 < 0.5) z1 = z0 + 0.5;
       return { z0, z1, i0, i1 };
     },
-    // CSS color of a point (x, y, z in m, intensity in [0, 1])
-    css(mode, r, x, y, z, intensity) {
-      if (mode === 3) return "rgb(199,199,199)";
+    // CSS color of a point (x, y, z in m, the channel's value in [0, 1], outside the annotated region or not)
+    css(mode, r, x, y, z, intensity, outside = false) {
+      if (mode === 3 || outside) return outside ? "rgb(70,72,76)" : "rgb(199,199,199)";
       const t = mode === 0 ? (z - r.z0) / (r.z1 - r.z0)
         : mode === 1 ? Math.sqrt(Math.max(0, Math.min(1, (intensity - r.i0) / (r.i1 - r.i0))))
         : Math.hypot(x, y) / 60;
@@ -49,6 +67,7 @@
   const VS_POINTS = `
     attribute vec3 aPos; attribute float aInt;
     uniform mat4 uMVP; uniform float uSize; uniform int uMode; uniform float uZ0; uniform float uZ1; uniform float uI0; uniform float uI1;
+    uniform float uRegion0; uniform float uRegionSpan; // the annotated azimuth sector (span < 0: no region)
     varying vec3 vColor;
     vec3 ramp(float t) {               // dark blue -> cyan -> yellow -> white (readable on the dark background)
       t = clamp(t, 0.0, 1.0);
@@ -63,6 +82,7 @@
               : uMode == 1 ? sqrt(clamp((aInt - uI0) / (uI1 - uI0), 0.0, 1.0))
               : length(p.xy) / 60.0;
       vColor = uMode == 3 ? vec3(0.78) : ramp(t);
+      if (uRegionSpan >= 0.0 && mod(atan(p.y, p.x) - uRegion0, 6.2831853) > uRegionSpan) vColor = vec3(0.27, 0.28, 0.3);
     }`;
   const FS_POINTS = `
     precision mediump float; varying vec3 vColor;
@@ -131,9 +151,11 @@
       this.pointBuf = gl.createBuffer();
       this.lineBuf = gl.createBuffer();
       this.gridBuf = gl.createBuffer();
+      this.regionBuf = gl.createBuffer();
+      this.nRegionVerts = 0;
       this.nPoints = 0;
       this.nLineVerts = 0;
-      this.settings = { mode: 1, size: 2, gt: true, det: true, velocity: true, minScore: 0.3, classes: null };
+      this.settings = { mode: 1, channel: 0, size: 2, gt: true, det: true, velocity: true, minScore: 0.3, classes: null };
       this.cam = { yaw: Math.PI + 0.35, pitch: 0.6, dist: 55, target: [12, 0, 0] };
       this.frame = null;
       this.buildGrid();
@@ -184,16 +206,37 @@
       this.frame = frame;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
       gl.bufferData(gl.ARRAY_BUFFER, frame.points, gl.STATIC_DRAW);
-      this.nPoints = frame.points.byteLength / 8;
-      Object.assign(this, PointColors.ranges(frame.points));
+      this.layout = PointColors.layout(frame.meta);
+      this.region = PointColors.region(frame.meta);
+      this.nPoints = frame.points.byteLength / this.layout.stride;
+      this.ranges = null;
+      this.buildRegion();
       this.buildBoxes();
       this.request();
     }
 
     update(settings) {
+      if ("channel" in settings && settings.channel !== this.settings.channel) this.ranges = null;
       Object.assign(this.settings, settings);
       this.buildBoxes();
       this.request();
+    }
+
+    /* The area outside the annotated region (detections there are not evaluated): its two edges and a radial hatch
+       over it, on the ground up to 80 m */
+    buildRegion() {
+      const v = [], reg = this.region, edge = [0.85, 0.55, 0.25, 0.9], hatch = [0.5, 0.5, 0.55, 0.3];
+      const ray = (a, color) => v.push(0, 0, -1.8, ...color, 80 * Math.cos(a), 80 * Math.sin(a), -1.8, ...color);
+      if (reg) {
+        const outside = 2 * Math.PI - reg.span, steps = Math.floor(outside / (Math.PI / 18));
+        for (let k = 1; k < steps; k++) ray(reg.start + reg.span + (k * outside) / steps, hatch);
+        ray(reg.start, edge);
+        ray(reg.start + reg.span, edge);
+      }
+      const gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.regionBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+      this.nRegionVerts = v.length / 7;
     }
 
     buildBoxes() {
@@ -224,12 +267,16 @@
         }
       };
       const keep = (b) => !s.classes || s.classes.has(b.c);
+      // A box outside the annotated region (by its centre: corners 0 and 6 are opposite) is drawn gray and faint: it is
+      // not evaluated
+      const outside = (b) => !PointColors.inside(this.region, (b.k[0] + b.k[18]) / 200, (b.k[1] + b.k[19]) / 200);
+      const color = (b, hex, alpha) => (outside(b) ? [0.55, 0.56, 0.6, 0.3] : hexColor(b.col || hex, alpha));
       // A box may bring its own color (`col`, hex; `a`: alpha of a target box), e.g. two runs in one frame
-      if (s.gt) for (const b of this.frame.boxes.gt || []) if (keep(b)) add(b, hexColor(b.col || "#2fd65a", b.a ?? 1));
+      if (s.gt) for (const b of this.frame.boxes.gt || []) if (keep(b)) add(b, color(b, "#2fd65a", b.a ?? 1));
       if (s.det) {
         for (const b of this.frame.boxes.det || []) {
           if (b.s < s.minScore || !keep(b)) continue;
-          add(b, hexColor(b.col || "#ff8a3d", 0.35 + 0.65 * Math.min(1, b.s)));
+          add(b, color(b, "#ff8a3d", 0.35 + 0.65 * Math.min(1, b.s)));
         }
       }
       const gl = this.gl;
@@ -284,20 +331,21 @@
 
       // points
       if (this.nPoints) {
+        const size = this.layout.stride, channel = Math.min(this.settings.channel, this.layout.channels.length - 1);
+        if (!this.ranges) this.ranges = PointColors.ranges(this.frame.points, this.layout, Math.max(0, channel));
         gl.useProgram(this.pts);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
         const aPos = gl.getAttribLocation(this.pts, "aPos"), aInt = gl.getAttribLocation(this.pts, "aInt");
         gl.enableVertexAttribArray(aPos);
-        gl.vertexAttribPointer(aPos, 3, gl.SHORT, false, 8, 0);
+        gl.vertexAttribPointer(aPos, 3, gl.SHORT, false, size, 0);
         gl.enableVertexAttribArray(aInt);
-        gl.vertexAttribPointer(aInt, 1, gl.UNSIGNED_BYTE, true, 8, 6);
+        gl.vertexAttribPointer(aInt, 1, gl.UNSIGNED_BYTE, true, size, 6 + Math.max(0, channel));
         gl.uniformMatrix4fv(gl.getUniformLocation(this.pts, "uMVP"), false, mvp);
         gl.uniform1f(gl.getUniformLocation(this.pts, "uSize"), this.settings.size * dpr);
         gl.uniform1i(gl.getUniformLocation(this.pts, "uMode"), this.settings.mode);
-        gl.uniform1f(gl.getUniformLocation(this.pts, "uZ0"), this.z0);
-        gl.uniform1f(gl.getUniformLocation(this.pts, "uZ1"), this.z1);
-        gl.uniform1f(gl.getUniformLocation(this.pts, "uI0"), this.i0);
-        gl.uniform1f(gl.getUniformLocation(this.pts, "uI1"), this.i1);
+        for (const k of ["z0", "z1", "i0", "i1"]) gl.uniform1f(gl.getUniformLocation(this.pts, "u" + k.toUpperCase()), this.ranges[k]);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uRegion0"), this.region ? this.region.start : 0);
+        gl.uniform1f(gl.getUniformLocation(this.pts, "uRegionSpan"), this.region ? this.region.span : -1);
         gl.drawArrays(gl.POINTS, 0, this.nPoints);
         gl.disableVertexAttribArray(aInt);
       }
@@ -307,7 +355,7 @@
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.lines, "uMVP"), false, mvp);
       const lPos = gl.getAttribLocation(this.lines, "aPos"), lCol = gl.getAttribLocation(this.lines, "aColor");
-      for (const [buf, n] of [[this.gridBuf, this.nGridVerts], [this.lineBuf, this.nLineVerts]]) {
+      for (const [buf, n] of [[this.gridBuf, this.nGridVerts], [this.regionBuf, this.nRegionVerts], [this.lineBuf, this.nLineVerts]]) {
         if (!n) continue;
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.enableVertexAttribArray(lPos);
