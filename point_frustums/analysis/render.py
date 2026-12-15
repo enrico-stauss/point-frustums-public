@@ -3,7 +3,8 @@ Render point cloud frames from a checkpoint on demand (CPU by default, so that i
 the GPU): load the experiment's config and checkpoint, run the model on the given samples of a split and write the
 frames (points, targets, detections) into a metrics store.
 
-    python -m expmgr.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000 [--split val]
+    python -m point_frustums.analysis.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000
+        [--split val]
 
 `--indices` takes dataset indices, nuScenes sample tokens or `random` (separated by commas or spaces; empty: one random
 sample). A token is looked up in the token list of the optimized
@@ -23,13 +24,16 @@ import torch
 import yaml
 from pytorch_lightning.cli import LightningCLI
 
-from . import job
+from expmgr import job
+from expmgr.pointcloud import encode_boxes, encode_points
+from expmgr.store import MetricsStore
+
+from point_frustums.logging.frames import build_frame
+from point_frustums.logging.writers import _box_arrays
+
 from .cameras import camera_views, coos_of
-from .pointcloud import encode_boxes, encode_points
-from .store import MetricsStore
 
 
-# --- point-frustums specific frame extraction (also used by the ledger; moves to point-frustums with these jobs) ------
 def class_names(pl_module) -> list[str]:
     try:
         return [label.name for label in pl_module.annotations.classes.labels]
@@ -37,70 +41,40 @@ def class_names(pl_module) -> list[str]:
         return []
 
 
-def denormalized_points(batch: dict, i: int) -> torch.Tensor:
-    """The lidar points of sample i on the CPU, de-normalized (the sensor frame)"""
-    points = batch["lidar"]["LIDAR_TOP"][i].detach().float().cpu().clone()
-    normalization = batch["metadata"][i].get("augmentations", {}).get("Normalize", {}).get("lidar")
-    if normalization is not None:
-        channels = list(normalization["channels"])
-        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
-        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)  # metadata tensors follow the batch device
-        points[:, channels] = points[:, channels] * std + mean
-    return points
-
-
-def frame_from_batch(pl_module, batch: dict, i: int, detections: list | None, max_points: int,
-                     max_detections: int = 300, min_score: float = 0.05) -> dict | None:  # fmt: skip
+def frame_record(pl_module, batch: dict, detections: list | None, *, split: str, index: int, coos: str,
+                 max_points: int) -> dict | None:  # fmt: skip
     """
-    Extract a frame (sample i of a point-frustums batch): the de-normalized points (sensor frame), the targets and the
-    detections (as boxes with corners). Returns the keyword arguments of MetricsStore.add_pointcloud without tag/step.
+    Sample 0 of a batch as a point cloud frame (point_frustums.logging.frames.build_frame: de-normalized points, the
+    targets, the top detections), encoded for expmgr: the keyword arguments of MetricsStore.add_pointcloud without
+    tag, step, epoch and source.
     """
-    from point_frustums.geometry.utils import get_corners_3d  # pylint: disable=import-outside-toplevel
-
     lidar = batch.get("lidar")
     if not lidar or "LIDAR_TOP" not in lidar:
         return None
-    points = denormalized_points(batch, i)
-    metadata = batch["metadata"][i]
-    blob, n_points = encode_points(points[:, :3].numpy(), points[:, 3].numpy() if points.shape[1] > 3 else None,
-                                   max_points)  # fmt: skip
-
-    boxes = {"gt": [], "det": []}
     targets = batch.get("targets")
-    if targets is not None and targets[i] is not None and targets[i]["center"].numel():
-        t = {k: v.detach().float().cpu() for k, v in targets[i].items() if isinstance(v, torch.Tensor)}
-        boxes["gt"] = encode_boxes(get_corners_3d(t["center"], t["wlh"], t["orientation"]).numpy(),
-                                   t["class"].long().tolist(), velocities=_velocities(t))  # fmt: skip
-    d = top_detections(detections, i, max_detections, min_score)
-    if d is not None and d["center"].numel():
-        boxes["det"] = encode_boxes(
-            get_corners_3d(d["center"], d["wlh"], d["orientation"]).numpy(),
-            d["class"].long().tolist(),
-            d["score"].tolist(),
-            velocities=_velocities(d),
+    frame = build_frame(
+        lidar["LIDAR_TOP"][0],
+        targets[0] if targets is not None else None,
+        detections[0] if detections is not None else None,
+        batch["metadata"][0],
+        source=split,
+        class_names=class_names(pl_module),
+        coos=coos,
+        index=index,
+    )
+    points = frame.points.numpy()
+    blob, n_points = encode_points(points[:, :3], points[:, 3] if points.shape[1] > 3 else None, max_points)
+    boxes = {}
+    for group, arrays in (("gt", _box_arrays(frame.targets, scores=False)),
+                          ("det", _box_arrays(frame.detections, scores=True))):  # fmt: skip
+        boxes[group] = (
+            []
+            if arrays is None
+            else encode_boxes(arrays["corners"], arrays["classes"], arrays.get("scores"), arrays.get("velocities"))
         )
-    meta = {"classes": class_names(pl_module), "corner_order": "pytorch3d", "quant": 100,
-            "n_points_raw": int(points.shape[0]), "sample_token": metadata.get("sample_token"),
-            "scene": metadata.get("scene_name")}  # fmt: skip
-    return {"sample": metadata.get("sample_token"), "n_points": n_points, "meta": meta, "points": blob,
-            "boxes": boxes}  # fmt: skip
-
-
-def _velocities(boxes: dict):
-    velocity = boxes.get("velocity")
-    return None if velocity is None else velocity.numpy()
-
-
-def top_detections(detections: list | None, i: int, max_detections: int = 300, min_score: float = 0.05) -> dict | None:
-    """The detections of sample i on the CPU, the max_detections highest scores of at least min_score"""
-    if detections is None or detections[i] is None:
-        return None
-    d = {k: v.detach().float().cpu() for k, v in detections[i].items() if isinstance(v, torch.Tensor)}
-    if not d.get("score", torch.empty(0)).numel():
-        return d
-    order = torch.argsort(d["score"], descending=True)
-    order = order[d["score"][order] >= min_score][:max_detections]
-    return {k: v[order] if v.shape[:1] == d["score"].shape else v for k, v in d.items()}
+    meta = {"classes": frame.class_names, "corner_order": "pytorch3d", "quant": 100,
+            "n_points_raw": frame.n_points_raw, "sample_token": frame.sample, "scene": frame.scene}  # fmt: skip
+    return {"sample": frame.sample, "n_points": n_points, "meta": meta, "points": blob, "boxes": boxes}
 
 
 class Indices(list):
@@ -227,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
             output = model.model(lidar=batch.get("lidar"), camera=batch.get("camera"), radar=batch.get("radar"))
             ego = [sample["velocity"] for sample in batch["metadata"]]
             detections = model.get_detections(output=output, ego_velocities=ego)
-            frame = frame_from_batch(model, batch, 0, detections, args.max_points)
+            frame = frame_record(model, batch, detections, split=args.split, index=index, coos=coos_of(dm),
+                                 max_points=args.max_points)  # fmt: skip
             if frame is None:
                 continue
             frame["meta"]["checkpoint"] = os.path.abspath(args.ckpt)

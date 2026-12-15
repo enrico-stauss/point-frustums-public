@@ -3,7 +3,8 @@ Object ledger of a checkpoint: run the model on a fixed set of frames and record
 number of lidar points in its box and the score at which the model finds it) and every detection. Two ledgers of the
 same frames make an object-level duel of two runs (web UI: Duel).
 
-    python -m expmgr.ledger --config experiment.yaml --ckpt CKPT --out LEDGER.db [--split val] [--frames 600]
+    python -m point_frustums.analysis.ledger --config experiment.yaml --ckpt CKPT --out LEDGER.db [--split val]
+        [--frames 600] [--probes true|false]
 
 Frames: evenly spaced over the split (indices 0, s, 2s, ... with s = len // frames), so ledgers of different runs with
 the same split and frame count cover the same samples (the duel joins them on the sample token).
@@ -12,7 +13,7 @@ Matching as in nuScenes: per class, detections in descending score claim the nea
 (centre distance in the ground plane). An object's `score` is the score of the detection that claimed it (0: missed);
 it is found at an operating threshold t if score >= t. Detections that claim nothing are false positives.
 
-Context probes (--probes, default on): two more forward passes per frame
+Context probes (--probes true, the default): two more forward passes per frame
 - ghost: all points inside the (slightly enlarged) annotated boxes removed. An object that is still "found" is
   detected from its context alone (surroundings, shadow / free space along the rays).
 - solo: only the points inside the enlarged boxes kept. Measures whether the object's own points suffice.
@@ -50,9 +51,12 @@ import numpy as np
 import torch
 import yaml
 
-from . import job
+from expmgr import job
+from expmgr.pointcloud import encode_points
+
+from point_frustums.logging.frames import denormalized_points
+
 from .cameras import camera_views, coos_of
-from .pointcloud import encode_points
 from .render import class_names
 
 SCHEMA = """
@@ -217,17 +221,6 @@ def load(config_file: str, ckpt: str, threads: int):
     return model, dm, checkpoint
 
 
-def denormalize(points: torch.Tensor, metadata: dict) -> torch.Tensor:
-    points = points.detach().float().cpu().clone()
-    normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
-    if normalization is not None:
-        channels = list(normalization["channels"])
-        std = torch.as_tensor(normalization["std"]).to("cpu", points.dtype)
-        mean = torch.as_tensor(normalization["mean"]).to("cpu", points.dtype)
-        points[:, channels] = points[:, channels] * std + mean
-    return points
-
-
 def normalization_xyz(metadata: dict) -> tuple[torch.Tensor, torch.Tensor]:
     """Mean and std of x, y, z of the lidar normalization (identity if the points are not normalized)"""
     mean, std = torch.zeros(3), torch.ones(3)
@@ -246,11 +239,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--split", default="val", choices=["train", "val"])
     parser.add_argument("--frames", type=int, default=600)
-    parser.add_argument("--no-probes", dest="probes", action="store_false")
+    parser.add_argument("--probes", default="true", choices=["true", "false"], help="the context probes")
     parser.add_argument("--max-points", type=int, default=25000, help="points per frame stored for the viewer")
     parser.add_argument("--threads", type=int, default=int(os.environ.get("EXPMGR_THREADS", "4")))
     parser.add_argument("--experiment", default="")
     args = parser.parse_args(argv)
+    args.probes = args.probes == "true"
+    # The frame count is known before the model loads (minutes on the CPU)
+    job.progress(0, args.frames, unit="frames")
 
     model, dm, checkpoint = load(args.config, args.ckpt, args.threads)
     loader = dm.val_dataloader() if args.split == "val" else dm.train_dataloader()
@@ -291,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             batch = loader.collate_fn([dataset[index]])
             metadata = batch["metadata"][0]
             raw = batch["lidar"]["LIDAR_TOP"][0]
-            points = denormalize(raw, metadata)
+            points = denormalized_points(raw, metadata)
             mean3, std3 = normalization_xyz(metadata)
             t = {
                 k: v.detach().float().cpu().numpy()

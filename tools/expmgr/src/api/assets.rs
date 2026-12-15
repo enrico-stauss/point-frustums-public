@@ -58,11 +58,12 @@ pub(super) struct CameraFileQuery {
     path: String,
 }
 
-/// A nuScenes camera image (frames list the images of their sample with the projections; the browser draws on them)
+/// A camera image below a `[[file_roots]]` entry (frames list the images of their sample with the projections; the
+/// browser draws on them)
 pub(super) async fn camera_file(State(app): S, Query(q): Query<CameraFileQuery>) -> ApiResult<Response> {
-    let repo = app.settings.repo.clone();
+    let (repo, manifest) = (app.settings.repo.clone(), app.manifest());
     let data = blocking(move || {
-        let path = crate::ledger::camera_file(&repo, &q.path)?;
+        let path = manifest.root_file(&repo, &q.path)?;
         Ok(std::fs::read(path)?)
     })
     .await?;

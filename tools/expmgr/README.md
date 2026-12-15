@@ -108,7 +108,7 @@ A training without the launcher records no status in its store: it finishes by i
 `[[jobs]]` in the manifest declares commands expmgr runs for the project (dataset builds, syncs, analyses): `kind`,
 `title`, `scope` (`global` | `experiment` | `checkpoint`), `slot` (a name of `[slots]`; default slots `analysis`,
 `data`, `meta` with one place each, counted per executor), `argv` (no shell; placeholders `{python} {repo} {job_id}
-{out} {experiment} {worktree} {run_dir} {config} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
+{out} {experiment} {worktree} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
 `{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
 `group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
@@ -134,8 +134,16 @@ A training without the launcher records no status in its store: it finishes by i
 - Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
   (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (else it fails).
 
-Renders and ledgers are built-in jobs of this kind (render without a slot, ledgers in `analysis`). The UI offers a form
-per job: global ones on the System page, the others on an experiment's overview.
+Renders and ledgers are the project's jobs: the render route (Point clouds tab, `expmgr render`) starts the job that
+`produces = "frames/v1"` with the parameters `indices` and `split`, the ledger route (Duel tab, `expmgr ledger`) the
+one that `produces = "ledger/v1"` with `split`, `frames` and `probes` (point-frustums: `point_frustums.analysis`, see
+`expmgr.toml`). Without such a job the routes refuse and the views offer no Render or Build. An imported run's `code`
+choice applies to any job (`code` in the request). The UI offers a form per other job: global ones on the System page,
+the others on an experiment's overview.
+
+`[[file_roots]]` names the files outside the repository that the views may load (`GET /camera-file?path=`, the camera
+images of a frame): `name`, `from_yaml` (a YAML file of the repository), `key` (its value: a root directory, a list or
+a mapping of them) and `allow` (the relative paths served, `*` and `?` within a component).
 
 ### Datasets (the Data page)
 
@@ -216,8 +224,8 @@ else chosen in the UI, and remembered). Rendered frames are kept when a run is r
 ## Object duel
 
 `Duel` compares two runs object by object instead of by aggregate metrics. Each run first gets an *object ledger* of a
-checkpoint (built in the Duel tab or `POST .../ledgers`; `python -m expmgr.ledger`, CPU, one at a time, ~1–2 s per
-frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
+checkpoint (built in the Duel tab or `POST .../ledgers`; the project's job, for point-frustums
+`python -m point_frustums.analysis.ledger`, CPU, one at a time, ~1–2 s per frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
 detection that claims it (nuScenes matching, 2 m), and every detection. Ledgers with the same split and frame count
 cover the same samples; the duel joins the objects by sample, class name and centre.
 
@@ -384,7 +392,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
 | POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
 | GET | `/ledgers` | the ledgers of all experiments |
-| GET | `/camera-file` | a camera image a ledger frame names (`?path=`) |
+| GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
 | GET, POST | `/groups` | groups / `{name, description?}` |
 | PATCH, DELETE | `/groups/{group}` | `{baseline?: ID or "", description?}` / delete an empty group |
 | POST | `/groups/{group}/rebase` | rebase the group's drafts and queued experiments |
@@ -423,8 +431,7 @@ tools/expmgr/
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),
-              pointcloud.py (frame encoding), render.py (frames from a checkpoint), ledger.py (object ledgers),
-              configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
+              pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
 training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db

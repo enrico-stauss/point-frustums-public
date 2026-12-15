@@ -29,9 +29,7 @@ pub struct Manifest {
     /// What a training is: its command, config resolution, checkpoints, stop signal (adapter.rs)
     #[serde(deserialize_with = "crate::adapter::deserialize")]
     pub adapter: crate::adapter::Adapter,
-    // Sections of later phases: accepted (so that one manifest serves several expmgr versions), not yet used
-    #[serde(skip_serializing)]
-    pub file_roots: Option<toml::Value>,
+    pub file_roots: Vec<FileRoot>,
 }
 
 impl Default for Manifest {
@@ -49,7 +47,7 @@ impl Default for Manifest {
             locks: Locks::default(),
             datasets: Datasets::default(),
             adapter: crate::adapter::Adapter::defaults(crate::adapter::Kind::LightningCli),
-            file_roots: None,
+            file_roots: vec![],
         }
     }
 }
@@ -164,6 +162,57 @@ pub struct Env {
     /// If given, child processes (trainings, helpers, builds) get only these variables of the server's environment
     /// besides BASE_ENV and the ones expmgr sets; without it they inherit all of it
     pub pass: Option<Vec<String>>,
+}
+
+/// Files outside the repository that the views may load (`[[file_roots]]`), e.g. the camera images of a ledger's
+/// frames: a relative path the frames name is looked up below the roots listed in a YAML file of the repository
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRoot {
+    pub name: String,
+    /// The YAML file (relative to the repository) and the key whose value is a root directory, a list of them, or a
+    /// mapping whose values are
+    pub from_yaml: String,
+    pub key: String,
+    /// The paths served (`*` and `?` within one path component), e.g. `samples/CAM_*/*.jpg`
+    pub allow: Vec<String>,
+}
+
+impl FileRoot {
+    /// Whether a relative path is one of the allowed ones (no `..`, no hidden component, plain characters only)
+    pub fn allows(&self, path: &str) -> bool {
+        let parts: Vec<&str> = path.split('/').collect();
+        let plain = parts.iter().all(|p| {
+            !p.is_empty() && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+        });
+        plain
+            && self.allow.iter().any(|pattern| {
+                let pp: Vec<&str> = pattern.split('/').collect();
+                pp.len() == parts.len() && pp.iter().zip(&parts).all(|(p, n)| glob_match(p, n))
+            })
+    }
+
+    /// The root directories (relative ones below the repository), in the order of the YAML file
+    pub fn roots(&self, repo: &Path) -> Result<Vec<PathBuf>> {
+        let file = repo.join(&self.from_yaml);
+        let text = std::fs::read_to_string(&file).with_context(|| format!("file root {}: read {}", self.name, file.display()))?;
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).with_context(|| format!("file root {}: {}", self.name, self.from_yaml))?;
+        let value = yaml.get(&self.key).cloned().unwrap_or(serde_yaml::Value::Null);
+        let strings: Vec<String> = match value {
+            serde_yaml::Value::String(s) => vec![s],
+            serde_yaml::Value::Sequence(v) => v.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            serde_yaml::Value::Mapping(m) => m.values().filter_map(|x| x.as_str().map(String::from)).collect(),
+            _ => vec![],
+        };
+        let mut roots: Vec<PathBuf> = vec![];
+        for r in strings {
+            let r = repo.join(r);
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        Ok(roots)
+    }
 }
 
 /// A key metric of a run (`[[summary]]`): its last and best value are listed per experiment, in the order of the
@@ -317,6 +366,7 @@ pub const PLACEHOLDERS: &[(&str, Scope)] = &[
     ("worktree", Scope::Experiment),
     ("run_dir", Scope::Experiment),
     ("config", Scope::Experiment),
+    ("metrics_db", Scope::Experiment),
     ("ckpt", Scope::Checkpoint),
     ("ckpt_stem", Scope::Checkpoint),
     ("ckpt_mtime", Scope::Checkpoint),
@@ -599,6 +649,15 @@ impl Manifest {
         if let Some(h) = &self.train.frame_hook {
             ensure!(h.contains(':'), "train.frame_hook is module:function ({h:?})");
         }
+        let mut names = std::collections::HashSet::new();
+        for r in &self.file_roots {
+            ensure!(names.insert(&r.name), "file_roots.name {:?} appears twice", r.name);
+            ensure!(!r.from_yaml.is_empty() && !r.key.is_empty(), "file_roots {:?}: from_yaml and key are required", r.name);
+            ensure!(!r.allow.is_empty(), "file_roots {:?}: allow lists the paths it serves", r.name);
+            for a in &r.allow {
+                ensure!(!a.starts_with('/') && !a.split('/').any(|p| p.is_empty() || p == ".."), "file_roots {:?}: allow {a:?}: a relative pattern", r.name);
+            }
+        }
         ensure!(self.locks.disk_margin_gb >= 0.0, "locks.disk_margin_gb: at least 0");
         let slots = self.slots();
         for (name, n) in &slots {
@@ -622,6 +681,26 @@ impl Manifest {
 
     pub fn job(&self, kind: &str) -> Option<&JobDef> {
         self.jobs.iter().find(|j| j.kind == kind)
+    }
+
+    /// The job that produces a data type (`ledger/v1`): the first one declared
+    pub fn producer(&self, data_type: &str) -> Option<&JobDef> {
+        self.jobs.iter().find(|j| j.produces.as_deref() == Some(data_type))
+    }
+
+    /// A file below one of the `[[file_roots]]` that allow its path (the first root that has it)
+    pub fn root_file(&self, repo: &Path, path: &str) -> Result<PathBuf> {
+        let roots: Vec<&FileRoot> = self.file_roots.iter().filter(|r| r.allows(path)).collect();
+        ensure!(!roots.is_empty(), "no [[file_roots]] entry of {FILE} allows {path:?}");
+        for root in roots {
+            for dir in root.roots(repo)? {
+                let file = dir.join(path);
+                if file.is_file() {
+                    return Ok(file);
+                }
+            }
+        }
+        bail!("{path} is not on disk (in the roots of [[file_roots]])")
     }
 
     /// The build command for a worktree
@@ -745,7 +824,7 @@ mod tests {
     #[test]
     fn later_sections_are_accepted_and_typos_are_not() {
         assert!(parse("[slots]\nanalysis = 1\n[[jobs]]\nkind = \"x\"\nargv = [\"true\"]\n").is_ok());
-        assert!(parse("[file_roots]\nx = 1\n").is_ok());
+        assert!(parse("[file_roots]\nx = 1\n").is_err());
         assert!(parse("[datasets]\ny = 2\n").is_err());
         let m = parse("[datasets]\ndescribe = [\"{python}\", \"-m\", \"d\", \"--stream\", \"{repo}/s\"]\ndescribe_full = [\"--full\"]\n").unwrap();
         assert_eq!((m.datasets.describe.unwrap().len(), m.datasets.descriptors), (5, Datasets::default().descriptors));
@@ -768,6 +847,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), "[train\n").unwrap();
         assert!(format!("{:#}", Manifest::load(dir.path()).unwrap_err()).contains(FILE));
+    }
+
+    #[test]
+    fn file_roots_serve_their_allowed_paths_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        std::fs::create_dir_all(root.join("img/CAM_A")).unwrap();
+        std::fs::write(root.join("img/CAM_A/a__1.jpg"), b"jpg").unwrap();
+        std::fs::write(tmp.path().join("roots.yaml"), format!("Data:\n  v1: /nowhere\n  v2: {}\n", root.display())).unwrap();
+        let m = parse("[[file_roots]]\nname = \"d\"\nfrom_yaml = \"roots.yaml\"\nkey = \"Data\"\nallow = [\"img/CAM_*/*.jpg\"]\n").unwrap();
+        assert!(m.root_file(tmp.path(), "img/CAM_A/a__1.jpg").unwrap().is_file());
+        for bad in ["img/CAM_A/../../x.jpg", "img/LIDAR/a.jpg", "img/CAM_A/a.png", "/etc/x.jpg", "img/CAM_A/missing.jpg",
+                    "a/CAM_A/b.jpg", "img/CAM_A/.a.jpg", "img/CAM_A/x/a.jpg"] {
+            assert!(m.root_file(tmp.path(), bad).is_err(), "{bad}");
+        }
+        assert!(parse("").unwrap().root_file(tmp.path(), "img/CAM_A/a__1.jpg").is_err(), "no roots: nothing is served");
+        assert!(parse("[[file_roots]]\nname = \"d\"\nfrom_yaml = \"r.yaml\"\nkey = \"k\"\nallow = [\"../*.jpg\"]\n").is_err());
+        assert!(parse("[[file_roots]]\nname = \"d\"\nfrom_yaml = \"r.yaml\"\nkey = \"k\"\nallow = []\n").is_err());
     }
 
     #[test]

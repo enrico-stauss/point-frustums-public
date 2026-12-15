@@ -265,32 +265,6 @@ def test_configdocs_reads_docstrings_and_field_comments():
     assert d["seed_everything"].startswith("Set to an int")
 
 
-def test_render_resolves_sample_tokens():
-    from types import SimpleNamespace
-
-    from expmgr.render import resolve_samples
-
-    tokens = [f"{i:032x}" for i in range(5)]
-    dataset = SimpleNamespace(dataset=SimpleNamespace(sample_tokens=tokens))  # wrapped like a Subset
-    dm = SimpleNamespace(streaming_data_root=None)
-    out = resolve_samples(["3", tokens[1]], dm, dataset, "val")
-    assert list(out) == [3, 1] and out.tokens == {1: tokens[1]}
-    with pytest.raises(RuntimeError, match="not in the val split"):
-        resolve_samples(["f" * 32], dm, dataset, "val")
-    with pytest.raises(RuntimeError, match="no sample token list"):
-        resolve_samples([tokens[0]], dm, SimpleNamespace(), "val")
-
-
-def test_render_random_samples():
-    from types import SimpleNamespace
-
-    from expmgr.render import resolve_samples
-
-    dataset = [None] * 3
-    out = resolve_samples(["random", "random", "1"], SimpleNamespace(streaming_data_root=None), dataset, "val")
-    assert len(out) == 3 and all(0 <= i < 3 for i in out) and len(set(out[:2])) == 2
-
-
 def test_package_installs_only_expmgr_and_its_store_needs_no_torch():
     import tomllib
 
@@ -302,3 +276,11 @@ def test_package_installs_only_expmgr_and_its_store_needs_no_torch():
     proc = subprocess.run([sys.executable, "-P", "-c", code], env=dict(os.environ, PYTHONPATH=os.path.dirname(HERE)),
                           capture_output=True, text=True, check=False)  # fmt: skip
     assert proc.returncode == 0, proc.stderr
+
+
+def test_boxes_carry_their_finite_velocity():
+    corners = np.zeros((3, 8, 3))
+    velocities = np.array([[1.234, -0.5], [np.nan, 0.0], [0.0, 2.0]])
+    boxes = encode_boxes(corners, [0, 1, 2], velocities=velocities)
+    assert boxes[0]["v"] == [123, -50] and "v" not in boxes[1] and boxes[2]["v"] == [0, 200]
+    assert "v" not in encode_boxes(corners, [0, 1, 2])[0]

@@ -77,8 +77,9 @@ function dataBlock(ds) {
 }
 
 export async function overviewTab(el, e) {
-  // The project's jobs that run on an experiment or one of its checkpoints
-  const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global");
+  // The project's jobs that run on an experiment or one of its checkpoints; the producers of the point clouds and the
+  // ledgers are started from their views (Point clouds tab, Duel)
+  const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
   const draw = (e) => {
     const p = e.progress;
     const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";

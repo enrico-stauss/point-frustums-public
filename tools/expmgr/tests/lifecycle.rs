@@ -776,6 +776,45 @@ name = "n"
 type = "int"
 "#;
 
+/// The toy project's analysis jobs, started by the ledger and render routes through the data type they produce
+const TOY_ANALYSIS: &str = r#"
+[[jobs]]
+kind = "toy.ledger"
+scope = "checkpoint"
+slot = "analysis"
+produces = "ledger/v1"
+out = "{run_dir}/ledgers/{ckpt_stem}-{param.frames}.db"
+argv = ["/bin/sh", "-c", "echo '{{\"done\": 0, \"total\": {param.frames}, \"unit\": \"frames\"}}' >\"$EXPMGR_PROGRESS\"; echo {param.split} {param.probes} {experiment} >\"{out}\""]
+[[jobs.params]]
+name = "split"
+type = "enum"
+choices = ["val", "train"]
+default = "val"
+[[jobs.params]]
+name = "frames"
+type = "int"
+min = 10
+default = 600
+[[jobs.params]]
+name = "probes"
+type = "bool"
+default = true
+
+[[jobs]]
+kind = "toy.render"
+scope = "checkpoint"
+produces = "frames/v1"
+argv = ["/bin/sh", "-c", "echo {param.indices}/{param.split} >\"{metrics_db}.rendered\""]
+[[jobs.params]]
+name = "indices"
+type = "string"
+pattern = "[0-9 ,]*"
+[[jobs.params]]
+name = "split"
+type = "enum"
+choices = ["val", "train"]
+"#;
+
 /// The check of toy.checked: refuses n = 0, else replaces the command (and says what it writes)
 const TOY_CHECK: &str = r#"case "$(cat "$2")" in
   *'"n":0'*) echo '{"ok": false, "errors": ["n must not be 0"]}' ;;
@@ -1057,18 +1096,43 @@ async fn manifest_jobs_report_progress_and_results() {
     assert_eq!((spec["writes"].clone(), spec["warnings"].clone()), (json!(["/tmp/toy"]), json!(["w"])));
     assert_eq!(spec["cwd"], h.get("/api/experiments/g/c").await["worktree"]);
 
-    // The ledger route queues a detached job in the analysis slot, its size known before the model loads
-    let run_dir = PathBuf::from(h.get("/api/experiments/g/c").await["run_dir"].as_str().unwrap().to_string());
+}
+
+/// The ledger and render routes (UI buttons, `expmgr ledger` / `expmgr render`) start the manifest's jobs that
+/// produce ledger/v1 and frames/v1, with the parameters of the request and the job's defaults
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn analysis_routes_start_the_producing_jobs() {
+    let repo = job_project();
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let e = h.get("/api/experiments/g/c").await;
+    let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
     std::fs::create_dir_all(run_dir.join("ckpts")).unwrap();
     std::fs::write(run_dir.join("ckpts/last.ckpt"), "not a checkpoint").unwrap();
+
+    // Without a producer in the manifest, the routes say which entry is missing
+    let (status, body) = h.call(Method::POST, "/api/experiments/g/c/ledgers", Some(json!({"ckpt": "ckpts/last.ckpt"})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("produces ledger/v1"), "{body}");
+
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    h.send(Method::POST, "/api/reload", json!({})).await;
     let id = h.send(Method::POST, "/api/experiments/g/c/ledgers", json!({"ckpt": "ckpts/last.ckpt", "frames": 10})).await["job"].as_i64().unwrap();
     let job = h.get(&format!("/api/jobs/{id}")).await;
-    assert_eq!((job["kind"].as_str(), job["slot"].as_str(), job["detached"].as_bool()), (Some("ledger"), Some("analysis"), Some(true)), "{job}");
-    assert!(job["spec"]["argv"].as_array().unwrap().iter().any(|a| a == "expmgr.ledger"), "{job}");
-    assert!(job["spec"]["out"].as_str().unwrap().contains("/ledgers/last-val-10-"), "{job}");
-    let progress: Value = serde_json::from_str(&std::fs::read_to_string(job["spec"]["progress"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(progress, json!({"done": 0, "total": 10, "unit": "frames"}));
-    assert_eq!(h.wait_job(id).await["status"], "failed", "the toy checkpoint does not load");
+    assert_eq!((job["kind"].as_str(), job["slot"].as_str(), job["detached"].as_bool()), (Some("toy.ledger"), Some("analysis"), Some(true)), "{job}");
+    assert_eq!(job["params"], json!({"split": "val", "frames": 10, "probes": true}));
+    assert_eq!(h.wait_job(id).await["status"], "done");
+    let ledger = run_dir.join("ledgers/last-10.db");
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap().trim(), "val true g/c");
+    let (status, body) = h.call(Method::POST, "/api/experiments/g/c/ledgers", Some(json!({"ckpt": "ckpts/last.ckpt", "frames": 5})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("frames: at least 10"), "{body}");
+
+    let id = h.send(Method::POST, "/api/experiments/g/c/render", json!({"ckpt": "ckpts/last.ckpt", "indices": " 3, 7 "})).await["job"].as_i64().unwrap();
+    assert_eq!(h.wait_job(id).await["status"], "done");
+    let rendered = format!("{}.rendered", e["metrics_db"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(rendered).unwrap().trim(), "3, 7/val");
+    let (status, body) = h.call(Method::POST, "/api/experiments/g/c/render", Some(json!({"ckpt": "ckpts/last.ckpt", "indices": "x"})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("indices"), "{body}");
 }
 
 /// A pre-start hook (locks, disk space) holds a job whose slot is free, with its reason, until it says go
