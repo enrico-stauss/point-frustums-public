@@ -26,7 +26,9 @@ The line count of expmgr grew fast with its features, and the quality review of 
 
 1. **Size.** A file over ~800 lines or a function over ~80 (Rust, Python, JS) is split in the same PR that grows it past that, by responsibility, with no behaviour change in the split commit.
 2. **Reuse before writing.** Search for an existing helper first. A second copy of a logic block becomes one shared function in the same PR (S2: five directory walks, S4: five reads of a run record, S8).
-3. **Delete in the same PR.** Code a change makes unused (paths, options, fallbacks, compatibility shims) goes with it. A deprecation carries a removal condition (S7).
+3. **Delete in the same PR.** Code a change makes unused (paths, options, fallbacks, compatibility shims) goes with it. A deprecation carries a removal condition (S7). Anything kept temporary by intent (a fallback, a shim, a deferred step) gets a line in
+   [temporary](../temporary.md) with its removal condition, and a `TEMPORARY: see map/temporary.md` comment at the spot,
+   in the same PR.
 4. **No speculative generality.** No option, trait or parameter without a current caller. The interfaces decided in `training_logs/plans-2026-12/ARCHITECTURE.md` are the only allowed shapes ahead of need.
 5. **The standard library and existing dependencies first.** A new dependency needs one sentence in the PR on why.
 6. **Readable first.** Names say what a thing is; a function does one thing at one level of abstraction; comments say why, not what; three plain lines beat a clever one-liner; lines with logic stay under ~120 characters (Y2).

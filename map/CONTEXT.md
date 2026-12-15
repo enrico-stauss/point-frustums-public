@@ -20,6 +20,7 @@ Code that exists only on an unmerged branch is not carded; its decision or findi
 | A run, eval, screen, probe or test produced a number someone will cite | a finding | [findings/CONTEXT.md](findings/CONTEXT.md) |
 | An open question blocks a choice, or a result is confounded or untested | an uncertainty | [uncertainties/CONTEXT.md](uncertainties/CONTEXT.md) |
 | You changed code a card cites | re-verify the card, or set `status: stale` | [objects/CONTEXT.md](objects/CONTEXT.md) |
+| You kept something temporary by intent, or a PR merged into `main` | a line in, or a cleanup of, the list | [temporary.md](temporary.md) |
 
 Not worth a record: transient run status (expmgr shows it), anything personal, secrets, machine addresses.
 
