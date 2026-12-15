@@ -66,6 +66,7 @@
       dots: true,
     };
     let ledgers = [];
+    let producer = null; // the job kind that builds ledgers
     let A = null, B = null, D = null; // the two ledgers and the joined duel
     let bClass = []; // B's class index -> A's (alignClasses)
     let viewer = null, cams = null;
@@ -197,6 +198,8 @@
     async function render() {
       main.innerHTML = `<div class="empty">Loading…</div>`;
       ledgers = await api("/ledgers");
+      // The project's job that builds ledgers (expmgr.toml: produces = "ledger/v1")
+      producer = (await api("/job-kinds").catch(() => [])).find((k) => k.produces === "ledger/v1");
       const exps = (await api("/experiments")).filter((e) => e.run_dir);
       if (ledgers.length > 1 && !st.a) st.a = idOf(ledgers[1]);
       if (ledgers.length > 1 && !st.b) st.b = idOf(ledgers[0]);
@@ -220,7 +223,7 @@
             <summary>Build a ledger <span class="faint">(${ledgers.length} available)</span></summary>
             <p class="faint small">Runs the checkpoint on evenly spaced frames on the CPU (≈1–2 s per frame with probes, one ledger at a time).
               Ledgers of the same split and frame count cover the same samples.</p>
-            <div class="row wrap">
+            ${producer ? `<div class="row wrap">
               <label class="field">Experiment <select id="b-exp">${exps.map((e) => `<option>${esc(e.name)}</option>`).join("")}</select></label>
               <label class="field">Checkpoint <select id="b-ckpt"></select></label>
               <label class="field" id="b-code-wrap" hidden>Code <select id="b-code"></select></label>
@@ -228,7 +231,7 @@
               <label class="field">Frames <input id="b-frames" type="number" value="600" min="10" max="6100" step="50" style="width:90px"></label>
               <label class="check"><input type="checkbox" id="b-probes" checked> context probes</label>
               <button title="Run the checkpoint on the frames and record every object, detection and probe (a CPU job, ~20 min for 600 frames)" class="btn primary" id="b-go">Build</button>
-            </div>
+            </div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
             <div id="b-jobs" class="small"></div>
             ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
               ${ledgers.map((l) => `<tr><td>${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
@@ -236,7 +239,7 @@
           </details>
           <div id="duel-body">${st.a && st.b ? `<div class="empty">Loading the ledgers…</div>` : `<div class="empty">Build two ledgers of the same frames to start a duel.</div>`}</div>
         </div>`;
-      bindBuild(exps);
+      if (producer) bindBuild(exps);
       main.querySelectorAll("[data-del-ledger]").forEach((b) => (b.onclick = async () => {
         const l = ledgers.find((x) => idOf(x) === b.dataset.delLedger);
         if (!l || !confirm(`Delete the ledger ${labelOf(l)}? Building it again takes ~20 min.`)) return;
@@ -291,7 +294,7 @@
     async function showJobs() {
       const el = $("#b-jobs");
       if (!el) return;
-      const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === "ledger").slice(0, 6);
+      const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === producer.kind).slice(0, 6);
       jobsRunning = jobs.some((j) => j.status === "running");
       el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
         <td>${j.status === "running" ? jobProgress(j) || "running" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>

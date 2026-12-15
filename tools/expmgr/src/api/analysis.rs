@@ -1,4 +1,4 @@
-//! Analysis on checkpoints: renders and object ledgers
+//! Analysis on checkpoints: renders and object ledgers (started as the manifest's jobs, see app/analysis.rs)
 
 use super::*;
 
@@ -82,9 +82,14 @@ pub(super) struct LedgerBody {
 
 pub(super) async fn ledger_create(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<LedgerBody>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    let job = app
-        .ledger_job(&name, &b.ckpt, b.split.as_deref().unwrap_or("val"), b.frames.unwrap_or(600), b.probes.unwrap_or(true), b.code.as_deref())
-        .await?;
+    // The parameters given; the others take the job's defaults
+    let mut params = serde_json::Map::new();
+    for (k, v) in [("split", json!(b.split)), ("frames", json!(b.frames)), ("probes", json!(b.probes))] {
+        if !v.is_null() {
+            params.insert(k.into(), v);
+        }
+    }
+    let job = app.ledger_job(&name, &b.ckpt, Value::Object(params), b.code.as_deref()).await?;
     Ok(Json(json!({"job": job})))
 }
 

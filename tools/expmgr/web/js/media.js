@@ -23,10 +23,11 @@ export async function pointcloudsTab(el, e) {
   const byTag = new Map();
   for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
   const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const [ckpts, info, vs] = await Promise.all([
+  const [ckpts, info, vs, kinds] = await Promise.all([
     api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
     api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
     loadView(e.name),
+    api("/job-kinds").catch(() => []),
   ]);
   // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
   const PC = { mode: 1, channel: 0, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
@@ -34,7 +35,8 @@ export async function pointcloudsTab(el, e) {
   const pc = Object.fromEntries(Object.entries(PC).map(([k, d]) => [k, typeof pcSaved[k] === typeof d ? pcSaved[k] : d]));
   const keepPc = (changes) => setView(e.name, { pc: { ...pcSaved, ...Object.assign(pc, changes) } });
   ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
-  const canRender = ckpts.length > 0;
+  // A render runs the project's job that produces frames (expmgr.toml: produces = "frames/v1")
+  const canRender = ckpts.length > 0 && kinds.some((k) => k.produces === "frames/v1");
   const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
   // Imported runs: the worktree the run's code is in (guessed from the queue scripts; selectable)
   const codeSel = e.kind === "managed" ? "" : `<label class="field" style="margin-top:6px">Code <select id="r-code">

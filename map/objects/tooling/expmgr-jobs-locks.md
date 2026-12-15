@@ -3,14 +3,14 @@ type: object
 cluster: tooling
 universe: live
 status: verified
-description: expmgr's detached jobs (manifest [[jobs]], render, ledger), their slots, the locks on data Locations and the disk check
+description: expmgr's detached jobs (manifest [[jobs]], incl. the render and ledger producers), their slots, the locks on data Locations and the disk check
 verified: 2026-12-14 @ 4c7b44b
 entity: tools/expmgr/src/jobs.rs
 ---
 
 # expmgr jobs and locks
 
-Jobs are commands expmgr runs detached like trainings: the manifest's `[[jobs]]` (builds, dataset syncs, describe) and the built-in analysis jobs (render, ledger). Locks keep a job from writing what a training or another job uses.
+Jobs are commands expmgr runs detached like trainings: the manifest's `[[jobs]]` (builds, dataset syncs, the analysis of a checkpoint) and the built-in `datasets.describe`. The render and ledger routes start the job that `produces` their data type (`frames/v1`, `ledger/v1`). Locks keep a job from writing what a training or another job uses.
 
 ## Why this shape
 

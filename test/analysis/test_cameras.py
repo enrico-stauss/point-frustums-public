@@ -1,16 +1,15 @@
 import os
-import sys
+import subprocess
 
 import numpy as np
 import pytest
 
+from point_frustums.analysis.cameras import CAMERAS, camera_views, data_roots, database
+
+# The main checkout (its .data-root.yaml), also from a worktree: the parent of the shared git directory
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
-
-from expmgr.cameras import CAMERAS, camera_views, data_roots, database  # noqa: E402
-
-# The main checkout: training_logs/<worktree>/tools/expmgr/python/tests -> 6 levels up
-REPO = os.environ.get("EXPMGR_REPO") or os.path.abspath(os.path.join(HERE, *[".."] * 6))
+GIT = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+REPO = os.environ.get("EXPMGR_REPO") or os.path.dirname(subprocess.check_output(GIT, cwd=HERE, text=True).strip())
 MINI = data_roots(REPO).get("v1.0-mini") if os.path.exists(os.path.join(REPO, ".data-root.yaml")) else None
 
 

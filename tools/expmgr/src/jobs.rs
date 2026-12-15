@@ -1,7 +1,7 @@
 //! Detached jobs: commands that expmgr starts through the executor like a training (own process group, outlive the
 //! server, adopted by the next one), in slots counted from the database per (executor, slot). A job is a `[[jobs]]`
-//! entry of the manifest (validated parameters, an optional `check`), or one of the built-in analysis jobs (render,
-//! ledger) that build their spec themselves.
+//! entry of the manifest (validated parameters, an optional `check`), or a built-in job that builds its spec itself
+//! (`datasets.describe`). The render and ledger routes start the manifest's jobs that produce their data types.
 //!
 //! The contract with the job's process (environment variables):
 //! - `EXPMGR_PROGRESS`: a file the job rewrites atomically with `{done, total|null, unit, phase?, message?,
@@ -122,6 +122,9 @@ pub struct JobRequest {
     pub ckpt: Option<String>,
     #[serde(default)]
     pub params: Value,
+    /// The worktree to run an imported run with (default: the one chosen before, or the queue scripts' guess)
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// The experiment, code, config and checkpoint a job runs against
@@ -258,7 +261,7 @@ impl App {
         if !errors.is_empty() {
             bail!("{}", errors.join("; "));
         }
-        let t = self.job_target(req.experiment.as_deref(), req.ckpt.as_deref(), None).await?;
+        let t = self.job_target(req.experiment.as_deref(), req.ckpt.as_deref(), req.code.as_deref()).await?;
         if def.scope != Scope::Global && def.cwd() == crate::manifest::Cwd::Worktree {
             ensure!(t.worktree.as_ref().is_some_and(|w| w.is_dir()), "unknown code of this run (no worktree)");
         }
@@ -273,6 +276,7 @@ impl App {
             ("config", path(&t.config)),
             ("ckpt", path(&t.ckpt)),
             ("ckpt_stem", t.ckpt.as_deref().map(ckpt_stem)),
+            ("metrics_db", t.experiment.as_ref().and_then(|e| e.metrics_db.clone())),
         ] {
             if let Some(v) = v {
                 vars.insert(k.into(), v);
@@ -401,7 +405,7 @@ impl App {
     }
 
     // --- built-in and common -------------------------------------------------------------------------------------------
-    /// Queue a job whose spec its caller built (render, ledger): the runner fills in its files and environment
+    /// Queue a job whose spec its caller built (`datasets.describe`): the runner fills in its files and environment
     pub fn submit_job(&self, mut spec: JobSpec) -> Result<i64> {
         spec.executor = self.executor.id().to_string();
         let id = self.db().job_insert(spec.experiment.as_deref(), &spec.kind, spec.slot.as_deref(), &spec.executor, &json!({}))?;

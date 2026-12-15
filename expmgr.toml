@@ -131,3 +131,66 @@ name = "fix"
 type = "bool"
 default = false
 help = "Delete the chunks that the index does not reference (local streams only)"
+
+# The analysis of a checkpoint (point_frustums.analysis, CPU, in the experiment's code): the point cloud viewer's
+# Render and the Duel's ledgers start these by the data type they produce
+[[jobs]]
+kind = "render"
+title = "Render point clouds"
+scope = "checkpoint"
+produces = "frames/v1"
+argv = ["{python}", "-P", "-m", "point_frustums.analysis.render", "--config", "{config}", "--ckpt", "{ckpt}",
+    "--db", "{metrics_db}", "--indices", "{param.indices}", "--split", "{param.split}"]
+
+[[jobs.params]]
+name = "indices"
+type = "string"
+default = ""
+# Up to 20 dataset indices, sample tokens (32 hex digits) or `random`
+pattern = "((random|[0-9]+|[0-9a-fA-F]{32})([ ,;]+(random|[0-9]+|[0-9a-fA-F]{32})){0,19})?"
+help = "Dataset indices, nuScenes sample tokens or random, separated by spaces or commas (empty: a random sample)"
+
+[[jobs.params]]
+name = "split"
+type = "enum"
+choices = ["val", "train"]
+default = "val"
+
+# The object ledger of the Duel (schema expmgr.ledger/2) into <run dir>/ledgers/, one at a time next to a training
+[[jobs]]
+kind = "ledger"
+title = "Build an object ledger"
+scope = "checkpoint"
+slot = "analysis"
+produces = "ledger/v1"
+out = "{run_dir}/ledgers/{ckpt_stem}-{param.split}-{param.frames}-{ckpt_mtime}.db"
+argv = ["{python}", "-P", "-m", "point_frustums.analysis.ledger", "--config", "{config}", "--ckpt", "{ckpt}",
+    "--out", "{out}", "--split", "{param.split}", "--frames", "{param.frames}", "--probes", "{param.probes}",
+    "--experiment", "{experiment}"]
+
+[[jobs.params]]
+name = "split"
+type = "enum"
+choices = ["val", "train"]
+default = "val"
+
+[[jobs.params]]
+name = "frames"
+type = "int"
+min = 10
+max = 6100
+default = 600
+help = "Evenly spaced over the split: ledgers with the same split and count cover the same samples"
+
+[[jobs.params]]
+name = "probes"
+type = "bool"
+default = true
+help = "The context probes (ghost, solo, void): three more forward passes per frame"
+
+# The camera images of the ledgers' and renders' frames (the nuScenes data roots of the machine)
+[[file_roots]]
+name = "nuscenes"
+from_yaml = ".data-root.yaml"
+key = "NuScenes"
+allow = ["samples/CAM_*/*.jpg", "sweeps/CAM_*/*.jpg"]

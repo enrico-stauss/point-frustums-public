@@ -2,7 +2,7 @@
 # Tooling
 
 - [expmgr executor](expmgr-executor.md) - expmgr's executor seam (where processes run) with the local executor, and the framework adapter (what a training is); remote executors are planned behind it (verified)
-- [expmgr jobs and locks](expmgr-jobs-locks.md) - expmgr's detached jobs (manifest [[jobs]], render, ledger), their slots, the locks on data Locations and the disk check (verified)
+- [expmgr jobs and locks](expmgr-jobs-locks.md) - expmgr's detached jobs (manifest [[jobs]], incl. the render and ledger producers), their slots, the locks on data Locations and the disk check (verified)
 - [expmgr lifecycle](expmgr-lifecycle.md) - expmgr's experiment lifecycle, queue and restart recovery (statuses, transitions, intents reconciled at startup) (verified)
 - [expmgr store](expmgr-store.md) - expmgr's per-run metrics store (one SQLite file, one writer) and the Python side that writes it (launcher, logger, callback) (verified)
 - [expmgr](expmgr.md) - Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr (verified)
