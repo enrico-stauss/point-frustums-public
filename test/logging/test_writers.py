@@ -76,7 +76,7 @@ class FakeExpmgrLogger(Logger):
 
     def log_pointcloud(self, tag, step, points, boxes=None, *, source, sample=None, epoch=None, max_points=60000,
                        meta=None, **named):  # fmt: skip
-        """The signature of the expmgr packages before the named channels, plus `named` (channels) to record them"""
+        """The signature of ExpmgrLogger.log_pointcloud; `named` records the keywords (channels, ...)"""
         self.pointclouds.append({"tag": tag, "step": step, "points": points, "boxes": boxes, "source": source,
                                  "sample": sample, "epoch": epoch, "meta": meta, **named})  # fmt: skip
 
@@ -114,8 +114,7 @@ def test_expmgr_writer():
     (pc,) = logger.pointclouds
     assert pc["tag"] == "val/7" and pc["step"] == 11 and pc["source"] == "val" and pc["sample"] == "token"
     assert pc["epoch"] == 2 and pc["meta"]["classes"] == ["car", "ped", "cone"]
-    # Region and dataset in the meta, the default channel unnamed: what an expmgr package before them takes as well
-    assert pc["meta"]["region"] is None and pc["meta"]["dataset"] is None and "channels" not in pc
+    assert pc["meta"]["region"] is None and pc["meta"]["dataset"] is None and pc["channels"] == ["intensity"]
     assert isinstance(pc["points"], np.ndarray) and np.allclose(pc["points"], f.points.numpy())
     assert pc["boxes"]["gt"]["corners"].shape == (3, 8, 3) and "scores" not in pc["boxes"]["gt"]
     assert pc["boxes"]["det"]["corners"].shape == (5, 8, 3) and len(pc["boxes"]["det"]["scores"]) == 5
