@@ -10,8 +10,8 @@ from litdata.streaming.writer import BinaryWriter
 
 from point_frustums.utils import catalog, storage
 
-# Per split the part of every chunk (two items each); one train item is larger than the multipart part size
-PARTS = {"train": [1, 1, 2, 2], "val": [1, 2]}
+# Per split the group of every chunk (two items each); one train item is larger than the multipart part size
+PARTS = {"train": ["1", "1", "2", "2"], "val": ["1", "2"]}
 
 
 def write_split(split_dir, n_items: int, seed: int = 0, big: bool = False):
@@ -36,11 +36,12 @@ def write_split(split_dir, n_items: int, seed: int = 0, big: bool = False):
     torch.save(content, split_dir / "target_counts.pt")
 
 
-def write_catalog(split_dir, parts):
+def write_catalog(split_dir, parts, build=None):
     index = (split_dir / "index.json").read_bytes()
     counts = torch.load(split_dir / "target_counts.pt", weights_only=True)
     entries = catalog.loads(None)
-    catalog.add_chunks(entries, index, counts, parts, lambda name: storage.sha256_file(str(split_dir / name)))
+    sha256 = lambda name: storage.sha256_file(str(split_dir / name))  # noqa: E731
+    catalog.add_chunks(entries, index, counts, parts, sha256, build=build)
     (split_dir / catalog.CATALOG_FILE).write_bytes(catalog.dumps(entries))
     return entries
 
@@ -58,19 +59,20 @@ def make_stream(root, seed: int = 0, cataloged: bool = True, big: bool = True):
 
 
 def test_catalog_round_trip_and_entries(tmp_path):
-    """Ensure that a catalog holds per chunk its hash, size, part, position and the tokens and counts of its items."""
+    """Ensure that a catalog holds per chunk its hash, size, group, position, build and its items' tokens and counts."""
     split_dir = tmp_path / "val"
     write_split(split_dir, 3)
-    entries = write_catalog(split_dir, [1, "1-5"])
+    entries = write_catalog(split_dir, ["1", "1-5"], build="b1")
     assert catalog.loads((split_dir / catalog.CATALOG_FILE).read_bytes()) == entries
     first, second = entries["chunks"]["chunk-0-0.bin"], entries["chunks"]["chunk-0-1.bin"]
     assert first["sha256"] == storage.sha256_file(str(split_dir / "chunk-0-0.bin"))
     assert first["bytes"] == (split_dir / "chunk-0-0.bin").stat().st_size and first["items"] == 2
-    assert (first["part"], first["seq"], second["part"], second["seq"]) == (1, 0, "1-5", 1)
+    assert (first["group"], first["seq"], second["group"], second["seq"]) == ("1", 0, "1-5", 1)
+    assert first["build"] == "b1" and entries["schema"] == 2
     assert second["tokens"] == ["val-2"] and second["counts"] == [[3, 0, 0]]
     assert entries["config"] == json.loads((split_dir / "index.json").read_bytes())["config"]
     # Adding the same index again adds nothing
-    assert catalog.add_chunks(entries, (split_dir / "index.json").read_bytes(), {}, [1, 1], lambda name: "") == []
+    assert catalog.add_chunks(entries, (split_dir / "index.json").read_bytes(), {}, ["1", "1"], lambda name: "") == []
 
 
 def test_regenerated_subset_loads_with_litdata(tmp_path):
@@ -79,7 +81,7 @@ def test_regenerated_subset_loads_with_litdata(tmp_path):
     entries = json.loads((stream / "train" / catalog.CATALOG_FILE).read_bytes())
     copy = tmp_path / "copy"
     copy.mkdir()
-    entries["chunks"] = {name: e for name, e in entries["chunks"].items() if e["part"] == 2}
+    entries["chunks"] = {name: e for name, e in entries["chunks"].items() if e["group"] == "2"}
     for name in entries["chunks"]:
         shutil.copy(stream / "train" / name, copy / name)
     index, counts = catalog.regenerate(entries)
@@ -99,10 +101,10 @@ def test_regenerated_order_is_build_order():
     entries = {
         "config": {},
         "chunks": {
-            "c": {**entry, "part": 7, "seq": 0},
-            "b": {**entry, "part": 6, "seq": 12},
-            "a": {**entry, "part": "1-5", "seq": 11},
-            "d": {**entry, "part": "1-5", "seq": 3},
+            "c": {**entry, "group": "7", "seq": 0},
+            "b": {**entry, "group": "6", "seq": 12},
+            "a": {**entry, "group": "1-5", "seq": 11},
+            "d": {**entry, "group": "1-5", "seq": 3},
         },
     }
     index, _ = catalog.regenerate(entries)
@@ -115,10 +117,10 @@ def test_regenerated_order_is_build_order():
     ("state", "expected"),
     [
         ({"parts_done": [1, 2, 3, 4, 5]}, {"train": ["1-5"] * 4, "val": ["1-5"] * 2}),
-        ({"parts_done": [3]}, {"train": [3] * 4, "val": [3] * 2}),
+        ({"parts_done": [3]}, {"train": ["3"] * 4, "val": ["3"] * 2}),
         (
             {"parts_done": [1, 2, 3], "parts": {"1-2": {"train": {"chunks": 3}, "val": {"chunks": 2}}, "3": {"train": {"chunks": 1}}}},
-            {"train": ["1-2", "1-2", "1-2", 3], "val": ["1-2", "1-2"]},
+            {"train": ["1-2", "1-2", "1-2", "3"], "val": ["1-2", "1-2"]},
         ),
     ],
 )  # fmt: skip
@@ -129,7 +131,7 @@ def test_init_labels_from_build_state(tmp_path, state, expected):
     assert catalog.init(str(stream)) == {"train": 4, "val": 2}
     for split, labels in expected.items():
         entries = json.loads((stream / split / catalog.CATALOG_FILE).read_bytes())["chunks"]
-        assert [entries[f"chunk-0-{i}.bin"]["part"] for i in range(len(labels))] == labels
+        assert [entries[f"chunk-0-{i}.bin"]["group"] for i in range(len(labels))] == labels
         assert all(e["sha256"] == storage.sha256_file(str(stream / split / name)) for name, e in entries.items())
     # A second run keeps the catalogs
     assert catalog.init(str(stream)) == {}
@@ -143,7 +145,7 @@ def test_init_refuses_labels_that_do_not_fit(tmp_path):
         catalog.init(str(stream))
     assert catalog.main(["init", "--stream", str(stream), "--part", "1-5"]) == 0
     entries = json.loads((stream / "train" / catalog.CATALOG_FILE).read_bytes())["chunks"]
-    assert {e["part"] for e in entries.values()} == {"1-5"}
+    assert {e["group"] for e in entries.values()} == {"1-5"}
 
 
 def test_init_of_a_bucket_reuses_the_stream_manifest(tmp_path, bucket):
@@ -159,4 +161,85 @@ def test_init_of_a_bucket_reuses_the_stream_manifest(tmp_path, bucket):
     entries = json.loads(storage.read_bytes(storage.join(bucket, "val", catalog.CATALOG_FILE)))["chunks"]
     assert entries["chunk-0-0.bin"]["sha256"] == "recorded"
     assert entries["chunk-0-1.bin"]["sha256"] == storage.sha256_file(str(stream / "val" / "chunk-0-1.bin"))
-    assert {e["part"] for e in entries.values()} == {"1-2"}
+    assert {e["group"] for e in entries.values()} == {"1-2"}
+
+
+def test_a_catalog_of_schema_1_is_upgraded_on_read():
+    """Ensure that a schema 1 catalog reads as schema 2: parts become groups and the build of its chunks is unknown."""
+    entry = {"sha256": "0", "bytes": 1, "items": 1, "dim": None, "seq": 0, "tokens": ["t"], "counts": [[1]]}
+    old = {"schema": 1, "config": {"c": 1}, "chunks": {"a": {**entry, "part": 3}, "b": {**entry, "part": "1-5"}}}
+    old["chunks"]["c"] = {**entry, "part": None}
+    upgraded = catalog.loads(json.dumps(old).encode())
+    assert upgraded["schema"] == 2 and upgraded["config"] == {"c": 1}
+    assert (upgraded["dataset"], upgraded["builds"]) == (None, {})
+    assert {name: (e["group"], e["build"]) for name, e in upgraded["chunks"].items()} == {
+        "a": ("3", None),
+        "b": ("1-5", None),
+        "c": (None, None),
+    }
+    assert "part" not in upgraded["chunks"]["a"]
+
+
+def test_save_keeps_the_replaced_catalog_in_the_history(tmp_path):
+    """Ensure that overwriting a catalog with other content keeps the old one by its hash, and equal content does not."""
+    split = tmp_path / "val"
+    split.mkdir()
+    cat = catalog.empty()
+    catalog.save_at(cat, str(tmp_path), "val")
+    first = (split / catalog.CATALOG_FILE).read_bytes()
+    catalog.save_at(cat, str(tmp_path), "val")
+    assert not (split / catalog.HISTORY_DIR).exists()
+    cat["chunks"]["a"] = {"sha256": "0"}
+    catalog.save_at(cat, str(tmp_path), "val")
+    kept = split / catalog.HISTORY_DIR / f"{hashlib.sha256(first).hexdigest()}.json"
+    assert kept.read_bytes() == first and len(list((split / catalog.HISTORY_DIR).iterdir())) == 1
+    assert catalog.loads((split / catalog.CATALOG_FILE).read_bytes())["chunks"] == {"a": {"sha256": "0"}}
+
+
+def test_fingerprint_and_build_id():
+    """Ensure that the fingerprint depends on the chunk names and hashes only, and a build id on its provenance."""
+    chunks = [("b", "2"), ("a", "1")]
+    assert catalog.fingerprint(chunks) == catalog.fingerprint(reversed(chunks))
+    assert catalog.fingerprint(chunks) == "sha256:" + hashlib.sha256(b"a 1\nb 2").hexdigest()
+    assert catalog.fingerprint([("a", "1"), ("b", "3")]) != catalog.fingerprint(chunks)
+    build = {"commit": "c", "build_config_sha256": "h", "sources": [], "built_at": "t", "host": "local"}
+    assert len(catalog.build_id(build)) == 12 and catalog.build_id({**build, "host": "other"}) == catalog.build_id(
+        build
+    )
+    assert catalog.build_id({**build, "built_at": "u"}) != catalog.build_id(build)
+
+
+def _entries(groups: dict[str, int]) -> dict[str, dict]:
+    entry = {"sha256": "0", "bytes": 1, "items": 1, "dim": None, "build": None}
+    names = [(group, f"chunk-{group}-{i}.bin") for group, n in groups.items() for i in range(n)]
+    return {name: {**entry, "group": group, "seq": seq} for seq, (group, name) in enumerate(names)}
+
+
+def test_select_by_fraction_is_stratified_seeded_and_whole_chunks():
+    """Ensure that a fraction selects whole chunks of every group in proportion, the same for the same seed."""
+    entries = _entries({"1-5": 40, "6": 8, "7": 2})
+    picked = catalog.select(entries, {"fraction": 0.25, "seed": 0})
+    per_group = {g: sum(e["group"] == g for e in picked.values()) for g in ("1-5", "6", "7")}
+    assert len(picked) == round(0.25 * 50) and per_group["1-5"] == 10 and per_group["6"] == 2
+    assert catalog.select(entries, {"fraction": 0.25, "seed": 0}) == picked
+    assert catalog.select(entries, {"fraction": 0.25, "seed": 1}) != picked
+    assert len(catalog.select(entries, {"fraction": 0.001})) == 1
+    assert catalog.select(entries, None) == entries
+    with pytest.raises(ValueError, match="fraction"):
+        catalog.select(entries, {"fraction": 0})
+
+
+def test_select_by_groups_and_chunks():
+    """Ensure that groups and chunks select exactly the chunks of the groups and the named ones, and unknown ones fail."""
+    entries = _entries({"1-5": 3, "6": 2, "7": 1})
+    picked = catalog.select(entries, {"groups": ["6"], "chunks": ["chunk-1-5-0.bin"]})
+    assert sorted(picked) == ["chunk-1-5-0.bin", "chunk-6-0.bin", "chunk-6-1.bin"]
+    with pytest.raises(ValueError, match="8.*sync"):
+        catalog.select(entries, {"groups": ["8"]})
+
+
+def test_regenerate_without_items_writes_no_target_counts():
+    """Ensure that the target counts are regenerated only if every chunk has the tokens and counts of its items."""
+    entries = _entries({"6": 2})
+    index, counts = catalog.regenerate({"config": {}, "chunks": entries})
+    assert counts is None and len(json.loads(index)["chunks"]) == 2
