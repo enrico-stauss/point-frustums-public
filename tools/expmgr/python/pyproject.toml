@@ -1,0 +1,17 @@
+# The Python side of expmgr as an installable package, so that a project's environment can import
+# `expmgr.lightning.ExpmgrLogger` outside the server (whose trainings get it through PYTHONPATH). No dependencies: the
+# store is stdlib only; the Lightning modules (lightning, launch, render, ledger) use the training environment's torch,
+# Lightning, numpy and PyYAML.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "expmgr"
+version = "0.1.0"
+description = "Python side of expmgr: metrics store, Lightning logger and callback, launcher"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["expmgr"]

@@ -255,3 +255,16 @@ def test_render_random_samples():
     dataset = [None] * 3
     out = resolve_samples(["random", "random", "1"], SimpleNamespace(streaming_data_root=None), dataset, "val")
     assert len(out) == 3 and all(0 <= i < 3 for i in out) and len(set(out[:2])) == 2
+
+
+def test_package_installs_only_expmgr_and_its_store_needs_no_torch():
+    import tomllib
+
+    with open(os.path.join(os.path.dirname(HERE), "pyproject.toml"), "rb") as fp:
+        project = tomllib.load(fp)
+    assert project["project"]["name"] == "expmgr" and project["project"]["dependencies"] == []
+    assert project["tool"]["setuptools"]["packages"] == ["expmgr"]
+    code = "import sys, expmgr.store; assert 'torch' not in sys.modules and 'numpy' not in sys.modules"
+    proc = subprocess.run([sys.executable, "-P", "-c", code], env=dict(os.environ, PYTHONPATH=os.path.dirname(HERE)),
+                          capture_output=True, text=True, check=False)  # fmt: skip
+    assert proc.returncode == 0, proc.stderr

@@ -18,6 +18,12 @@ from point_frustums.geometry.quaternion import quaternion_from_rotation_matrix
 from point_frustums.utils.custom_types import Boxes
 
 
+def first_logger_dir(trainer: Trainer) -> Optional[str]:
+    """The first logger's own directory (`<save_dir>/<name>/version_N`); `Trainer.log_dir` is that only for a
+    TensorBoardLogger or CSVLogger first, for any other logger (an ExpmgrLogger) its save_dir"""
+    return getattr(trainer.logger, "log_dir", None) or trainer.log_dir
+
+
 async def retrieve_boxes(
     store: dist.Store, keys: list[str], timeout: timedelta = timedelta(seconds=1)
 ) -> dict[str, list[dict]]:
@@ -136,17 +142,17 @@ class CreateNuScenesSubmission(Callback):
             world_size = dist.get_world_size()
             self.store = dist.TCPStore(master_addr, master_port, world_size, rank == 0)
         elif log_dir is not None:
-            self.store = dist.FileStore(path=os.path.join(log_dir, "submission"))
+            self.store = dist.FileStore(os.path.join(log_dir, "submission"))
         else:
             self.store = dist.HashStore()
 
     @override
     def on_test_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        self.on_epoch_start(log_dir=trainer.log_dir)
+        self.on_epoch_start(log_dir=first_logger_dir(trainer))
 
     @override
     def on_validation_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        self.on_epoch_start(log_dir=trainer.log_dir)
+        self.on_epoch_start(log_dir=first_logger_dir(trainer))
 
     def on_batch_end(self, detections: list[Boxes], metadata: list[dict], annotations: Annotations):
         for sample_detections, sample_metadata in zip(detections, metadata):
@@ -199,7 +205,7 @@ class CreateNuScenesSubmission(Callback):
             "use_external": self.use_external,
         }
         submission = {"meta": submission_metadata, "results": all_detections}
-        save_dir = os.path.join(trainer.logger.log_dir, "submissions")
+        save_dir = os.path.join(first_logger_dir(trainer), "submissions")
         submission_filename = f"epoch={trainer.current_epoch}-step={trainer.global_step}.json"
         os.makedirs(save_dir, exist_ok=True)
         with open(os.path.join(save_dir, submission_filename), "w", encoding="utf-8") as f:

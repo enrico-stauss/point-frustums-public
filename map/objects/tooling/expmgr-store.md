@@ -19,7 +19,7 @@ A file per run keeps runs portable (copy the run dir, keep the history) and keep
 ## Shape
 
 - Writer: `MetricsStore` in `store.py`, framework-free (no torch import); `SCHEMA_VERSION` shared with the Rust reader.
-- Lightning side: `SQLiteLogger` and `ExpmgrCallback` in `lightning.py`; `launch.py` wraps the project's LightningCLI, redirects outputs into `EXPMGR_RUN_DIR` and applies `EXPMGR_RESUME`.
+- Lightning side: `SQLiteLogger` and `ExpmgrCallback` in `lightning.py`; `launch.py` wraps the project's LightningCLI, redirects outputs into `EXPMGR_RUN_DIR`, applies `EXPMGR_RESUME` and saves config.yaml into the first logger's version directory whatever that logger is (`SaveConfigToLoggerDir`, also used by `point_frustums/__main__.py` when expmgr is importable; Lightning's `Trainer.log_dir` is the version directory only for TensorBoard/CSV first). Installable on its own: `tools/expmgr/python/pyproject.toml` (no dependencies; the store needs no torch).
 - Reader: `src/metrics.rs` (progress, ETA, events, scalars per request).
 - A remote run is planned to mirror its store into the same local `run/` (snapshot, then rsync); checkpoints come home by policy or on request.
 

@@ -27,7 +27,10 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   one the config lacks (TensorBoard keeps working). Both are generic: frames are pushed by the project through the
   logger's media API (point-frustums: `point_frustums.logging.LogFrames`); without such a callback a run shows
   progress and scalars only. Under DDP only the global rank 0 writes (launcher records, logger, callback). Meta
-  `configs` holds every `--config` of the launch in order, `config` the first one (the experiment's).
+  `configs` holds every `--config` of the launch in order, `config` the first one (the experiment's). The saved
+  `config.yaml` goes into the first logger's version directory (`lightning_logs/version_N`) whatever that logger is
+  (`expmgr.launch.SaveConfigToLoggerDir`; Lightning alone would put it into the save_dir unless TensorBoard or CSV is
+  first); `python -m point_frustums` uses the same callback when expmgr is importable.
 - **TensorBoard import (core).** `importer.py` turns TensorBoard event files (scalars, images, merged resumed versions)
   into a metrics store: for runs from before expmgr and for runs that only logged to TensorBoard. Runs found in
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
@@ -49,6 +52,20 @@ cd tools/expmgr && cargo build --release
 On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w <server pid>`, also with the lid
 closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
 dashboard becomes unreachable.
+
+### The Python package outside the server
+
+Trainings started by the server import `expmgr` through its `PYTHONPATH`. A plain run (`python -m point_frustums
+fit`, `--print_config`) whose config names `expmgr.lightning.ExpmgrLogger` needs the package in the project's
+environment; it has no dependencies of its own (the Lightning modules use the environment's torch and Lightning):
+
+```sh
+.venv/bin/python -m pip install -e tools/expmgr/python    # from the repository root; editable, follows the checkout
+.venv/bin/python -c "import expmgr.lightning"            # check
+```
+
+Do not install it while a training runs from the same environment. The editable install points at the checkout it
+was made from (the main checkout), not at the server's deployed copy.
 
 ### The project manifest (`expmgr.toml`)
 

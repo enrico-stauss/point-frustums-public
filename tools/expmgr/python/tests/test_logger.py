@@ -197,3 +197,13 @@ def test_launch_ignores_the_deprecated_frame_options(tmp_path):
     # Only the project's frame (max_points of the env not applied); the appended callback logs progress
     assert rows(db, "SELECT tag, source, n_points FROM pointclouds") == [("toy/0", "val", 8)]
     assert rows(db, "SELECT COUNT(*) FROM progress")[0][0] > 0
+
+
+@pytest.mark.parametrize("loggers", [EXPMGR_LOGGER + TENSORBOARD, TENSORBOARD + EXPMGR_LOGGER, TENSORBOARD],
+                         ids=["expmgr-first", "tensorboard-first", "appended"])  # fmt: skip
+def test_config_lands_in_the_version_directory_and_a_second_fit_does_not_collide(tmp_path, loggers):
+    for version in (0, 1):
+        proc, run_dir, _ = launch(tmp_path, max_epochs=1, loggers=loggers)
+        assert proc.returncode == 0, proc.stderr[-3000:]
+        assert os.path.isfile(os.path.join(run_dir, "lightning_logs", f"version_{version}", "config.yaml"))
+        assert not os.path.exists(os.path.join(run_dir, "config.yaml"))
