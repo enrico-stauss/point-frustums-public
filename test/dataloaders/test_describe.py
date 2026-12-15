@@ -176,6 +176,19 @@ def test_check_prefix(stream, tmp_path):
     assert "local diverges from r2" in describe.check_prefix(read(other), remote)
 
 
+def test_a_copy_with_fewer_splits_is_compared_on_the_splits_it_has(stream, tmp_path):
+    """Ensure that a remote copy holding only some splits is not reported as diverging from the local stream."""
+    local = tmp_path / "local"
+    append_chunk(local, "train")
+    append_chunk(local, "val", items=3)
+    write_state(local, [1])
+    only_val = tmp_path / "only_val"
+    append_chunk(only_val, "val", items=3)
+    write_state(only_val, [1])
+    remote = describe.read_location("r2", str(only_val), n_classes=len(CLASSES))
+    assert describe.check_prefix(describe.read_location("x", str(local), n_classes=len(CLASSES)), remote) is None
+
+
 def test_quick_keeps_full_results_until_the_stream_changes(stream):
     previous = describe.describe(str(stream))
     previous["splits"] = {"train": {"scenes": 700, "frames": 28130, "objects": [5, 6, 7]}}
