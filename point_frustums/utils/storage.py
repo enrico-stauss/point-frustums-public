@@ -91,10 +91,16 @@ def split_url(url: str) -> tuple[str, str]:
     return bucket, key
 
 
-def s3_client(storage_options: Optional[dict[str, Any]] = None, max_pool_connections: int = 10) -> Any:
-    """A boto3 S3 client (thread-safe) configured by the AWS configuration chain; storage_options are client kwargs."""
+def s3_client(
+    storage_options: Optional[dict[str, Any]] = None, max_pool_connections: int = 10, profile: Optional[str] = None
+) -> Any:
+    """
+    A boto3 S3 client (thread-safe) configured by the AWS configuration chain; storage_options are client kwargs.
+    :param profile: The AWS profile to use instead of the default of the chain (e.g. a read-only one)
+    """
     config = Config(max_pool_connections=max_pool_connections)
-    return boto3.session.Session().client("s3", config=config, **(storage_options or {}))
+    session = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
+    return session.client("s3", config=config, **(storage_options or {}))
 
 
 def list_files(prefix: str, client: Any = None) -> dict[str, int]:
