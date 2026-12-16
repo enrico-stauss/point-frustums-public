@@ -35,20 +35,17 @@ trainer:
         train_time_interval: "0:15:00"
         save_on_exception: True
         enable_version_counter: False
-    # Point cloud frames (BEV figures, expmgr's 3D viewer) and TensorBoard's chart layout (point_frustums.logging)
+    # Point cloud frames (BEV figures, expmgr's 3D viewer; point_frustums.logging)
     - class_path: point_frustums.logging.LogFrames
       init_args:
         train_every_n_steps: 2000
         val_samples: [0, 1000, 2000]
         max_points: 60000
-    - point_frustums.logging.LogLayout
-  # ExpmgrLogger first: its version directory holds the checkpoints and config.yaml (the same <save_dir>/<name>/version_N
-  # as TensorBoard's); under expmgr both save_dirs move into the run directory and the store is the run's metrics.db
+  # The only logger: its version directory <save_dir>/<name>/version_N holds the checkpoints and config.yaml; under
+  # expmgr the save_dir moves into the run directory and the store is the run's metrics.db (TensorBoard is not listed:
+  # expmgr shows the scalars and frames; point_frustums.logging still writes to a TensorBoardLogger a config adds)
   logger:
     - class_path: expmgr.lightning.ExpmgrLogger
-      init_args:
-        save_dir: training_logs
-    - class_path: pytorch_lightning.loggers.TensorBoardLogger
       init_args:
         save_dir: training_logs
 
