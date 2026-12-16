@@ -225,12 +225,12 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
     linear-gradient(-45deg, transparent 38%, rgba(0,0,0,.6) 38% 62%, transparent 62%); }
 /* Outside a selection: a light fill with an edge in the full colour (present, conflict) or a fainter outline
    (missing), so the state stays readable and the selected chunks stand out */
-.has-sel .ck-boxes .cbox.present:not(.sel), .legend .cbox.faded { background: color-mix(in srgb, var(--good) 30%, var(--surface)); box-shadow: inset 0 0 0 1px var(--good); }
-.has-sel .ck-boxes .cbox.conflict:not(.sel) { background-color: color-mix(in srgb, var(--critical) 30%, var(--surface)); box-shadow: inset 0 0 0 1px var(--critical); }
+.has-sel .ck-boxes .cbox.present:not(.sel), .legend .cbox.faded { background: color-mix(in srgb, var(--good) 12%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 45%, var(--surface)); }
+.has-sel .ck-boxes .cbox.conflict:not(.sel) { background-color: color-mix(in srgb, var(--critical) 12%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--critical) 45%, var(--surface)); }
 .has-sel .ck-boxes .cbox.missing:not(.sel) { box-shadow: inset 0 0 0 1px var(--grid); }
-.has-sel .ck-boxes .cbox.missing.sel { box-shadow: inset 0 0 0 1px var(--ink-2); }
+/* A selected chunk that a copy lacks: a dark, thick outline, as strong as the full colour of the held ones */
+.has-sel .ck-boxes .cbox.missing.sel { box-shadow: inset 0 0 0 2px var(--ink); }
 .legend .cbox + .cbox { margin-left: 2px; }
-.legend .cbox.ring { outline: 2px solid var(--accent); outline-offset: 1px; }
 .legend .cbox { cursor: default; vertical-align: -1px; margin-right: 4px; }
 /* A long copy URI: its middle elided on wide screens (whole in the tooltip), whole on phones */
 .uri-full { display: none; }
@@ -246,8 +246,7 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
 /* A group of more than 20 chunks takes the card's width (its boxes fill the row) */
 .ck-group.wide { flex: 1 1 100%; min-width: 0; }
 .ck-group.wide .ck-row .ck-boxes { flex: 1; min-width: 0; }
-/* The selected chunks ringed in every copy's row (a few of them); the pointer's chunk in every row */
-.few-sel .ck-boxes .cbox.sel { outline: 2px solid var(--accent); outline-offset: 1px; position: relative; z-index: 1; }
+/* The pointer's chunk outlined in every copy's row (one at a time, so outside the box) */
 .ck-boxes .cbox.hl { outline: 2px solid var(--ink); outline-offset: 1px; position: relative; z-index: 2; }
 .ck-hint { margin-top: 10px; }
 /* The pane of a selection: at the bottom of the screen (on a desktop centred, at most 760px wide), over the page but

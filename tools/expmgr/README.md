@@ -166,8 +166,7 @@ A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, h
 class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a chunk view: one box per chunk
 and copy, grouped split → group (a group of more than 20 chunks fills the card's width), present, missing, or a
 conflict (another hash than another copy holds); hover for a chunk's details, its box is outlined in every copy's row.
-Click a chunk, a group or a split to select (Shift, Ctrl or Cmd add): the selected chunks are ringed in every row (up
-to 40), and a pane at the bottom of the screen shows them (one chunk: its details), their objects per class, and
+Click a chunk, a group or a split to select (Shift, Ctrl or Cmd add): the other chunks fade, and a pane at the bottom of the screen shows them (one chunk: its details), their objects per class, and
 **Sync to** (tick the copies that lack chunks, an absent copy too; each chunk is copied from a copy that holds it) and
 **Remove from** (tick copies; asks first, and a second, explicit time for chunks that no unticked copy holds alike).
 **Done** puts the pane away (a click on a chunk brings it back), **Clear** ends the selection. **Build** and **Add

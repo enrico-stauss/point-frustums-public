@@ -67,7 +67,7 @@ export function lostBy(model, chunks, idx) {
   return chunks.filter((c) => [...out].some((a) => c.held[a] && !c.held.some((h, j) => !out.has(j) && h === c.held[a])));
 }
 
-const BOX_COLS = 20, FEW = 40;
+const BOX_COLS = 20;
 const sizeOf = (cs) => cs.reduce((n, c) => n + (c.bytes || 0), 0);
 const groupName = (g) => (g === "" ? "all" : g);
 const countText = (cs) => `${cs.length.toLocaleString("en-US")} chunk${cs.length === 1 ? "" : "s"} (${gb(sizeOf(cs))})`;
@@ -97,7 +97,7 @@ function splitBlock(s, model, keys) {
 }
 
 const LEGEND = `<div class="legend"><span><i class="cbox present"></i> present</span><span><i class="cbox missing"></i> missing</span>
-  <span><i class="cbox conflict"></i> conflict, crossed (another hash than in another copy)</span><span title="While a selection exists, the chunks outside it are drawn light with an edge"><i class="cbox present ring"></i><i class="cbox present faded"></i> selected (ringed in every copy) / not</span></div>`;
+  <span><i class="cbox conflict"></i> conflict, crossed (another hash than in another copy)</span><span title="While a selection exists, the chunks outside it are drawn light with an edge"><i class="cbox present"></i><i class="cbox present faded"></i> selected / not</span></div>`;
 
 /* Per card: the copies ticked in the pane's Sync to / Remove from lists, and whether the pane was put away (Done) */
 const ticks = new Map();
@@ -186,8 +186,6 @@ export function wireChunks(root, redraw) {
       morph($(".ck-pane", card), sheet(cardId, model, classes));
       open.forEach((role) => { const d = card.querySelector(`.ck-dd[data-dd="${role}"]`); if (d) d.open = true; });
       card.classList.toggle("has-sel", keys.size > 0);
-      // A ring around the selected chunks in every copy's row, while they are few enough to tell apart
-      card.classList.toggle("few-sel", keys.size > 0 && keys.size <= FEW);
       card.querySelectorAll("[data-c]").forEach((b) => b.classList.toggle("sel", keys.has(b.dataset.c)));
       // The page ends above the pane, so the last chunks stay reachable under it
       document.body.style.paddingBottom = card.querySelector(".ck-sheet") ? `${card.querySelector(".ck-sheet").offsetHeight + 8}px` : "";
