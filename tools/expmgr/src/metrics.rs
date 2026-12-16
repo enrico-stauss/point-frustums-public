@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// A heartbeat older than this means the process hangs (or the machine slept)
 pub const STALL_AFTER: f64 = 900.0;
-/// The number of recent step intervals the speed is the median of
+/// The number of recent heartbeat intervals the speed is measured over
 const SPEED_WINDOW: usize = 60;
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -210,18 +210,7 @@ pub fn progress(conn: &Connection, alive: Option<bool>, now: f64) -> Result<Prog
         p.fraction = Some((step as f64 / total as f64).clamp(0.0, 1.0));
     }
 
-    // Speed: the median seconds per optimizer step over the recent training heartbeats (intervals spanning a
-    // validation or a pause are outliers the median ignores)
-    let mut per_step: Vec<f64> = beats
-        .windows(2)
-        .filter(|w| w[0].phase == "train" && w[1].phase == "train" && w[1].step > w[0].step)
-        .map(|w| (w[1].wall_time - w[0].wall_time) / (w[1].step - w[0].step) as f64)
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .collect();
-    if per_step.len() > SPEED_WINDOW {
-        per_step.drain(..per_step.len() - SPEED_WINDOW);
-    }
-    p.s_per_step = median(&mut per_step);
+    p.s_per_step = seconds_per_step(&beats, accumulate);
 
     // Validation duration: the last complete validation (native: val_start..val_end; imported: the last training
     // heartbeat before val_end .. val_end)
@@ -305,6 +294,38 @@ pub fn progress(conn: &Connection, alive: Option<bool>, now: f64) -> Result<Prog
         }
     }
     Ok(p)
+}
+
+/// Seconds per optimizer step over the recent training heartbeats: the time they span divided by the progress
+/// made. Progress counts batches (divided by `accumulate`) when the heartbeats carry them, else optimizer steps
+/// (imported runs). Heartbeats come every few seconds, so most intervals advance a few batches and no step:
+/// counting only the intervals in which the step moved would measure the heartbeat period instead of the speed.
+/// Intervals far longer than usual (a pause, sleep, or a validation in between) are left out.
+fn seconds_per_step(beats: &[Beat], accumulate: i64) -> Option<f64> {
+    let mut intervals: Vec<(f64, f64)> = beats
+        .windows(2)
+        .filter(|w| w[0].phase == "train" && w[1].phase == "train")
+        .filter_map(|w| {
+            let dt = w[1].wall_time - w[0].wall_time;
+            // Across an epoch boundary: the rest of the previous epoch plus the batches of the new one
+            let batches = match (w[0].batch, w[1].batch, w[0].batches) {
+                (Some(a), Some(b), _) if w[0].epoch == w[1].epoch => Some(b - a),
+                (Some(a), Some(b), Some(n)) if w[1].epoch == w[0].epoch + 1 => Some(n - a + b),
+                _ => None,
+            };
+            let progress = batches.map_or((w[1].step - w[0].step) as f64, |b| b as f64 / accumulate as f64);
+            (dt.is_finite() && dt > 0.0 && progress >= 0.0).then_some((dt, progress))
+        })
+        .collect();
+    if intervals.len() > SPEED_WINDOW {
+        intervals.drain(..intervals.len() - SPEED_WINDOW);
+    }
+    let typical = median(&mut intervals.iter().map(|i| i.0).collect::<Vec<_>>())?;
+    let (time, progress) = intervals
+        .iter()
+        .filter(|i| i.0 <= 5.0 * typical)
+        .fold((0.0, 0.0), |(t, p), i| (t + i.0, p + i.1));
+    (progress > 0.0).then(|| time / progress)
 }
 
 fn median(values: &mut [f64]) -> Option<f64> {
@@ -516,6 +537,22 @@ pub mod tests {
         }
         let p = progress(&conn, Some(true), t + 3700.0).unwrap();
         assert_eq!(p.s_per_step, Some(2.0));
+    }
+
+    #[test]
+    fn speed_counts_batches_between_steps() {
+        // Gradient accumulation over 8 batches at 2.5 s/batch, heartbeats every 2 or 3 batches: 20 s per step,
+        // although most heartbeat intervals advance no step
+        let conn = store();
+        set_meta(&conn, "status", "running".into());
+        set_meta(&conn, "schedule", serde_json::json!({"num_training_batches": 800, "accumulate_grad_batches": 8}));
+        let mut batch = 0;
+        for i in 0..100 {
+            batch += if i % 2 == 0 { 2 } else { 3 };
+            beat(&conn, 1000.0 + 2.5 * batch as f64, batch / 8, 0, "train", batch, 800);
+        }
+        let p = progress(&conn, Some(true), 1000.0 + 2.5 * batch as f64).unwrap();
+        assert_eq!(p.s_per_step, Some(20.0));
     }
 
     #[test]
