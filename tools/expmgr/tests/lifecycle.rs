@@ -1762,6 +1762,11 @@ slot = "data"
 argv = ["/bin/sh", "-c", "touch {repo}/building; sleep 2"]
 writes = ["{repo}/stream"]
 [[jobs]]
+kind = "toy.append"
+slot = "data"
+argv = ["/bin/sh", "-c", "sleep 1"]
+writes = ["{repo}/stream"]
+[[jobs]]
 kind = "toy.other"
 argv = ["/bin/sh", "-c", "true"]
 writes = ["{repo}/elsewhere"]
@@ -1808,11 +1813,25 @@ writes = ["{repo}/elsewhere"]
     .await;
     let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
     assert_eq!((d["locations"][0]["splits"]["train"]["items"].as_u64(), d["locations"][0]["locks"].clone()), (Some(11317), json!([])));
+    // The same job again while it is queued or runs is refused (a second click); one with other parameters is not
+    let first = run_job(&h, "toy.build", json!({})).await;
+    let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.build", "params": {}})), true).await;
+    assert!(status.is_client_error() && body["error"].as_str().unwrap().contains(&format!("job {first} (toy.build)")), "{status} {body}");
+    // Two jobs on the same copy in a row: one describe, after the last
+    let second = run_job(&h, "toy.append", json!({})).await;
+    assert_eq!((h.wait_job(first).await["status"].as_str(), h.wait_job(second).await["status"].as_str()), (Some("done"), Some("done")));
+    wait_until("a describe followed the two jobs", async || {
+        all = describes().await;
+        all.len() == 4 && all[0]["status"] == "done"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(describes().await.len(), 4, "one describe for both jobs");
     // A job that writes elsewhere is not followed by one
     let other = run_job(&h, "toy.other", json!({})).await;
     assert_eq!(h.wait_job(other).await["status"], "done");
     tokio::time::sleep(Duration::from_millis(800)).await;
-    assert_eq!(describes().await.len(), 3);
+    assert_eq!(describes().await.len(), 4);
 
     // Without [datasets].describe there is nothing to run
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST).unwrap();

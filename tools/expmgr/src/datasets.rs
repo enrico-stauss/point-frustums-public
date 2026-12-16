@@ -192,6 +192,8 @@ fn listed(row: &DatasetRow) -> Value {
     let mut v = row.descriptor.as_ref().map(summary).unwrap_or_else(|| json!({"id": row.id}));
     v["path"] = json!(row.path);
     v["error"] = json!(row.error);
+    // Its file was deleted: listed for its history (snapshots, runs), apart from the described ones
+    v["gone"] = json!(!std::path::Path::new(&row.path).exists());
     v["ingested"] = json!(row.ingested);
     v
 }
@@ -328,8 +330,12 @@ impl App {
         }
         let writes: Vec<Location> = spec.writes.iter().filter_map(|w| Location::parse(w)).collect();
         let rows = self.db().datasets()?;
-        let touched = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(uris).filter_map(|u| Location::parse(&u)).any(|u| writes.iter().any(|w| w.overlaps(&u)));
-        if touched {
+        let copies: Vec<Location> = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(uris).filter_map(|u| Location::parse(&u)).filter(|u| writes.iter().any(|w| w.overlaps(u))).collect();
+        // A run of jobs on the same copies (a sync per split, several clicks) is described once, after the last
+        let more = self.writers()?.iter().any(|w| w.writes.iter().any(|x| copies.iter().any(|u| x.overlaps(u))));
+        if more && !copies.is_empty() {
+            tracing::info!("job {} wrote a dataset: describe waits for the other jobs writing it", spec.kind);
+        } else if !copies.is_empty() {
             let id = self.refresh_datasets(false)?;
             tracing::info!("job {} wrote a dataset: describe queued (job {id})", spec.kind);
         }

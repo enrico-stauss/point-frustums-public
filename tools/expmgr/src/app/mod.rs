@@ -83,7 +83,7 @@ fn null() -> rusqlite::types::Value {
 /// The scheduler state key of the queue hold (see Db::state)
 pub const QUEUE_HOLD: &str = "queue_hold";
 
-struct BusyGuard<'a> {
+pub(crate) struct BusyGuard<'a> {
     app: &'a App,
     name: String,
 }
@@ -161,7 +161,7 @@ impl App {
         Ok(TaskBusy { app: self.clone(), name: name.to_string() })
     }
 
-    fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
+    pub(crate) fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
         if !self.busy.lock().unwrap().insert(name.to_string()) {
             bail!("{name} is busy (creation, validation or preparation in progress)");
         }

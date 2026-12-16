@@ -351,9 +351,19 @@ impl App {
         })
     }
 
-    /// Queue a job of the manifest (it starts when its slot is free); its check must pass first
+    /// Queue a job of the manifest (it starts when its slot is free); its check must pass first. The same request
+    /// (kind, experiment, parameters) as a job that is queued or running, or whose check is in flight, is refused: a
+    /// second click must not start the work twice
     pub async fn run_job(&self, req: &JobRequest) -> Result<i64> {
         let (def, t, params, mut vars) = self.prepare_job(req).await?;
+        let experiment = t.experiment.as_ref().map(|e| e.name.clone());
+        let same = |j: &crate::db::Job| j.kind == def.kind && j.experiment == experiment && j.params.as_ref() == Some(&params);
+        if let Some(j) = self.db().detached_jobs()?.iter().find(|j| same(j)) {
+            bail!("job {} ({}) with these parameters is already {}; wait for it or cancel it", j.id, j.kind, if j.started.is_some() { "running" } else { "queued" });
+        }
+        // The same request while its check runs (a busy mark, released when this returns)
+        let key = format!("job {} {} {params}", def.kind, experiment.as_deref().unwrap_or(""));
+        let _checking = self.mark_busy(&key).map_err(|_| anyhow::anyhow!("a {} job with these parameters is being submitted already (its check runs)", def.kind))?;
         let cwd = self.job_cwd(&def, &t);
         let env = self.job_base_env(&t);
         let check = def.check.as_ref().map(|c| expand_all(c, &vars)).transpose()?;
@@ -367,7 +377,6 @@ impl App {
             }
             None => None,
         };
-        let experiment = t.experiment.as_ref().map(|e| e.name.clone());
         let id = self.db().job_insert(experiment.as_deref(), &def.kind, def.slot.as_deref(), &def.executor, &params)?;
         let spec = (|| -> Result<JobSpec> {
             vars.insert("job_id".into(), id.to_string());
@@ -666,6 +675,10 @@ impl App {
         }
         self.db().job_finish(id, "cancelled", "cancelled before it started", None)?;
         self.job_waiting.lock().unwrap().remove(&id);
+        // An earlier job on the same copies left their describe to this one
+        if let Err(e) = self.datasets_after_job(&Self::job_spec(&j).unwrap_or_default(), "cancelled", "", None) {
+            tracing::warn!("datasets after job {id}: {e:#}");
+        }
         Ok("cancelled".into())
     }
 
@@ -755,3 +768,4 @@ mod tests {
         assert_eq!((spec.argv, spec.writes, spec.disk[0].bytes), (vec!["b".to_string(), "c".into()], vec!["/x".to_string()], 5));
     }
 }
+
