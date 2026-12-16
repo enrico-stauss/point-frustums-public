@@ -2169,6 +2169,10 @@ async fn web_pages_have_no_errors() {
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");
+    // The groups card: ten groups of one part each, all parts built; group 1 is held by the local copy, r2 holds one
+    // of its 115 chunks (112 train, 3 val), the local copy lacks the train chunks of group 10
+    let groups = stdout.lines().find(|l| l.contains("groups: ") && l.contains("Group")).unwrap_or_default();
+    assert!(groups.contains("1 part 1") && groups.contains("115 all 1 / 115") && groups.contains("is built"), "{groups}");
     // The chunk view: a box per chunk and copy, the click on a group header selected its chunks and opened the pane
     // with their objects per class and the copies to remove them from (group 1: r2 lacks all but one)
     let pane = |l: &str| l.contains("chunk boxes: 2236") && l.contains("112 chunks") && l.contains("objects per class");

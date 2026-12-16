@@ -159,7 +159,8 @@ reason, and a file that broke or vanished keeps its last valid content (a delete
 under "No longer described" on the page). Every split of a copy that a descriptor reports
 as read becomes a snapshot (fingerprint, frames, parts, first and last seen); the history stays as the stream grows.
 The Data page (`#/data`) shows per dataset what is built of each split (locally, only remotely, missing; hatched while
-a remote copy is unreachable), and per dataset the splits, parts, objects per class, sizes, panels (stale once the
+a remote copy is unreachable), and per dataset the splits, the groups (from the chunk catalog: per build group the
+parts it covers and how many of its chunks each copy holds, and the parts no copy holds), objects per class, sizes, panels (stale once the
 stream moved past the fingerprint they were computed for) and snapshots; jobs of the manifest with `group = "<id>"`
 appear there as actions. The list keeps every field a descriptor gives a copy (`compare`, `note`, ...) but its chunk
 list, and per stream its `terms` (shown on the dataset's card).

@@ -100,26 +100,82 @@ export async function dataPage(main, parts) {
   every(10000, draw);
 }
 
-/* The parts of a dataset per copy: done or not; an entry of the build bookkeeping that covers several parts ("1-3")
-   spans their columns */
-export function partsGrid(desc, locs) {
-  const ids = desc.parts.map((p) => String(p.id));
-  const rows = locs.map((l) => {
-    const done = new Set((l.parts || []).map(String));
-    const entries = desc.streams.find((x) => x.id === l.stream)?.locations.find((x) => x.id === l.id)?.part_entries || {};
-    const cells = [];
-    for (let i = 0; i < ids.length;) {
-      const key = Object.keys(entries).find((k) => { const [a, b] = k.split("-"); return b !== undefined && a === ids[i] && ids.indexOf(b) > i; });
-      const span = key ? ids.indexOf(key.split("-")[1]) - i + 1 : 1;
-      const entry = entries[key || ids[i]];
-      const isDone = ids.slice(i, i + span).every((p) => done.has(p));
-      const info = entry ? Object.entries(entry).filter(([, v]) => v && typeof v === "object" && "items" in v).map(([s, v]) => `${s} ${int(v.items)}`).join(", ") : "";
-      cells.push(`<td colspan="${span}" class="part ${isDone ? "done" : ""}" title="${esc((key || ids[i]) + (info ? ": " + info : ""))}">${isDone ? (span > 1 ? esc(key) : "✓") : "–"}</td>`);
-      i += span;
+/* The parts a group tag covers ("1-5": parts 1 to 5 of desc.parts; a tag that names no parts covers none) */
+function partsOf(tag, ids) {
+  const [a, b] = String(tag).split("-");
+  if (b !== undefined && ids.includes(a) && ids.includes(b)) return ids.slice(ids.indexOf(a), ids.indexOf(b) + 1);
+  return ids.includes(String(tag)) ? [String(tag)] : [];
+}
+
+/* The labels of consecutive parts in one line: "v1.0-trainval01_blobs_lidar.tgz" to "…05…" as "v1.0-trainval01–05_blobs_lidar.tgz" */
+function labelRange(labels) {
+  if (labels.length < 2) return labels[0] || "";
+  const first = labels[0], last = labels[labels.length - 1];
+  let pre = 0;
+  while (pre < Math.min(first.length, last.length) && first[pre] === last[pre]) pre++;
+  while (pre > 0 && /\d/.test(first[pre - 1])) pre--;
+  let suf = 0;
+  while (suf < Math.min(first.length, last.length) - pre && first[first.length - 1 - suf] === last[last.length - 1 - suf]) suf++;
+  while (suf > 0 && /\d/.test(first[first.length - suf])) suf--;
+  return `${first.slice(0, first.length - suf)}–${last.slice(pre, last.length - suf)}${first.slice(first.length - suf)}`;
+}
+
+/* Runs of consecutive ids as "6–10, 12" */
+function runs(ids, all) {
+  const out = [];
+  for (const id of ids) {
+    const prev = out[out.length - 1];
+    if (prev && all.indexOf(id) === all.indexOf(prev[prev.length - 1]) + 1) prev.push(id);
+    else out.push([id]);
+  }
+  return out;
+}
+
+/* The build groups of a dataset (a chunk's group in the catalog: one build run, named by the parts it covered), per
+   group the parts it covers and per copy how many of its chunks the copy holds; below, the parts no copy holds yet */
+export function groupsCard(desc, locs) {
+  const ids = (desc.parts || []).map((p) => String(p.id)), label = new Map((desc.parts || []).map((p) => [String(p.id), p.label || ""]));
+  const groups = new Map();
+  for (const st of desc.streams || []) {
+    for (const [split, entries] of Object.entries(st.catalog || {})) {
+      for (const e of entries) {
+        const g = e.group ?? "";
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push({ stream: st.id, split, name: e.name, items: e.items || 0 });
+      }
     }
-    return `<tr><td>${locName(l)}</td>${cells.join("")}</tr>`;
+  }
+  // Without a catalog: the parts each copy reports, without chunk counts
+  const cataloged = groups.size > 0;
+  if (!cataloged) locs.forEach((l) => (l.parts || []).forEach((t) => groups.has(String(t)) || groups.set(String(t), [])));
+  if (!groups.size) return "";
+  const chunksOf = (l) => desc.streams.find((x) => x.id === l.stream)?.locations.find((x) => x.id === l.id)?.chunks || {};
+  const order = [...groups.keys()].sort((x, y) => (ids.indexOf(partsOf(x, ids)[0]) - ids.indexOf(partsOf(y, ids)[0])) || x.localeCompare(y));
+  const rows = order.map((g) => {
+    const cs = groups.get(g), covers = partsOf(g, ids);
+    const bySplit = {};
+    cs.forEach((c) => (bySplit[c.split] = (bySplit[c.split] || 0) + c.items));
+    const span = covers.length > 1 ? `${covers[0]}–${covers[covers.length - 1]}` : covers[0];
+    const head = `<td><b>${esc(g === "" ? "all" : g)}</b>${covers.length ? ` <span class="small faint">${covers.length === 1 ? "part" : "parts"} ${esc(span)}</span>` : ""}</td>`;
+    const size = cataloged ? `<td class="n num">${int(cs.length)}</td>` : "";
+    const about = [covers.length ? labelRange(covers.map((p) => label.get(p))) : "", Object.entries(bySplit).map(([sp, n]) => `${sp} ${int(n)}`).join(" · ") + (cs.length ? " samples" : "")].filter(Boolean).join(" · ");
+    const cells = locs.map((l) => {
+      if (l.status === "unreachable") return `<td class="n faint" title="unreachable">?</td>`;
+      if (!cataloged) { const has = (l.parts || []).map(String).includes(g); return `<td class="n grp ${has ? "full" : ""}">${has ? "✓" : "–"}</td>`; }
+      const held = chunksOf(l), n = cs.filter((c) => held[c.split]?.[c.name] !== undefined).length;
+      const state = n === cs.length ? "full" : n ? "some" : "";
+      return `<td class="n num grp ${state}" title="${int(n)} of the ${int(cs.length)} chunks of group ${esc(g)}">${n ? (n === cs.length ? "all" : `${int(n)} / ${int(cs.length)}`) : "–"}</td>`;
+    });
+    const sub = about ? `<tr class="sub"><td colspan="${1 + (cataloged ? 1 : 0) + locs.length}" class="small faint" title="${esc(covers.map((p) => label.get(p)).join("\n"))}">${esc(about)}</td></tr>` : "";
+    return `<tr class="${sub ? "has-sub" : ""}">${head}${size}${cells.join("")}</tr>${sub}`;
   });
-  return `<div class="table-wrap"><table class="parts"><thead><tr><th>Copy</th>${desc.parts.map((p) => `<th class="n" title="${esc(p.label || "")}">${esc(p.id)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  const built = new Set(order.flatMap((g) => partsOf(g, ids)));
+  const missing = ids.filter((p) => !built.has(p));
+  const note = ids.length ? `<div class="small faint" style="margin-top:8px">${missing.length
+    ? `Not built in any copy: ${runs(missing, ids).map((r) => `part${r.length > 1 ? "s" : ""} ${esc(r.length > 1 ? `${r[0]}–${r[r.length - 1]}` : r[0])} (${esc(labelRange(r.map((p) => label.get(p))))})`).join(", ")}.`
+    : `Every part of ${esc(desc.title)} is built.`}</div>` : "";
+  return `<div class="card section"><h3>Groups</h3><div class="small faint" style="margin-bottom:6px">A group is one build run, named by the parts it covered; each chunk of the catalog belongs to one.</div>
+    <div class="table-wrap"><table class="groups"><thead><tr><th>Group</th>${cataloged ? `<th class="n">Chunks</th>` : ""}${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>${note}</div>`;
 }
 
 /* A panel of the descriptor, drawn by its kind; stale if computed for another fingerprint than the current one of its
@@ -174,7 +230,7 @@ export async function datasetPage(main, id) {
       <div class="card section" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Split</th><th class="n">Scenes</th><th class="n">Frames</th>${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>
         ${splits.map((s) => `<tr><td>${esc(s)}</td><td class="n num">${int(desc.splits?.[s]?.scenes)}</td><td class="n num">${int(desc.splits?.[s]?.frames)}</td>
           ${locs.map((l) => { const x = l.splits?.[s]; return `<td class="n num">${x ? `${int(x.items)}${x.scenes !== null && x.scenes !== undefined ? ` <span class="faint">(${int(x.scenes)} sc.)</span>` : ""}` : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>
-      ${desc.parts?.length ? `<div class="card section"><h3>Parts</h3>${partsGrid(desc, locs)}</div>` : ""}
+      ${groupsCard(desc, locs)}
       ${classes.length ? `<div class="card section"><h3>Objects per class (local copy / whole split)</h3><div class="table-wrap"><table class="small"><thead><tr><th>Class</th>${splits.map((s) => `<th class="n">${esc(s)}</th>`).join("")}</tr></thead><tbody>
         ${classes.map((c, i) => `<tr><td>${esc(c)}</td>${splits.map((s) => { const l = locs.find((x) => x.kind === "local" && full(x, s).objects); const have = l ? full(l, s).objects[i] : null, all = desc.splits?.[s]?.objects?.[i];
           return `<td class="n num">${int(have)}${all !== undefined ? ` <span class="faint">/ ${int(all)}</span>` : ""}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>` : ""}

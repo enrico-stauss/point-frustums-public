@@ -212,8 +212,11 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .cov .l { background: var(--accent); }
 .cov .r { background: color-mix(in srgb, var(--accent) 40%, transparent); }
 .cov .hatch { background: repeating-linear-gradient(45deg, var(--axis) 0 3px, transparent 3px 6px); }
-table.parts td.part { text-align: center; color: var(--ink-3); }
-table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good-ink); }
+table.groups tr.has-sub td { border-bottom: 0; padding-bottom: 2px; }
+table.groups tr.sub td { white-space: normal; padding-top: 0; }
+table.groups td.grp { color: var(--ink-3); vertical-align: top; }
+table.groups td.grp.full { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good-ink); }
+table.groups td.grp.some { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--ink); }
 /* chunks: one box per chunk and copy; the group blocks keep the copies of a chunk on top of each other */
 :root { --ck: 8px; }
 @media (max-width: 700px) { :root { --ck: 12px; } }
