@@ -243,3 +243,29 @@ def test_regenerate_without_items_writes_no_target_counts():
     entries = _entries({"6": 2})
     index, counts = catalog.regenerate({"config": {}, "chunks": entries})
     assert counts is None and len(json.loads(index)["chunks"]) == 2
+
+
+def test_init_sets_the_dataset_of_existing_catalogs(tmp_path):
+    """Ensure that init gives catalogs without dataset the id and terms of build_config.yaml and changes nothing else."""
+    from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS  # pylint: disable=import-outside-toplevel
+
+    stream = make_stream(tmp_path / "stream", big=False)
+    (stream / "build_config.yaml").write_text("dataset: {name: NuScenes, version: v1.0-trainval}\n")
+    # val as schema 1, as the converted trainval stream holds it
+    v1 = json.loads((stream / "val" / catalog.CATALOG_FILE).read_bytes())
+    for entry in v1["chunks"].values():
+        entry["part"] = int(entry.pop("group"))
+        del entry["build"]
+    v1 = {"schema": 1, "config": v1["config"], "chunks": v1["chunks"]}
+    (stream / "val" / catalog.CATALOG_FILE).write_text(json.dumps(v1))
+    before = {split: catalog.loads((stream / split / catalog.CATALOG_FILE).read_bytes()) for split in ("train", "val")}
+    assert catalog.init(str(stream)) == {}
+    dataset = {"id": "nuscenes/v1.0-trainval", "terms": NUSCENES_TERMS}
+    for split in ("train", "val"):
+        after = catalog.loads((stream / split / catalog.CATALOG_FILE).read_bytes())
+        assert after == {**before[split], "dataset": dataset}
+        assert len(list((stream / split / catalog.HISTORY_DIR).iterdir())) == 1
+    # A second run is a no-op
+    written = (stream / "val" / catalog.CATALOG_FILE).read_bytes()
+    assert catalog.init(str(stream)) == {} and (stream / "val" / catalog.CATALOG_FILE).read_bytes() == written
+    assert catalog.loads(written)["schema"] == 2

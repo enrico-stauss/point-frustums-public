@@ -26,12 +26,14 @@ The fingerprint of a set of chunks is "sha256:" + sha256 over the sorted lines "
 that holds the same chunks, whatever their index.json looks like. It identifies the data a run reads (a selection).
 
 An entry is written only after its chunk is complete, so a catalog read at any time names complete chunks only. Every
-copy holds its catalogs; build_state.json stays the bookkeeping of the copy that is built. Before a catalog is
-overwritten with other content, the old one is kept as <split>/catalog-history/<sha256 of its bytes>.json, so that the
-selection of an older run still resolves; the history belongs to its copy and is never synced.
+copy holds its catalogs; build_state.json stays the bookkeeping of the copy that is built. When an operation (a part of
+a build, a sync, a remove, init) commits its final catalog with other content than before, the catalog it replaced is
+kept as <split>/catalog-history/<sha256 of its bytes>.json, so that the selection of an older run still resolves; the
+checkpoints of a sync never go there. The history belongs to its copy and is never synced.
 
 A stream built before catalogs is converted once (hashes every chunk; an s3:// stream reuses the sha256 that its
-stream_manifest.json records for an object of the same size):
+stream_manifest.json records for an object of the same size). On a stream that has catalogs, init only sets the
+dataset (id and terms, from build_config.yaml and the dataset code) of those that name none:
 
     AWS_PROFILE=<profile> python -m point_frustums.utils.catalog init --stream <dir or s3://...> [--part LABEL]
 
@@ -53,6 +55,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Optional
 
 import torch
+import yaml
 
 from point_frustums.utils import storage
 
@@ -64,6 +67,7 @@ SCHEMA = 2
 INDEX_FILE = "index.json"
 COUNTS_FILE = "target_counts.pt"
 STATE_FILE = "build_state.json"
+BUILD_CONFIG_FILE = "build_config.yaml"
 MANIFEST_FILE = "stream_manifest.json"
 
 
@@ -89,29 +93,25 @@ def dumps(catalog: dict) -> bytes:
     return json.dumps(catalog, separators=(",", ":"), sort_keys=True).encode()
 
 
-def save(
-    catalog: dict, split: str, read: Callable[[str], Optional[bytes]], write: Callable[[str, bytes], None]
-) -> None:
+def save(catalog: dict, split: str, replaced: Optional[bytes], write: Callable[[str, bytes], None]) -> None:
     """
-    Write <split>/catalog.json, keeping the catalog it replaces in the history if its content differs.
-    :param read: Reads a file of the stream by its relative path (None if there is none)
+    Commit the final catalog of an operation (a build part, a sync, a remove, init): write <split>/catalog.json and
+    keep the catalog the operation replaced in the history if the content changed. Checkpoints within an operation
+    write catalog.json directly: an intermediate catalog never goes into the history.
+    :param replaced: The catalog.json as it was when the operation started (None if there was none)
     :param write: Writes a file of the stream by its relative path
     """
     data = dumps(catalog)
-    old = read(posixpath.join(split, CATALOG_FILE))
-    if old is not None and old != data:
-        write(posixpath.join(split, HISTORY_DIR, f"{hashlib.sha256(old).hexdigest()}.json"), old)
+    if replaced is not None and replaced != data:
+        write(posixpath.join(split, HISTORY_DIR, f"{hashlib.sha256(replaced).hexdigest()}.json"), replaced)
     write(posixpath.join(split, CATALOG_FILE), data)
 
 
 def save_at(catalog: dict, stream: str, split: str) -> None:
-    """save() for a stream addressed by a local path or s3:// URL (see point_frustums.utils.storage)."""
-
-    def read(rel: str) -> Optional[bytes]:
-        path = storage.join(stream, rel)
-        return storage.read_bytes(path) if storage.exists(path) else None
-
-    save(catalog, split, read, lambda rel, data: storage.write_bytes(data, storage.join(stream, rel)))
+    """save() of an operation that reads and writes the catalog at once, in a local path or s3:// URL."""
+    path = storage.join(stream, split, CATALOG_FILE)
+    replaced = storage.read_bytes(path) if storage.exists(path) else None
+    save(catalog, split, replaced, lambda rel, data: storage.write_bytes(data, storage.join(stream, rel)))
 
 
 def build_id(build: dict) -> str:
@@ -275,9 +275,23 @@ def labels_from_state(state: dict, split: str, n_chunks: int) -> list[str]:
     return [format_parts(state["parts_done"])] * n_chunks
 
 
+def dataset_of(build_config: Optional[bytes]) -> Optional[dict]:
+    """The dataset entry of a catalog from the build_config.yaml of its stream: the id and the terms of its family."""
+    # The terms live in the dataset code, which pulls the dataset's dependencies: imported only here
+    from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS  # pylint: disable=import-outside-toplevel
+
+    dataset = (yaml.safe_load(build_config or b"") or {}).get("dataset")
+    if not isinstance(dataset, dict) or not dataset.get("name") or not dataset.get("version"):
+        return None
+    family = dataset["name"].lower()
+    terms = {"nuscenes": NUSCENES_TERMS}.get(family)
+    return {"id": f"{family}/{dataset['version']}", "terms": terms} if terms is not None else None
+
+
 def init(stream: str, group: Optional[str] = None, client: Any = None) -> dict[str, int]:
     """
-    Write the catalogs of the splits of a stream that have none (see the module docstring).
+    Write the catalogs of the splits of a stream that have none (see the module docstring), and set the dataset of the
+    catalogs that have none (e.g. upgraded from schema 1) from build_config.yaml; nothing else of them changes.
     :return: The number of chunks cataloged per split
     """
     remote = storage.is_remote(stream)
@@ -289,6 +303,10 @@ def init(stream: str, group: Optional[str] = None, client: Any = None) -> dict[s
     state = json.loads(storage.read_bytes(storage.join(stream, STATE_FILE))) if STATE_FILE in listing else {}
     manifest = json.loads(storage.read_bytes(storage.join(stream, MANIFEST_FILE))) if MANIFEST_FILE in listing else {}
     recorded = (manifest.get("files") or {}) if remote else {}
+    config = storage.join(stream, BUILD_CONFIG_FILE)
+    dataset = dataset_of(storage.read_bytes(config)) if BUILD_CONFIG_FILE in listing else None
+    if dataset is None:
+        log.warning("No dataset with known terms in %s; the catalogs name no dataset", config)
 
     def sha256(rel: str) -> str:
         if rel in recorded and recorded[rel].get("size") == listing.get(rel):
@@ -298,7 +316,13 @@ def init(stream: str, group: Optional[str] = None, client: Any = None) -> dict[s
     done = {}
     for split in splits:
         if f"{split}/{CATALOG_FILE}" in listing:
-            log.info("%s/%s exists, skipping", split, CATALOG_FILE)
+            existing = loads(storage.read_bytes(storage.join(stream, split, CATALOG_FILE)))
+            if existing["dataset"] is None and dataset is not None:
+                existing["dataset"] = dataset
+                save_at(existing, stream, split)
+                log.info("%s/%s: set the dataset %s and its terms", split, CATALOG_FILE, dataset["id"])
+            else:
+                log.info("%s/%s exists, skipping", split, CATALOG_FILE)
             continue
         index = storage.read_bytes(storage.join(stream, split, INDEX_FILE))
         counts = torch.load(io.BytesIO(storage.read_bytes(storage.join(stream, split, COUNTS_FILE))), weights_only=True)
@@ -306,7 +330,7 @@ def init(stream: str, group: Optional[str] = None, client: Any = None) -> dict[s
             raise ValueError(f"{split}/{COUNTS_FILE} does not belong to {split}/{INDEX_FILE} of {stream}")
         n_chunks = len(json.loads(index)["chunks"])
         labels = [group] * n_chunks if group is not None else labels_from_state(state, split, n_chunks)
-        catalog = empty()
+        catalog = {**empty(), "dataset": dataset}
         add_chunks(catalog, index, counts, labels, lambda name, split=split: sha256(f"{split}/{name}"))
         save_at(catalog, stream, split)
         done[split] = n_chunks
