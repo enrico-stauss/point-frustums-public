@@ -159,19 +159,22 @@ reason, and a file that broke or vanished keeps its last valid content (a delete
 under "No longer described" on the page). Every split of a copy that a descriptor reports
 as read becomes a snapshot (fingerprint, frames, parts, first and last seen); the history stays as the stream grows.
 The Data page (`#/data`) shows per dataset what is built of each split (locally, only remotely, missing; hatched while
-a remote copy is unreachable), and per dataset the splits, the groups (from the chunk catalog: per build group the
-parts it covers and how many of its chunks each copy holds, and the parts no copy holds), objects per class, sizes, panels (stale once the
+a remote copy is unreachable), and per dataset the splits, the groups (below), objects per class, sizes, panels (stale once the
 stream moved past the fingerprint they were computed for) and snapshots; jobs of the manifest with `group = "<id>"`
 appear there as actions. The list keeps every field a descriptor gives a copy (`compare`, `note`, ...) but its chunk
 list, and per stream its `terms` (shown on the dataset's card).
 
 A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, hash, optionally `classes`: objects per
-class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a chunk view: one box per chunk
-and copy, grouped split → group (a group of more than 20 chunks fills the card's width), present, missing, or a
-conflict (another hash than another copy holds), striped while a sync or remove for it is queued, runs or has not been
-described yet (the page polls every 2 s meanwhile, else every 10 s); hover for a chunk's details, its box is outlined
-in every copy's row.
-Click a chunk, a group or a split to select (Shift, Ctrl or Cmd add): the other chunks fade, and a pane at the bottom of the screen shows them (one chunk: its details), their objects per class, and
+class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a **Groups** card: per build
+group (a chunk's `group`: one build run, named by the parts it covered) a head with the parts, their archive labels,
+chunks, size and samples per split, **Sync…** / **Remove…** (select the group's chunks and open the pane below), and per
+copy a bar of fixed length with one stripe per chunk (present, missing, conflict, pending job) and the count it holds;
+below, the parts no copy holds. Without a catalog a Parts card lists the part tags each copy reports.
+A click on a group opens its chunks over the page (from the bottom; Close or Esc): one box per chunk and copy, per
+split (a split of more than 20 chunks fills the width), present, missing, or a conflict (another hash than another
+copy holds), striped while a sync or remove for it is queued, runs or has not been described yet (the page polls every
+2 s meanwhile, else every 10 s); hover for a chunk's details, its box is outlined in every copy's row.
+Click a chunk or a split to select (Shift, Ctrl or Cmd add; Select all: the group): the other chunks fade, and a lower pane over it shows them (one chunk: its details), their objects per class, and
 **Sync to** (tick the copies that lack chunks, an absent copy too; each chunk is copied from a copy that holds it) and
 **Remove from** (tick copies; asks first, and a second, explicit time for chunks that no unticked copy holds alike).
 A pressed Sync or Remove says "Starting…" until its jobs exist (their checks can take seconds), and a chunk with a

@@ -2171,11 +2171,12 @@ async fn web_pages_have_no_errors() {
     assert!(stdout.lines().any(shown), "{stdout}");
     // The groups card: ten groups of one part each, all parts built; group 1 is held by the local copy, r2 holds one
     // of its 115 chunks (112 train, 3 val), the local copy lacks the train chunks of group 10
-    let groups = stdout.lines().find(|l| l.contains("groups: ") && l.contains("Group")).unwrap_or_default();
-    assert!(groups.contains("1 part 1") && groups.contains("115 all 1 / 115") && groups.contains("is built"), "{groups}");
-    // The chunk view: a box per chunk and copy, the click on a group header selected its chunks and opened the pane
-    // with their objects per class and the copies to remove them from (group 1: r2 lacks all but one)
-    let pane = |l: &str| l.contains("chunk boxes: 2236") && l.contains("112 chunks") && l.contains("objects per class");
+    let groups = stdout.lines().find(|l| l.contains("\"groups: ")).unwrap_or_default();
+    assert!(groups.contains("1 part 1") && groups.contains("115 chunks (") && groups.contains("local all r2 1 / 115") && groups.contains("is built"), "{groups}");
+    // A click on a group opens its chunks over the page (a box per chunk and copy); Select all there opens the pane with
+    // their objects per class and the copies to sync them to (r2 lacks all but one) and remove them from
+    assert!(stdout.lines().any(|l| l.contains("group open: 230 chunk boxes")), "{stdout}");
+    let pane = |l: &str| l.contains("group selected: ") && l.contains("115 chunks") && l.contains("objects per class");
     assert!(stdout.lines().any(|l| pane(l) && l.contains("sync to") && l.contains("remove from")), "{stdout}");
 }
 
