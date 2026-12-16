@@ -74,6 +74,7 @@
     "time": {"type": "string", "format": "date-time"},
     "count": {"type": "integer", "minimum": 0},
     "counts": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+    "hash12": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
     "stream": {
       "type": "object",
       "required": ["id", "format", "locations"],
@@ -81,7 +82,30 @@
         "id": {"type": "string"},
         "format": {"type": "string"},
         "config": {"type": "object"},
-        "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}}
+        "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}},
+        "catalog": {
+          "description": "Per split the chunks of all locations (the union of their catalogs), in the order of a regenerated index (optional)",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "items", "bytes", "sha256"],
+              "properties": {
+                "name": {"type": "string"},
+                "group": {"type": ["string", "null"], "description": "Where the chunk came from, e.g. an archive part (\"6\", \"1-5\"); null if none"},
+                "items": {"$ref": "#/$defs/count"},
+                "bytes": {"$ref": "#/$defs/count"},
+                "sha256": {"$ref": "#/$defs/hash12"}
+              }
+            }
+          }
+        },
+        "terms": {
+          "description": "The dataset's terms of use, from its catalog (optional)",
+          "type": "object",
+          "properties": {"license": {"type": "string"}, "restriction": {"type": "string"}, "url": {"type": "string"}}
+        }
       }
     },
     "location": {
@@ -96,9 +120,14 @@
         "status": {"enum": ["ok", "unreachable", "absent"]},
         "error": {"type": ["string", "null"]},
         "as_of": {"anyOf": [{"$ref": "#/$defs/time"}, {"type": "null"}], "description": "When the values were read; the last successful read if unreachable"},
-        "parts": {"type": "array", "items": {"type": "string"}, "description": "The part tags of the chunks it holds (catalog.json); without catalog the parts done (build_state.json)"},
+        "parts": {"type": "array", "items": {"type": "string"}, "description": "The groups of the chunks it holds (catalog.json); without catalog the parts done (build_state.json)"},
         "note": {"type": "string", "description": "E.g. \"no catalog\": described from build_state.json and not compared"},
         "compare": {"type": "object", "description": "Per split, compared with the local copy by sha256: same, only_here, only_local (counts) and conflicts (filenames)"},
+        "chunks": {
+          "description": "Per split the chunks this copy holds: filename -> the first 12 hex digits of its sha256 (optional; only for cataloged splits)",
+          "type": "object",
+          "additionalProperties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/hash12"}}
+        },
         "part_entries": {"type": "object", "description": "build_state.json parts, verbatim"},
         "in_progress": {"type": ["object", "null"], "description": "Informational, from build_state.json"},
         "splits": {
@@ -107,7 +136,7 @@
             "type": "object",
             "required": ["fingerprint", "items"],
             "properties": {
-              "fingerprint": {"type": "string", "pattern": "^sha1:[0-9a-f]{40}$"},
+              "fingerprint": {"type": "string", "pattern": "^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})$", "description": "sha256: over the sorted \"<chunk> <sha256>\" lines of a cataloged split (equal across copies); sha1: of the index.json without catalog"},
               "items": {"$ref": "#/$defs/count"},
               "scenes": {"$ref": "#/$defs/count"},
               "bytes": {"$ref": "#/$defs/count"},

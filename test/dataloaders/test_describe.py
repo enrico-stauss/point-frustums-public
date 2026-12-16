@@ -22,7 +22,7 @@ SECRET = "pf-test-secret-7d2e4b"
 def append_chunk(root, split, items=4, size=1000, tokens=None, part=1):
     """
     Append a chunk to a synthetic litdata split, with target counts (item i has i % 3 + 1 cars), sample tokens and a
-    catalog entry tagged with the part (None: no catalog).
+    catalog entry with the part as its group (None: no catalog).
     """
     split_dir = root / split
     split_dir.mkdir(parents=True, exist_ok=True)
@@ -42,7 +42,7 @@ def append_chunk(root, split, items=4, size=1000, tokens=None, part=1):
     if part is not None:
         path = split_dir / catalog.CATALOG_FILE
         entries = catalog.loads(path.read_bytes() if path.exists() else None)
-        labels = [entries["chunks"].get(c["filename"], {}).get("part", part) for c in chunks]
+        labels = [entries["chunks"].get(c["filename"], {}).get("group", str(part)) for c in chunks]
         catalog.add_chunks(entries, index.encode(), content, labels, lambda n: storage.sha256_file(str(split_dir / n)))
         path.write_bytes(catalog.dumps(entries))
 
@@ -118,8 +118,8 @@ def test_quick_local(stream, e1):
     assert local["status"] == "ok" and local["uri"] == str(stream) and local["parts"] == ["1"]
     assert ("part_entries" in local) == e1 and "in_progress" not in local
     train = local["splits"]["train"]
-    index = (stream / "train" / "index.json").read_bytes()
-    assert train["fingerprint"] == f"sha1:{hashlib.sha1(index).hexdigest()}"
+    entries = catalog.loads((stream / "train" / catalog.CATALOG_FILE).read_bytes())["chunks"]
+    assert train["fingerprint"] == catalog.fingerprint((name, e["sha256"]) for name, e in entries.items())
     assert train["items"] == 8 and train["bytes"] == 2000
     assert train["chunks"] == {"n": 2, "items_min": 4, "items_max": 4, "bytes_mean": 1000}
     assert train["objects"] == [1 + 2 + 3 + 1 + 2 + 3 + 1 + 2, 0, 0]
@@ -196,6 +196,47 @@ def test_a_location_without_catalog_is_described_but_not_compared(stream, tmp_pa
     descriptor = describe.describe(str(old), remote=str(stream), remote_id="r2")
     validate(descriptor)
     assert "compare" not in locations(descriptor)["r2"] and not descriptor["warnings"]
+
+
+def test_fingerprints_of_copies_with_the_same_chunks_agree(stream, tmp_path):
+    """Ensure that two copies with the same chunks but another index.json have the same split fingerprint."""
+    copy = tmp_path / "copy"
+    shutil.copytree(stream, copy)
+    index = json.loads((copy / "train" / "index.json").read_bytes())
+    (copy / "train" / "index.json").write_text(json.dumps({**index, "updated_at": "other"}))
+    ours, theirs = (locations(describe.describe(str(root)))["local"]["splits"]["train"] for root in (stream, copy))
+    assert ours["fingerprint"] == theirs["fingerprint"] and ours["fingerprint"].startswith("sha256:")
+    # Without catalog, the sha1 of the index.json
+    os.remove(copy / "train" / catalog.CATALOG_FILE)
+    plain = locations(describe.describe(str(copy)))["local"]["splits"]["train"]["fingerprint"]
+    assert plain == "sha1:" + hashlib.sha1((copy / "train" / "index.json").read_bytes()).hexdigest()
+
+
+def test_chunk_view_of_the_locations(stream, tmp_path):
+    """Ensure that each location lists its chunks and the stream the union of the entries, in build order, and terms."""
+    other = tmp_path / "other"
+    shutil.copytree(stream, other)
+    append_chunk(other, "train", part=2)
+    cat = catalog.loads((other / "train" / catalog.CATALOG_FILE).read_bytes())
+    cat["dataset"] = {"id": "nuscenes/v1.0-trainval", "terms": {"license": "CC BY-NC-SA 4.0"}}
+    (other / "train" / catalog.CATALOG_FILE).write_bytes(catalog.dumps(cat))
+    descriptor = describe.describe(str(stream), remote=str(other), remote_id="r2")
+    validate(descriptor)
+    hashes = {name: e["sha256"][:12] for name, e in cat["chunks"].items()}
+    assert locations(descriptor)["local"]["chunks"]["train"] == {
+        n: hashes[n] for n in ("chunk-0-0.bin", "chunk-0-1.bin")
+    }
+    assert locations(descriptor)["r2"]["chunks"]["train"] == hashes
+    view = descriptor["streams"][0]["catalog"]
+    assert [(e["name"], e["group"], e["items"]) for e in view["train"]] == [
+        ("chunk-0-0.bin", "1", 4),
+        ("chunk-0-1.bin", "1", 4),
+        ("chunk-0-2.bin", "2", 4),
+    ]
+    assert view["train"][2]["sha256"] == hashes["chunk-0-2.bin"] and [e["name"] for e in view["val"]] == [
+        "chunk-0-0.bin"
+    ]
+    assert descriptor["streams"][0]["terms"] == {"license": "CC BY-NC-SA 4.0"}
 
 
 def test_quick_keeps_full_results_until_the_stream_changes(stream):

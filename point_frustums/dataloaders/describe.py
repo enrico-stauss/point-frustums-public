@@ -13,11 +13,18 @@ metadata, the scenes covered by the stream and panels (objects by range, objects
 Quick mode reads only index.json, target_counts.pt, catalog.json, build_state.json and build_config.yaml of each
 location; the metadata totals and panels are carried over from the previous descriptor (a panel holds the fingerprint
 it was computed for, so a reader can mark it stale once the stream grew). A location that cannot be read keeps its last
-values with status "unreachable", a one-line error and the time it was last read. The parts of a location are the part
-tags of its catalogs (point_frustums.utils.catalog). The remote is compared with the local copy by the sha256 of the
-chunks per split ("compare": chunks in both, only in the remote, only local, conflicts); copies may hold any subset, so
-only a conflict (a chunk of the same name with other content) is a warning. A location without catalog is described
-from build_state.json with the note "no catalog" and not compared.
+values with status "unreachable", a one-line error and the time it was last read. The parts of a location are the
+groups of its catalogs (point_frustums.utils.catalog), and the fingerprint of a cataloged split is the chunk-hash
+fingerprint of its chunks (equal for every copy holding the same chunks); a split without catalog keeps the sha1 of its
+index.json. The remote is compared with the local copy by the sha256 of the chunks per split ("compare": chunks in
+both, only in the remote, only local, conflicts); copies may hold any subset, so only a conflict (a chunk of the same
+name with other content) is a warning. A location without catalog is described from build_state.json with the note
+"no catalog" and not compared.
+
+The chunk view of the Data page: per location "chunks" ({split: {filename: first 12 hex digits of its sha256}}, what
+the copy holds) and per stream "catalog" ({split: [{name, group, items, bytes, sha256 (12 hex)}, ...]}, the union of
+the entries of all locations in the order of a regenerated index) and "terms" (the dataset's terms of use from a
+catalog). A chunk is present in a location if listed there, a conflict if its hash differs from another location's.
 
 Credentials for the remote come only from the AWS configuration chain (AWS_PROFILE or --profile, see
 point_frustums.utils.storage); the descriptor holds URLs, the profile name and error messages, never a secret.
@@ -106,6 +113,8 @@ class LocationRead:
     indices: dict[str, bytes] = field(default_factory=dict)
     counts: dict[str, dict] = field(default_factory=dict)
     hashes: dict[str, dict[str, str]] = field(default_factory=dict)  # per split: chunk filename -> sha256
+    entries: dict[str, dict[str, dict]] = field(default_factory=dict)  # per split: the catalog entries
+    terms: Optional[dict] = None
 
 
 def read_location(
@@ -124,7 +133,7 @@ def read_location(
         state_bytes = reader.read(STATE_FILE)
         # build_state.json with or without the per-part bookkeeping: only parts_done is required
         state = json.loads(state_bytes) if state_bytes else {}
-        splits, tags, uncataloged = {}, set(), False
+        splits, groups, uncataloged = {}, set(), False
         for split in SPLITS:
             index = reader.read(f"{split}/{INDEX_FILE}")
             if index is None:
@@ -148,9 +157,13 @@ def read_location(
             if catalog_bytes is None:
                 uncataloged = True
             else:
-                entries = catalog.loads(catalog_bytes)["chunks"]
+                cat = catalog.loads(catalog_bytes)
+                entries = cat["chunks"]
+                result.entries[split] = entries
                 result.hashes[split] = {name: entry["sha256"] for name, entry in entries.items()}
-                tags |= {entry["part"] for entry in entries.values() if entry["part"] is not None}
+                result.terms = result.terms or (cat["dataset"] or {}).get("terms")
+                groups |= {entry["group"] for entry in entries.values() if entry["group"] is not None}
+                entry["fingerprint"] = catalog.fingerprint(result.hashes[split].items())
             counts_bytes = reader.read(f"{split}/{TARGET_COUNTS_FILE}")
             if counts_bytes is not None:
                 content = torch.load(io.BytesIO(counts_bytes), weights_only=True)
@@ -168,12 +181,16 @@ def read_location(
         location.update(status="absent", error=None, as_of=_now())
         return result
     if uncataloged:
-        result.hashes = {}
+        result.hashes, result.entries = {}, {}
         parts = [str(p) for p in sorted(state.get("parts_done", []))]
         location["note"] = "no catalog"
     else:
-        parts = [str(p) for p in sorted(tags, key=lambda tag: (catalog.part_order(tag), str(tag)))]
+        parts = sorted(groups, key=lambda group: (catalog.group_order(group), group))
     location.update(status="ok", error=None, as_of=_now(), parts=parts)
+    if result.hashes:
+        location["chunks"] = {
+            split: {n: sha[:12] for n, sha in sorted(h.items())} for split, h in result.hashes.items()
+        }
     if state.get("parts"):
         location["part_entries"] = state["parts"]
     if state.get("in_progress"):
@@ -203,6 +220,21 @@ def compare(local: LocationRead, remote: LocationRead) -> tuple[dict, list[str]]
                 f"{remote.location['id']} and local differ on {len(conflicts)} {split} chunks, e.g. {conflicts[0]}"
             )
     return splits, warnings
+
+
+def chunk_catalog(reads: Sequence[LocationRead]) -> dict[str, list[dict]]:
+    """Per split the union of the catalog entries of the locations, in the order of a regenerated index."""
+    union: dict[str, dict[str, dict]] = {}
+    for read in reads:
+        for split, entries in read.entries.items():
+            union.setdefault(split, {}).update(entries)
+    return {
+        split: [
+            {"name": name, "group": e["group"], "items": e["items"], "bytes": e["bytes"], "sha256": e["sha256"][:12]}
+            for name, e in catalog.ordered(entries)
+        ]
+        for split, entries in sorted(union.items())
+    }
 
 
 def full_stats(datamodule, local: LocationRead, stream_id: str) -> tuple[dict, dict[str, int], list[dict]]:
@@ -393,6 +425,20 @@ def describe(
             "locations": [read.location for read in reads],
         }
     ]
+    chunks = chunk_catalog(reads)
+    # The chunks of a location that cannot be read now keep the entries of the last descriptor
+    last_stream = next((s for s in previous.get("streams", []) if s.get("id") == stream_id), {})
+    last = last_stream.get("catalog", {})
+    for read in reads:
+        for split, names in read.location.get("chunks", {}).items() if read.location["status"] == "unreachable" else ():
+            known = {e["name"] for e in chunks.get(split, [])}
+            chunks.setdefault(split, []).extend(
+                e for e in last.get(split, []) if e["name"] in names and e["name"] not in known
+            )
+    if chunks:
+        descriptor["streams"][0]["catalog"] = chunks
+    if terms := next((read.terms for read in reads if read.terms), last_stream.get("terms")):
+        descriptor["streams"][0]["terms"] = terms
     existing = stream
     while not os.path.exists(existing):
         existing = os.path.dirname(existing)
