@@ -116,3 +116,11 @@ jobs:
       # run; fails on JavaScript errors. Selects no test until the branch with web_pages_have_no_errors is merged
       - name: Web UI check
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
+      # The Data page end to end: Sync and Remove through the page against a test server with a local stream and a
+      # moto bucket (the data commands import point_frustums, hence the extension)
+      - name: Data page end to end
+        working-directory: .
+        run: |
+          python setup.py build_ext --inplace
+          cargo build --locked --manifest-path tools/expmgr/Cargo.toml
+          python -m pytest test/e2e -rs
