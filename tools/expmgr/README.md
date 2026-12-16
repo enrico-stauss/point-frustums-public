@@ -159,7 +159,20 @@ as read becomes a snapshot (fingerprint, frames, parts, first and last seen); th
 The Data page (`#/data`) shows per dataset what is built of each split (locally, only remotely, missing; hatched while
 a remote copy is unreachable), and per dataset the splits, parts, objects per class, sizes, panels (stale once the
 stream moved past the fingerprint they were computed for) and snapshots; jobs of the manifest with `group = "<id>"`
-appear there as actions.
+appear there as actions. The list keeps every field a descriptor gives a copy (`compare`, `note`, ...) but its chunk
+list, and per stream its `terms` (shown on the dataset's card).
+
+A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, hash; per copy `chunks`: name to hash)
+gets a chunk view: one box per chunk and copy, grouped split → group, present, missing, or a conflict (another hash
+than another copy holds); hover (or select one chunk) for its details. Click a chunk, a group or a split to select
+(Shift, Ctrl or Cmd add), then **Sync N to <copy>** (the chunks this copy holds and the other lacks) or **Remove N
+from <copy>** (asks first; chunks that no other copy holds alike need a second, explicit yes). **Build** and **Add
+parts** (the parts no copy holds, preselected) open the build job's form with the parts each copy holds marked. These
+start the project's jobs `data.sync` (`src`, `dst`: the copies' URIs, `splits`, `chunks`), `data.remove` (`location`,
+`splits`, `chunks`, `allow_last_copy`) and the build job, one job per split with the chunk names (never an empty list,
+which means all); their progress is listed on the page. The kinds are named in `web/js/chunks.js` (`DATA_JOBS`), the
+only place the core names project jobs; with none of them declared, the page offers no actions. The CLI starts the
+same jobs with `expmgr job-run`.
 
 `[datasets].describe` (an argv with `{python}` and `{repo}`; `describe_full`: arguments appended for a full refresh)
 runs as the built-in job `datasets.describe` in the slot `meta`, so a refresh never waits behind a build: on Refresh
