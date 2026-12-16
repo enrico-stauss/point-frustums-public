@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 
 import pytest
 import torch
@@ -120,6 +121,9 @@ def test_a_view_reads_exactly_the_selected_chunks(tmp_path, selection, tokens):
         assert len(json.loads((stream / "train" / "index.json").read_bytes())["chunks"]) == 4
 
 
+# TEMPORARY: see map/temporary.md. litdata (0.2.76 to 0.2.78) joins the remote chunk path with os.path.join, so on
+# Windows the S3 key becomes "<prefix>/train\\chunk-0-0.bin" and the read fails with NoSuchKey
+@pytest.mark.skipif(sys.platform == "win32", reason="litdata builds S3 keys with os.path.join (a backslash on Windows)")
 def test_a_fraction_view_of_a_bucket_reads_its_chunks(tmp_path, bucket):
     """Ensure that the view of a remote stream passes the view index as index_path and reads only those chunks."""
     from point_frustums.dataloaders.sampling import split_view  # pylint: disable=import-outside-toplevel
