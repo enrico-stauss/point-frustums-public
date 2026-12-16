@@ -12,3 +12,4 @@ met; the cleanup removes the entry and its markers.
 | 2026-12-15 | The CLI falls back to Lightning's SaveConfigCallback when expmgr is not importable (#102) | `point_frustums/__main__.py` | expmgr is a dependency of point-frustums |
 | 2026-12-15 | The analysis tests put `tools/expmgr/python` on `sys.path` (#103) | `test/analysis/conftest.py` | expmgr is installed in the venv (#102's pyproject) |
 | 2026-12-15 | expmgr's analysis code of 171cd50 is kept to build max-b2's ledger (its code predates `point_frustums.analysis`) | `training_logs/code-expmgr-legacy-analysis` | max-b2 has its ledger |
+| 2026-12-16 | `stream_sync --parts` stays an alias of `--groups` | `point_frustums/utils/stream_sync.py` (`main`) | no script or note of the user calls `stream_sync --parts` (ask once step 3b is merged) |
