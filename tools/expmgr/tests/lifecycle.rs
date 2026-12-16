@@ -2119,6 +2119,12 @@ async fn web_pages_have_no_errors() {
         rusqlite::params![meta.to_string(), points, boxes.to_string()],
     ).unwrap();
 
+    // A dataset with the chunk view at its full size (1,115 train chunks per copy)
+    let stream = repo.path().join("litdata/nuscenes-trainval-lidar");
+    std::fs::create_dir_all(&stream).unwrap();
+    let descriptor = with_chunks(nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "ok"), 1115);
+    std::fs::write(stream.join("dataset.json"), descriptor.to_string()).unwrap();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -2143,6 +2149,8 @@ async fn web_pages_have_no_errors() {
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");
+    // The chunk view: a box per chunk and copy, the click on a group header selected its chunks
+    assert!(stdout.lines().any(|l| l.contains("chunk boxes: 2236") && l.contains("selected: 112 chunks")), "{stdout}");
 }
 
 fn hex(s: &str) -> Vec<u8> {
