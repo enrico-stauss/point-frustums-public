@@ -246,6 +246,9 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
 /* A group of more than 20 chunks takes the card's width (its boxes fill the row) */
 .ck-group.wide { flex: 1 1 100%; min-width: 0; }
 .ck-group.wide .ck-row .ck-boxes { flex: 1; min-width: 0; }
+/* A chunk with a pending job on this copy: striped over its state (also while the others fade) */
+.cbox.pending, .has-sel .ck-boxes .cbox.pending:not(.sel) { background-image: repeating-linear-gradient(-45deg, var(--accent) 0 1.5px, transparent 1.5px 3.5px); }
+.cbox.missing.pending { box-shadow: inset 0 0 0 1px var(--accent); }
 /* The pointer's chunk outlined in every copy's row (one at a time, so outside the box) */
 .ck-boxes .cbox.hl { outline: 2px solid var(--ink); outline-offset: 1px; position: relative; z-index: 2; }
 .ck-hint { margin-top: 10px; }
@@ -290,7 +293,7 @@ dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); disp
 .seg button.on { background: var(--surface-2); color: var(--ink); font-weight: 650; }
 .multi { max-height: 180px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }
 
-.toast { position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--page); padding: 9px 14px; border-radius: 8px; font-size: 13px; z-index: 50; max-width: 92vw; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+.toast { position: fixed; bottom: calc(max(16px, env(safe-area-inset-bottom)) + var(--pane-h, 0px)); left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--page); padding: 9px 14px; border-radius: 8px; font-size: 13px; z-index: 50; max-width: 92vw; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
 
 /* phone */
 @media (max-width: 760px) {

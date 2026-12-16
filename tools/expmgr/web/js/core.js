@@ -67,7 +67,9 @@ export function jobProgress(j) {
   return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}${what ? ` · ${what}` : ""}</span></div>
     <div class="progress"><div style="width:${(100 * f).toFixed(1)}%"></div></div></div>`;
 }
-export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status] || "running");
+/* A detached job that waits for its slot (or its pre-start check) is queued, not running */
+export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status]
+  || (j.progress && (j.progress.started === null || j.progress.started === undefined) ? "queued" : "running"));
 
 /* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
    project's check (or shows the command), Run queues it. `preset`: values that replace the defaults, and notes per

@@ -2,7 +2,7 @@
 import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, project, toast } from "./core.js";
 import { showError } from "./experiments.js";
 import { gb } from "./system.js";
-import { buildButtons, chunkCard, DATA_JOBS, dataJobs, dataKind, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
+import { buildButtons, chunkCard, DATA_JOBS, dataJobs, dataKind, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
 
 // --- data ----------------------------------------------------------------------------------------------------------------
 /* The datasets (descriptors expmgr.dataset/1 that the project's describe command writes): #/data lists them with what
@@ -91,7 +91,9 @@ export async function dataPage(main, parts) {
     const list = (await api("/datasets")).sort((a, b) => !a.locations - !b.locations || String(a.title).localeCompare(String(b.title)));
     const el = $("#ds");
     if (!el) return;
-    morph(el, list.length ? `<div class="grid2">${list.map(datasetCard).join("")}</div>`
+    const gone = list.filter((x) => x.gone), shown = list.filter((x) => !x.gone);
+    morph(el, list.length ? `<div class="grid2">${shown.map(datasetCard).join("")}</div>
+      ${gone.length ? `<details class="section"><summary class="small faint">No longer described (${gone.length}): their files were deleted; kept for their history</summary><div class="grid2" style="margin-top:8px">${gone.map(datasetCard).join("")}</div></details>` : ""}`
       : `<div class="empty">No dataset descriptors. The project's describe command writes them (expmgr.dataset/1); expmgr looks for ${((project && project.datasets && project.datasets.descriptors) || []).map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")}.</div>`);
   };
   await draw();
@@ -167,8 +169,8 @@ export async function datasetPage(main, id) {
             <div class="mono small" style="overflow-wrap:anywhere" title="${esc(l.uri)}"><span class="uri-short">${esc(elide(l.uri))}</span><span class="uri-full">${esc(l.uri)}</span></div>
             <div class="small faint">${l.status === "unreachable" ? `unreachable (${esc(l.error || "?")}), last seen ${isoAgo(l.as_of)}` : l.as_of ? `read ${isoAgo(l.as_of)}` : "not checked yet"}${l.in_progress ? ` · build in progress: ${esc(JSON.stringify(l.in_progress))}` : ""}</div>
             ${l.note ? `<div class="small faint">${esc(l.note)}</div>` : ""}${compareLine(l)}</div>`).join("")}</div></div>
+      ${desc.streams.map((s) => chunkCard(desc.id, s, classes, jobs, g.at)).join("")}
       ${dataJobs(jobs, desc)}
-      ${desc.streams.map((s) => chunkCard(desc.id, s, classes)).join("")}
       <div class="card section" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Split</th><th class="n">Scenes</th><th class="n">Frames</th>${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>
         ${splits.map((s) => `<tr><td>${esc(s)}</td><td class="n num">${int(desc.splits?.[s]?.scenes)}</td><td class="n num">${int(desc.splits?.[s]?.frames)}</td>
           ${locs.map((l) => { const x = l.splits?.[s]; return `<td class="n num">${x ? `${int(x.items)}${x.scenes !== null && x.scenes !== undefined ? ` <span class="faint">(${int(x.scenes)} sc.)</span>` : ""}` : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>
@@ -193,7 +195,11 @@ export async function datasetPage(main, id) {
     wireChunks(el, draw);
     wireBuild(el, desc, locs);
     wireDataJobs(el, draw);
+    busy = pendingJobs(jobs, desc.generated?.at).length > 0;
+    last = Date.now();
   };
+  // Every 10 s, every 2 s while a data job on this dataset is queued, runs or awaits its describe
+  let busy = false, last = 0;
   await draw();
-  every(10000, draw);
+  every(2000, () => (busy || Date.now() - last > 10000) && draw());
 }
