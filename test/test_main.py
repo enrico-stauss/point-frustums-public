@@ -1,20 +1,9 @@
-"""The CLI saves config.yaml through expmgr's SaveConfigToLoggerDir when expmgr is importable, else as Lightning."""
+"""The CLI saves config.yaml through expmgr's SaveConfigToLoggerDir (into the first logger's version directory)."""
 
-import os
-import subprocess
-import sys
+from expmgr.launch import SaveConfigToLoggerDir
 
-import pytest
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import point_frustums.__main__ as cli
 
 
-@pytest.mark.parametrize("with_expmgr,expected", [(True, "SaveConfigToLoggerDir"), (False, "SaveConfigCallback")])
-def test_save_config_callback(with_expmgr, expected):
-    paths = [ROOT, os.path.join(ROOT, "tools", "expmgr", "python")] if with_expmgr else [ROOT]
-    proc = subprocess.run(
-        [sys.executable, "-P", "-c", "import point_frustums.__main__ as m; print(m.SaveConfigToLoggerDir.__name__)"],
-        env=dict(os.environ, PYTHONPATH=os.pathsep.join(paths)), capture_output=True, text=True, check=False,
-    )  # fmt: skip
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    assert proc.stdout.strip() == expected
+def test_save_config_callback():
+    assert cli.SaveConfigToLoggerDir is SaveConfigToLoggerDir
