@@ -32,7 +32,7 @@ Adding or removing a logger is a config change only: the models hold no `isinsta
 
 - **owned-by:** `trainer.callbacks` of [configs](../data/configs.md).
 - **joins:** [point-frustums-runtime](../model/point-frustums-runtime.md), [nds-metric](../model/nds-metric.md), [expmgr](expmgr.md) (its `ExpmgrLogger` media API).
-- **looks-like-but-is-not:** expmgr's own frame extraction in `ExpmgrCallback` (until it is removed, it logs frames a second time when `ExpmgrLogger` is also configured).
+- **looks-like-but-is-not:** `ExpmgrCallback` (progress and events only; it extracts no frames).
 
 ## If you change this
 

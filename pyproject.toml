@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "ReadMe.md"
 requires-python = ">=3.14"
 dependencies = [
+    "expmgr",
     "litdata>=0.2.76",
     "loguru>=0.7.3",
     "numpy==2.5.5",
@@ -40,6 +41,10 @@ ndk = [
 # nuscenes.map_expansion (not used here); devkit 1.2.0 is shapely-2 compatible but adds numpy<2, so stay on 1.1.11.
 # It also caps matplotlib<3.6 which has no Python 3.14 wheels either; matplotlib is only used for rendering there.
 override-dependencies = ["shapely>=2.1", "matplotlib>=3.10"]
+
+[tool.uv.sources]
+# expmgr's Python side (logger, callback, launcher) lives in this repository; editable, so a pull updates it
+expmgr = { path = "tools/expmgr/python", editable = true }
 
 [project.scripts]
 point-frustums = "point_frustums.__main__:main"
