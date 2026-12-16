@@ -55,6 +55,7 @@ from expmgr import job
 from expmgr.pointcloud import encode_points
 
 from point_frustums.logging.frames import dataset_id, denormalized_points
+from point_frustums.utils import catalog
 
 from .cameras import camera_views, coos_of
 from .render import class_names
@@ -95,13 +96,18 @@ def in_boxes(xyz: np.ndarray, center: np.ndarray, wlh: np.ndarray, orientation: 
 
 def dataset_identity(dm, split: str) -> dict:
     """
-    The data the ledger's frames come from: its id (as the logged frames name it), the stream, and the sha1 of the
-    split's index.json (the frames of two ledgers with the same fingerprint, split and frame count are the same samples)
+    The data the ledger's frames come from: its id (as the logged frames name it), the stream, and the fingerprint of
+    the chunks read (the selection of the split, point_frustums.utils.catalog), or the sha1 of the split's index.json
+    without catalog (the frames of two ledgers with the same fingerprint, split and frame count are the same samples)
     """
     ident = {"id": dataset_id(dm), "stream": None, "fingerprint": None}
     stream = getattr(dm, "streaming_data_root", None)
     if stream and os.path.isdir(stream):
         ident["stream"] = stream
+        entries = catalog.read_selection(stream, split, (getattr(dm, "selection", None) or {}).get(split))
+        if entries is not None:
+            ident["fingerprint"] = catalog.fingerprint((name, e["sha256"]) for name, e in entries.items())
+            return ident
         try:
             with open(os.path.join(stream, split, "index.json"), "rb") as fp:
                 ident["fingerprint"] = "sha1:" + hashlib.sha1(fp.read()).hexdigest()

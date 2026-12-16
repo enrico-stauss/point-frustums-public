@@ -322,10 +322,13 @@ class ExpmgrCallback(Callback):
         self._record_datasets(trainer)
 
     def _record_datasets(self, trainer: Trainer):
-        """Meta `datasets`: the streams of the config's data block (`expmgr.rundata`). A resume keeps the record of the
-        first start; if the data changed since, an event `datasets_changed` holds what it continues on"""
+        """Meta `datasets`: the streams of the config's data block (`expmgr.rundata`), with the chunks of a selection if
+        the data module names them (`selected_chunks()`). A resume keeps the record of the first start; if the data
+        changed since, an event `datasets_changed` holds what it continues on"""
         try:
-            record = datasets_record(self.store.get_meta("config"))
+            selected_chunks = getattr(trainer.datamodule, "selected_chunks", None)
+            selected = selected_chunks() if callable(selected_chunks) else None
+            record = datasets_record(self.store.get_meta("config"), selected=selected)
         except Exception as error:  # pylint: disable=broad-except
             print(f"expmgr: the datasets of the run are not recorded: {error!r}", file=sys.stderr)
             return
