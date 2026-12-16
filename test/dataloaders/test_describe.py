@@ -347,6 +347,35 @@ def test_remote_compared_by_hash(stream, bucket, tmp_path):
     assert descriptor["warnings"][0].startswith("r2 and local differ on 1 train chunks")
 
 
+def test_a_described_stream_keeps_its_id(stream):
+    """Ensure that describing a stream again without --id keeps the dataset id of its descriptor."""
+    assert describe.main(["--stream", str(stream), "--id", "mine/v1"]) == 0
+    assert describe.main(["--stream", str(stream)]) == 0
+    assert json.loads((stream / "dataset.json").read_text())["id"] == "mine/v1"
+
+
+def test_also_describes_the_other_streams_from_their_descriptors(stream, bucket, tmp_path, capsys):
+    """Ensure that --also describes every other stream with a descriptor again from it, its remote copy included."""
+    root = tmp_path / "litdata"
+    other, broken = root / "other", root / "broken"
+    shutil.copytree(stream, other)
+    stream_sync.sync(str(other), bucket)
+    describe.write_descriptor(
+        describe.describe(str(other), remote=bucket, remote_id="r2", dataset_id="other/v1"), str(other / "dataset.json")
+    )
+    broken.mkdir()
+    (broken / "dataset.json").write_text("{}")
+    # The copies change after their descriptor was written: a chunk more locally, one less in the bucket
+    append_chunk(other, "train", part=2)
+    stream_sync.remove(bucket, chunks=["chunk-0-0.bin"], splits=["train"], allow_last_copy=True)
+    assert describe.main(["--stream", str(stream), "--also", str(root)]) == 0
+    assert str(other / "dataset.json") in capsys.readouterr().out
+    again = json.loads((other / "dataset.json").read_text())
+    validate(again)
+    assert again["id"] == "other/v1" and len(locations(again)["local"]["chunks"]["train"]) == 3
+    assert locations(again)["r2"]["uri"] == bucket and "chunk-0-0.bin" not in locations(again)["r2"]["chunks"]["train"]
+
+
 def test_remote_absent_and_unreachable(stream, bucket, monkeypatch):
     descriptor = describe.describe(str(stream), remote=f"{bucket}-missing", remote_id="r2")
     validate(descriptor)

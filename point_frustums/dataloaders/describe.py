@@ -35,6 +35,7 @@ point_frustums.utils.storage); the descriptor holds URLs, the profile name and e
 import argparse
 import bisect
 import datetime
+import glob
 import hashlib
 import io
 import json
@@ -460,6 +461,24 @@ def describe(
     return descriptor
 
 
+def describe_again(path: str) -> dict:
+    """
+    Describe a stream again from its descriptor: the stream is the descriptor's directory, its remote copy, the
+    profile to read it with and the dataset id are the ones the descriptor names (quick mode).
+    """
+    previous = _read_json(path)
+    locations = [loc for s in previous.get("streams", [])[:1] for loc in s.get("locations", [])]
+    remote = next((loc for loc in locations if loc.get("kind") == "s3"), None)
+    return describe(
+        os.path.dirname(path),
+        remote=remote and remote["uri"],
+        remote_id=remote["id"] if remote else "remote",
+        profile=(remote or {}).get("profile") or os.environ.get("AWS_PROFILE"),
+        previous=previous,
+        dataset_id=previous.get("id"),
+    )
+
+
 def write_descriptor(descriptor: dict, path: str) -> None:
     """Write atomically, so that a reader never sees a partial descriptor."""
     with open(f"{path}.tmp", "w", encoding="utf-8") as f:
@@ -478,8 +497,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--remote-id", default="remote", help="Name of the remote location, e.g. r2")
     parser.add_argument("--profile", default=None, help="AWS profile to read the remote with (default: AWS_PROFILE)")
     parser.add_argument("--full", action="store_true", help="Also compute the metadata totals and panels (slow)")
-    parser.add_argument("--id", default=None, help="Dataset id, default: <name>/<version> of the stream")
+    parser.add_argument(
+        "--id", default=None, help="Dataset id, default: the descriptor's, else <name>/<version> of the stream"
+    )
     parser.add_argument("--output", default=None, help=f"Descriptor path, default: <stream>/{DESCRIPTOR_FILE}")
+    parser.add_argument(
+        "--also",
+        default=None,
+        help=f"Also describe again every other stream below this directory that has a {DESCRIPTOR_FILE}, from it",
+    )
     args, cli_args = parser.parse_known_args(argv)
     if args.remote is not None and not storage.is_remote(args.remote):
         parser.error("--remote must be an s3:// URL")
@@ -497,18 +523,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         datamodule = cli.datamodule
     output = os.path.abspath(args.output or os.path.join(args.stream, DESCRIPTOR_FILE))
+    previous = _read_json(output)
     descriptor = describe(
         args.stream,
         remote=args.remote,
         remote_id=args.remote_id,
         profile=args.profile or os.environ.get("AWS_PROFILE"),
-        previous=_read_json(output),
+        previous=previous,
         datamodule=datamodule,
         full=args.full,
-        dataset_id=args.id,
+        # A described stream keeps its id (expmgr knows the dataset by it) unless --id gives another
+        dataset_id=args.id or previous.get("id"),
     )
     write_descriptor(descriptor, output)
     print(output)
+    for path in sorted(glob.glob(os.path.join(os.path.abspath(args.also), "*", DESCRIPTOR_FILE))) if args.also else ():
+        if path == output:
+            continue
+        try:
+            write_descriptor(describe_again(path), path)
+            print(path)
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            # One stream that cannot be described must not keep the others from it
+            print(f"{path}: not described again: {_one_line(err)}", file=sys.stderr)
     return 0
 
 
