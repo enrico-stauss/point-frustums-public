@@ -70,21 +70,25 @@ export function jobProgress(j) {
 export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status] || "running");
 
 /* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
-   project's check (or shows the command), Run queues it */
-export async function jobForm(kind, experiment) {
+   project's check (or shows the command), Run queues it. `preset`: values that replace the defaults, and notes per
+   choice of a parameter, labels where the manifest has none and a line of text above the parameters (`{values: {parts:
+   ["3"]}, notes: {parts: {"1": "built: local"}}, labels: {parts: "Parts"}, intro: "..."}`) */
+export async function jobForm(kind, experiment, preset = {}) {
   const d = document.createElement("dialog");
   const ckpts = kind.scope === "checkpoint" ? await api(`/experiments/${ep(experiment)}/checkpoints`).catch(() => []) : [];
   const field = (p) => {
-    const label = esc(p.label || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = p.default ?? "";
+    const label = esc(p.label || preset.labels?.[p.name] || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = preset.values?.[p.name] ?? p.default ?? "";
+    const note = (c) => { const n = preset.notes?.[p.name]?.[c]; return n ? ` <span class="faint small">${esc(n)}</span>` : ""; };
     if (p.type === "bool") return `<label class="check"${help}><input type="checkbox" data-p="${esc(p.name)}" ${dv === true ? "checked" : ""}> ${label}</label>`;
-    if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => `<option ${c === dv ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
-    if (p.type === "multi" && p.choices.length) return `<div class="field"${help}>${label}<div class="multi">${p.choices.map((c) => `<label class="check"><input type="checkbox" data-m="${esc(p.name)}" value="${esc(c)}" ${(dv || []).includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("")}</div></div>`;
+    if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => { const n = preset.notes?.[p.name]?.[c]; return `<option value="${esc(c)}" ${c === dv ? "selected" : ""}>${esc(c)}${n ? ` – ${esc(n)}` : ""}</option>`; }).join("")}</select></label>`;
+    if (p.type === "multi" && p.choices.length) return `<div class="field"${help}>${label}<div class="multi">${p.choices.map((c) => `<label class="check"><input type="checkbox" data-m="${esc(p.name)}" value="${esc(c)}" ${(dv || []).includes(c) ? "checked" : ""}> ${esc(c)}${note(c)}</label>`).join("")}</div></div>`;
     const num = p.type === "int" || p.type === "float";
     const range = [p.min !== null && p.min !== undefined ? `min ${p.min}` : "", p.max !== null && p.max !== undefined ? `max ${p.max}` : ""].filter(Boolean).join(", ");
     return `<label class="field"${help}>${label}${range ? ` <span class="faint small">(${range})</span>` : ""} <input data-p="${esc(p.name)}" value="${esc(Array.isArray(dv) ? dv.join(",") : dv)}" ${num ? 'inputmode="decimal"' : ""}></label>`;
   };
   d.innerHTML = `<div class="dlg-head"><b>${esc(kind.title || kind.kind)}</b> <span class="faint small mono" style="margin-left:8px">${esc(kind.kind)}</span></div>
     <form class="dlg-body" id="jf">
+      ${preset.intro ? `<div class="small">${esc(preset.intro)}</div>` : ""}
       ${experiment ? `<div class="small">Experiment <b>${esc(experiment)}</b></div>` : ""}
       ${kind.scope === "checkpoint" ? `<label class="field">Checkpoint <select id="jf-ckpt">${ckpts.map((c) => `<option>${esc(c.path)}</option>`).join("")}</select></label>` : ""}
       ${kind.params.map(field).join("")}

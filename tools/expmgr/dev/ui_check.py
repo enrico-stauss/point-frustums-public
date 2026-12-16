@@ -64,6 +64,15 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+            if label.startswith("data-"):
+                # The chunk view (if the dataset has one): select the first group, with the time the redraw took
+                steps.append(
+                    {
+                        "eval": "(() => { const g = document.querySelector('.ck-card [data-g]'); if (!g) return 'no chunk view'; const t = performance.now(); g.click(); return 'chunk boxes: ' + document.querySelectorAll('.ck-card [data-c]').length + ' in ' + Math.round(performance.now() - t) + ' ms; ' + document.querySelector('.ck-actions').innerText.toLowerCase(); })()",
+                        "settle": 0.5,
+                    }
+                )
+                steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})
