@@ -40,6 +40,8 @@ export function termsLine(streams) {
 }
 /* How a copy compares with the local one by chunk hashes (the producer's compare), per split */
 export const compareLine = (l) => Object.entries(l.compare || {}).map(([s, c]) => `<div class="small faint" title="Compared with the local copy by chunk hashes">${esc(s)}: ${int(c.same)} same · ${int(c.only_here)} only here · ${int(c.only_local)} only local${(c.conflicts || []).length ? ` · <span class="badge failed" title="${esc(c.conflicts.join(", "))}">${c.conflicts.length} conflict${c.conflicts.length === 1 ? "" : "s"}</span>` : ""}</div>`).join("");
+/* A long path with its middle left out: the start and the end tell copies apart */
+export const elide = (s, n = 56) => (String(s).length <= n ? String(s) : `${String(s).slice(0, n / 2 - 2)}…${String(s).slice(-(n / 2 - 1))}`);
 export const locName = (l) => `${esc(l.id)}${l.kind && l.kind !== l.id ? ` <span class="faint small">${esc(l.kind)}</span>` : ""}`;
 
 /* One bar per stream and split: built in a local copy, only in a remote one (hatched while it is unreachable), missing
@@ -162,7 +164,7 @@ export async function datasetPage(main, id) {
       <div class="grid2 section">
         <div class="card"><h3>Coverage</h3>${coverage(d)}</div>
         <div class="card"><h3>Copies</h3>${locs.map((l) => `<div style="margin-bottom:8px"><div class="row" style="flex-wrap:wrap">${locName(l)} ${locBadge(l)} ${lockBadges(l)}</div>
-            <div class="mono small" style="overflow-wrap:anywhere">${esc(l.uri)}</div>
+            <div class="mono small" style="overflow-wrap:anywhere" title="${esc(l.uri)}"><span class="uri-short">${esc(elide(l.uri))}</span><span class="uri-full">${esc(l.uri)}</span></div>
             <div class="small faint">${l.status === "unreachable" ? `unreachable (${esc(l.error || "?")}), last seen ${isoAgo(l.as_of)}` : l.as_of ? `read ${isoAgo(l.as_of)}` : "not checked yet"}${l.in_progress ? ` · build in progress: ${esc(JSON.stringify(l.in_progress))}` : ""}</div>
             ${l.note ? `<div class="small faint">${esc(l.note)}</div>` : ""}${compareLine(l)}</div>`).join("")}</div></div>
       ${dataJobs(jobs, desc)}

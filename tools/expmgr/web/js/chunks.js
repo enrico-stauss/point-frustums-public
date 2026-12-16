@@ -66,7 +66,7 @@ const selectionOf = (cardId) => {
 };
 
 function boxes(chunks, i, cols, keys) {
-  const cells = chunks.map((c) => `<i class="ck ${c.state[i]}${keys.has(c.key) ? " sel" : ""}" data-c="${esc(c.key)}" data-l="${i}"></i>`);
+  const cells = chunks.map((c) => `<i class="cbox ${c.state[i]}${keys.has(c.key) ? " sel" : ""}" data-c="${esc(c.key)}" data-l="${i}"></i>`);
   return `<div class="ck-boxes" style="grid-template-columns:repeat(${cols}, var(--ck))">${cells.join("")}</div>`;
 }
 function splitBlock(s, model, keys) {
@@ -79,8 +79,8 @@ function splitBlock(s, model, keys) {
     <div class="ck-groups">${groups.join("")}</div></div>`;
 }
 
-const LEGEND = `<div class="legend"><span><i class="ck present"></i> present</span><span><i class="ck missing"></i> missing</span>
-  <span><i class="ck conflict"></i> conflict (another hash than in another copy)</span><span title="While a selection exists, the chunks outside it fade"><i class="ck present"></i><i class="ck present faded"></i> selected / not</span></div>`;
+const LEGEND = `<div class="legend"><span><i class="cbox present"></i> present</span><span><i class="cbox missing"></i> missing</span>
+  <span><i class="cbox conflict"></i> conflict, crossed (another hash than in another copy)</span><span title="While a selection exists, the chunks outside it are drawn light with an edge"><i class="cbox present"></i><i class="cbox present faded"></i> selected / not</span></div>`;
 
 function actionBar(cardId, model) {
   const { chosen, sync, remove } = selectionActions(model, selectionOf(cardId));
