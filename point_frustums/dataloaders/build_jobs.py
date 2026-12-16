@@ -1,33 +1,52 @@
 """
-The nuScenes dataset jobs of expmgr (`[[jobs]]` in expmgr.toml): the checks that expmgr runs before it starts a job,
-and the verify job. A check gets the path of a JSON file with the validated parameters as its last argument and prints
-one JSON object, also when it refuses (exit code 0; anything else is a failed check):
+The dataset jobs of expmgr (`[[jobs]]` in expmgr.toml): the checks that expmgr runs before it starts a job, and the
+commands of the verify and remove jobs. A check gets the path of a JSON file with the validated parameters as its last
+argument and prints one JSON object, also when it refuses (exit code 0; anything else is a failed check):
     {"ok": bool, "errors": [...], "warnings": [...], "argv": [...], "reads": [...], "writes": [...],
      "disk": [{"path": ..., "bytes": ...}], "estimate_s": ...}
 expmgr runs argv instead of the job's template, holds the job while another one writes what it reads or a training
-reads what it writes, and refuses it if the disk space does not suffice.
+reads what it writes (so a job that declares a copy in "writes" waits while a training reads it), and refuses it if
+the disk space does not suffice.
 
     python -m point_frustums.dataloaders.build_jobs check-build [--local-streams DIR] PARAMS.json
     python -m point_frustums.dataloaders.build_jobs check-verify PARAMS.json
     python -m point_frustums.dataloaders.build_jobs verify --output DIR [--fix]
+    python -m point_frustums.dataloaders.build_jobs check-sync PARAMS.json
+    python -m point_frustums.dataloaders.build_jobs check-remove [--local-streams DIR] PARAMS.json
+    python -m point_frustums.dataloaders.build_jobs remove --location LOC [--splits ..] [--groups ..] [--chunks ..]
+        [--allow-last-copy] [--local-streams DIR]
 
-check-build (params: parts, output, source_dir, num_workers) refuses parts that are done, and an s3:// output that a
-local stream under --local-streams mirrors while that one holds parts the output does not (the local stream would no
-longer be a prefix of it; copy it with point_frustums.utils.stream_sync first). The disk space it asks for: the raw
-files of the largest part in the data root, and the stored size of the parts in a local output (from the parts of
-build_state.json, else a default).
+check-build (nuscenes.build; params: version, parts, target, local, bucket, num_workers, source_dir) builds into the
+local stream, into the bucket, or both (a local build with --mirror to the bucket); v1.0-mini ignores the parts and
+optimizes the files on disk. It refuses the parts whose chunks the catalog of the output holds (a group "1-5" covers
+the parts 1 to 5) and a stream pinned to another version (build_config.yaml), and warns about parts that another copy
+of the stream holds (a copy there is cheaper than a build, and a build next to it gives chunks of the same names with
+other content). The disk space it asks for: the raw files of the largest part in the data root, and the stored size of
+the parts in a local output (the mean over the groups of its catalog, else a default).
 
 verify (params: output, fix) checks that the index.json, target_counts.pt, build_state.json and build_config.yaml of a
 stream agree and lists the chunks that the index does not reference or that are missing; with --fix it deletes the
 unreferenced chunks of a local stream. It exits 1 if a problem remains and reports it in EXPMGR_RESULT as well.
+
+check-sync (data.sync; params: src, dst, splits, groups, chunks: words separated by spaces, empty for all) runs the
+sync dry (point_frustums.utils.stream_sync), so that a refusal (a conflict, no catalog) shows before the start, and
+asks for the space of the chunks to copy into a local destination. A chunk is named by its filename (in every selected
+split) or as <split>/<filename>.
+
+check-remove (data.remove; params: location, splits, groups, chunks, allow_last_copy) and remove delete chunks from one
+copy (stream_sync.remove). The other copies are the locations of the descriptors (dataset.json, below --local-streams
+and in a local location) that name the location, read with their profile; a chunk that none of them holds with the
+same sha256 is only deleted with allow_last_copy, and the check lists those chunks. remove checks this again before it
+deletes anything and exits 2 on a refusal.
 """
 
 import argparse
 import json
+import logging
 import os
 import sys
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, Optional
 
 import yaml
@@ -47,9 +66,12 @@ from point_frustums.dataloaders.build_streaming import (
     stream_totals,
 )
 from point_frustums.dataloaders.sampling import TARGET_COUNTS_FILE, read_target_counts
-from point_frustums.utils import storage, stream_sync
+from point_frustums.utils import catalog, storage, stream_sync
 
 DATASET, VERSION = "NuScenes", "v1.0-trainval"
+VERSIONS = ("v1.0-trainval", "v1.0-mini")
+TARGETS = ("local", "bucket", "both")
+DEFAULT_LOCAL, DEFAULT_BUCKET = "litdata/nuscenes-trainval-lidar", "s3://nuscenes-trainval/nuscenes-trainval-lidar"
 CONFIG = "configs/point_frustums.yaml"
 # Measured on part 3 (litdata/build-part3.log): 20.1GB extracted from a 14.9GB archive at 21.4MiB/s, then ~7min to
 # optimize with 2 workers; a stored part is ~13.5GB
@@ -97,122 +119,218 @@ def archive_bytes(url: str, timeout_s: float = 5.0) -> Optional[int]:
         return None
 
 
-def stored_bytes_per_part(state: dict) -> int:
-    """The mean stored size of the parts in build_state.json (an entry may cover several parts, e.g. "1-5")."""
-    n_parts, n_bytes = 0, 0
-    for key, entry in (state.get("parts") or {}).items():
-        size = sum(entry.get(split, {}).get("bytes", 0) for split in SPLITS)
-        if size > 0:
-            n_parts += len(parse_parts(key))
-            n_bytes += size
-    return round(n_bytes / n_parts) if n_parts else DEFAULT_PART_BYTES
+def _words(value: Any) -> list[str]:
+    """A list parameter of a job: a list, or words separated by spaces or commas (empty: none)."""
+    if isinstance(value, list):
+        return [str(v) for v in value if str(v).strip()]
+    return str(value or "").replace(",", " ").split()
 
 
-def local_mirrors(output: str, local_streams: Optional[str]) -> list[str]:
-    """The local streams directly below local_streams whose expmgr descriptor lists output as a location."""
-    if local_streams is None or not os.path.isdir(local_streams):
-        return []
-    mirrors = []
-    for name in sorted(os.listdir(local_streams)):
-        path = os.path.join(local_streams, name, stream_sync.DESCRIPTOR_FILE)
+def read_catalogs(stream: str) -> dict[str, dict]:
+    """The catalogs of the splits of a stream that have one."""
+    paths = {split: storage.join(stream, split, catalog.CATALOG_FILE) for split in SPLITS}
+    return {split: catalog.loads(storage.read_bytes(path)) for split, path in paths.items() if storage.exists(path)}
+
+
+def covered_parts(groups: Iterable[Optional[str]]) -> set[int]:
+    """The trainval parts that groups cover ("1-5" covers 1 to 5; a group that names no parts none)."""
+    parts = set()
+    for group in set(groups) - {None}:
+        try:
+            parts.update(parse_parts(group))
+        except ValueError:
+            continue
+    return parts
+
+
+def catalog_groups(catalogs: dict[str, dict]) -> list[Optional[str]]:
+    return [e["group"] for cat in catalogs.values() for e in cat["chunks"].values()]
+
+
+def stored_bytes_per_part(catalogs: dict[str, dict]) -> int:
+    """The mean stored size of the parts in the catalogs (a group may cover several parts, e.g. "1-5")."""
+    n_parts = len(covered_parts(catalog_groups(catalogs)))
+    n_bytes = sum(
+        e["bytes"] for cat in catalogs.values() for e in cat["chunks"].values() if covered_parts([e["group"]])
+    )
+    return round(n_bytes / n_parts) if n_parts and n_bytes else DEFAULT_PART_BYTES
+
+
+def known_locations(uri: str, local_streams: Optional[str]) -> list[dict]:
+    """The other locations of the streams whose descriptor (below local_streams, or in uri itself) names uri."""
+    paths = [] if storage.is_remote(uri) else [os.path.join(uri, stream_sync.DESCRIPTOR_FILE)]
+    if local_streams is not None and os.path.isdir(local_streams):
+        paths += [os.path.join(local_streams, name, stream_sync.DESCRIPTOR_FILE) for name in os.listdir(local_streams)]
+    others: dict[str, dict] = {}
+    for path in sorted({os.path.abspath(p) for p in paths}):
         try:
             with open(path, encoding="utf-8") as f:
                 descriptor = json.load(f)
         except (OSError, ValueError):
             continue
-        uris = {
-            location.get("uri", "").rstrip("/")
-            for stream in descriptor.get("streams", [])
-            for location in stream.get("locations", [])
-        }
-        if output in uris:
-            mirrors.append(os.path.join(local_streams, name))
-    return mirrors
+        for stream in descriptor.get("streams", []):
+            locations = [{**loc, "uri": _abs(loc.get("uri", ""))} for loc in stream.get("locations", [])]
+            if any(loc["uri"] == uri for loc in locations):
+                others.update({loc["uri"]: loc for loc in locations if loc["uri"] != uri})
+    return list(others.values())
 
 
 def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, Any]:
     errors, warnings = [], []
+    version = params.get("version") or VERSION
+    if version not in VERSIONS:
+        errors.append(f"version: one of {', '.join(VERSIONS)}, not {version}")
+    mini = version == "v1.0-mini"
     try:
-        parts = sorted({int(part) for part in params.get("parts") or []})
+        parts = sorted({int(part) for part in _words(params.get("parts"))})
     except ValueError:
         parts = []
-    if not parts or not all(1 <= part <= N_TRAINVAL_PARTS for part in parts):
+    if not mini and (not parts or not all(1 <= part <= N_TRAINVAL_PARTS for part in parts)):
         errors.append(f"parts: one or more of 1-{N_TRAINVAL_PARTS}, not {params.get('parts')}")
-    output = _abs(params["output"])
+    parts = [] if mini else parts
+    target = params.get("target") or "local"
+    local, bucket = _abs(params.get("local") or DEFAULT_LOCAL), _abs(params.get("bucket") or DEFAULT_BUCKET)
+    if target not in TARGETS:
+        errors.append(f"target: one of {', '.join(TARGETS)}, not {target}")
+    if storage.is_remote(local) or (target != "local" and not storage.is_remote(bucket)):
+        errors.append(f"local has to be a directory and bucket an s3:// URL, not {local} and {bucket}")
+    output, mirror = (bucket, None) if target == "bucket" else (local, bucket if target == "both" else None)
     source_dir = os.path.abspath(params["source_dir"]) if params.get("source_dir") else None
     num_workers = int(params.get("num_workers") or 2)
     if source_dir is not None and not os.path.isdir(source_dir):
         errors.append(f"source_dir {source_dir} does not exist")
+    if errors:
+        return {"ok": False, "errors": errors, "warnings": warnings}
 
     try:
+        catalogs = read_catalogs(output)
+        pinned_path = storage.join(output, BUILD_CONFIG_FILE)
+        pinned = yaml.safe_load(storage.read_bytes(pinned_path)) if storage.exists(pinned_path) else {}
         state = _read_state(output)
     except Exception as err:  # pylint: disable=broad-exception-caught
         # Without the parts that are done the build may not run (e.g. no credentials for the bucket)
-        return {"ok": False, "errors": [*errors, f"cannot read {storage.join(output, STATE_FILE)}: {err}"]}
-    done = set(state.get("parts_done", []))
+        return {"ok": False, "errors": [f"cannot read the catalogs of {output}: {err}; check its credentials"]}
+    done = covered_parts(catalog_groups(catalogs))
     if already := sorted(done.intersection(parts)):
-        errors.append(f"parts {format_parts(already)} of {output} are done already")
+        errors.append(f"parts {format_parts(already)} of {output} are built already; choose parts it lacks")
+    if (pinned_version := ((pinned or {}).get("dataset") or {}).get("version")) not in (None, version):
+        errors.append(f"{output} holds a {pinned_version} stream; build {version} into another local or bucket")
     if in_progress := state.get("in_progress"):
         warnings.append(
             f"part {in_progress.get('part')} is in progress since {in_progress.get('since')} (or was interrupted)"
         )
+    for other in known_locations(output, local_streams):
+        if other["uri"] != mirror and (held := sorted(covered_parts(other.get("parts", [])).intersection(parts))):
+            warnings.append(
+                f"{other['uri']} holds parts {format_parts(held)}: copy them with data.sync instead of building them "
+                "again (a build next to a copy gives chunks of the same names with other content)"
+            )
 
-    if storage.is_remote(output):
-        for mirror in local_mirrors(output, local_streams):
-            ahead = set(_read_state(mirror).get("parts_done", [])) - done
-            if ahead:
-                errors.append(
-                    f"{mirror} holds parts {format_parts(ahead)} that {output} does not; copy them first "
-                    f"(python -m point_frustums.utils.stream_sync {mirror} {output})"
-                )
-            else:
-                warnings.append(f"{mirror} falls behind {output}; copy it back with stream_sync to build it locally")
-
-    data_root = configured_data_root()
+    data_root = configured_data_root(version=version)
     if data_root is None:
         # The build would ask for it on stdin, which a job does not have
-        errors.append(f"no data root for {DATASET} {VERSION} in .data-root.yaml")
+        errors.append(f"no data root for {DATASET} {version} in .data-root.yaml; add it there")
     config = os.path.abspath(CONFIG)
     if not os.path.isfile(config):
         errors.append(f"{config} does not exist (the check runs in the repository)")
     if errors:
         return {"ok": False, "errors": errors, "warnings": warnings}
 
-    todo = [part for part in parts if part not in done]
-    sizes = {part: archive_bytes(part_url(VERSION, part, NUSCENES_URL, source_dir)) for part in todo}
+    sizes = {part: archive_bytes(part_url(version, part, NUSCENES_URL, source_dir)) for part in parts}
     if unknown := [part for part, size in sizes.items() if size is None]:
         warnings.append(
             f"the archive size of parts {format_parts(unknown)} is unknown, assuming {DEFAULT_ARCHIVE_BYTES / 1e9:.0f}GB"
         )
     archives = [size or DEFAULT_ARCHIVE_BYTES for size in sizes.values()]
-    raw_bytes = round(max(archives) * RAW_PER_ARCHIVE_BYTE)
     # The raw files of one part at a time; chunks into a bucket are only staged locally
-    disk = [{"path": data_root, "bytes": raw_bytes}]
+    disk = [{"path": data_root, "bytes": round(max(archives, default=0) * RAW_PER_ARCHIVE_BYTE)}]
     if not storage.is_remote(output):
-        disk.append({"path": output, "bytes": stored_bytes_per_part(state) * len(todo)})
+        disk.append({"path": output, "bytes": stored_bytes_per_part(catalogs) * len(parts)})
     estimate_s = sum(
         size * RAW_PER_ARCHIVE_BYTE / EXTRACT_BYTES_PER_S + OPTIMIZE_S_PER_PART_AND_WORKER / num_workers
         for size in archives
     )
 
-    argv = [
-        *NICE, sys.executable, "-m", "point_frustums.dataloaders.build_streaming",
-        "--output", output, "--parts", format_parts(todo), "--num-workers", str(num_workers),
-    ]  # fmt: skip
-    if source_dir is not None:
-        argv += ["--source-dir", source_dir]
-    argv += ["--config", config, f"--data.dataset.version={VERSION}"]
-    reads = [data_root] + ([source_dir] if source_dir is not None else [])
+    argv = [*NICE, sys.executable, "-m", "point_frustums.dataloaders.build_streaming", "--output", output]
+    argv += ["--parts", format_parts(parts)] if parts else []
+    argv += ["--mirror", mirror] if mirror is not None else []
+    argv += ["--num-workers", str(num_workers)]
+    argv += ["--source-dir", source_dir] if source_dir is not None else []
+    argv += ["--config", config, f"--data.dataset.version={version}"]
     return {
         "ok": True,
         "errors": [],
         "warnings": warnings,
         "argv": argv,
-        "reads": reads,
-        "writes": [output],
+        "reads": [data_root] + ([source_dir] if source_dir is not None else []),
+        "writes": [output] + ([mirror] if mirror is not None else []),
         "disk": disk,
         "estimate_s": round(estimate_s),
     }
+
+
+def _selection_args(params: dict) -> list[str]:
+    args = []
+    for key in ("splits", "groups", "chunks"):
+        args += [f"--{key}", *words] if (words := _words(params.get(key))) else []
+    return args
+
+
+def check_sync(params: dict) -> dict[str, Any]:
+    src, dst = _abs(params.get("src") or ""), _abs(params.get("dst") or "")
+    if storage.is_remote(src) == storage.is_remote(dst):
+        return {"ok": False, "errors": [f"one of src and dst has to be an s3:// URL, not {src} and {dst}"]}
+    try:
+        selection = {key: _words(params.get(key)) or None for key in ("splits", "groups", "chunks")}
+        stats = stream_sync.sync(src, dst, dry_run=True, **selection)
+    except stream_sync.Refused as err:
+        return {"ok": False, "errors": [str(err)]}
+    argv = [sys.executable, "-m", "point_frustums.utils.stream_sync", src, dst, *_selection_args(params)]
+    result = {"ok": True, "errors": [], "warnings": [], "argv": argv, "reads": [src], "writes": [dst]}
+    if not storage.is_remote(dst):
+        result["disk"] = [{"path": dst, "bytes": stats["bytes"]}]
+    if not stats["files"]:
+        result["warnings"].append(f"{dst} holds every selected chunk already; the sync copies nothing")
+    return result
+
+
+def remove_chunks(params: dict, local_streams: Optional[str], dry_run: bool) -> dict[str, Any]:
+    """stream_sync.remove with the job's parameters, compared with the other known copies."""
+    location = _abs(params["location"])
+    others = [(loc["uri"], loc.get("profile")) for loc in known_locations(location, local_streams)]
+    selection = {key: _words(params.get(key)) or None for key in ("splits", "groups", "chunks")}
+    allow_last_copy = bool(params.get("allow_last_copy"))
+    return stream_sync.remove(location, **selection, others=others, allow_last_copy=allow_last_copy, dry_run=dry_run)
+
+
+def check_remove(params: dict, local_streams: Optional[str] = None) -> dict[str, Any]:
+    location = _abs(params.get("location") or "")
+    if not storage.is_remote(location) and not os.path.isdir(location):
+        return {"ok": False, "errors": [f"{location} does not exist"]}
+    try:
+        result = remove_chunks({**params, "allow_last_copy": True}, local_streams, dry_run=True)
+    except stream_sync.Refused as err:
+        return {"ok": False, "errors": [str(err)]}
+    warnings = [f"{uri} could not be read: its chunks count as absent" for uri in result["unreadable"]]
+    if not result["removed"]:
+        return {"ok": False, "errors": [f"{location} holds none of the selected chunks; select chunks it holds"]}
+    if (last := result["last_copies"]) and not params.get("allow_last_copy"):
+        listed = ", ".join(last[:20]) + (" ..." if len(last) > 20 else "")
+        return {
+            "ok": False,
+            "errors": [
+                f"{len(last)} chunks have no other copy than {location}: {listed}; copy them first with data.sync "
+                "or set allow_last_copy"
+            ],
+            "warnings": warnings,
+        }
+    if last:
+        warnings.append(f"{len(last)} chunks are deleted for good (no other copy), e.g. {last[0]}")
+    argv = [sys.executable, "-m", "point_frustums.dataloaders.build_jobs", "remove", "--location", location]
+    argv += _selection_args(params)
+    argv += ["--local-streams", local_streams] if local_streams is not None else []
+    argv += ["--allow-last-copy"] if params.get("allow_last_copy") else []
+    return {"ok": True, "errors": [], "warnings": warnings, "argv": argv, "reads": [], "writes": [location]}
 
 
 def check_verify(params: dict) -> dict[str, Any]:
@@ -295,24 +413,47 @@ def _write_result(value: dict) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    build_parser = commands.add_parser("check-build", help="The check of the nuscenes.build job")
-    build_parser.add_argument("--local-streams", default=None, help="Directory of the local streams (e.g. litdata)")
-    build_parser.add_argument("params", help="JSON file of the job parameters")
+    for command, job in (("check-build", "nuscenes.build"), ("check-remove", "data.remove")):
+        check_parser = commands.add_parser(command, help=f"The check of the {job} job")
+        check_parser.add_argument("--local-streams", default=None, help="Directory of the local streams (e.g. litdata)")
+        check_parser.add_argument("params", help="JSON file of the job parameters")
     commands.add_parser("check-verify", help="The check of the nuscenes.verify job").add_argument("params")
+    commands.add_parser("check-sync", help="The check of the data.sync job").add_argument("params")
     verify_parser = commands.add_parser("verify", help="Check that the files of a stream agree")
     verify_parser.add_argument("--output", required=True, help="Local directory or s3://bucket/prefix of the stream")
     verify_parser.add_argument("--fix", action="store_true", help="Delete the chunks that the index does not reference")
+    remove_parser = commands.add_parser("remove", help="Delete chunks from one copy of a stream")
+    remove_parser.add_argument("--location", required=True, help="Local directory or s3://bucket/prefix of the copy")
+    for key in ("splits", "groups", "chunks"):
+        remove_parser.add_argument(f"--{key}", nargs="+", default=[], help=f"Delete only the chunks of these {key}")
+    remove_parser.add_argument("--allow-last-copy", action="store_true", help="Also delete chunks without other copy")
+    remove_parser.add_argument("--local-streams", default=None, help="Directory of the local streams (e.g. litdata)")
     args = parser.parse_args(argv)
+    local_streams = getattr(args, "local_streams", None) and os.path.abspath(args.local_streams)
 
     if args.command == "verify":
         result = verify(_abs(args.output), fix=args.fix)
         _write_result(result)
         print(json.dumps(result, indent=1))
         return 1 if result["problems"] else 0
+    if args.command == "remove":
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
+        try:
+            result = remove_chunks(vars(args), local_streams, dry_run=False)
+        except stream_sync.Refused as err:
+            logging.error("Refused: %s", err)
+            return stream_sync.EXIT_REFUSED
+        _write_result(result)
+        print(json.dumps(result, indent=1))
+        return 0
     try:
         params = _read_params(args.params)
         if args.command == "check-build":
-            result = check_build(params, local_streams=args.local_streams and os.path.abspath(args.local_streams))
+            result = check_build(params, local_streams=local_streams)
+        elif args.command == "check-remove":
+            result = check_remove(params, local_streams=local_streams)
+        elif args.command == "check-sync":
+            result = check_sync(params)
         else:
             result = check_verify(params)
     except Exception as err:  # pylint: disable=broad-exception-caught
