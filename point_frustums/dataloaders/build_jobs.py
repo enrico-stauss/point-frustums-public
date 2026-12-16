@@ -256,6 +256,7 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
     argv += ["--mirror", mirror] if mirror is not None else []
     argv += ["--num-workers", str(num_workers)]
     argv += ["--source-dir", source_dir] if source_dir is not None else []
+    argv += _profile_args(params)
     argv += ["--config", config, f"--data.dataset.version={version}"]
     return {
         "ok": True,
@@ -267,6 +268,11 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
         "disk": disk,
         "estimate_s": round(estimate_s),
     }
+
+
+def _profile_args(params: dict) -> list[str]:
+    """The job's bucket profile for the command it runs (the check selected it already, see main)."""
+    return ["--profile", params["profile"]] if params.get("profile") else []
 
 
 def _selection_args(params: dict) -> list[str]:
@@ -286,6 +292,7 @@ def check_sync(params: dict) -> dict[str, Any]:
     except stream_sync.Refused as err:
         return {"ok": False, "errors": [str(err)]}
     argv = [sys.executable, "-m", "point_frustums.utils.stream_sync", src, dst, *_selection_args(params)]
+    argv += _profile_args(params)
     result = {"ok": True, "errors": [], "warnings": [], "argv": argv, "reads": [src], "writes": [dst]}
     if not storage.is_remote(dst):
         result["disk"] = [{"path": dst, "bytes": stats["bytes"]}]
@@ -330,6 +337,7 @@ def check_remove(params: dict, local_streams: Optional[str] = None) -> dict[str,
     argv += _selection_args(params)
     argv += ["--local-streams", local_streams] if local_streams is not None else []
     argv += ["--allow-last-copy"] if params.get("allow_last_copy") else []
+    argv += _profile_args(params)
     return {"ok": True, "errors": [], "warnings": warnings, "argv": argv, "reads": [], "writes": [location]}
 
 
@@ -428,6 +436,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         remove_parser.add_argument(f"--{key}", nargs="+", default=[], help=f"Delete only the chunks of these {key}")
     remove_parser.add_argument("--allow-last-copy", action="store_true", help="Also delete chunks without other copy")
     remove_parser.add_argument("--local-streams", default=None, help="Directory of the local streams (e.g. litdata)")
+    remove_parser.add_argument(
+        "--profile", default=None, help="AWS profile of an s3:// location (default: AWS_PROFILE)"
+    )
     args = parser.parse_args(argv)
     local_streams = getattr(args, "local_streams", None) and os.path.abspath(args.local_streams)
 
@@ -437,6 +448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(result, indent=1))
         return 1 if result["problems"] else 0
     if args.command == "remove":
+        storage.use_profile(args.profile)
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
         try:
             result = remove_chunks(vars(args), local_streams, dry_run=False)
@@ -448,6 +460,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         params = _read_params(args.params)
+        storage.use_profile(params.get("profile"))
         if args.command == "check-build":
             result = check_build(params, local_streams=local_streams)
         elif args.command == "check-remove":

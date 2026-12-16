@@ -476,7 +476,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--chunks", nargs="+", help="Copy only these chunks (filename or <split>/<filename>)")
     parser.add_argument("--dry-run", action="store_true", help="Only report what would be copied")
     parser.add_argument("--workers", type=int, default=16, help="Files that are transferred concurrently")
+    parser.add_argument("--profile", default=None, help="AWS profile of the s3:// copy (default: AWS_PROFILE)")
     args = parser.parse_args(argv)
+    storage.use_profile(args.profile)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
 
     stop, last = threading.Event(), [0.0]

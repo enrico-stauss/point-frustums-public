@@ -9,7 +9,7 @@ and obtains the secret through ``credential_process`` (e.g. from the Keychain):
     AWS_PROFILE=<profile> python -m ...
 
 The environment variables AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL and AWS_DEFAULT_REGION work as
-well.
+well. A command that a server starts (expmgr's data jobs) names its profile with ``--profile``, see ``use_profile``.
 """
 
 import hashlib
@@ -24,6 +24,16 @@ import boto3
 from botocore.config import Config
 from boto3.s3.transfer import TransferConfig
 from litdata.streaming.fs_provider import S3FsProvider
+
+
+def use_profile(profile: Optional[str]) -> None:
+    """
+    Select the AWS profile of this process and of the processes it starts (litdata's workers read the environment too),
+    as AWS_PROFILE=<profile> would; None or "" keeps the environment as it is.
+    """
+    if profile:
+        os.environ["AWS_PROFILE"] = profile
+
 
 # Large files are transferred in ranged parts of 16MB, 4 at a time
 TRANSFER_CONFIG = TransferConfig(multipart_threshold=16 * 2**20, multipart_chunksize=16 * 2**20, max_concurrency=4)
