@@ -179,12 +179,19 @@ def main(steps: list) -> int:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     try:
-        for _ in range(100):
+        # Chrome's first start on a CI runner can take well over 10 s
+        page_target, deadline = None, time.monotonic() + 30
+        while page_target is None:
             try:
                 targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
                 page_target = next(t for t in targets if t["type"] == "page")
-                break
             except (OSError, StopIteration):
+                if chrome.poll() is not None:
+                    raise RuntimeError(
+                        f"Chrome ({CHROME}) exited with code {chrome.returncode} before it served a page"
+                    )
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"Chrome ({CHROME}) served no page on port {port} within 30 s")
                 time.sleep(0.1)
         page = Page(WebSocket(page_target["webSocketDebuggerUrl"]))
         for domain in ("Page", "Runtime", "Log"):
