@@ -83,6 +83,19 @@ def test_the_ledger_names_its_data_and_rule(tmp_path):
     plain = dataset_identity(types.SimpleNamespace(dataset=dm.dataset, streaming_data_root=None), "val")
     assert plain == {"id": "nuscenes/v1.0-mini", "stream": None, "fingerprint": None}
 
+    # A cataloged split: the fingerprint of the chunks of the data module's selection
+    cat = {"schema": 2, "config": {}, "dataset": None, "builds": {}, "chunks": {
+        "a.bin": {"sha256": "1", "group": "6"}, "b.bin": {"sha256": "2", "group": "7"}}}  # fmt: skip
+    (stream / "val" / "catalog.json").write_text(_json.dumps(cat))
+    assert (
+        dataset_identity(dm, "val")["fingerprint"]
+        == "sha256:" + __import__("hashlib").sha256(b"a.bin 1\nb.bin 2").hexdigest()
+    )
+    dm.selection = {"val": {"groups": ["7"]}}
+    assert (
+        dataset_identity(dm, "val")["fingerprint"] == "sha256:" + __import__("hashlib").sha256(b"b.bin 2").hexdigest()
+    )
+
     rule = evaluation_rule(["car", "bus"])
     assert rule["rule"] == "center_distance" and rule["max_distance_m"] == 2.0
     assert rule["classes"] == ["car", "bus"] and rule["class_map"] == {"car": "car", "bus": "bus"}

@@ -52,6 +52,21 @@ data:
     assert datasets_record(None) == [] and datasets_record("trainer: {}") == []
 
 
+def test_cataloged_splits_record_their_chunks(tmp_path):
+    """Ensure that a split with a chunk catalog records its chunks and their fingerprint, or those of a selection."""
+    stream = tmp_path / "stream"
+    sha1 = toy_stream(stream, descriptor=False)
+    chunks = {"b.bin": {"sha256": "2", "group": "6"}, "a.bin": {"sha256": "1", "group": None}}
+    (stream / "train" / "catalog.json").write_text(json.dumps({"schema": 2, "chunks": chunks}))
+    config = f"data: {{init_args: {{stream: {stream}}}}}"
+    (entry,) = datasets_record(config)
+    assert entry["chunks"] == {"train": [["a.bin", "1"], ["b.bin", "2"]]}
+    assert entry["splits"] == {"train": "sha256:" + hashlib.sha256(b"a.bin 1\nb.bin 2").hexdigest(), "val": sha1["val"]}
+    (entry,) = datasets_record(config, selected={str(stream): {"train": [["b.bin", "2"]]}})
+    assert entry["chunks"] == {"train": [["b.bin", "2"]]}
+    assert entry["splits"]["train"] == "sha256:" + hashlib.sha256(b"b.bin 2").hexdigest()
+
+
 def test_the_launch_records_the_datasets_and_a_resume_keeps_them(tmp_path):
     stream = tmp_path / "stream"
     fingerprints = toy_stream(stream, splits=("train",))

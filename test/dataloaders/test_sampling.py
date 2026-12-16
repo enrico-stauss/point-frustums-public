@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -84,3 +85,54 @@ def test_count_targets_streaming_matches_items_and_is_cached(tmp_path):
     # An outdated cache (the index.json changed) is recomputed
     torch.save({"fingerprint": "outdated", "counts": counts + 1}, cache_file)
     assert torch.equal(count_targets_streaming(output_dir, n_classes=len(CLASSES)), counts)
+
+
+def _read_view(view):
+    from litdata import StreamingDataset  # pylint: disable=import-outside-toplevel
+
+    items = StreamingDataset(input_dir=view.input_dir, index_path=view.index_path, cache_dir=view.input_dir + "-cache")
+    return [items[i]["token"] for i in range(len(items))]
+
+
+@pytest.mark.parametrize(
+    ("selection", "tokens"),
+    [
+        (None, [f"train-{i}" for i in range(8)]),
+        ({"groups": ["2"]}, ["train-4", "train-5", "train-6", "train-7"]),
+        ({"chunks": ["chunk-0-1.bin", "chunk-0-3.bin"]}, ["train-2", "train-3", "train-6", "train-7"]),
+        ({"groups": ["1"], "chunks": ["chunk-0-3.bin"]}, ["train-0", "train-1", "train-2", "train-3", "train-6", "train-7"]),
+    ],
+)  # fmt: skip
+def test_a_view_reads_exactly_the_selected_chunks(tmp_path, selection, tokens):
+    """Ensure that the view of a local stream reads exactly the items of the selected chunks, with their counts."""
+    from point_frustums.dataloaders.sampling import split_view  # pylint: disable=import-outside-toplevel
+
+    from ..utils.test_catalog import make_stream  # pylint: disable=import-outside-toplevel
+
+    stream = make_stream(tmp_path / "stream", big=False)
+    view = split_view(str(stream), "train", selection, str(tmp_path / "cache"))
+    assert _read_view(view) == tokens and len(view.entries) == len(tokens) // 2
+    if selection is None:
+        assert view.input_dir == str(stream / "train") and view.counts is None
+    else:
+        assert view.counts[:, 0].tolist() == [int(token.split("-")[1]) % 3 + 1 for token in tokens]
+        # The stream itself is unchanged
+        assert len(json.loads((stream / "train" / "index.json").read_bytes())["chunks"]) == 4
+
+
+def test_a_fraction_view_of_a_bucket_reads_its_chunks(tmp_path, bucket):
+    """Ensure that the view of a remote stream passes the view index as index_path and reads only those chunks."""
+    from point_frustums.dataloaders.sampling import split_view  # pylint: disable=import-outside-toplevel
+    from point_frustums.utils import stream_sync  # pylint: disable=import-outside-toplevel
+
+    from ..utils.test_catalog import make_stream  # pylint: disable=import-outside-toplevel
+
+    stream_sync.sync(str(make_stream(tmp_path / "stream", big=False)), bucket)
+    view = split_view(bucket, "train", {"fraction": 0.5, "seed": 3}, str(tmp_path / "cache"))
+    assert view.input_dir == bucket + "/train" and view.index_path.startswith(str(tmp_path / "cache"))
+    # Stratified: one of the two chunks of each group
+    assert sorted(e["group"] for e in view.entries.values()) == ["1", "2"]
+    tokens = [token for _, e in sorted(view.entries.items(), key=lambda item: item[1]["seq"]) for token in e["tokens"]]
+    assert _read_view(view) == tokens and view.counts.shape == (4, 3)
+    with pytest.raises(ValueError, match="catalog init"):
+        split_view(str(tmp_path / "stream"), "test", {"fraction": 0.5}, str(tmp_path / "cache"))

@@ -27,7 +27,7 @@ from litdata import StreamingDataset
 from loguru import logger
 from torch.utils.data import Dataset, WeightedRandomSampler
 
-from point_frustums.utils import storage
+from point_frustums.utils import catalog, storage
 
 
 @dataclass(frozen=True)
@@ -233,3 +233,51 @@ def count_targets_streaming(input_dir: str, n_classes: int) -> torch.Tensor:
     except OSError as err:
         logger.warning(f"Could not cache the target counts in {input_dir}: {err}")
     return counts
+
+
+@dataclass(frozen=True)
+class SplitView:
+    """
+    What a streamed split is read from (StreamingDataset(input_dir=..., index_path=...)) and which chunks those are.
+    :param entries: The catalog entries of the chunks read; None for a split without catalog
+    :param counts: The target counts of the items of a selection, in index order; None: those of input_dir
+    """
+
+    input_dir: str
+    index_path: Optional[str] = None
+    entries: Optional[dict[str, dict]] = None
+    counts: Optional[torch.Tensor] = None
+
+
+def split_view(stream: str, split: str, selection: Optional[dict], cache_dir: str) -> SplitView:
+    """
+    The view of a split of a stream that reads only the chunks of a selection (point_frustums.utils.catalog.select): its
+    index.json and target_counts.pt are regenerated from the catalog into <cache_dir>/views/<fingerprint>/<split>, a
+    directory per selection. litdata honours index_path only for a remote input_dir (a local one with an index.json
+    of its own ignores it), so the view of a local stream also links the selected chunks and is the input_dir itself.
+    Without a selection the split is read as it is.
+    """
+    split_dir = storage.join(stream, split)
+    entries = catalog.read_selection(stream, split, selection)
+    if not selection or entries is None:
+        return SplitView(split_dir, entries=entries)
+    cat = catalog.loads(storage.read_bytes(storage.join(split_dir, catalog.CATALOG_FILE)))
+    index, counts = catalog.regenerate({**cat, "chunks": entries})
+    digest = catalog.fingerprint((name, e["sha256"]) for name, e in entries.items()).partition(":")[2]
+    view_dir = os.path.join(cache_dir, "views", digest[:16], split)
+    os.makedirs(view_dir, exist_ok=True)
+    for name, data in (("index.json", index), (TARGET_COUNTS_FILE, counts)):
+        if data is not None:
+            # Atomic: the ranks of a distributed run write the same view
+            with tempfile.NamedTemporaryFile(dir=view_dir, delete=False) as f:
+                f.write(data)
+            os.replace(f.name, os.path.join(view_dir, name))
+    content = torch.load(io.BytesIO(counts), weights_only=True)["counts"] if counts is not None else None
+    if storage.is_remote(stream):
+        return SplitView(split_dir, os.path.join(view_dir, "index.json"), entries, content)
+    for name in entries:
+        try:
+            os.symlink(os.path.join(split_dir, name), os.path.join(view_dir, name))
+        except FileExistsError:
+            pass
+    return SplitView(view_dir, None, entries, content)

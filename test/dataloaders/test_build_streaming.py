@@ -195,8 +195,13 @@ def test_format_parts():
 def _fake_datamodule(n_classes: int = 3):
     return types.SimpleNamespace(
         nuscenes_split=lambda split: None,
-        dataset=types.SimpleNamespace(annotations=types.SimpleNamespace(n_classes=n_classes)),
+        dataset=types.SimpleNamespace(
+            name="NuScenes", version="v1.0-trainval", annotations=types.SimpleNamespace(n_classes=n_classes)
+        ),
     )
+
+
+BUILD = {"commit": "c", "build_config_sha256": "h", "sources": [], "built_at": "t", "host": "local"}
 
 
 @pytest.mark.parametrize(
@@ -258,31 +263,38 @@ def test_build_state_of_remote_output(tmp_path, bucket):
     reloaded = build_streaming.StreamingBuild(_fake_datamodule(), bucket)
     assert reloaded.state() == state.state() and list(reloaded.parts) == ["1-2", "3"]
     # The catalog of a bucket output hashes the objects
-    reloaded.update_catalog("train", 3)
+    reloaded.update_catalog("train", 3, BUILD)
     entries = catalog.loads(storage.read_bytes(storage.join(bucket, "train", catalog.CATALOG_FILE)))["chunks"]
     assert entries["chunk-0-0.bin"]["sha256"] == storage.sha256_file(str(local / "train" / "chunk-0-0.bin"))
 
 
 def test_catalog_tags_the_chunks_of_each_part(tmp_path):
-    """Ensure that the catalog gets an entry per new chunk, tagged with the part that added it."""
+    """Ensure that the catalog gets an entry per new chunk with the part and the build that added it and the terms."""
     _write_split(tmp_path / "train", [2, 4])
     (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1]}))
     state = build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path))
     assert state.uncataloged_splits() == ["train"]
-    state.update_catalog("train", 1)
-    state.update_catalog("val", 1)  # no index, no catalog
+    state.update_catalog("train", 1, BUILD)
+    state.update_catalog("val", 1, BUILD)  # no index, no catalog
     assert state.uncataloged_splits() == [] and not (tmp_path / "val" / catalog.CATALOG_FILE).exists()
     _write_split(tmp_path / "train", [2, 4, 3])
     state = build_streaming.StreamingBuild(_fake_datamodule(), str(tmp_path))
-    state.update_catalog("train", 2)
-    entries = catalog.loads((tmp_path / "train" / catalog.CATALOG_FILE).read_bytes())["chunks"]
-    assert {name: (e["part"], e["seq"], e["items"]) for name, e in entries.items()} == {
-        "chunk-0-0.bin": (1, 0, 2), "chunk-0-1.bin": (1, 1, 4), "chunk-0-2.bin": (2, 2, 3)
+    second = {**BUILD, "built_at": "u", "sources": [{"name": "v1.0-trainval02_blobs_lidar.tgz", "sha256": None}]}
+    state.update_catalog("train", 2, second)
+    cat = catalog.loads((tmp_path / "train" / catalog.CATALOG_FILE).read_bytes())
+    entries = cat["chunks"]
+    first_id, second_id = catalog.build_id(BUILD), catalog.build_id(second)
+    assert {name: (e["group"], e["seq"], e["items"], e["build"]) for name, e in entries.items()} == {
+        "chunk-0-0.bin": ("1", 0, 2, first_id), "chunk-0-1.bin": ("1", 1, 4, first_id),
+        "chunk-0-2.bin": ("2", 2, 3, second_id),
     }  # fmt: skip
+    assert cat["builds"] == {first_id: BUILD, second_id: second}
+    assert cat["dataset"] == {"id": "nuscenes/v1.0-trainval", "terms": build_streaming.NUSCENES_TERMS}
+    assert len(list((tmp_path / "train" / catalog.HISTORY_DIR).iterdir())) == 1
     assert entries["chunk-0-2.bin"]["tokens"] == ["token-6", "token-7", "token-8"]
     # A chunk that a cancelled sync cataloged but did not index yet is not an orphan
     entries["chunk-0-9.bin"] = entries["chunk-0-2.bin"]
-    (tmp_path / "train" / catalog.CATALOG_FILE).write_bytes(catalog.dumps({"config": {}, "chunks": entries}))
+    (tmp_path / "train" / catalog.CATALOG_FILE).write_bytes(catalog.dumps({**cat, "chunks": entries}))
     (tmp_path / "train" / "chunk-0-9.bin").write_bytes(b"")
     (tmp_path / "train" / "chunk-0-8.bin").write_bytes(b"")
     assert build_streaming.remove_orphaned_chunks(str(tmp_path / "train")) == ["chunk-0-8.bin"]
@@ -609,7 +621,12 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
         # Every chunk is cataloged with its part; the catalog regenerates the index in build order and the counts
         with open(os.path.join(output, split, catalog.CATALOG_FILE), "rb") as f:
             entries = catalog.loads(f.read())
-        assert set(entries["chunks"]) == referenced and {e["part"] for e in entries["chunks"].values()} <= {1, 2}
+        assert set(entries["chunks"]) == referenced and {e["group"] for e in entries["chunks"].values()} <= {"1", "2"}
+        # Each part is a build, named by the chunks it wrote
+        assert {e["build"] for e in entries["chunks"].values()} == set(entries["builds"])
+        assert {b["sources"][0]["name"] for b in entries["builds"].values()} == {
+            build_streaming.part_archive("v1.0-mini", int(e["group"])) for e in entries["chunks"].values()
+        }
         index, counts = catalog.regenerate(entries)
         with open(os.path.join(output, split, "index.json"), encoding="utf-8") as f:
             assert json.loads(index)["chunks"] == json.load(f)["chunks"]
@@ -708,6 +725,35 @@ def test_build_on_mini_with_mirror(tmp_path, monkeypatch, bucket):
 
 
 @pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
+def test_build_without_parts_takes_the_path_of_a_part(tmp_path, monkeypatch, bucket):
+    """Ensure that a build of the files on disk writes build_state.json, its catalog build, the descriptor and the mirror,
+    and leaves both copies with identical catalogs (mini test C)."""
+    datamodule, fetch_part, _ = _mini_build(tmp_path, monkeypatch)
+    fetch_part(1)
+    fetch_part(2)
+    output = str(tmp_path / "local")
+    build_streaming.build(datamodule, output, num_workers=2, chunk_bytes="16MB", mirror=bucket)
+    with open(os.path.join(output, build_streaming.STATE_FILE), encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["parts_done"] == [] and state["in_progress"] is None
+    assert state["totals"] == build_streaming.stream_totals(output) and state["totals"]["train"]["items"] > 0
+    for split in ("train", "val"):
+        local = storage.read_bytes(os.path.join(output, split, catalog.CATALOG_FILE))
+        assert storage.read_bytes(storage.join(bucket, split, catalog.CATALOG_FILE)) == local
+        cat = catalog.loads(local)
+        (build,) = cat["builds"].values()
+        assert build["sources"] == [] and {e["group"] for e in cat["chunks"].values()} == {None}
+        assert cat["dataset"] == {"id": "nuscenes/v1.0-mini", "terms": build_streaming.NUSCENES_TERMS}
+    assert not storage.exists(storage.join(bucket, build_streaming.STATE_FILE))
+    with open(os.path.join(output, stream_sync.DESCRIPTOR_FILE), encoding="utf-8") as f:
+        local_location, remote_location = json.load(f)["streams"][0]["locations"]
+    assert local_location["splits"]["train"]["fingerprint"] == remote_location["splits"]["train"]["fingerprint"]
+    # A second build adds nothing and keeps the catalogs
+    build_streaming.build(datamodule, output, num_workers=2, chunk_bytes="16MB", mirror=bucket)
+    assert catalog.loads(storage.read_bytes(os.path.join(output, "val", catalog.CATALOG_FILE))) == cat
+
+
+@pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
 def test_train_from_bucket_on_mini(tmp_path, monkeypatch, bucket):
     datamodule, fetch_part, _ = _mini_build(tmp_path, monkeypatch)
     output = str(tmp_path / "local")
@@ -741,6 +787,18 @@ def test_train_from_bucket_on_mini(tmp_path, monkeypatch, bucket):
         logger.remove(sink)
 
     assert [m["sample_token"] for m in remote["metadata"]] == [m["sample_token"] for m in local["metadata"]]
+
+    # A selection of one chunk reads exactly its items, from the local copy and from the bucket, and the run records it
+    entries = catalog.loads(storage.read_bytes(os.path.join(output, "train", catalog.CATALOG_FILE)))["chunks"]
+    name = sorted(entries)[1]
+    datamodule.selection = {"train": {"chunks": [name]}}
+    for root in (output, bucket):
+        datamodule.streaming_data_root = root
+        loader = datamodule.train_dataloader_streaming()
+        assert len(loader.dataset) == entries[name]["items"] == len(loader.sampler.weights)
+        tokens = {m["sample_token"] for m in next(iter(loader))["metadata"]}
+        assert tokens <= set(entries[name]["tokens"])
+        assert datamodule.selected_chunks() == {root: {"train": [[name, entries[name]["sha256"]]]}}
     for a, b in zip(local["lidar"]["LIDAR_TOP"], remote["lidar"]["LIDAR_TOP"]):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
     for a, b in zip(local["targets"], remote["targets"]):
