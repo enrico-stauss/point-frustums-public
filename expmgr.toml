@@ -89,6 +89,7 @@ argv = ["nice", "-n", "10", "{python}", "-m", "point_frustums.dataloaders.build_
 
 [[jobs.params]]
 name = "version"
+label = "Dataset version"
 type = "enum"
 choices = ["v1.0-trainval", "v1.0-mini"]
 default = "v1.0-trainval"
@@ -96,6 +97,7 @@ help = "trainval is built part by part; mini from the files on disk (its parts a
 
 [[jobs.params]]
 name = "parts"
+label = "Parts"
 type = "multi"
 choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
 default = []
@@ -103,6 +105,7 @@ help = "The trainval parts to build (~23 min and ~13.5 GB each); ignored for min
 
 [[jobs.params]]
 name = "target"
+label = "Build into"
 type = "enum"
 choices = ["local", "bucket", "both"]
 default = "local"
@@ -110,24 +113,28 @@ help = "Where to build: the local stream, the bucket, or the local stream copied
 
 [[jobs.params]]
 name = "local"
+label = "Local stream"
 type = "string"
 default = "litdata/nuscenes-trainval-lidar"
 help = "The local stream: a directory (relative to the repository)"
 
 [[jobs.params]]
 name = "bucket"
+label = "Bucket copy"
 type = "string"
 default = "s3://nuscenes-trainval/nuscenes-trainval-lidar"
 help = "The bucket copy: s3://bucket/prefix"
 
 [[jobs.params]]
 name = "source_dir"
+label = "Archive directory"
 type = "string"
 default = ""
 help = "A directory with downloaded archives, used instead of the mirror where present"
 
 [[jobs.params]]
 name = "num_workers"
+label = "Workers"
 type = "int"
 min = 1
 max = 8
@@ -147,30 +154,35 @@ argv = ["{python}", "-m", "point_frustums.utils.stream_sync", "{param.src}", "{p
 
 [[jobs.params]]
 name = "src"
+label = "From copy"
 type = "string"
 default = "litdata/nuscenes-trainval-lidar"
-help = "The copy to read: a directory (relative to the repository) or s3://bucket/prefix"
+help = "The copy to read: its URI as the descriptor names it (an absolute directory or s3://bucket/prefix)"
 
 [[jobs.params]]
 name = "dst"
+label = "To copy"
 type = "string"
 default = "s3://nuscenes-trainval/nuscenes-trainval-lidar"
-help = "The copy to write (the other kind than src)"
+help = "The copy to write, the other kind than the source (an absolute directory or s3://bucket/prefix)"
 
 [[jobs.params]]
 name = "splits"
+label = "Splits"
 type = "string"
 default = ""
 help = "Splits separated by spaces (empty: all)"
 
 [[jobs.params]]
 name = "groups"
+label = "Groups"
 type = "string"
 default = ""
 help = "Groups (e.g. 6 1-5) separated by spaces; with chunks empty as well: all chunks"
 
 [[jobs.params]]
 name = "chunks"
+label = "Chunks"
 type = "string"
 default = ""
 help = "Chunks (filename, or split/filename) separated by spaces"
@@ -189,30 +201,35 @@ argv = ["{python}", "-m", "point_frustums.dataloaders.build_jobs", "remove", "--
 
 [[jobs.params]]
 name = "location"
+label = "Copy"
 type = "string"
 default = "litdata/nuscenes-trainval-lidar"
-help = "The copy: a directory (relative to the repository) or s3://bucket/prefix"
+help = "The copy to delete from: its URI as the descriptor names it (an absolute directory or s3://bucket/prefix)"
 
 [[jobs.params]]
 name = "splits"
+label = "Splits"
 type = "string"
 default = ""
 help = "Splits separated by spaces (empty: all)"
 
 [[jobs.params]]
 name = "groups"
+label = "Groups"
 type = "string"
 default = ""
 help = "Groups (e.g. 6 1-5) separated by spaces; with chunks empty as well: all chunks of the splits"
 
 [[jobs.params]]
 name = "chunks"
+label = "Chunks"
 type = "string"
 default = ""
 help = "Chunks (filename, or split/filename) separated by spaces"
 
 [[jobs.params]]
 name = "allow_last_copy"
+label = "Delete last copies"
 type = "bool"
 default = false
 help = "Also delete chunks that no other copy holds (they are lost)"
