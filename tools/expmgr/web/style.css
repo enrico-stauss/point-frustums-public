@@ -217,13 +217,23 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
 /* chunks: one box per chunk and copy; the group blocks keep the copies of a chunk on top of each other */
 :root { --ck: 8px; }
 @media (max-width: 700px) { :root { --ck: 12px; } }
-.ck { display: inline-block; width: var(--ck); height: var(--ck); border-radius: 1.5px; background: var(--good); cursor: pointer; }
-.ck.missing { background: transparent; box-shadow: inset 0 0 0 1px var(--axis); }
-.ck.conflict { background: var(--critical); }
-/* A selection fades the rest, so the selected chunks keep their colours */
-.has-sel .ck-boxes .ck:not(.sel), .legend .ck.faded { opacity: .35; }
-.legend .ck + .ck { margin-left: 2px; }
-.legend .ck { cursor: default; vertical-align: -1px; margin-right: 4px; }
+.cbox { display: inline-block; width: var(--ck); height: var(--ck); border-radius: 1.5px; background: var(--good); cursor: pointer; }
+.cbox.missing { background: transparent; box-shadow: inset 0 0 0 1px var(--axis); }
+/* A conflict is crossed as well as red, so it does not hinge on telling red from green */
+.cbox.conflict { background-color: var(--critical);
+  background-image: linear-gradient(45deg, transparent 38%, rgba(0,0,0,.6) 38% 62%, transparent 62%),
+    linear-gradient(-45deg, transparent 38%, rgba(0,0,0,.6) 38% 62%, transparent 62%); }
+/* Outside a selection: a light fill with an edge in the full colour (present, conflict) or a fainter outline
+   (missing), so the state stays readable and the selected chunks stand out */
+.has-sel .ck-boxes .cbox.present:not(.sel), .legend .cbox.faded { background: color-mix(in srgb, var(--good) 30%, var(--surface)); box-shadow: inset 0 0 0 1px var(--good); }
+.has-sel .ck-boxes .cbox.conflict:not(.sel) { background-color: color-mix(in srgb, var(--critical) 30%, var(--surface)); box-shadow: inset 0 0 0 1px var(--critical); }
+.has-sel .ck-boxes .cbox.missing:not(.sel) { box-shadow: inset 0 0 0 1px var(--grid); }
+.has-sel .ck-boxes .cbox.missing.sel { box-shadow: inset 0 0 0 1px var(--ink-2); }
+.legend .cbox + .cbox { margin-left: 2px; }
+.legend .cbox { cursor: default; vertical-align: -1px; margin-right: 4px; }
+/* A long copy URI: its middle elided on wide screens (whole in the tooltip), whole on phones */
+.uri-full { display: none; }
+@media (max-width: 700px) { .uri-short { display: none; } .uri-full { display: inline; } }
 .ck-split { margin-top: 12px; }
 .ck-groups { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 4px; }
 .ck-head { border: 0; background: transparent; padding: 4px 6px; min-height: 28px; font-weight: 500; }
