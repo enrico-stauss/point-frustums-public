@@ -58,9 +58,11 @@ digits = 3
 # job datasets.describe (slot meta) on Refresh and after a job that wrote a stream a descriptor names
 [datasets]
 descriptors = ["litdata/*/dataset.json"]
-# The bucket copy is read with a read-only profile (credentials from the Keychain, see scripts/aws_keychain_creds.py)
+# The bucket copy is read with a read-only profile (credentials from the Keychain, see scripts/aws_keychain_creds.py);
+# every other stream below litdata with a descriptor is described again from its descriptor (--also)
 describe = ["{python}", "-m", "point_frustums.dataloaders.describe", "--stream", "litdata/nuscenes-trainval-lidar",
-    "--remote", "s3://nuscenes-trainval/nuscenes-trainval-lidar", "--remote-id", "r2", "--profile", "pf-r2-ro"]
+    "--remote", "s3://nuscenes-trainval/nuscenes-trainval-lidar", "--remote-id", "r2", "--profile", "pf-r2-ro",
+    "--also", "litdata"]
 describe_full = ["--full", "--config", "configs/point_frustums.yaml"]
 
 # [locks]
