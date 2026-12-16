@@ -82,7 +82,8 @@ pub fn snapshots(d: &Value, seen: f64) -> Vec<DatasetSnapshot> {
     out
 }
 
-/// What the list shows of a descriptor: per stream copy its state and per split what is built of the whole split
+/// What the list shows of a descriptor: per stream its terms, per stream copy its fields and per split what is built of
+/// the whole split
 pub fn summary(d: &Value) -> Value {
     let totals = &d["splits"];
     let mut locations = vec![];
@@ -98,16 +99,22 @@ pub fn summary(d: &Value) -> Value {
                     }),
                 );
             }
-            let mut v = json!({"stream": s["id"]});
-            for key in ["id", "kind", "uri", "status", "error", "as_of", "parts", "in_progress", "prefix_of"] {
-                v[key] = l[key].clone();
+            // Every field of the producer passes (compare, note, fields expmgr does not know yet) but the per-chunk
+            // list: the list is polled, and the dataset page reads the chunks from the descriptor
+            let mut v = l.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("chunks");
             }
+            v["stream"] = s["id"].clone();
             v["splits"] = Value::Object(splits);
             locations.push(v);
         }
     }
+    let streams = d["streams"].as_array().into_iter().flatten();
+    let streams: Vec<Value> = streams.map(|s| json!({"id": s["id"], "terms": s["terms"]})).collect();
     json!({
         "id": d["id"], "title": d["title"], "family": d["family"], "version": d["version"], "generated": d["generated"],
+        "streams": streams,
         "parts": d["parts"].as_array().map(|p| p.iter().map(|x| x["id"].clone()).collect::<Vec<_>>()),
         "splits": totals.as_object().map(|t| t.iter().map(|(k, v)| (k.clone(), json!({"frames": v["frames"], "scenes": v["scenes"]}))).collect::<Map<_, _>>()),
         "locations": locations,
@@ -413,6 +420,24 @@ mod tests {
         assert_eq!((&shown[1]["id"], &shown[1]["stream"], &shown[1]["resolved"]), (&json!("a/v1"), &json!("lidar"), &json!(true)));
         assert_eq!(shown[1]["current"], json!({"train": true}));
         assert_eq!(shown[2]["current"], json!({"train": null}), "a dataset not described here");
+    }
+
+    #[test]
+    fn the_summary_passes_the_copies_fields_through_but_their_chunk_lists() {
+        let terms = json!({"license": "CC BY-NC-SA 4.0", "restriction": "non-commercial", "url": "https://x"});
+        let d = json!({"id": "a/b", "splits": {"train": {"frames": 30}}, "streams": [{"id": "s", "terms": terms,
+            "catalog": {"train": [{"name": "c0.bin", "group": "1", "items": 15, "bytes": 1, "sha256": "aaaaaaaaaaaa"}]},
+            "locations": [{"id": "r2", "kind": "s3", "uri": "s3://b/p", "status": "ok", "note": "no catalog",
+                "compare": {"train": {"same": 1, "only_here": 0, "only_local": 0, "conflicts": []}}, "future": 1,
+                "chunks": {"train": {"c0.bin": "aaaaaaaaaaaa"}},
+                "splits": {"train": {"fingerprint": "sha256:00", "items": 15, "chunks": {"n": 1}}}}]}]});
+        let v = summary(&d);
+        let l = &v["locations"][0];
+        assert_eq!((&l["stream"], &l["note"], &l["future"]), (&json!("s"), &json!("no catalog"), &json!(1)));
+        assert_eq!(l["compare"], d["streams"][0]["locations"][0]["compare"]);
+        assert!(l.get("chunks").is_none(), "the per-chunk list stays in the descriptor: {l}");
+        assert_eq!((&l["splits"]["train"]["items"], &l["splits"]["train"]["frames_total"]), (&json!(15), &json!(30)));
+        assert_eq!(v["streams"], json!([{"id": "s", "terms": terms}]));
     }
 
     #[test]

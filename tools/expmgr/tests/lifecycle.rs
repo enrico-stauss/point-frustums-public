@@ -1562,13 +1562,40 @@ fn nuscenes_descriptor(stream: &Path, local_parts: &[&str], train_items: u64, re
             "locations": [
                 {"id": "local", "kind": "local", "uri": stream.display().to_string(), "status": "ok", "as_of": "2026-12-12T10:00:00Z",
                  "parts": local_parts, "part_entries": {"1-3": {"train": {"items": 8617}}, "4": {"train": {"items": 2700}}},
-                 "prefix_of": "r2", "splits": {"train": split(train_items), "val": split(1828)}},
+                 "splits": {"train": split(train_items), "val": split(1828)}},
                 r2]}],
         "storage": {"volume_free_bytes": 7.8e10},
         "panels": [{"id": "range-train", "kind": "histogram", "title": "Objects by range (train)", "unit": "m", "edges": [0, 10, 1e9],
             "scope": "lidar@local/train", "fingerprint": fp(8617), "series": {"car": [5, 7], "pedestrian": [3, 1]}}],
         "warnings": [],
     })
+}
+
+/// The chunk data of descriptor 3a's catalog adds to a descriptor of `nuscenes_descriptor`: the terms, the catalog
+/// (`n` train chunks in groups of 112, 3 val chunks) and the chunks per copy: the local one lacks the last train group,
+/// r2 lacks the first and holds chunk 5 with another hash (a conflict); r2's notes and compare pass through
+fn with_chunks(mut d: Value, n: usize) -> Value {
+    let hash = |i: usize| format!("{i:012x}");
+    let entry = |i: usize, group: &str| json!({"name": format!("chunk-0-{i}.bin"), "group": group, "items": 15, "bytes": 61_000_000, "sha256": hash(i)});
+    let train: Vec<Value> = (0..n).map(|i| entry(i, &(i / 112 + 1).to_string())).collect();
+    let val: Vec<Value> = (0..3).map(|i| entry(i, "1")).collect();
+    let held = |entries: &[Value], keep: &dyn Fn(usize) -> bool, other: Option<usize>| -> Value {
+        let m = entries.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(i, e)| {
+            let h = if Some(i) == other { "ffffffffffff".to_string() } else { e["sha256"].as_str().unwrap().to_string() };
+            (e["name"].as_str().unwrap().to_string(), json!(h))
+        });
+        Value::Object(m.collect())
+    };
+    let last = (n - 1) / 112;
+    let stream = &mut d["streams"][0];
+    stream["terms"] = json!({"license": "CC BY-NC-SA 4.0", "restriction": "non-commercial", "url": "https://www.nuscenes.org/terms-of-use"});
+    stream["catalog"] = json!({"train": train, "val": val});
+    stream["locations"][0]["chunks"] = json!({"train": held(&train, &|i| i / 112 != last, None), "val": held(&val, &|_| true, None)});
+    let r2 = &mut stream["locations"][1];
+    r2["chunks"] = json!({"train": held(&train, &|i| i / 112 != 0 || i == 5, Some(5))});
+    r2["note"] = json!("compared by sha256");
+    r2["compare"] = json!({"train": {"same": n - 113, "only_here": 0, "only_local": 111, "conflicts": ["chunk-0-5.bin"]}});
+    d
 }
 
 /// Descriptors are found by the manifest's paths (relative or absolute), read again when they change; a dataset
@@ -1631,9 +1658,20 @@ async fn datasets_are_read_from_their_descriptors() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // The stream grows (part 4): the changed file is read again on the next request; the old snapshot stays
-    std::fs::write(&nuscenes, nuscenes_descriptor(&stream, &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
+    std::fs::write(&nuscenes, with_chunks(nuscenes_descriptor(&stream, &["1", "2", "3", "4"], 11317, "ok"), 300).to_string()).unwrap();
     let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
     assert_eq!(d["locations"][0]["splits"]["train"]["items"], 11317);
+    // The chunk data: the producer's fields of a copy and the stream's terms reach the page; the per-chunk lists are in
+    // the descriptor only
+    let r2 = &d["locations"][1];
+    assert_eq!((&r2["note"], &r2["compare"]["train"]["conflicts"]), (&json!("compared by sha256"), &json!(["chunk-0-5.bin"])), "{r2}");
+    assert!(r2.get("chunks").is_none());
+    assert_eq!(d["streams"][0]["terms"]["restriction"], "non-commercial");
+    assert_eq!(d["descriptor"]["streams"][0]["catalog"]["train"].as_array().unwrap().len(), 300);
+    assert_eq!(d["descriptor"]["streams"][0]["locations"][1]["chunks"]["train"]["chunk-0-5.bin"], "ffffffffffff");
+    let listed = h.get("/api/datasets").await;
+    let listed = listed.as_array().unwrap().iter().find(|x| x["id"] == "nuscenes/v1.0-trainval").unwrap().clone();
+    assert_eq!(listed["streams"][0]["terms"]["license"], "CC BY-NC-SA 4.0");
     let train: Vec<(String, Value, Value)> = d["snapshots"]
         .as_array()
         .unwrap()
