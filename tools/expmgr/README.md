@@ -112,7 +112,8 @@ A training without the launcher records no status in its store: it finishes by i
 `{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
 `group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
-`reads`/`writes`.
+`reads`/`writes`. A request like a job that is queued or running (kind, experiment and parameters alike), or whose
+check runs, is refused with that job's id: a second click never starts the same work twice.
 
 - `check` (an argv) runs with a JSON file of the validated parameters appended and prints `{ok, errors[],
   warnings[], argv?, reads[], writes[], disk[{path, bytes}], estimate_s?}`; with `argv` that command runs instead of
@@ -154,7 +155,8 @@ and per split the items, chunks, bytes, objects per class and the fingerprint (t
 panels (`value`, `table`, `histogram`, `quantiles`). expmgr only reads them: `[datasets].descriptors` names where
 (default `litdata/*/dataset.json`; relative to the repository or absolute, `*` and `?` within a component). A file is
 read again when its mtime or size changed, when the API is asked; one with another major version is listed with the
-reason, and a file that broke or vanished keeps its last valid content. Every split of a copy that a descriptor reports
+reason, and a file that broke or vanished keeps its last valid content (a deleted one is listed as `gone`, folded
+under "No longer described" on the page). Every split of a copy that a descriptor reports
 as read becomes a snapshot (fingerprint, frames, parts, first and last seen); the history stays as the stream grows.
 The Data page (`#/data`) shows per dataset what is built of each split (locally, only remotely, missing; hatched while
 a remote copy is unreachable), and per dataset the splits, parts, objects per class, sizes, panels (stale once the
@@ -165,10 +167,14 @@ list, and per stream its `terms` (shown on the dataset's card).
 A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, hash, optionally `classes`: objects per
 class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a chunk view: one box per chunk
 and copy, grouped split → group (a group of more than 20 chunks fills the card's width), present, missing, or a
-conflict (another hash than another copy holds); hover for a chunk's details, its box is outlined in every copy's row.
+conflict (another hash than another copy holds), striped while a sync or remove for it is queued, runs or has not been
+described yet (the page polls every 2 s meanwhile, else every 10 s); hover for a chunk's details, its box is outlined
+in every copy's row.
 Click a chunk, a group or a split to select (Shift, Ctrl or Cmd add): the other chunks fade, and a pane at the bottom of the screen shows them (one chunk: its details), their objects per class, and
 **Sync to** (tick the copies that lack chunks, an absent copy too; each chunk is copied from a copy that holds it) and
 **Remove from** (tick copies; asks first, and a second, explicit time for chunks that no unticked copy holds alike).
+A pressed Sync or Remove says "Starting…" until its jobs exist (their checks can take seconds), and a chunk with a
+pending job is left out of new actions. The pane keeps the chosen chunk in sight above it.
 **Done** puts the pane away (a click on a chunk brings it back), **Clear** ends the selection. **Build** and **Add
 parts** (the parts no copy holds, preselected) open the build job's form with the parts each copy holds marked. These
 start the project's jobs `data.sync` (`src`, `dst`: the copies' URIs, `splits`, `chunks`), `data.remove` (`location`,
@@ -180,7 +186,7 @@ same jobs with `expmgr job-run`.
 `[datasets].describe` (an argv with `{python}` and `{repo}`; `describe_full`: arguments appended for a full refresh)
 runs as the built-in job `datasets.describe` in the slot `meta`, so a refresh never waits behind a build: on Refresh
 (POST `/datasets/refresh[?full=1]`, `expmgr datasets-refresh [--full]`) and after any job whose `writes` touch a copy
-a descriptor names (one waiting refresh at a time). It declares no reads or writes (the descriptor is informational,
+a descriptor names (one waiting refresh at a time; after a run of jobs on the same copies, once, after the last). It declares no reads or writes (the descriptor is informational,
 and locks would hold it behind the build it reports on). It prints the paths of the descriptors it wrote (or returns
 `{"descriptors": [...]}`), which are read at once, also outside `descriptors`. If the descriptors name one profile
 for their remote copies, it gets that as `AWS_PROFILE` (a name; credentials come from the AWS configuration). A copy
