@@ -65,16 +65,24 @@ def main() -> int:
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
             if label.startswith("data-"):
-                # The groups of the catalog: per group the parts it covers and the chunks each copy holds
+                # The groups of the catalog: per group the parts it covers and per copy what it holds
                 steps.append(
                     {
-                        "eval": "'groups: ' + ([...document.querySelectorAll('.card')].find((c) => c.querySelector('table.groups'))?.innerText.replace(/\\s+/g, ' ') || 'none')"
+                        "eval": "'groups: ' + (document.querySelector('.ck-card .grps')?.closest('.card').innerText.replace(/\\s+/g, ' ') || 'none')"
                     }
                 )
-                # The chunk view (if the dataset has one): select the first group, with the time the redraw took
+                # The chunk view (if the dataset has one): open the first group over the page, with the time it took
                 steps.append(
                     {
-                        "eval": "(() => { const g = document.querySelector('.ck-card [data-g]'); if (!g) return 'no chunk view'; const t = performance.now(); g.click(); return 'chunk boxes: ' + document.querySelectorAll('.ck-card [data-c]').length + ' in ' + Math.round(performance.now() - t) + ' ms; ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase(); })()",
+                        "eval": "(() => { const g = document.querySelector('.ck-card [data-gopen]'); if (!g) return 'no chunk view'; const t = performance.now(); g.click(); return 'group open: ' + document.querySelectorAll('.ck-ov [data-c]').length + ' chunk boxes in ' + Math.round(performance.now() - t) + ' ms'; })()",
+                        "settle": 0.5,
+                    }
+                )
+                steps.append({"shot": os.path.join(out, f"{device}-{label}-group.png")})
+                # Select the open group: the pane opens over it with its objects per class and actions
+                steps.append(
+                    {
+                        "eval": "(() => { const b = document.querySelector('.ck-ov-head [data-gsel]'); if (!b) return 'no group open'; b.click(); return 'group selected: ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase(); })()",
                         "settle": 0.5,
                     }
                 )

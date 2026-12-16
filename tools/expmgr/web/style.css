@@ -212,11 +212,37 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .cov .l { background: var(--accent); }
 .cov .r { background: color-mix(in srgb, var(--accent) 40%, transparent); }
 .cov .hatch { background: repeating-linear-gradient(45deg, var(--axis) 0 3px, transparent 3px 6px); }
-table.groups tr.has-sub td { border-bottom: 0; padding-bottom: 2px; }
-table.groups tr.sub td { white-space: normal; padding-top: 0; }
-table.groups td.grp { color: var(--ink-3); vertical-align: top; }
-table.groups td.grp.full { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good-ink); }
-table.groups td.grp.some { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--ink); }
+/* build groups: per group a head, a line on what it covers, and per copy a bar of one stripe per chunk */
+.grps { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.grp { padding: 8px 0; border-top: 1px solid var(--grid); }
+.grp-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.grp-open { border: 0; background: transparent; padding: 4px 6px; margin-left: -6px; min-height: 28px; text-align: left; }
+.grp-open:hover { background: var(--surface-2); }
+.grp-about { margin: 0 0 4px; overflow-wrap: anywhere; }
+.grp-acts { display: flex; gap: 6px; }
+.grp-copies { display: grid; grid-template-columns: max-content minmax(0, 1fr) 72px; gap: 4px 8px; align-items: center; }
+.grp-copies .ck-lname { width: auto; max-width: 90px; }
+.grp-bar { display: block; width: 100%; height: 12px; border-radius: 2px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--grid); }
+.grp-bar.stale { opacity: .5; }
+.grp-bar rect.present, .swatch.present { fill: var(--good); background: var(--good); }
+.grp-bar rect.missing, .swatch.missing { fill: var(--surface-2); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--axis); }
+.grp-bar rect.pending, .swatch.pending { fill: var(--accent); background: var(--accent); }
+.grp-bar rect.conflict, .swatch.conflict { fill: var(--critical); background: var(--critical); }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin: 0 3px 0 6px; }
+.grp-n { text-align: right; color: var(--ink-2); white-space: nowrap; }
+.grp-n.full { color: var(--good-ink); }
+.grp-note { margin-top: 10px; }
+/* The chunks of a group over the page: from the bottom, nearly the screen's height on a phone; the selection pane
+   (z-index 25) opens over it, and its body ends above that pane (--pane-h, wireChunks) */
+.ck-ov { position: fixed; inset: 0; z-index: 20; }
+.ck-ov-back { position: absolute; inset: 0; background: rgba(0,0,0,.32); }
+.ck-ov-panel { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); width: min(1100px, 100vw); height: min(80vh, 900px);
+  margin: 0; padding: 0; border-radius: 12px 12px 0 0; display: flex; flex-direction: column; box-shadow: 0 -6px 30px rgba(0,0,0,.22);
+  animation: ck-up .18s ease-out; }
+@keyframes ck-up { from { transform: translate(-50%, 24px); opacity: .4; } }
+.ck-ov-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--grid); }
+.ck-ov-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px 14px calc(16px + var(--pane-h, 0px)); flex: 1; min-height: 0; }
+@media (max-width: 700px) { .ck-ov-panel { height: 88vh; } }
 /* chunks: one box per chunk and copy; the group blocks keep the copies of a chunk on top of each other */
 :root { --ck: 8px; }
 @media (max-width: 700px) { :root { --ck: 12px; } }
