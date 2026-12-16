@@ -42,8 +42,12 @@ trainer:
         val_samples: [0, 1000, 2000]
         max_points: 60000
     - point_frustums.logging.LogLayout
-  # TEMPORARY: see map/temporary.md (ExpmgrLogger is appended by the launcher until 6-L4)
+  # ExpmgrLogger first: its version directory holds the checkpoints and config.yaml (the same <save_dir>/<name>/version_N
+  # as TensorBoard's); under expmgr both save_dirs move into the run directory and the store is the run's metrics.db
   logger:
+    - class_path: expmgr.lightning.ExpmgrLogger
+      init_args:
+        save_dir: training_logs
     - class_path: pytorch_lightning.loggers.TensorBoardLogger
       init_args:
         save_dir: training_logs
