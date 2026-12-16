@@ -300,3 +300,28 @@ def test_remove_from_the_bucket(tmp_path, bucket):
     stream_sync.remove(bucket, chunks=["val/chunk-0-1.bin"], others=[(str(src), None)])
     assert remote_chunks(bucket) == {"train/chunk-0-2.bin", "train/chunk-0-3.bin"}
     assert not storage.exists(storage.join(bucket, "val", "index.json"))
+
+
+def test_only_the_catalog_a_sync_replaces_goes_into_the_history(tmp_path, bucket, monkeypatch):
+    """Ensure that a sync keeps the committed catalog it started from in the history, and none of its checkpoints."""
+    src = make_stream(tmp_path / "src", big=False)
+    dst = tmp_path / "dst"
+    stream_sync.sync(str(src), bucket, groups=["1"])
+    stream_sync.sync(bucket, str(dst))
+    started = (dst / "train" / catalog.CATALOG_FILE).read_bytes()
+    assert not (dst / "train" / catalog.HISTORY_DIR).exists()
+    stream_sync.sync(str(src), bucket)
+    # A checkpoint after every chunk; cancelled after the first, then resumed
+    monkeypatch.setattr(stream_sync, "CHECKPOINT_FILES", 1)
+    stop, done = threading.Event(), []
+
+    def on_progress(state):
+        done.append(state)
+        stop.set()
+
+    with pytest.raises(stream_sync.Cancelled):
+        stream_sync.sync(bucket, str(dst), splits=["train"], workers=1, stop=stop, on_progress=on_progress)
+    stream_sync.sync(bucket, str(dst), splits=["train"], workers=1)
+    history = dst / "train" / catalog.HISTORY_DIR
+    assert [p.read_bytes() for p in history.iterdir()] == [started]
+    assert (dst / "train" / catalog.CATALOG_FILE).read_bytes() != started

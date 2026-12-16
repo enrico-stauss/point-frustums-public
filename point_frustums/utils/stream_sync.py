@@ -144,8 +144,25 @@ def _transfer(src: _Location, dst: _Location, rel: str, sha256: str) -> None:
         raise RuntimeError(f"{src.path(rel)} has sha256 {actual}, its catalog entry {sha256}; rebuild it")
 
 
-def _held_catalogs(target: _Location, splits: Sequence[str], listing: dict[str, int]) -> dict[str, dict]:
-    """The catalogs of the destination, without the entries whose chunk is gone."""
+def committed(location: _Location, split: str, data: Optional[bytes]) -> Optional[bytes]:
+    """
+    The catalog.json of a split if it is committed: it names the chunks of the index.json. A checkpoint of a cancelled
+    sync names more and never goes into the catalog history (catalog.save).
+    """
+    if data is None:
+        return None
+    index = location.read(posixpath.join(split, INDEX_FILE))
+    indexed = {chunk["filename"] for chunk in json.loads(index)["chunks"]} if index is not None else set()
+    return data if indexed == set(catalog.loads(data)["chunks"]) else None
+
+
+def _held_catalogs(
+    target: _Location, splits: Sequence[str], listing: dict[str, int], replaced: dict[str, Optional[bytes]]
+) -> dict[str, dict]:
+    """
+    The catalogs of the destination, without the entries whose chunk is gone.
+    :param replaced: Filled with the committed catalog.json of every split (None if none)
+    """
     held = {}
     for split in splits:
         rel = posixpath.join(split, catalog.CATALOG_FILE)
@@ -154,7 +171,9 @@ def _held_catalogs(target: _Location, splits: Sequence[str], listing: dict[str, 
                 f"{target.path(split)} has no {catalog.CATALOG_FILE}; write it first with "
                 f"python -m point_frustums.utils.catalog init --stream {target.root}"
             )
-        held[split] = catalog.loads(target.read(rel))
+        data = target.read(rel)
+        replaced[split] = committed(target, split, data)
+        held[split] = catalog.loads(data)
         for name in [name for name in held[split]["chunks"] if posixpath.join(split, name) not in listing]:
             log.warning("%s is in the catalog of %s but gone, dropping its entry", name, target.path(split))
             del held[split]["chunks"][name]
@@ -174,10 +193,11 @@ def is_selected(split: str, name: str, entry: dict, groups: Sequence[str], chunk
     return str(entry["group"]) in groups or name in chunks or posixpath.join(split, name) in chunks
 
 
-def write_split(location: "_Location", split: str, cat: dict) -> int:
+def write_split(location: "_Location", split: str, cat: dict, replaced: Optional[bytes]) -> int:
     """Commit a split from its catalog: catalog.json, then target_counts.pt and index.json if they change.
+    :param replaced: The committed catalog.json the operation started from (for the history, see catalog.save)
     :return: The number of files written"""
-    catalog.save(cat, split, location.read, location.write)
+    catalog.save(cat, split, replaced, location.write)
     if not cat["chunks"]:
         location.delete(posixpath.join(split, INDEX_FILE))
         location.delete(posixpath.join(split, COUNTS_FILE))
@@ -254,7 +274,8 @@ def sync(
         raise Refused(f"{target.path(BUILD_CONFIG_FILE)} differs from {source.path(BUILD_CONFIG_FILE)}: other samples")
 
     listing = target.list()
-    held = _held_catalogs(target, list(selected), listing)
+    replaced: dict[str, Optional[bytes]] = {}
+    held = _held_catalogs(target, list(selected), listing, replaced)
     for split, cat in held.items():
         cat["config"] = cat["config"] or sources[split]["config"]
         cat["dataset"] = sources[split]["dataset"] or cat["dataset"]
@@ -297,10 +318,11 @@ def sync(
             on_progress({"done": stats["bytes"], "total": total, "unit": "B", "phase": phase, "safe_to_cancel": True})
 
     def checkpoint() -> None:
+        # The catalog the sync started from goes into the history once, when it is first replaced
         for split, cat in held.items():
             _take_builds(cat, sources[split])
             if cat["chunks"]:
-                catalog.save(cat, split, target.read, target.write)
+                catalog.save(cat, split, replaced.pop(split, None), target.write)
 
     def copy_chunk(split: str, name: str) -> bool:
         if stop.is_set():
@@ -347,7 +369,7 @@ def sync(
     for split, cat in held.items():
         _take_builds(cat, sources[split])
         if cat["chunks"]:
-            stats["files"] += write_split(target, split, cat) - 1
+            stats["files"] += write_split(target, split, cat, replaced.pop(split, None)) - 1
     progress("metadata")
     log.info("Synced %d files (%.2f GB), %d chunks held", stats["files"], stats["bytes"] / 1e9, stats["skipped"])
     return stats
@@ -378,8 +400,12 @@ def remove(
             f"{target.path(uncataloged[0])} has no {catalog.CATALOG_FILE}; write it first with "
             f"python -m point_frustums.utils.catalog init --stream {location}"
         )
-    cats = {split: catalog.loads(target.read(posixpath.join(split, catalog.CATALOG_FILE))) for split in cataloged}
-    cats = {split: cat for split, cat in cats.items() if not splits or split in splits}
+    originals = {
+        split: target.read(posixpath.join(split, catalog.CATALOG_FILE))
+        for split in cataloged
+        if not splits or split in splits
+    }
+    cats = {split: catalog.loads(data) for split, data in originals.items()}
     doomed = {
         split: {name for name, e in cat["chunks"].items() if is_selected(split, name, e, groups or (), chunks or ())}
         for split, cat in cats.items()
@@ -419,7 +445,7 @@ def remove(
         cat = cats[split]
         cat["chunks"] = {name: e for name, e in cat["chunks"].items() if name not in names}
         _take_builds(cat, cat)
-        write_split(target, split, cat)
+        write_split(target, split, cat, committed(target, split, originals[split]))
     for split, names in doomed.items():
         for name in names:
             target.delete(posixpath.join(split, name))
