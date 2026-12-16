@@ -65,6 +65,12 @@ def main() -> int:
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
             if label.startswith("data-"):
+                # The groups of the catalog: per group the parts it covers and the chunks each copy holds
+                steps.append(
+                    {
+                        "eval": "'groups: ' + ([...document.querySelectorAll('.card')].find((c) => c.querySelector('table.groups'))?.innerText.replace(/\\s+/g, ' ') || 'none')"
+                    }
+                )
                 # The chunk view (if the dataset has one): select the first group, with the time the redraw took
                 steps.append(
                     {
