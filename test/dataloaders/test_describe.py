@@ -237,6 +237,8 @@ def test_chunk_view_of_the_locations(stream, tmp_path):
         "chunk-0-0.bin"
     ]
     assert descriptor["streams"][0]["terms"] == {"license": "CC BY-NC-SA 4.0"}
+    # The objects per class of a chunk: its items' counts summed (item i of the split has i % 3 + 1 cars)
+    assert view["train"][0]["classes"] == [1 + 2 + 3 + 1] + [0] * (len(CLASSES) - 1)
 
 
 def test_quick_keeps_full_results_until_the_stream_changes(stream):
@@ -347,7 +349,10 @@ def test_remote_compared_by_hash(stream, bucket, tmp_path):
 
 def test_remote_absent_and_unreachable(stream, bucket, monkeypatch):
     descriptor = describe.describe(str(stream), remote=f"{bucket}-missing", remote_id="r2")
+    validate(descriptor)
+    # An absent copy holds none of the chunks, so the Data page can sync into it
     assert locations(descriptor)["r2"]["status"] == "absent"
+    assert locations(descriptor)["r2"]["chunks"] == {"train": {}, "val": {}}
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9")  # nothing listens there
     descriptor = describe.describe(str(stream), remote=bucket, remote_id="r2")
     validate(descriptor)

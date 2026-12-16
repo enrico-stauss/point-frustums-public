@@ -819,7 +819,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--source-url", default=NUSCENES_URL, help="Base URL of the nuScenes archives")
     parser.add_argument("--source-dir", default=None, help="Directory with downloaded archives, used where present")
     parser.add_argument("--mirror", default=None, help="s3://bucket/prefix to copy the local output to after each part")
+    parser.add_argument("--profile", default=None, help="AWS profile of the bucket (default: AWS_PROFILE)")
     args, cli_args = parser.parse_known_args(argv)
+    storage.use_profile(args.profile)
 
     from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
 

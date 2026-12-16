@@ -22,9 +22,11 @@ name with other content) is a warning. A location without catalog is described f
 "no catalog" and not compared.
 
 The chunk view of the Data page: per location "chunks" ({split: {filename: first 12 hex digits of its sha256}}, what
-the copy holds) and per stream "catalog" ({split: [{name, group, items, bytes, sha256 (12 hex)}, ...]}, the union of
-the entries of all locations in the order of a regenerated index) and "terms" (the dataset's terms of use from a
-catalog). A chunk is present in a location if listed there, a conflict if its hash differs from another location's.
+the copy holds; an absent location holds none of the catalog's chunks, so it can be the target of a sync) and per
+stream "catalog" ({split: [{name, group, items, bytes, sha256 (12 hex), classes?}, ...]}, the union of the entries of
+all locations in the order of a regenerated index; "classes" are the chunk's objects per class of the taxonomy, summed
+over its items, where the catalog has item counts) and "terms" (the dataset's terms of use from a catalog). A chunk
+is present in a location if listed there, a conflict if its hash differs from another location's.
 
 Credentials for the remote come only from the AWS configuration chain (AWS_PROFILE or --profile, see
 point_frustums.utils.storage); the descriptor holds URLs, the profile name and error messages, never a secret.
@@ -229,12 +231,17 @@ def chunk_catalog(reads: Sequence[LocationRead]) -> dict[str, list[dict]]:
         for split, entries in read.entries.items():
             union.setdefault(split, {}).update(entries)
     return {
-        split: [
-            {"name": name, "group": e["group"], "items": e["items"], "bytes": e["bytes"], "sha256": e["sha256"][:12]}
-            for name, e in catalog.ordered(entries)
-        ]
+        split: [_catalog_entry(name, e) for name, e in catalog.ordered(entries)]
         for split, entries in sorted(union.items())
     }
+
+
+def _catalog_entry(name: str, e: dict) -> dict:
+    entry = {"name": name, "group": e["group"], "items": e["items"], "bytes": e["bytes"], "sha256": e["sha256"][:12]}
+    if e.get("counts"):
+        # The objects per class of the chunk: the column sums of its items' counts
+        entry["classes"] = [sum(column) for column in zip(*e["counts"])]
+    return entry
 
 
 def full_stats(datamodule, local: LocationRead, stream_id: str) -> tuple[dict, dict[str, int], list[dict]]:
@@ -437,6 +444,9 @@ def describe(
             )
     if chunks:
         descriptor["streams"][0]["catalog"] = chunks
+        for read in reads:
+            if read.location["status"] == "absent":
+                read.location["chunks"] = {split: {} for split in chunks}
     if terms := next((read.terms for read in reads if read.terms), last_stream.get("terms")):
         descriptor["streams"][0]["terms"] = terms
     existing = stream

@@ -176,6 +176,8 @@ def test_check_sync(tmp_path, bucket):
     assert result["ok"] and result["reads"] == [str(local)] and result["writes"] == [bucket] and "disk" not in result
     assert result["argv"][1:] == ["-m", "point_frustums.utils.stream_sync", str(local), bucket, "--splits", "train",
                                   "--groups", "2", "--chunks", "val/chunk-0-0.bin"]  # fmt: skip
+    with_profile = build_jobs.check_sync({**params, "profile": "pf-r2-rw"})
+    assert with_profile["argv"][-2:] == ["--profile", "pf-r2-rw"]
     stream_sync.sync(str(local), bucket)
     down = tmp_path / "down"
     result = build_jobs.check_sync({"src": bucket, "dst": str(down), "splits": "", "groups": "", "chunks": ""})

@@ -168,7 +168,7 @@ export async function datasetPage(main, id) {
             <div class="small faint">${l.status === "unreachable" ? `unreachable (${esc(l.error || "?")}), last seen ${isoAgo(l.as_of)}` : l.as_of ? `read ${isoAgo(l.as_of)}` : "not checked yet"}${l.in_progress ? ` · build in progress: ${esc(JSON.stringify(l.in_progress))}` : ""}</div>
             ${l.note ? `<div class="small faint">${esc(l.note)}</div>` : ""}${compareLine(l)}</div>`).join("")}</div></div>
       ${dataJobs(jobs, desc)}
-      ${desc.streams.map((s) => chunkCard(desc.id, s)).join("")}
+      ${desc.streams.map((s) => chunkCard(desc.id, s, classes)).join("")}
       <div class="card section" style="padding:0"><div class="table-wrap"><table><thead><tr><th>Split</th><th class="n">Scenes</th><th class="n">Frames</th>${locs.map((l) => `<th class="n">${locName(l)}</th>`).join("")}</tr></thead><tbody>
         ${splits.map((s) => `<tr><td>${esc(s)}</td><td class="n num">${int(desc.splits?.[s]?.scenes)}</td><td class="n num">${int(desc.splits?.[s]?.frames)}</td>
           ${locs.map((l) => { const x = l.splits?.[s]; return `<td class="n num">${x ? `${int(x.items)}${x.scenes !== null && x.scenes !== undefined ? ` <span class="faint">(${int(x.scenes)} sc.)</span>` : ""}` : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div></div>

@@ -141,6 +141,13 @@ max = 8
 default = 2
 help = "Optimize workers (each holds the metadata in memory)"
 
+[[jobs.params]]
+name = "profile"
+label = "Bucket profile"
+type = "string"
+default = "pf-r2-rw"
+help = "The AWS profile (~/.aws/config) that writes the bucket (target bucket or both); credentials from the Keychain, see scripts/aws_keychain_creds.py"
+
 # Copy chunks between two copies of a stream, one local and one s3:// (point_frustums.utils.stream_sync): those of the
 # selection that the destination lacks, compared by sha256. The check runs it dry, so a conflict refuses before the
 # start, and declares the destination as written (a training that reads it holds the job).
@@ -186,6 +193,13 @@ label = "Chunks"
 type = "string"
 default = ""
 help = "Chunks (filename, or split/filename) separated by spaces"
+
+[[jobs.params]]
+name = "profile"
+label = "Bucket profile"
+type = "string"
+default = "pf-r2-rw"
+help = "The AWS profile (~/.aws/config) that reads and writes the s3:// copy; credentials from the Keychain, see scripts/aws_keychain_creds.py"
 
 # Delete chunks from one copy and rewrite its catalog, index and target counts. A chunk that no other copy of the
 # stream's descriptor holds is refused unless allow_last_copy; the check lists those chunks. Declares the copy as
@@ -233,6 +247,13 @@ label = "Delete last copies"
 type = "bool"
 default = false
 help = "Also delete chunks that no other copy holds (they are lost)"
+
+[[jobs.params]]
+name = "profile"
+label = "Bucket profile"
+type = "string"
+default = "pf-r2-rw"
+help = "The AWS profile (~/.aws/config) that deletes from an s3:// copy; credentials from the Keychain, see scripts/aws_keychain_creds.py"
 
 # Check that the files of a stream agree; fix deletes the chunks an interrupted part left in a local stream
 [[jobs]]

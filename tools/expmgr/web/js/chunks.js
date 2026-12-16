@@ -33,23 +33,38 @@ export function chunkModel(stream) {
   return { locs, splits, chunks: splits.flatMap((s) => s.chunks) };
 }
 
-/* What the selection allows: per ordered pair of readable copies the chunks the first holds and the second lacks
-   (conflicts are left to a person), per copy the chunks it holds and those of them that no other copy holds alike */
+/* What the selection allows. Sync: per target copy (readable, or absent: it holds nothing yet) the chunks it lacks,
+   each copied from the first readable copy that holds it (a conflict is left to a person). Remove: per readable copy
+   the chunks of the selection it holds */
 export function selectionActions(model, keys) {
   const chosen = model.chunks.filter((c) => keys.has(c.key));
   const ok = (i) => model.locs[i].status === "ok";
   const sync = [], remove = [];
-  model.locs.forEach((src, a) => model.locs.forEach((dst, b) => {
-    if (a === b || !ok(a) || !ok(b)) return;
-    const cs = chosen.filter((c) => c.state[a] === "present" && c.state[b] === "missing");
-    if (cs.length) sync.push({ src, dst, chunks: cs });
-  }));
+  model.locs.forEach((dst, b) => {
+    if (!ok(b) && dst.status !== "absent") return;
+    const from = new Map();
+    for (const c of chosen) {
+      if (c.state[b] !== "missing") continue;
+      const a = c.state.findIndex((st, i) => st === "present" && ok(i));
+      if (a < 0) continue;
+      if (!from.has(a)) from.set(a, []);
+      from.get(a).push(c);
+    }
+    const chunks = [...from.values()].flat();
+    if (chunks.length) sync.push({ dst, b, chunks, from: [...from].map(([a, cs]) => ({ src: model.locs[a], chunks: cs })) });
+  });
   model.locs.forEach((loc, a) => {
     const cs = chosen.filter((c) => c.held[a]);
-    const last = cs.filter((c) => !c.held.some((h, i) => i !== a && h === c.held[a]));
-    if (cs.length && ok(a)) remove.push({ loc, chunks: cs, last });
+    if (cs.length && ok(a)) remove.push({ loc, a, chunks: cs });
   });
   return { chosen, sync, remove };
+}
+
+/* The chunks whose data a removal from the copies `idx` loses: a copy in idx holds it with a hash that no other copy
+   holds */
+export function lostBy(model, chunks, idx) {
+  const out = new Set(idx);
+  return chunks.filter((c) => [...out].some((a) => c.held[a] && !c.held.some((h, j) => !out.has(j) && h === c.held[a])));
 }
 
 const BOX_COLS = 20;
@@ -66,14 +81,16 @@ const selectionOf = (cardId) => {
 };
 
 function boxes(chunks, i, cols, keys) {
+  // cols 0: as many as the row's width holds (a wide group); the rows of a group have one width, so a chunk keeps its
+  // place in every copy's row
   const cells = chunks.map((c) => `<i class="cbox ${c.state[i]}${keys.has(c.key) ? " sel" : ""}" data-c="${esc(c.key)}" data-l="${i}"></i>`);
-  return `<div class="ck-boxes" style="grid-template-columns:repeat(${cols}, var(--ck))">${cells.join("")}</div>`;
+  return `<div class="ck-boxes" style="grid-template-columns:repeat(${cols || "auto-fill"}, var(--ck))">${cells.join("")}</div>`;
 }
 function splitBlock(s, model, keys) {
   const groups = s.groups.map((g, gi) => {
-    const cols = Math.min(BOX_COLS, g.chunks.length);
-    const rows = model.locs.map((l, i) => `<div class="ck-row${l.status === "ok" ? "" : " stale"}"><span class="ck-lname" title="${esc(l.uri)}${l.status === "ok" ? "" : ` (${esc(l.status)})`}">${esc(l.id)}</span>${boxes(g.chunks, i, cols, keys)}</div>`);
-    return `<div class="ck-group"><button class="ck-head small" data-g="${gi}" data-s="${esc(s.split)}" title="Select the ${countText(g.chunks)} of group ${esc(groupName(g.group))}">${esc(groupName(g.group))} <span class="faint">${g.chunks.length}</span></button>${rows.join("")}</div>`;
+    const wide = g.chunks.length > BOX_COLS, cols = wide ? 0 : g.chunks.length;
+    const rows = model.locs.map((l, i) => `<div class="ck-row${l.status === "unreachable" ? " stale" : ""}"><span class="ck-lname" title="${esc(l.uri)}${l.status === "ok" ? "" : ` (${esc(l.status)})`}">${esc(l.id)}</span>${boxes(g.chunks, i, cols, keys)}</div>`);
+    return `<div class="ck-group${wide ? " wide" : ""}"><button class="ck-head small" data-g="${gi}" data-s="${esc(s.split)}" title="Select the ${countText(g.chunks)} of group ${esc(groupName(g.group))}">${esc(groupName(g.group))} <span class="faint">${g.chunks.length}</span></button>${rows.join("")}</div>`;
   });
   return `<div class="ck-split"><button class="ck-head" data-s="${esc(s.split)}" title="Select all chunks of ${esc(s.split)}"><b>${esc(s.split)}</b> <span class="faint small">${countText(s.chunks)}</span></button>
     <div class="ck-groups">${groups.join("")}</div></div>`;
@@ -82,26 +99,64 @@ function splitBlock(s, model, keys) {
 const LEGEND = `<div class="legend"><span><i class="cbox present"></i> present</span><span><i class="cbox missing"></i> missing</span>
   <span><i class="cbox conflict"></i> conflict, crossed (another hash than in another copy)</span><span title="While a selection exists, the chunks outside it are drawn light with an edge"><i class="cbox present"></i><i class="cbox present faded"></i> selected / not</span></div>`;
 
-function actionBar(cardId, model) {
-  const { chosen, sync, remove } = selectionActions(model, selectionOf(cardId));
-  if (!chosen.length) return `<div class="small faint">Click a chunk, a group or a split to select it (Shift or Ctrl/Cmd adds to the selection).</div>`;
-  // One chunk: its details here too, for screens without a pointer to hover with
-  const what = chosen.length === 1 ? `<div class="small">${details(model, chosen[0])}</div>` : `<span class="small">Selected: ${countText(chosen)}</span>`;
+/* Per card: the copies ticked in the pane's Sync to / Remove from lists, and whether the pane was put away (Done) */
+const ticks = new Map();
+const ticksOf = (cardId) => {
+  if (!ticks.has(cardId)) ticks.set(cardId, { sync: null, remove: new Set(), away: false });
+  return ticks.get(cardId);
+};
+
+/* The objects per class of the chunks (where the catalog has item counts): one bar per class, longest = most */
+function classBars(chunks, classes) {
+  if (!classes.length || !chunks.every((c) => Array.isArray(c.classes))) return "";
+  const sums = classes.map((_, k) => chunks.reduce((n, c) => n + (c.classes[k] || 0), 0));
+  const max = Math.max(1, ...sums);
+  const rows = classes.map((name, k) => `<span class="ck-cls">${esc(name.replaceAll("_", " "))}</span><span class="ck-bar"><i style="width:${(100 * sums[k] / max).toFixed(1)}%"></i></span><span class="ck-num">${sums[k].toLocaleString("en-US")}</span>`);
+  return `<div class="ck-sect"><div class="small faint">Objects per class (annotations in the ${chunks.length === 1 ? "chunk's" : "selection's"} samples)</div><div class="ck-bars">${rows.join("")}</div></div>`;
+}
+
+/* A drop-down list of copies to tick; its summary names the ticked ones */
+function copyPicker(role, options, ticked) {
+  const names = options.filter((o) => ticked.has(o.i)).map((o) => esc(o.loc.id));
+  return `<details class="ck-dd" data-dd="${role}"><summary class="btn">${names.length ? names.join(", ") : "choose…"} <span class="faint">▾</span></summary>
+    <div class="ck-dd-list card">${options.map((o) => `<label class="check"><input type="checkbox" data-tick="${role}" value="${o.i}" ${ticked.has(o.i) ? "checked" : ""}>
+      <span class="grow">${esc(o.loc.id)}${o.loc.status === "absent" ? ' <span class="faint">(empty)</span>' : ""}</span> <span class="small faint nowrap">${esc(o.note)}</span></label>`).join("")}</div></details>`;
+}
+
+/* The pane at the bottom of the screen while chunks are selected: what they are (one chunk: its details), their
+   objects per class, and Sync to / Remove from with the copies to act on */
+function sheet(cardId, model, classes) {
+  const t = ticksOf(cardId), { chosen, sync, remove } = selectionActions(model, selectionOf(cardId));
+  if (!chosen.length || t.away) return "";
+  if (t.sync === null || [...t.sync].some((i) => !sync.some((x) => x.b === i))) t.sync = new Set(sync.length === 1 ? [sync[0].b] : []);
+  for (const i of [...t.remove]) if (!remove.some((x) => x.a === i)) t.remove.delete(i);
+  const items = chosen.reduce((n, c) => n + (c.items || 0), 0);
+  const title = chosen.length === 1 ? `<b class="mono">${esc(chosen[0].name)}</b>` : `<b>${chosen.length.toLocaleString("en-US")} chunks</b>`;
+  const about = chosen.length === 1 ? details(model, chosen[0], false)
+    : `${[...new Set(chosen.map((c) => c.split))].map(esc).join(", ")} · ${items.toLocaleString("en-US")} items · ${gb(sizeOf(chosen))}`;
   const syncKind = dataKind("sync"), removeKind = dataKind("remove");
   const why = (role) => `the project declares no job ${DATA_JOBS[role]}`;
-  const buttons = [
-    ...sync.map((x, i) => `<button data-sync="${i}" ${syncKind ? "" : "disabled"} title="${syncKind ? `Copy the ${countText(x.chunks)} that ${esc(x.src.id)} holds and ${esc(x.dst.id)} lacks (job ${syncKind.kind})` : why("sync")}">Sync ${x.chunks.length} to ${esc(x.dst.id)}</button>`),
-    ...remove.map((x, i) => `<button class="danger" data-remove="${i}" ${removeKind ? "" : "disabled"} title="${removeKind ? `Delete the ${countText(x.chunks)} from ${esc(x.loc.id)} (asks first; job ${removeKind.kind})` : why("remove")}">Remove ${x.chunks.length} from ${esc(x.loc.id)}…</button>`),
-  ];
-  return `<div class="row" style="flex-wrap:wrap; gap:8px"><div class="grow">${what}</div>${buttons.join("")}<button data-clear title="Select nothing">Clear</button></div>`;
+  const syncN = sync.filter((x) => t.sync.has(x.b)).reduce((n, x) => n + x.chunks.length, 0);
+  const removing = remove.filter((x) => t.remove.has(x.a)), removeN = new Set(removing.flatMap((x) => x.chunks.map((c) => c.key))).size;
+  const syncRow = sync.length
+    ? `<div class="ck-act"><span class="ck-label">Sync to</span>${copyPicker("sync", sync.map((x) => ({ i: x.b, loc: x.dst, note: `${x.chunks.length} missing` })), t.sync)}
+        <button data-sync ${syncKind && syncN ? "" : "disabled"} title="${syncKind ? "Copy the selected chunks that the ticked copies lack, from a copy that holds them" : why("sync")}">Sync${syncN ? ` ${syncN}` : ""}</button></div>`
+    : `<div class="ck-act small faint">Sync: every copy holds the selected chunks already.</div>`;
+  const removeRow = remove.length
+    ? `<div class="ck-act"><span class="ck-label">Remove from</span>${copyPicker("remove", remove.map((x) => ({ i: x.a, loc: x.loc, note: `holds ${x.chunks.length}` })), t.remove)}
+        <button class="danger" data-remove ${removeKind && removeN ? "" : "disabled"} title="${removeKind ? "Delete the selected chunks from the ticked copies (asks first)" : why("remove")}">Remove${removeN ? ` ${removeN}` : ""}${removing.length > 1 ? ` from ${removing.length} copies` : ""}…</button></div>`
+    : "";
+  return `<div class="ck-sheet card" role="dialog" aria-label="Selected chunks">
+    <div class="ck-sheet-head"><div class="grow">${title}</div><button data-away title="Put the pane away; the selection stays (click a chunk to bring it back)">Done</button><button data-clear title="Select nothing">Clear</button></div>
+    <div class="ck-sheet-body"><div class="small">${about}</div>${classBars(chosen, classes)}<div class="ck-sect">${syncRow}${removeRow}</div></div></div>`;
 }
 
 /* A card per stream with a catalog: per split and group one box per chunk and copy */
-export function chunkCard(datasetId, stream) {
+export function chunkCard(datasetId, stream, classes = []) {
   const model = chunkModel(stream);
   if (!model.chunks.length) return "";
   const cardId = `${datasetId}|${stream.id}`;
-  views.set(cardId, model);
+  views.set(cardId, { model, classes });
   const keys = selectionOf(cardId), known = new Set(model.chunks.map((c) => c.key));
   for (const k of [...keys]) if (!known.has(k)) keys.delete(k);
   const unlisted = (stream.locations || []).filter((l) => !l.chunks).map((l) => esc(l.id));
@@ -109,13 +164,14 @@ export function chunkCard(datasetId, stream) {
       <button data-all title="Select every chunk of the stream">Select all</button></div>
     ${LEGEND}${unlisted.length ? `<div class="small faint">${unlisted.join(", ")}: no chunk list in the descriptor (not shown).</div>` : ""}
     ${model.splits.map((s) => splitBlock(s, model, keys)).join("")}
-    <div class="ck-actions">${actionBar(cardId, model)}</div></div>`;
+    <div class="small faint ck-hint">Click a chunk, a group or a split to select it (Shift or Ctrl/Cmd adds to the selection); its details and actions open at the bottom.</div>
+    <div class="ck-pane">${sheet(cardId, model, classes)}</div></div>`;
 }
 
 /* A chunk: name, group, items, size, and its hash (first 12 hex digits of the sha256) in each copy */
-function details(model, c) {
+function details(model, c, withName = true) {
   const copies = model.locs.map((x, j) => `${esc(x.id)} ${c.held[j] ? `<span class="mono">${esc(c.held[j])}</span>${c.state[j] === "conflict" ? " <b>conflict</b>" : ""}` : "missing"}`).join(" · ");
-  return `<b class="mono">${esc(c.name)}</b> · ${esc(c.split)} · group ${esc(groupName(c.group ?? ""))} · ${(c.items ?? "?").toLocaleString("en-US")} items · ${gb(c.bytes)}
+  return `${withName ? `<b class="mono">${esc(c.name)}</b> · ` : ""}${esc(c.split)} · group ${esc(groupName(c.group ?? ""))} · ${(c.items ?? "?").toLocaleString("en-US")} items · ${gb(c.bytes)}
     <br>sha256: ${copies}`;
 }
 
@@ -123,34 +179,57 @@ function details(model, c) {
    redraw (morph) keeps them */
 export function wireChunks(root, redraw) {
   root.querySelectorAll(".ck-card").forEach((card) => {
-    const cardId = card.dataset.card, model = views.get(cardId), keys = selectionOf(cardId);
+    const cardId = card.dataset.card, { model, classes } = views.get(cardId), keys = selectionOf(cardId), t = ticksOf(cardId);
     const tip = $("#ck-tip") || document.body.appendChild(Object.assign(document.createElement("div"), { id: "ck-tip" }));
     const redrawCard = () => {
-      morph($(".ck-actions", card), actionBar(cardId, model));
+      const open = [...card.querySelectorAll(".ck-dd[open]")].map((d) => d.dataset.dd);
+      morph($(".ck-pane", card), sheet(cardId, model, classes));
+      open.forEach((role) => { const d = card.querySelector(`.ck-dd[data-dd="${role}"]`); if (d) d.open = true; });
       card.classList.toggle("has-sel", keys.size > 0);
       card.querySelectorAll("[data-c]").forEach((b) => b.classList.toggle("sel", keys.has(b.dataset.c)));
+      // The page ends above the pane, so the last chunks stay reachable under it
+      document.body.style.paddingBottom = card.querySelector(".ck-sheet") ? `${card.querySelector(".ck-sheet").offsetHeight + 8}px` : "";
     };
     const choose = (cs, ev) => {
-      const all = cs.every((c) => keys.has(c.key));
-      if (!(ev.shiftKey || ev.ctrlKey || ev.metaKey)) keys.clear();
-      cs.forEach((c) => (all && (ev.shiftKey || ev.ctrlKey || ev.metaKey) ? keys.delete(c.key) : keys.add(c.key)));
+      const add = ev.shiftKey || ev.ctrlKey || ev.metaKey, all = cs.every((c) => keys.has(c.key));
+      if (!add) keys.clear();
+      cs.forEach((c) => (all && add ? keys.delete(c.key) : keys.add(c.key)));
+      t.away = false;
+      redrawCard();
+    };
+    card.onchange = (ev) => {
+      const x = ev.target.closest("[data-tick]");
+      if (!x) return;
+      const set = t[x.dataset.tick], i = +x.value;
+      if (x.checked) set.add(i); else set.delete(i);
       redrawCard();
     };
     card.onclick = (ev) => {
-      const t = ev.target.closest("[data-c], [data-g], [data-s], [data-all], [data-clear], [data-sync], [data-remove]");
-      if (!t) return;
-      if (!t.dataset.c) tip.style.display = "none";
-      const split = model.splits.find((s) => s.split === t.dataset.s);
-      if (t.dataset.c) choose(model.chunks.filter((c) => c.key === t.dataset.c), ev);
-      else if (t.dataset.g !== undefined && split) choose(split.groups[+t.dataset.g].chunks, ev);
+      // An open copy list closes on a click outside it (and before an action starts)
+      card.querySelectorAll(".ck-dd[open]").forEach((d) => { if (!d.contains(ev.target) || ev.target.closest("[data-sync], [data-remove]")) d.open = false; });
+      const target = ev.target.closest("[data-c], [data-g], [data-s], [data-all], [data-clear], [data-away], [data-sync], [data-remove]");
+      if (!target) return;
+      if (!target.dataset.c) tip.style.display = "none";
+      const split = model.splits.find((x) => x.split === target.dataset.s);
+      const acts = () => selectionActions(model, keys);
+      if (target.dataset.c) choose(model.chunks.filter((c) => c.key === target.dataset.c), ev);
+      else if (target.dataset.g !== undefined && split) choose(split.groups[+target.dataset.g].chunks, ev);
       else if (split) choose(split.chunks, ev);
-      else if (t.hasAttribute("data-all")) choose(model.chunks, { shiftKey: false });
-      else if (t.hasAttribute("data-clear")) { keys.clear(); redrawCard(); }
-      else if (t.dataset.sync) startSync(selectionActions(model, keys).sync[+t.dataset.sync], redraw);
-      else if (t.dataset.remove) confirmRemove(selectionActions(model, keys).remove[+t.dataset.remove], redraw);
+      else if (target.hasAttribute("data-all")) choose(model.chunks, {});
+      else if (target.hasAttribute("data-clear")) { keys.clear(); redrawCard(); }
+      else if (target.hasAttribute("data-away")) { t.away = true; redrawCard(); }
+      else if (target.hasAttribute("data-sync")) startSync(acts().sync.filter((x) => t.sync.has(x.b)), redraw);
+      else if (target.hasAttribute("data-remove")) confirmRemove(model, acts().remove.filter((x) => t.remove.has(x.a)), redraw);
+    };
+    let lit = [];
+    const light = (key) => {
+      lit.forEach((x) => x.classList.remove("hl"));
+      lit = key ? [...card.querySelectorAll(`[data-c="${CSS.escape(key)}"]`)] : [];
+      lit.forEach((x) => x.classList.add("hl"));
     };
     card.onmouseover = (ev) => {
       const b = ev.target.closest("[data-c]");
+      light(b?.dataset.c);
       if (!b) { tip.style.display = "none"; return; }
       tip.innerHTML = details(model, model.chunks.find((c) => c.key === b.dataset.c));
       const r = b.getBoundingClientRect();
@@ -158,7 +237,8 @@ export function wireChunks(root, redraw) {
       tip.style.left = `${Math.min(r.left, innerWidth - tip.offsetWidth - 8)}px`;
       tip.style.top = `${r.bottom + tip.offsetHeight + 8 > innerHeight ? r.top - tip.offsetHeight - 6 : r.bottom + 6}px`;
     };
-    card.onmouseleave = () => { tip.style.display = "none"; };
+    card.onmouseleave = () => { tip.style.display = "none"; light(null); };
+    redrawCard();
   });
 }
 
@@ -177,9 +257,12 @@ async function submitPerSplit(role, chunks, params) {
   toast(`${ids.length === 1 ? "Job" : "Jobs"} ${ids.join(", ")} queued (${kind.kind})`);
 }
 
-async function startSync(x, redraw) {
-  if (!x) return;
-  try { await submitPerSplit("sync", x.chunks, { src: x.src.uri, dst: x.dst.uri }); redraw(); } catch (e) { showError(e.message); }
+async function startSync(targets, redraw) {
+  if (!targets.length) return;
+  try {
+    for (const x of targets) for (const f of x.from) await submitPerSplit("sync", f.chunks, { src: f.src.uri, dst: x.dst.uri });
+    redraw();
+  } catch (e) { showError(e.message); }
 }
 
 /* A dialog with buttons; resolves to the value of the one pressed (null: closed) */
@@ -196,25 +279,34 @@ function ask(title, body, buttons) {
   });
 }
 
-/* Remove asks first; chunks that no other copy holds alike are lost with it, so they need a second, explicit yes */
-async function confirmRemove(x, redraw) {
-  if (!x) return;
-  const where = `<b>${esc(x.loc.id)}</b> <span class="mono small">${esc(x.loc.uri)}</span>`;
-  const first = await ask(`Remove from ${x.loc.id}`, `<div>Delete ${countText(x.chunks)} from ${where}? The copy's catalog, index and counts are rewritten; trainings that read it wait for the job.</div>
-      ${x.last.length ? `<div class="msg info">Of these, ${countText(x.last)} ${x.last.length === 1 ? "has" : "have"} no other copy: the next step asks about ${x.last.length === 1 ? "it" : "them"}.</div>` : ""}`,
-    [{ label: "Cancel", value: null }, { label: `Remove ${x.chunks.length}`, value: "yes", cls: "danger" }]);
+/* Remove asks first; chunks whose data no unticked copy holds alike are lost with it, so they need a second, explicit
+   yes (or are kept in every ticked copy) */
+async function confirmRemove(model, xs, redraw) {
+  if (!xs.length) return;
+  const all = [...new Map(xs.flatMap((x) => x.chunks).map((c) => [c.key, c])).values()];
+  const lost = lostBy(model, all, xs.map((x) => x.a));
+  const copies = xs.map((x) => `<li><b>${esc(x.loc.id)}</b>: ${countText(x.chunks)}<br><span class="mono small faint">${esc(x.loc.uri)}</span></li>`).join("");
+  const first = await ask(`Remove from ${xs.map((x) => x.loc.id).join(", ")}`, `<div>Delete the selected chunks from</div><ul class="ck-copies">${copies}</ul><div>The copies' catalogs, indexes and counts are rewritten; trainings that read them wait for the jobs.</div>
+      ${lost.length ? `<div class="msg info">Of these, ${countText(lost)} ${lost.length === 1 ? "has" : "have"} no other copy: the next step asks about ${lost.length === 1 ? "it" : "them"}.</div>` : ""}`,
+    [{ label: "Cancel", value: null }, { label: `Remove`, value: "yes", cls: "danger" }]);
   if (first !== "yes") return;
-  let chunks = x.chunks, allowLast = false;
-  if (x.last.length) {
-    const lastNames = `<div class="mono small">${x.last.slice(0, 12).map((c) => `${esc(c.split)}/${esc(c.name)}`).join("<br>")}${x.last.length > 12 ? `<br><span class="faint">… and ${x.last.length - 12} more</span>` : ""}</div>`;
-    const second = await ask("Delete the last copy?", `<div class="msg err">Only ${esc(x.loc.id)} holds ${countText(x.last)}. Deleting the last copy loses the data: only a new build brings it back.</div>${lastNames}`,
-      [{ label: "Cancel", value: null }, ...(x.chunks.length > x.last.length ? [{ label: `Remove only the other ${x.chunks.length - x.last.length}`, value: "keep" }] : []),
-        { label: `Delete all ${x.chunks.length}`, value: "all", cls: "danger" }]);
+  let keep = new Set(), allowLast = false;
+  if (lost.length) {
+    const lostNames = `<div class="mono small">${lost.slice(0, 12).map((c) => `${esc(c.split)}/${esc(c.name)}`).join("<br>")}${lost.length > 12 ? `<br><span class="faint">… and ${lost.length - 12} more</span>` : ""}</div>`;
+    const second = await ask("Delete the last copy?", `<div class="msg err">No other copy holds ${countText(lost)}. Deleting ${lost.length === 1 ? "it" : "them"} loses the data: only a new build brings it back.</div>${lostNames}`,
+      [{ label: "Cancel", value: null }, ...(all.length > lost.length ? [{ label: `Keep ${lost.length === 1 ? "it" : "them"}, remove the others`, value: "keep" }] : []),
+        { label: `Delete all`, value: "all", cls: "danger" }]);
     if (!second) return;
-    if (second === "keep") chunks = x.chunks.filter((c) => !x.last.includes(c));
+    if (second === "keep") keep = new Set(lost.map((c) => c.key));
     else allowLast = true;
   }
-  try { await submitPerSplit("remove", chunks, { location: x.loc.uri, allow_last_copy: allowLast }); redraw(); } catch (e) { showError(e.message); }
+  try {
+    for (const x of xs) {
+      const chunks = x.chunks.filter((c) => !keep.has(c.key));
+      if (chunks.length) await submitPerSplit("remove", chunks, { location: x.loc.uri, allow_last_copy: allowLast });
+    }
+    redraw();
+  } catch (e) { showError(e.message); }
 }
 
 /* The parts of a dataset each copy holds: a part tag of a build that covered several parts ("1-3") counts for each */

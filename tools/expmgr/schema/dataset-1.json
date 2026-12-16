@@ -96,7 +96,8 @@
                 "group": {"type": ["string", "null"], "description": "Where the chunk came from, e.g. an archive part (\"6\", \"1-5\"); null if none"},
                 "items": {"$ref": "#/$defs/count"},
                 "bytes": {"$ref": "#/$defs/count"},
-                "sha256": {"$ref": "#/$defs/hash12"}
+                "sha256": {"$ref": "#/$defs/hash12"},
+                "classes": {"$ref": "#/$defs/counts", "description": "The chunk's objects per class of the taxonomy, summed over its items (optional)"}
               }
             }
           }
