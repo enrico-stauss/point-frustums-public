@@ -78,6 +78,12 @@ def _get_item_compact(dataset: Dataset, i: int) -> MutableMapping:
     return data
 
 
+# The terms of use of nuScenes, recorded in the catalog of every stream built from it (point_frustums.utils.catalog)
+NUSCENES_TERMS = {
+    "license": "CC BY-NC-SA 4.0",
+    "restriction": "non-commercial",
+    "url": "https://www.nuscenes.org/terms-of-use",
+}
 VISIBILITY_LEVELS = {
     "v0-40": 40,
     "v40-60": 60,

@@ -10,8 +10,11 @@ litdata uploads every chunk as soon as it is written and removes it locally.
 
 Next to the index.json of each split, target_counts.pt holds the number of targets per class of every item (in the
 order of the litdata indices) for weighted sampling and the sample tokens of the items, and catalog.json an entry per
-chunk tagged with the part it was built from (point_frustums.utils.catalog; written after the target counts, it also
-catches up on chunks that an interrupted run of the part stored). build_state.json in the output directory lists the
+chunk with the part it was built from as its group (point_frustums.utils.catalog; written after the target counts, it
+also catches up on chunks that an interrupted run of the part stored). Every part, and a build without parts, is one
+build of the catalog: commit, the sha256 of build_config.yaml, the archive it read, when and on which host
+(BUILD_HOST_LABEL, default "local": the catalog is copied, and hostnames often carry a person's name). The catalog
+also names the dataset and its terms (NUSCENES_TERMS). build_state.json in the output directory lists the
 parts that are done. All are rewritten after each part, so an interrupted build resumes with the first part that is not
 done; samples that are already stored are skipped. A stream built before catalogs is refused until it is converted
 with `python -m point_frustums.utils.catalog init`.
@@ -58,11 +61,13 @@ Cloudflare R2 with an API token that may read and write the bucket:
     # Training then reads the dataset from the bucket:
     --data.streaming_data_root=s3://<bucket>/nuscenes-trainval
 
-Without --parts, the samples whose files are already on disk are optimized once (e.g. v1.0-mini).
+Without --parts, the samples whose files are already on disk are optimized (e.g. v1.0-mini), as one unit that takes
+the same path as a part: build_state.json, catalog, --mirror and the descriptor refresh.
 """
 
 import argparse
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -90,6 +95,7 @@ from point_frustums.dataloaders.sampling import (
     read_target_counts,
     write_target_counts,
 )
+from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS
 from point_frustums.utils import catalog, storage, stream_sync
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
@@ -517,9 +523,9 @@ class JobProgress:
         self.phase, self.safe_to_cancel = None, True
         self.t_written = 0.0
 
-    def start(self, part: int) -> None:
+    def start(self, label: str) -> None:
         self.current_bytes, self.current_total = 0, None
-        self.update(f"part {part}: download", safe_to_cancel=True)
+        self.update(f"{label}: download", safe_to_cancel=True)
 
     def fetched(self, n_bytes: int, total: Optional[int]) -> None:
         self.current_bytes, self.current_total = n_bytes, total
@@ -664,31 +670,45 @@ class StreamingBuild:
             storage.write_file(local, storage.join(self.output_dir, STATE_FILE))
         self.stored_state = self.state()
 
-    def start_part(self, part: int) -> None:
+    def start_part(self, part: Optional[int]) -> None:
         # A label, not the hostname: the state is copied to the bucket, and hostnames often carry a person's name
         self.in_progress = {"part": part, "since": _now(), "host": os.environ.get("BUILD_HOST_LABEL", "local")}
         self.write_state()
 
-    def mark_done(self, part: int, source: Optional[str] = None) -> None:
+    def mark_done(self, part: Optional[int], source: Optional[str] = None) -> None:
         """Record the part with what it added: all that the other entries do not account for (also samples of the part
-        that an interrupted run stored before the part was recorded)."""
+        that an interrupted run stored before the part was recorded). A build without parts updates the totals only."""
         self.totals = stream_totals(self.output_dir)
-        others = [entry for key, entry in self.parts.items() if key != str(part)]
-        entry = {**_unaccounted(self.totals, others), "built_at": _now(), "commit": git_commit()}
-        if source is not None:
-            entry["source"] = source
-        self.parts.pop(str(part), None)
-        self.parts[str(part)] = entry
-        self.parts_done.add(part)
+        if part is not None:
+            others = [entry for key, entry in self.parts.items() if key != str(part)]
+            entry = {**_unaccounted(self.totals, others), "built_at": _now(), "commit": git_commit()}
+            if source is not None:
+                entry["source"] = source
+            self.parts.pop(str(part), None)
+            self.parts[str(part)] = entry
+            self.parts_done.add(part)
         self.in_progress = None
         self.write_state()
 
-    def add_available_samples(self, part: catalog.Part = None) -> dict[str, int]:
+    def build_record(self, part: Optional[int]) -> dict:
+        """The provenance of the chunks that a part (or a build without parts, from the files on disk) adds."""
+        build_config = storage.read_bytes(storage.join(self.output_dir, BUILD_CONFIG_FILE))
+        version = self.datamodule.dataset.version
+        return {
+            "commit": git_commit(),
+            "build_config_sha256": hashlib.sha256(build_config).hexdigest(),
+            "sources": [] if part is None else [{"name": part_archive(version, part), "sha256": None}],
+            "built_at": _now(),
+            "host": os.environ.get("BUILD_HOST_LABEL", "local"),
+        }
+
+    def add_available_samples(self, part: Optional[int] = None) -> dict[str, int]:
         """
         Optimize and append all samples whose sensor data files are on disk and that are not yet in the dataset.
-        :param part: The part label of the new chunks in the catalog
+        :param part: The part the files on disk come from (the group of the new chunks in the catalog)
         :return: The number of added samples per split
         """
+        build = self.build_record(part)
         added = {}
         for split in SPLITS:
             dataset, split_dir = self.datasets[split], storage.join(self.output_dir, split)
@@ -718,12 +738,12 @@ class StreamingBuild:
                 self.tokens[split].extend(tokens)
                 self.counts[split] = torch.cat([self.counts[split], self.all_counts(split)[indices]])
                 write_target_counts(split_dir, self.counts[split], self.tokens[split])
-            self.update_catalog(split, part)
+            self.update_catalog(split, part, build)
             added[split] = len(indices)
         return added
 
-    def update_catalog(self, split: str, part: catalog.Part) -> None:
-        """Add the chunks of the index that the catalog lacks, tagged with the part (after the target counts)."""
+    def update_catalog(self, split: str, part: Optional[int], build: dict) -> None:
+        """Add the chunks of the index that the catalog lacks, from the part and the build (after the target counts)."""
         split_dir = storage.join(self.output_dir, split)
         if not storage.exists(storage.join(split_dir, INDEX_FILE)):
             return
@@ -731,14 +751,18 @@ class StreamingBuild:
         entries = catalog.loads(storage.read_bytes(path) if storage.exists(path) else None)
         index = storage.read_bytes(storage.join(split_dir, INDEX_FILE))
         counts = {"counts": self.counts[split], "sample_tokens": self.tokens[split]}
-        labels = [part] * len(json.loads(index)["chunks"])
+        groups = [None if part is None else str(part)] * len(json.loads(index)["chunks"])
         client = storage.s3_client() if storage.is_remote(split_dir) else None
 
         def sha256(name: str) -> str:
             return storage.sha256(storage.join(split_dir, name), client)
 
-        if catalog.add_chunks(entries, index, counts, labels, sha256):
-            storage.write_bytes(catalog.dumps(entries), path)
+        build_id = catalog.build_id(build)
+        dataset = self.datamodule.dataset
+        if catalog.add_chunks(entries, index, counts, groups, sha256, build=build_id):
+            entries["builds"][build_id] = build
+            entries["dataset"] = {"id": f"{dataset.name.lower()}/{dataset.version}", "terms": NUSCENES_TERMS}
+            catalog.save_at(entries, self.output_dir, split)
 
     def uncataloged_splits(self) -> list[str]:
         """The splits with chunks of parts that are done but without catalog: built before catalogs."""
@@ -774,7 +798,7 @@ def build(
     """
     :param datamodule: A point_frustums.dataloaders.NuScenesDataModule
     :param output_dir: Local directory or remote URL (s3://...) of the optimized dataset
-    :param parts: The trainval parts to process; None processes the samples that are already on disk
+    :param parts: The trainval parts to process; None processes the samples that are already on disk (as one unit)
     :param num_workers: The number of workers to optimize with; each holds a copy of the NuScenes metadata in memory
     :param chunk_bytes: The size of the litdata chunks
     :param keep_raw: Do not delete the raw files of a part after processing it
@@ -797,16 +821,13 @@ def build(
             f"python -m point_frustums.utils.catalog init --stream {output_dir}"
         )
 
-    if parts is None:
-        added = state.add_available_samples()
-        logger.info(f"Added {added} samples to {output_dir}")
-        return
     if state.state() != state.stored_state:  # The backfill of a file from before schema 1, or a stale in_progress
         state.write_state()
     if mirror is not None and state.totals:
         mirror_stream(output_dir, mirror)  # Catch up on a copy that failed or was interrupted
 
-    progress = JobProgress(n_parts=sum(not state.is_done(part) for part in parts))
+    units: list[Optional[int]] = list(parts) if parts is not None else [None]
+    progress = JobProgress(n_parts=sum(part is None or not state.is_done(part) for part in units))
 
     def file_list(part: int) -> str:
         return os.path.join(data_root, f".build-part-{part:02d}.files")
@@ -831,34 +852,39 @@ def build(
     termination = Termination()
     previous_handler = signal.signal(signal.SIGTERM, termination.handle)
     try:
-        for part in parts:
-            if state.is_done(part):
+        for part in units:
+            # Without parts: the samples whose files are on disk, nothing to fetch or clean up
+            label = "files on disk" if part is None else f"part {part}"
+            if part is not None and state.is_done(part):
                 logger.info(f"Part {part} is already done, skipping")
                 clean_up(part)  # Terminated after the part was done but before its raw files were removed
                 continue
             t_start = time.time()
             state.start_part(part)
-            progress.start(part)
-            if fetch_part is None:
+            files = []
+            if part is not None:
+                progress.start(label)
+            if part is not None and fetch_part is None:
                 files = fetch_part_listed(part)
-            else:
+            elif part is not None:
                 files = fetch_part(part)
                 with open(file_list(part), "a", encoding="utf-8") as f:
                     f.writelines(file + "\n" for file in files)
             # A cancel now waits until the part is done (see Termination)
-            progress.update(f"part {part}: optimize", safe_to_cancel=False)
+            progress.update(f"{label}: optimize", safe_to_cancel=False)
             with termination:
                 added = state.add_available_samples(part)
-                state.mark_done(part, source=part_source(part))
-                progress.update(f"part {part}: cleanup", safe_to_cancel=False)
-                clean_up(part, files)
+                state.mark_done(part, source=None if part is None else part_source(part))
+                if part is not None:
+                    progress.update(f"{label}: cleanup", safe_to_cancel=False)
+                    clean_up(part, files)
             progress.part_done()
             logger.info(
-                f"Part {part}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in "
+                f"{label}: added {added} samples to {output_dir} in {(time.time() - t_start) / 60:.1f}min, in "
                 f"total { {split: len(state.tokens[split]) for split in SPLITS} }"
             )
             if mirror is not None:
-                progress.update(f"part {part}: mirror", safe_to_cancel=True)
+                progress.update(f"{label}: mirror", safe_to_cancel=True)
                 mirror_stream(output_dir, mirror)
             if not storage.is_remote(output_dir):  # After the copy, so that the mirror is read with the part
                 refresh_descriptor(output_dir, mirror, datamodule)
