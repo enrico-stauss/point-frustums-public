@@ -230,6 +230,7 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
 .has-sel .ck-boxes .cbox.missing:not(.sel) { box-shadow: inset 0 0 0 1px var(--grid); }
 .has-sel .ck-boxes .cbox.missing.sel { box-shadow: inset 0 0 0 1px var(--ink-2); }
 .legend .cbox + .cbox { margin-left: 2px; }
+.legend .cbox.ring { outline: 2px solid var(--accent); outline-offset: 1px; }
 .legend .cbox { cursor: default; vertical-align: -1px; margin-right: 4px; }
 /* A long copy URI: its middle elided on wide screens (whole in the tooltip), whole on phones */
 .uri-full { display: none; }
@@ -242,9 +243,36 @@ table.parts td.part.done { background: color-mix(in srgb, var(--good) 16%, trans
 .ck-row.stale { opacity: .5; }
 .ck-lname { width: 44px; font-size: 11px; line-height: 1; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ck-boxes { display: grid; gap: 1px; }
-/* At the bottom of the card and sticky, so the actions stay in reach while scrolling through the chunks */
-.ck-actions { position: sticky; bottom: 0; z-index: 2; margin: 12px -16px -14px; padding: 10px 16px; background: var(--surface);
-  border-top: 1px solid var(--border); border-radius: 0 0 var(--radius) var(--radius); }
+/* A group of more than 20 chunks takes the card's width (its boxes fill the row) */
+.ck-group.wide { flex: 1 1 100%; min-width: 0; }
+.ck-group.wide .ck-row .ck-boxes { flex: 1; min-width: 0; }
+/* The selected chunks ringed in every copy's row (a few of them); the pointer's chunk in every row */
+.few-sel .ck-boxes .cbox.sel { outline: 2px solid var(--accent); outline-offset: 1px; position: relative; z-index: 1; }
+.ck-boxes .cbox.hl { outline: 2px solid var(--ink); outline-offset: 1px; position: relative; z-index: 2; }
+.ck-hint { margin-top: 10px; }
+/* The pane of a selection: at the bottom of the screen (on a desktop centred, at most 760px wide), over the page but
+   without a backdrop, so the chunks above stay clickable; the page gets as much space at its end (wireChunks) */
+.ck-sheet { position: fixed; z-index: 25; left: 50%; bottom: 0; transform: translateX(-50%); width: min(760px, 100vw); margin: 0;
+  padding: 10px 14px max(12px, env(safe-area-inset-bottom)); border-radius: 12px 12px 0 0; box-shadow: 0 -6px 30px rgba(0,0,0,.18);
+  display: flex; flex-direction: column; gap: 8px; max-height: min(60vh, 560px); }
+.ck-sheet-head { display: flex; align-items: center; gap: 8px; }
+.ck-sheet-body { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
+.ck-sect { display: flex; flex-direction: column; gap: 6px; }
+.ck-bars { display: grid; grid-template-columns: max-content 1fr max-content; gap: 3px 8px; align-items: center; font-size: 12px; }
+.ck-cls { color: var(--ink-2); }
+.ck-bar { height: 8px; background: var(--surface-2); border-radius: 2px; overflow: hidden; }
+.ck-bar i { display: block; height: 100%; background: var(--accent); border-radius: 0 2px 2px 0; }
+.ck-num { text-align: right; font-variant-numeric: tabular-nums; }
+.ck-act { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ck-label { min-width: 92px; font-weight: 500; }
+.ck-dd { position: relative; }
+.ck-copies { margin: 6px 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.ck-dd > summary { list-style: none; }
+.ck-dd > summary::-webkit-details-marker { display: none; }
+/* The list opens upwards: the pane sits at the bottom of the screen */
+.ck-dd-list { position: absolute; bottom: 100%; left: 0; z-index: 26; margin-bottom: 4px; min-width: 220px; padding: 6px 10px;
+  box-shadow: 0 8px 30px rgba(0,0,0,.18); }
+.ck-dd-list label { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
 #ck-tip { position: fixed; z-index: 30; display: none; pointer-events: none; max-width: 340px; padding: 6px 8px; font-size: 12px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 2px 10px rgba(0,0,0,.15); }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }

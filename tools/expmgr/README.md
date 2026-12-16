@@ -162,11 +162,15 @@ stream moved past the fingerprint they were computed for) and snapshots; jobs of
 appear there as actions. The list keeps every field a descriptor gives a copy (`compare`, `note`, ...) but its chunk
 list, and per stream its `terms` (shown on the dataset's card).
 
-A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, hash; per copy `chunks`: name to hash)
-gets a chunk view: one box per chunk and copy, grouped split → group, present, missing, or a conflict (another hash
-than another copy holds); hover (or select one chunk) for its details. Click a chunk, a group or a split to select
-(Shift, Ctrl or Cmd add), then **Sync N to <copy>** (the chunks this copy holds and the other lacks) or **Remove N
-from <copy>** (asks first; chunks that no other copy holds alike need a second, explicit yes). **Build** and **Add
+A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, hash, optionally `classes`: objects per
+class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a chunk view: one box per chunk
+and copy, grouped split → group (a group of more than 20 chunks fills the card's width), present, missing, or a
+conflict (another hash than another copy holds); hover for a chunk's details, its box is outlined in every copy's row.
+Click a chunk, a group or a split to select (Shift, Ctrl or Cmd add): the selected chunks are ringed in every row (up
+to 40), and a pane at the bottom of the screen shows them (one chunk: its details), their objects per class, and
+**Sync to** (tick the copies that lack chunks, an absent copy too; each chunk is copied from a copy that holds it) and
+**Remove from** (tick copies; asks first, and a second, explicit time for chunks that no unticked copy holds alike).
+**Done** puts the pane away (a click on a chunk brings it back), **Clear** ends the selection. **Build** and **Add
 parts** (the parts no copy holds, preselected) open the build job's form with the parts each copy holds marked. These
 start the project's jobs `data.sync` (`src`, `dst`: the copies' URIs, `splits`, `chunks`), `data.remove` (`location`,
 `splits`, `chunks`, `allow_last_copy`) and the build job, one job per split with the chunk names (never an empty list,

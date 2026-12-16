@@ -1576,7 +1576,8 @@ fn nuscenes_descriptor(stream: &Path, local_parts: &[&str], train_items: u64, re
 /// r2 lacks the first and holds chunk 5 with another hash (a conflict); r2's notes and compare pass through
 fn with_chunks(mut d: Value, n: usize) -> Value {
     let hash = |i: usize| format!("{i:012x}");
-    let entry = |i: usize, group: &str| json!({"name": format!("chunk-0-{i}.bin"), "group": group, "items": 15, "bytes": 61_000_000, "sha256": hash(i)});
+    // With the objects per class of the taxonomy (car, pedestrian)
+    let entry = |i: usize, group: &str| json!({"name": format!("chunk-0-{i}.bin"), "group": group, "items": 15, "bytes": 61_000_000, "sha256": hash(i), "classes": [20 + i % 7, i % 5]});
     let train: Vec<Value> = (0..n).map(|i| entry(i, &(i / 112 + 1).to_string())).collect();
     let val: Vec<Value> = (0..3).map(|i| entry(i, "1")).collect();
     let held = |entries: &[Value], keep: &dyn Fn(usize) -> bool, other: Option<usize>| -> Value {
@@ -2149,8 +2150,10 @@ async fn web_pages_have_no_errors() {
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");
-    // The chunk view: a box per chunk and copy, the click on a group header selected its chunks
-    assert!(stdout.lines().any(|l| l.contains("chunk boxes: 2236") && l.contains("selected: 112 chunks")), "{stdout}");
+    // The chunk view: a box per chunk and copy, the click on a group header selected its chunks and opened the pane
+    // with their objects per class and the copies to remove them from (group 1: r2 lacks all but one)
+    let pane = |l: &str| l.contains("chunk boxes: 2236") && l.contains("112 chunks") && l.contains("objects per class");
+    assert!(stdout.lines().any(|l| pane(l) && l.contains("sync to") && l.contains("remove from")), "{stdout}");
 }
 
 fn hex(s: &str) -> Vec<u8> {

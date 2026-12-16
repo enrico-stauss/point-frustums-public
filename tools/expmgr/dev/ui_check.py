@@ -68,7 +68,7 @@ def main() -> int:
                 # The chunk view (if the dataset has one): select the first group, with the time the redraw took
                 steps.append(
                     {
-                        "eval": "(() => { const g = document.querySelector('.ck-card [data-g]'); if (!g) return 'no chunk view'; const t = performance.now(); g.click(); return 'chunk boxes: ' + document.querySelectorAll('.ck-card [data-c]').length + ' in ' + Math.round(performance.now() - t) + ' ms; ' + document.querySelector('.ck-actions').innerText.toLowerCase(); })()",
+                        "eval": "(() => { const g = document.querySelector('.ck-card [data-g]'); if (!g) return 'no chunk view'; const t = performance.now(); g.click(); return 'chunk boxes: ' + document.querySelectorAll('.ck-card [data-c]').length + ' in ' + Math.round(performance.now() - t) + ' ms; ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase(); })()",
                         "settle": 0.5,
                     }
                 )
