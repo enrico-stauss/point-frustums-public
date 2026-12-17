@@ -2171,14 +2171,14 @@ async fn web_pages_have_no_errors() {
     assert!(stdout.lines().any(shown), "{stdout}");
     // The groups card: ten groups of one part each, all parts built; group 1 is held by the local copy, r2 holds one
     // of its 115 chunks (112 train, 3 val: a train chunk), the local copy lacks the train chunks of group 10. Per copy
-    // the counts it holds per split, then the group's legend
+    // the counts it holds per split
     let groups = stdout.lines().find(|l| l.contains("\"groups: ")).unwrap_or_default();
-    let row = "local all \\u00b7 all r2 1/112 \\u00b7 none train 112 val 3";
+    let row = "local all \\u00b7 all r2 1/112 \\u00b7 none";
     assert!(groups.contains("1 part 1") && groups.contains(row) && groups.contains("is built"), "{groups}");
-    // A click on the val legend entry of group 1 selects its 3 val chunks (and marks it and the card's val entry, the
+    // A click on the val underline of group 1 selects its 3 val chunks (and marks the card's val entry: they are the
     // only val chunks); the pane offers to remove them from the local copy
     let split = stdout.lines().find(|l| l.contains("split selected: ")).unwrap_or_default();
-    assert!(split.contains("split selected: 3 chunks") && split.contains("remove from") && split.contains("marked 2"), "{split}\n{stdout}");
+    assert!(split.contains("split selected: 3 chunks") && split.contains("remove from") && split.contains("marked 1"), "{split}\n{stdout}");
     // A click on a group opens its chunks over the page (a box per chunk and copy); Select all there opens the pane with
     // their objects per class and the copies to sync them to (r2 lacks all but one) and remove them from
     assert!(stdout.lines().any(|l| l.contains("group open: 230 chunk boxes")), "{stdout}");

@@ -184,8 +184,8 @@ function groupBlock(g, gi, model, label, splitIdx) {
   const { sync, remove } = selectionActions(model, new Set(g.chunks.map((c) => c.key)));
   const about = [countText(g.chunks), g.parts.length ? labelRange(g.parts.map((p) => label.get(p))) : "", Object.entries(bySplit).map(([sp, n]) => `${esc(sp)} ${n.toLocaleString("en-US")}`).join(" · ") + " samples"].filter(Boolean);
   // One bar per copy: per split a stretch as wide as its share of the group's chunks, apart by a gap, underlined in
-  // the split's colour (the legend below names it). A stretch, its underline or its legend entry select the group's
-  // chunks of that split (a click adds or takes them away again, so several can be selected without a modifier key)
+  // the split's colour (the card's legend names it). A stretch or its underline select the group's chunks of that
+  // split (a click adds or takes them away again, so several can be selected without a modifier key)
   const splits = [...new Set(g.chunks.map((c) => c.split))].map((split) => ({ split, chunks: g.chunks.filter((c) => c.split === split) }));
   const pick = (sp) => `data-gsel="${gi}" data-s="${esc(sp.split)}" data-toggle`;
   const seg = (sp, inner, cls = "") => `<span class="grp-seg ${cls}" ${pick(sp)} style="flex:${sp.chunks.length} 1 0px" title="${esc(sp.split)}: ${countText(sp.chunks)} (click to select, again to take out)">${inner}</span>`;
@@ -200,12 +200,11 @@ function groupBlock(g, gi, model, label, splitIdx) {
   };
   const underline = `<span></span><span class="grp-bars ul">${splits.map((sp) => seg(sp, "", `ul s${splitIdx.get(sp.split) ?? 0}`)).join("")}</span><span></span>`;
   const copies = [...model.locs.map(row), underline];
-  const legend = splits.map((sp) => `<button class="grp-leg" ${pick(sp)} title="Select the ${countText(sp.chunks)} of group ${esc(groupName(g.group))} in ${esc(sp.split)} (click again to take them out)"><i class="sw s${splitIdx.get(sp.split) ?? 0}"></i>${esc(sp.split)} <span class="faint">${sp.chunks.length.toLocaleString("en-US")}</span></button>`);
   const acts = `${sync.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to copy them to">Sync…</button>` : ""}${remove.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to remove them from">Remove…</button>` : ""}`;
   return `<div class="grp">
     <div class="grp-head"><button class="grp-open" data-gopen="${gi}" title="Show the group's chunks"><b>${esc(groupName(g.group))}</b>${g.parts.length ? ` <span class="small faint">${g.parts.length === 1 ? "part" : "parts"} ${esc(span(g.parts))}</span>` : ""} <span class="faint">›</span></button><span class="grow"></span><span class="grp-acts">${acts}</span></div>
     ${about.length ? `<div class="small faint grp-about" title="${esc(g.parts.map((p) => label.get(p)).join("\n"))}">${about.join(" · ")}</div>` : ""}
-    <div class="grp-copies">${copies.join("")}</div><div class="grp-legend">${legend.join("")}</div></div>`;
+    <div class="grp-copies">${copies.join("")}</div></div>`;
 }
 
 /* The chunks of the open group, over the page (from the bottom on a phone); the selection pane opens over it */
@@ -303,7 +302,7 @@ export function chunkCard(desc, stream, jobs = []) {
   const splitKeys = model.splits.map((x) => `<button class="grp-leg" data-ssel="${esc(x.split)}" data-toggle title="Select the ${countText(x.chunks)} of ${esc(x.split)} in every group (click again to take them out)"><i class="sw s${splitIdx.get(x.split)}"></i>${esc(x.split)}</button>`).join("");
   return `<div class="card section ck-card${keys.size ? " has-sel" : ""}" data-card="${esc(cardId)}"><div class="row" style="flex-wrap:wrap"><h3 class="grow">Groups <span class="faint small">${esc(stream.id)}</span></h3>
       <button data-all title="Select every chunk of the stream">Select all</button></div>
-    <div class="small faint">A group is one build run, named by the parts it covered. Per copy one stripe per chunk: <span class="nowrap"><i class="swatch present"></i> present</span> <span class="nowrap"><i class="swatch missing"></i> missing</span> <span class="nowrap"><i class="swatch pending"></i> job pending</span> <span class="nowrap"><i class="swatch conflict"></i> conflict</span>. Per split a stretch of the bar, as wide as its share, underlined in its colour. Click a split (its stretch or legend entry) to select it, again to take it out; a group's name for its chunks.</div>
+    <div class="small faint">A group is one build run, named by the parts it covered. Per copy one stripe per chunk: <span class="nowrap"><i class="swatch present"></i> present</span> <span class="nowrap"><i class="swatch missing"></i> missing</span> <span class="nowrap"><i class="swatch pending"></i> job pending</span> <span class="nowrap"><i class="swatch conflict"></i> conflict</span>. Per split a stretch of the bar, as wide as its share, underlined in its colour. Click a stretch to select a group's split, a legend entry for the split in every group, again to take it out; a group's name for its chunks.</div>
     <div class="grp-legend">${splitKeys}</div>
     ${unlisted.length ? `<div class="small faint">${unlisted.join(", ")}: no chunk list in the descriptor (not shown).</div>` : ""}
     <div class="grps">${groups.map((g, gi) => groupBlock(g, gi, model, label, splitIdx)).join("")}</div>${note}
