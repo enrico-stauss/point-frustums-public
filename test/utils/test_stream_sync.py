@@ -200,6 +200,18 @@ def test_commit_order(tmp_path, bucket, monkeypatch):
         assert catalog_at < counts_at < position[f"{split}/index.json"]
 
 
+def test_progress_for_expmgr(tmp_path, bucket, monkeypatch):
+    """Ensure that the sync started as an expmgr job writes its progress (bytes copied of all) to EXPMGR_PROGRESS."""
+    progress = tmp_path / "progress.json"
+    monkeypatch.setenv("EXPMGR_PROGRESS", str(progress))
+    src = make_stream(tmp_path / "src", big=False)
+    assert stream_sync.main([str(src), bucket]) == stream_sync.EXIT_DONE
+    state = json.loads(progress.read_text())
+    assert state["unit"] == "bytes" and state["phase"] == "metadata" and state["safe_to_cancel"] is True
+    assert state["total"] > 0 and state["done"] == state["total"]
+    assert not (tmp_path / "progress.json.tmp").exists()
+
+
 def test_no_secret_in_logs(tmp_path, bucket, capsys, caplog):
     """Ensure that neither the logs nor the written files hold the secret of the credentials."""
     secret = os.environ["AWS_SECRET_ACCESS_KEY"]
