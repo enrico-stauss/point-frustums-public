@@ -220,7 +220,10 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .grp-open:hover { background: var(--surface-2); }
 .grp-about { margin: 0 0 4px; overflow-wrap: anywhere; }
 .grp-acts { display: flex; gap: 6px; }
-.grp-copies { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 3px 8px; align-items: center; }
+/* The copies' rows as close as lines of text: no gap, 18 px per row; a bar fills it but for 2 px */
+.grp-copies { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 0 8px; align-items: center; line-height: 18px; }
+.grp-copies .ck-lname, .grp-copies .grp-n { line-height: 18px; }
+.grp-copies .grp-bar { height: 16px; }
 /* One bar per copy, a stretch per split (flex-grow = its chunks, so the widths show the ratio), apart by a gap; the
    underline below in the split's colour: neon colours that no chunk state uses, named by the legend */
 :root { --split-0: #ff2bd6; --split-1: #f6ff00; --split-2: #00e5ff; --split-3: #ff7a00; }
@@ -228,7 +231,7 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .grp-seg { display: block; min-width: 28px; cursor: pointer; padding: 3px; margin: -3px; border-radius: 3px; }
 .grp-seg:hover { background: var(--surface-2); }
 .grp-seg.on { box-shadow: 0 0 0 2px var(--accent); }
-.grp-bars.ul { margin-top: -1px; }
+.grp-bars.ul { margin-top: 1px; }
 .grp-bars.ul .grp-seg { height: 1px; padding: 0; margin: 0; border-radius: 1px; box-sizing: content-box; }
 /* The neon glow: the colour itself, blurred around the line */
 .ul.s0, .sw.s0 { box-shadow: 0 0 3px var(--split-0); } .ul.s1, .sw.s1 { box-shadow: 0 0 3px var(--split-1); }
