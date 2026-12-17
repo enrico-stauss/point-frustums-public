@@ -509,6 +509,49 @@ async fn devices_pair_and_networks_are_enforced() {
     assert_eq!(call(Method::GET, "/api/groups", phone, Some(secret)).await.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A preview (`serve --read-only`) next to the real server: it reads, refuses changes but logins, and its login
+/// cookie is named after its port, so that logging in there keeps the browser's session of the real server
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_preview_refuses_changes() {
+    let repo = project();
+    let h = harness_tuned(repo.path(), None, |s| {
+        s.read_only = true;
+        s.bind = "0.0.0.0:8771".into();
+    })
+    .await;
+    assert_eq!(h.get("/api/system").await["read_only"], true);
+    assert!(h.get("/api/experiments").await.is_array());
+    for (method, path, body) in [
+        (Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})),
+        (Method::PUT, "/api/queue", json!({"order": []})),
+        (Method::POST, "/api/queue/hold", json!({})),
+        (Method::POST, "/api/jobs", json!({"kind": "toy.job"})),
+        (Method::POST, "/api/reload", json!({})),
+    ] {
+        let (status, v) = h.call(method.clone(), path, Some(body), true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {v}");
+        assert!(v.to_string().contains("read-only preview"), "{v}");
+    }
+    // Logging in works: a pairing code, redeemed by the login form, sets a cookie named after the port
+    let code = h.send(Method::POST, "/api/pair", json!({"label": "phone"})).await["code"].as_str().unwrap().to_string();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/login")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("code={code}&next=/")))
+        .unwrap();
+    let r = h.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(cookie.starts_with("expmgr_session_8771="), "{cookie}");
+    let secret = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+    let req = Request::builder().uri("/api/system").header("Cookie", format!("expmgr_session_8771={secret}")).body(Body::empty()).unwrap();
+    assert_eq!(h.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    // The real server's cookie name is not this server's
+    let req = Request::builder().uri("/api/system").header("Cookie", format!("expmgr_session={secret}")).body(Body::empty()).unwrap();
+    assert_eq!(h.router.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
 /// The machine crashes during a training: the server and the training die together. The next server finds the
 /// training interrupted, holds the queue, and on "resume" continues the training from its checkpoint (in the same log
 /// directory) before the experiment that waited behind it.

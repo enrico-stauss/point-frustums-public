@@ -49,6 +49,8 @@ export async function refreshSched() {
     else if (s.queue_waiting) morph(el, `<span class="badge stalled">waiting</span> <span title="${esc(s.queue_waiting.reason)}">for a job that writes its data</span> · ${s.queue.length} queued`);
     else morph(el, `<span class="faint">idle${s.queue.length ? ` · ${s.queue.length} queued` : ""}</span>`);
     if (s.external_processes.length && s.active.length === 0 && !s.blocked_by_external) el.innerHTML += ` <span class="faint">· external training running</span>`;
+    // A read-only preview (serve --read-only) says so on every page: its buttons do nothing
+    if (s.read_only) el.innerHTML = `<span class="badge queued" title="A snapshot of the real server's state; it starts nothing and refuses changes">read-only preview</span> ` + el.innerHTML;
   } catch (e) { /* offline */ }
 }
 setInterval(() => { if (document.visibilityState === "visible") refreshSched(); }, 10000);

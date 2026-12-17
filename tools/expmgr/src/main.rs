@@ -3,7 +3,7 @@
 //! `expmgr serve` runs the server (scheduler + web UI + API); every other subcommand is a client of the API (JSON
 //! output, for scripts and agents). See tools/expmgr/README.md.
 
-use expmgr::{api, app, cli, settings};
+use expmgr::{api, app, cli, db, settings};
 
 use std::path::PathBuf;
 
@@ -51,6 +51,11 @@ enum Command {
         /// Skip the import of the legacy TensorBoard runs at startup
         #[arg(long)]
         no_import: bool,
+        /// A preview next to the real server (e.g. --bind 0.0.0.0:8771): shows a snapshot of the real state's database
+        /// (taken at start into <state>/preview, unless --state is given) and the real runs and data, starts nothing
+        /// (no queue, no jobs, no import) and refuses every request that changes something but logging in
+        #[arg(long)]
+        read_only: bool,
         /// expmgr's state directory (default: project.state of expmgr.toml, else <repo>/training_logs/expmgr); a
         /// separate state makes a separate instance
         #[arg(long)]
@@ -92,10 +97,23 @@ async fn main() -> Result<()> {
         settings
     };
     match args.command {
-        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, state, experiments } => {
+        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments } => {
             if let Some(p) = state {
                 std::fs::create_dir_all(&p)?;
                 settings.state = p.canonicalize()?;
+            } else if read_only {
+                // The preview's own state: a snapshot of the real database (its queue, experiments, jobs), the real
+                // state untouched; logins of the preview are its own
+                let real = settings.db_path();
+                settings.state = settings.state.join("preview");
+                std::fs::create_dir_all(&settings.state)?;
+                if real.exists() {
+                    db::snapshot(&real, &settings.db_path())?;
+                }
+            }
+            if read_only {
+                settings.read_only = true;
+                settings.caffeinate = false;
             }
             if let Some(p) = experiments {
                 std::fs::create_dir_all(&p)?;
@@ -117,7 +135,7 @@ async fn main() -> Result<()> {
             if let Some(p) = python {
                 settings.python = p;
             }
-            serve(settings, &bind, !no_import).await
+            serve(settings, &bind, !no_import && !read_only).await
         }
         Command::Open => {
             let client = cli::Client::new(&args.url, &client_key(&settings)?);
@@ -154,15 +172,17 @@ fn client_key(settings: &settings::Settings) -> Result<String> {
 }
 
 async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result<()> {
-    if settings.caffeinate {
+    if settings.caffeinate && !settings.read_only {
         keep_awake();
     }
     // Before anything touches the state: refuse a second server on it, and a taken port
     let _lock = settings::lock_state(&settings.state)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = app::App::new(settings)?;
-    let seeded = app.seed_ext_cache().await.unwrap_or(0);
-    tracing::info!("extension cache: {seeded} new entries from existing worktrees");
+    if !app.settings.read_only {
+        let seeded = app.seed_ext_cache().await.unwrap_or(0);
+        tracing::info!("extension cache: {seeded} new entries from existing worktrees");
+    }
     if import {
         let a = app.clone();
         tokio::spawn(async move {
@@ -172,7 +192,11 @@ async fn serve(settings: settings::Settings, bind: &str, import: bool) -> Result
             }
         });
     }
-    tokio::spawn(app.clone().scheduler());
+    if app.settings.read_only {
+        tracing::info!("read-only preview: no scheduler, no jobs, no changes");
+    } else {
+        tokio::spawn(app.clone().scheduler());
+    }
     let allowed: Vec<String> = app.settings.allow.iter().map(|n| n.to_string()).collect();
     tracing::info!("listening on http://{bind}  (other devices from: {})  pair a device: expmgr pair",
         if allowed.is_empty() { "none".into() } else { allowed.join(", ") });

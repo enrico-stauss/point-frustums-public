@@ -2,8 +2,6 @@
 
 use super::*;
 
-const COOKIE: &str = "expmgr_session";
-
 /// Where a request comes from: `local` = this machine, not through a proxy (requests without connection info, i.e.
 /// tests, count as local)
 #[derive(Clone, Debug)]
@@ -37,7 +35,20 @@ pub(super) async fn network(State(app): S, mut request: Request, next: Next) -> 
     next.run(request).await
 }
 
-fn presented_secret(headers: &HeaderMap) -> Option<String> {
+/// A read-only preview (`serve --read-only`) answers what reads and refuses what changes: every method but GET and
+/// HEAD, except logging in, pairing and ending a session (they touch only the preview's own state)
+pub(super) async fn read_only(State(app): S, request: Request, next: Next) -> Response {
+    if app.settings.read_only && !matches!(*request.method(), Method::GET | Method::HEAD) {
+        let path = request.uri().path();
+        let login = path == "/login" || path == "/api/pair" || path.starts_with("/api/sessions/");
+        if !login {
+            return ApiError(StatusCode::FORBIDDEN, "read-only preview: changes are made on the real server".into()).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+fn presented_secret(headers: &HeaderMap, cookie: &str) -> Option<String> {
     if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(t) = v.strip_prefix("Bearer ") {
             return Some(t.trim().to_string());
@@ -48,7 +59,7 @@ fn presented_secret(headers: &HeaderMap) -> Option<String> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .filter_map(|kv| kv.trim().strip_prefix(&format!("{COOKIE}=")).map(str::to_string))
+        .filter_map(|kv| kv.trim().strip_prefix(&format!("{cookie}=")).map(str::to_string))
         .next()
 }
 
@@ -57,7 +68,7 @@ pub(super) async fn auth(State(app): S, mut request: Request, next: Next) -> Res
         return next.run(request).await;
     }
     let peer = Peer::of(&request);
-    match presented_secret(request.headers()).and_then(|t| app.auth.check(&t, peer.local, peer.ip_text().as_deref())) {
+    match presented_secret(request.headers(), &app.settings.cookie_name()).and_then(|t| app.auth.check(&t, peer.local, peer.ip_text().as_deref())) {
         Some(session) => {
             request.extensions_mut().insert(session);
             next.run(request).await
@@ -66,10 +77,10 @@ pub(super) async fn auth(State(app): S, mut request: Request, next: Next) -> Res
     }
 }
 
-fn session_cookie(secret: &str, secure: bool) -> HeaderValue {
+fn session_cookie(cookie: &str, secret: &str, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
     let age = crate::auth::SESSION_SECS as u64;
-    HeaderValue::from_str(&format!("{COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")).unwrap()
+    HeaderValue::from_str(&format!("{cookie}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")).unwrap()
 }
 
 fn is_https(headers: &HeaderMap) -> bool {
@@ -90,7 +101,7 @@ fn redeem(app: &App, code: &str, next: Option<&str>, headers: &HeaderMap, peer: 
         Ok(secret) => {
             tracing::info!("paired a device ({}) from {:?}", crate::auth::device_label(ua), peer.ip);
             let mut r = Redirect::to(&local_target(next)).into_response();
-            r.headers_mut().insert(header::SET_COOKIE, session_cookie(&secret, is_https(headers)));
+            r.headers_mut().insert(header::SET_COOKIE, session_cookie(&app.settings.cookie_name(), &secret, is_https(headers)));
             r
         }
         Err(e) => {
@@ -118,11 +129,12 @@ pub(super) async fn login_form(State(app): S, Extension(peer): Extension<Peer>, 
 }
 
 pub(super) async fn logout(State(app): S, headers: HeaderMap) -> Response {
-    if let Some(secret) = presented_secret(&headers) {
+    let cookie = app.settings.cookie_name();
+    if let Some(secret) = presented_secret(&headers, &cookie) {
         app.auth.end(&secret);
     }
     let mut r = Redirect::to("/login").into_response();
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("expmgr_session=; Path=/; Max-Age=0"));
+    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!("{cookie}=; Path=/; Max-Age=0")).unwrap());
     r
 }
 
