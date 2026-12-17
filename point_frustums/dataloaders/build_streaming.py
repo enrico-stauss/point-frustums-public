@@ -331,7 +331,8 @@ def _flatten(config: dict) -> dict:
 
 def check_build_config(output_dir: str, dataset_config: DatasetConfig, chunk_bytes: Optional[int | str]) -> None:
     """
-    Compare the stored-sample settings with the build_config.yaml of output_dir and refuse to append on any difference.
+    Compare the stored-sample settings and the chunk size with the build_config.yaml of output_dir and refuse to append
+    on any difference.
     If there is none yet, write it from the current settings: these are pinned from the first build on (streams built
     before build_config.yaml existed are assumed to match the current settings).
     """
@@ -350,8 +351,10 @@ def check_build_config(output_dir: str, dataset_config: DatasetConfig, chunk_byt
                 f"The dataset settings differ from {path}, the stored samples would not match:\n  "
                 + "\n  ".join(differences)
             )
-        if str(pinned.get("chunk_bytes")) != str(chunk_bytes):
-            logger.warning(f"chunk_bytes {chunk_bytes} differs from {pinned.get('chunk_bytes')} of {path}")
+        if pinned.get("chunk_bytes") is not None and str(pinned["chunk_bytes"]) != str(chunk_bytes):
+            raise RuntimeError(
+                f"chunk_bytes {chunk_bytes} differs from {pinned['chunk_bytes']} of {path}: a stream keeps one chunk size"
+            )
         return
     if storage.exists(storage.join(output_dir, STATE_FILE)):
         logger.warning(f"{output_dir} has no {BUILD_CONFIG_FILE} yet, pinning the current settings")

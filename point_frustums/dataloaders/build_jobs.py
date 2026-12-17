@@ -16,13 +16,15 @@ the disk space does not suffice.
     python -m point_frustums.dataloaders.build_jobs remove --location LOC [--splits ..] [--groups ..] [--chunks ..]
         [--allow-last-copy] [--local-streams DIR]
 
-check-build (nuscenes.build; params: version, parts, target, local, bucket, num_workers, source_dir) builds into the
+check-build (nuscenes.build; params: version, parts, target, local, bucket, num_workers, source_dir, chunk_bytes,
+keep_raw) builds into the
 local stream, into the bucket, or both (a local build with --mirror to the bucket); v1.0-mini ignores the parts and
 optimizes the files on disk. It refuses the parts whose chunks the catalog of the output holds (a group "1-5" covers
-the parts 1 to 5) and a stream pinned to another version (build_config.yaml), and warns about parts that another copy
+the parts 1 to 5) and a stream pinned to another version or chunk size (build_config.yaml), and warns about parts that another copy
 of the stream holds (a copy there is cheaper than a build, and a build next to it gives chunks of the same names with
-other content). The disk space it asks for: the raw files of the largest part in the data root, and the stored size of
-the parts in a local output (the mean over the groups of its catalog, else a default).
+other content). The disk space it asks for: the raw files of the largest part in the data root (of all parts with
+keep_raw: they stay), and the stored size of the parts in a local output (the mean over the groups of its catalog, else
+a default).
 
 verify (params: output, fix) checks that the index.json, target_counts.pt, build_state.json and build_config.yaml of a
 stream agree and lists the chunks that the index does not reference or that are missing; with --fix it deletes the
@@ -71,6 +73,9 @@ from point_frustums.utils import catalog, storage, stream_sync
 DATASET, VERSION = "NuScenes", "v1.0-trainval"
 VERSIONS = ("v1.0-trainval", "v1.0-mini")
 TARGETS = ("local", "bucket", "both")
+# The chunk sizes the build job offers (litdata's chunk_bytes); a stream keeps the size of its first build
+CHUNK_SIZES = ("32MB", "64MB", "128MB", "256MB")
+DEFAULT_CHUNK_BYTES = "64MB"
 DEFAULT_LOCAL, DEFAULT_BUCKET = "litdata/nuscenes-trainval-lidar", "s3://nuscenes-trainval/nuscenes-trainval-lidar"
 CONFIG = "configs/point_frustums.yaml"
 # Measured on part 3 (litdata/build-part3.log): 20.1GB extracted from a 14.9GB archive at 21.4MiB/s, then ~7min to
@@ -197,6 +202,9 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
     output, mirror = (bucket, None) if target == "bucket" else (local, bucket if target == "both" else None)
     source_dir = os.path.abspath(params["source_dir"]) if params.get("source_dir") else None
     num_workers = int(params.get("num_workers") or 2)
+    chunk_bytes, keep_raw = params.get("chunk_bytes") or DEFAULT_CHUNK_BYTES, bool(params.get("keep_raw"))
+    if chunk_bytes not in CHUNK_SIZES:
+        errors.append(f"chunk_bytes: one of {', '.join(CHUNK_SIZES)}, not {chunk_bytes}")
     if source_dir is not None and not os.path.isdir(source_dir):
         errors.append(f"source_dir {source_dir} does not exist")
     if errors:
@@ -215,6 +223,9 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
         errors.append(f"parts {format_parts(already)} of {output} are built already; choose parts it lacks")
     if (pinned_version := ((pinned or {}).get("dataset") or {}).get("version")) not in (None, version):
         errors.append(f"{output} holds a {pinned_version} stream; build {version} into another local or bucket")
+    # One chunk size per stream: chunks of another size next to them would make a stream of mixed chunks
+    if (pinned_chunks := (pinned or {}).get("chunk_bytes")) is not None and str(pinned_chunks) != chunk_bytes:
+        errors.append(f"{output} is built with chunk_bytes {pinned_chunks}; build with it or into another stream")
     if in_progress := state.get("in_progress"):
         warnings.append(
             f"part {in_progress.get('part')} is in progress since {in_progress.get('since')} (or was interrupted)"
@@ -243,7 +254,8 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
         )
     archives = [size or DEFAULT_ARCHIVE_BYTES for size in sizes.values()]
     # The raw files of one part at a time; chunks into a bucket are only staged locally
-    disk = [{"path": data_root, "bytes": round(max(archives, default=0) * RAW_PER_ARCHIVE_BYTE)}]
+    raw = sum(archives) if keep_raw else max(archives, default=0)
+    disk = [{"path": data_root, "bytes": round(raw * RAW_PER_ARCHIVE_BYTE)}]
     if not storage.is_remote(output):
         disk.append({"path": output, "bytes": stored_bytes_per_part(catalogs) * len(parts)})
     estimate_s = sum(
@@ -254,7 +266,8 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
     argv = [*NICE, sys.executable, "-m", "point_frustums.dataloaders.build_streaming", "--output", output]
     argv += ["--parts", format_parts(parts)] if parts else []
     argv += ["--mirror", mirror] if mirror is not None else []
-    argv += ["--num-workers", str(num_workers)]
+    argv += ["--num-workers", str(num_workers), "--chunk-bytes", chunk_bytes]
+    argv += ["--keep-raw"] if keep_raw else []
     argv += ["--source-dir", source_dir] if source_dir is not None else []
     argv += _profile_args(params)
     argv += ["--config", config, f"--data.dataset.version={version}"]

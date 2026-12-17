@@ -5,6 +5,7 @@ import tarfile
 
 import pytest
 import torch
+import yaml
 
 from point_frustums import ROOT_DIR
 from point_frustums.dataloaders import build_jobs, build_streaming
@@ -126,6 +127,36 @@ def test_check_build_both_and_mini(tmp_path, check_env):
     refused = build_jobs.check_build({**params, "version": "v1.0-mini"})
     assert not refused["ok"] and "holds a v1.0-trainval stream; build v1.0-mini into another" in refused["errors"][0]
     assert not build_jobs.check_build({**params, "target": "both", "bucket": str(tmp_path)})["ok"]
+
+
+def test_check_build_chunk_size_and_keep_raw(tmp_path, check_env):
+    """Ensure that the chunk size and keep_raw reach the build, and that another size than the stream's is refused."""
+    data_root, sizes = check_env
+    output = tmp_path / "stream"
+    _stream(output, {"1": {}, "2": {}})
+    for part in (3, 4):
+        sizes[build_streaming.part_url("v1.0-trainval", part)] = 10_000_000_000
+    params = {"parts": ["3", "4"], "target": "local", "local": str(output), "num_workers": 2}
+
+    result = build_jobs.check_build(params)
+    assert result["ok"] and result["argv"][result["argv"].index("--chunk-bytes") + 1] == "64MB"
+    assert "--keep-raw" not in result["argv"]
+    # Kept raw files add up over the parts
+    kept = build_jobs.check_build({**params, "keep_raw": True, "chunk_bytes": "128MB"})
+    assert (
+        kept["ok"] and "--keep-raw" in kept["argv"] and kept["argv"][kept["argv"].index("--chunk-bytes") + 1] == "128MB"
+    )
+    assert kept["disk"][0] == {
+        "path": str(data_root),
+        "bytes": round(2 * 10_000_000_000 * build_jobs.RAW_PER_ARCHIVE_BYTE),
+    }
+    assert not build_jobs.check_build({**params, "chunk_bytes": "1GB"})["ok"]
+
+    # A stream pinned to 64MB takes no other size
+    (output / build_streaming.BUILD_CONFIG_FILE).write_text(yaml.safe_dump({"chunk_bytes": "64MB"}))
+    assert build_jobs.check_build({**params, "chunk_bytes": "64MB"})["ok"]
+    refused = build_jobs.check_build({**params, "chunk_bytes": "128MB"})
+    assert not refused["ok"] and "is built with chunk_bytes 64MB" in refused["errors"][0]
 
 
 def test_stored_bytes_per_part():
