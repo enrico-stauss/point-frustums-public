@@ -168,9 +168,12 @@ A stream with a chunk catalog (`catalog` per split: name, group, items, bytes, h
 class of the taxonomy; per copy `chunks`: name to hash, empty for an absent copy) gets a **Groups** card: per build
 group (a chunk's `group`: one build run, named by the parts it covered) a head with the parts, their archive labels,
 chunks, size and samples per split, **Sync…** / **Remove…** (select the group's chunks and open the pane below), and per
-split a column: per copy a bar of fixed length with one stripe per chunk (present, missing, conflict, pending job) and
-the count it holds. A click on a split's name or stripes selects the group's chunks of that split, a second click takes
-them out again; several splits and groups add up without a modifier key (e.g. val of two groups, to remove from one copy);
+copy one bar of fixed length with one stripe per chunk (present, missing, conflict, pending job): per split a stretch
+as wide as its share of the group's chunks, apart by a gap and underlined in the split's neon colour (named by the
+legend; no chunk state uses these colours), and per split the count the copy holds. A click on a split's stretch,
+underline or legend entry selects the group's chunks of that split, a second click takes them out again; several splits
+and groups add up without a modifier key (e.g. val of two groups, to remove from one copy); the card's legend selects a
+split in every group;
 below, the parts no copy holds. Without a catalog a Parts card lists the part tags each copy reports.
 A click on a group opens its chunks over the page (from the bottom; Close or Esc): one box per chunk and copy, per
 split (a split of more than 20 chunks fills the width), present, missing, or a conflict (another hash than another
