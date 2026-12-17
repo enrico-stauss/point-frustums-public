@@ -74,7 +74,7 @@ def main() -> int:
                 # One split of a group: a click on its head selects its chunks, a second group's adds to them
                 steps.append(
                     {
-                        "eval": "(() => { const v = [...document.querySelectorAll('.ck-card .grp-split')].filter((b) => b.dataset.s === 'val'); if (!v.length) return 'no split heads'; v[0].click(); const one = document.querySelector('.ck-sheet')?.innerText.split('\\n')[0]; if (v[1]) v[1].click(); const r = 'split selected: ' + one + ' then ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase().replace(/\\s+/g, ' ') + ' | marked ' + document.querySelectorAll('.grp-split.on').length; document.querySelector('[data-clear]')?.click(); return r; })()",
+                        "eval": "(() => { const v = [...document.querySelectorAll('.ck-card .grp-bars.ul .grp-seg')].filter((b) => b.dataset.s === 'val'); if (!v.length) return 'no split heads'; v[0].click(); const one = document.querySelector('.ck-sheet')?.innerText.split('\\n')[0]; if (v[1]) v[1].click(); const r = 'split selected: ' + one + ' then ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase().replace(/\\s+/g, ' ') + ' | marked ' + document.querySelectorAll('.grp-leg.on').length; document.querySelector('[data-clear]')?.click(); return r; })()",
                         "settle": 0.5,
                     }
                 )
@@ -86,6 +86,13 @@ def main() -> int:
                     }
                 )
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-group.png")})
+                # The open group's legend: val selects only this group's val chunks
+                steps.append(
+                    {
+                        "eval": "(() => { const b = document.querySelector('.ck-ov-legend [data-s=\\'val\\']'); if (!b) return 'overlay legend: none'; b.click(); const r = 'overlay legend: ' + (document.querySelector('.ck-sheet')?.innerText.split('\\n')[0] || 'no pane'); b.click(); return r; })()",
+                        "settle": 0.3,
+                    }
+                )
                 # Select the open group: the pane opens over it with its objects per class and actions
                 steps.append(
                     {
