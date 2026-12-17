@@ -7,8 +7,9 @@ metadata, the scenes covered by the stream and panels (objects by range, objects
     python -m point_frustums.dataloaders.describe --stream litdata/nuscenes-trainval-lidar \\
         [--remote s3://<bucket>/nuscenes-trainval-lidar --remote-id r2 --profile pf-r2-ro] [--output PATH]
 
-    # Full mode loads the metadata of the dataset of the training config (on trainval: minutes and GBs of RAM)
-    python -m point_frustums.dataloaders.describe --stream ... --full --config configs/point_frustums.yaml
+    # Full mode loads the metadata of the stream's dataset version (on trainval: minutes and GBs of RAM); the dataset
+    # settings come from the stream's build_config.yaml, no training config is read
+    python -m point_frustums.dataloaders.describe --stream ... --full
 
 Quick mode reads only index.json, target_counts.pt, catalog.json, build_state.json and build_config.yaml of each
 location; the metadata totals and panels are carried over from the previous descriptor (a panel holds the fingerprint
@@ -61,6 +62,7 @@ from point_frustums.dataloaders.build_streaming import (
     STATE_FILE,
     git_commit,
     part_archive,
+    stream_datamodule,
 )
 from point_frustums.dataloaders.sampling import TARGET_COUNTS_FILE
 from point_frustums.utils import catalog, storage
@@ -489,8 +491,9 @@ def write_descriptor(descriptor: dict, path: str) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0],
-        epilog="All other arguments are passed to the LightningCLI (e.g. --config configs/point_frustums.yaml) to "
-        "configure the datamodule; required by --full.",
+        epilog="--full reads the dataset settings from the stream's build_config.yaml. For a stream without one, all "
+        "other arguments are passed to the LightningCLI (e.g. --config configs/point_frustums.yaml) to configure the "
+        "datamodule.",
     )
     parser.add_argument("--stream", required=True, help="Local directory of the litdata stream")
     parser.add_argument("--remote", default=None, help="s3://bucket/prefix of the remote copy of the stream")
@@ -509,11 +512,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args, cli_args = parser.parse_known_args(argv)
     if args.remote is not None and not storage.is_remote(args.remote):
         parser.error("--remote must be an s3:// URL")
-    if args.full and not cli_args:
-        parser.error("--full needs the training config, e.g. --config configs/point_frustums.yaml")
-
     datamodule = None
-    if cli_args:
+    if args.full and not cli_args:
+        # The stream defines what it holds (its build_config.yaml): no training config needed
+        datamodule = stream_datamodule(args.stream)
+    elif cli_args:
+        # A stream without build_config.yaml (built before it existed): the settings from the given config
         from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
 
         cli = LightningCLI(

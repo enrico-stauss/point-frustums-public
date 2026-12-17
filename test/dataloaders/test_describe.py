@@ -423,6 +423,11 @@ def test_full_on_mini(tmp_path, monkeypatch):
 
     descriptor = describe.describe(str(root), datamodule=datamodule, full=True)
     validate(descriptor)
+    # The same from the command line without a training config: the stream's build_config.yaml defines its dataset
+    build_streaming.check_build_config(str(root), datamodule.dataset, "64MB")
+    assert describe.main(["--stream", str(root), "--full"]) == 0
+    again = json.loads((root / describe.DESCRIPTOR_FILE).read_text())
+    assert again["generated"]["mode"] == "full" and again["splits"] == descriptor["splits"]
     assert descriptor["id"] == "nuscenes/v1.0-mini" and descriptor["generated"]["mode"] == "full"
     assert "parts" not in descriptor and descriptor["taxonomy"]["classes"] == classes
     assert descriptor["splits"]["train"]["scenes"] == len(train.scenes)

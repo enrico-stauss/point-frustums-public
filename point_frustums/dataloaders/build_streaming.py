@@ -50,7 +50,8 @@ After each part of a local build, the expmgr descriptor <output>/dataset.json is
 describe, quick mode; with --mirror including the mirror). It is never copied to the mirror, and a failure to write it
 only logs a warning.
 
-Usage (the dataset, sensor and annotation settings are read from the regular training configs). Credentials and the
+Usage (a new stream takes its dataset, sensor and annotation settings from a training config and pins them in its
+build_config.yaml; more parts of an existing stream are built from that file, without --config). Credentials and the
 endpoint come from an AWS profile (see point_frustums.utils.storage and scripts/aws_keychain_creds.py), e.g. one for
 Cloudflare R2 with an API token that may read and write the bucket:
 
@@ -88,7 +89,7 @@ import torch
 import yaml
 from loguru import logger
 
-from point_frustums.config_dataclasses.dataset import DatasetConfig
+from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig, Sensor
 from point_frustums.dataloaders.sampling import (
     TARGET_COUNTS_FILE,
     _fingerprint,
@@ -96,7 +97,7 @@ from point_frustums.dataloaders.sampling import (
     write_target_counts,
 )
 from point_frustums.dataloaders.build_control import EXIT_TERMINATED, JobProgress, Termination
-from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS
+from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS, NuScenesDataModule
 from point_frustums.utils import catalog, storage, stream_sync
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
@@ -313,6 +314,38 @@ def stored_sample_config(dataset_config: DatasetConfig) -> dict:
             config[group] = getattr(dataset_config, group)
     # Plain types (e.g. no OmegaConf containers) for a readable YAML file
     return json.loads(json.dumps(config))
+
+
+def read_build_config(output_dir: str) -> Optional[dict]:
+    """The pinned settings of a stream (its build_config.yaml, local or remote), None if it has none."""
+    path = storage.join(output_dir, BUILD_CONFIG_FILE)
+    return yaml.safe_load(storage.read_bytes(path)) if storage.exists(path) else None
+
+
+def dataset_config_from_stored(stored: dict) -> DatasetConfig:
+    """
+    The DatasetConfig of a stream from its pinned settings (the "dataset" of build_config.yaml, see
+    stored_sample_config): what a build appends to it and what describing it needs, without a training config. The
+    loader-side fields of the sensors (IGNORED_DATASET_FIELDS) do not change the stored samples and stay empty.
+    """
+    sensors = {
+        sensor_id: Sensor(channels_out=[], angle_of_view_degrees={}, orientation_degrees={}, **fields)
+        for sensor_id, fields in (stored.get("sensors") or {}).items()
+    }
+    rest = {key: value for key, value in stored.items() if key not in ("sensors", "annotations")}
+    return DatasetConfig(sensors=sensors, annotations=Annotations(**stored["annotations"]), **rest)
+
+
+def stream_datamodule(output_dir: str, data_root: Optional[str] = None) -> NuScenesDataModule:
+    """
+    The datamodule of an existing stream, from its build_config.yaml: the stream owns the definition of what it holds
+    (dataset, version, sensors, taxonomy), so building more of it and describing it read no training config. The data
+    root of the dataset version comes from .data-root.yaml unless given.
+    """
+    pinned = read_build_config(output_dir)
+    if not pinned or not pinned.get("dataset"):
+        raise ValueError(f"{output_dir} has no {BUILD_CONFIG_FILE} with its dataset settings")
+    return NuScenesDataModule(dataset=dataset_config_from_stored(pinned["dataset"]), data_root=data_root)
 
 
 def _flatten(config: dict) -> dict:
@@ -811,8 +844,9 @@ def build(
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0],
-        epilog="All other arguments are passed to the LightningCLI (e.g. --config configs/point_frustums.yaml) to "
-        "configure the datamodule.",
+        epilog="An existing stream (with a build_config.yaml) is built from its own pinned settings. For a new stream, "
+        "all other arguments are passed to the LightningCLI (e.g. --config configs/point_frustums.yaml) to configure the "
+        "datamodule.",
     )
     parser.add_argument("--output", required=True, help="Local directory or s3://bucket/prefix of the dataset")
     parser.add_argument("--parts", default=None, help="Trainval parts to process, e.g. 1-10 or 1,4; default: on disk")
@@ -826,16 +860,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args, cli_args = parser.parse_known_args(argv)
     storage.use_profile(args.profile)
 
-    from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
+    output = args.output if storage.is_remote(args.output) else os.path.abspath(args.output)
+    if cli_args:
+        # A new stream: its settings from the given config (then pinned in its build_config.yaml)
+        from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
 
-    cli = LightningCLI(
-        parser_kwargs={"parser_mode": "omegaconf"},
-        run=False,
-        args=[*cli_args, "--trainer.logger=false", "--trainer.accelerator=cpu"],
-    )
+        cli = LightningCLI(
+            parser_kwargs={"parser_mode": "omegaconf"},
+            run=False,
+            args=[*cli_args, "--trainer.logger=false", "--trainer.accelerator=cpu"],
+        )
+        datamodule = cli.datamodule
+    elif read_build_config(output) is not None:
+        # More parts of an existing stream: what it holds is defined by the stream itself, not by a training config
+        datamodule = stream_datamodule(output)
+    else:
+        parser.error(f"{output} is a new stream: give its dataset settings, e.g. --config configs/point_frustums.yaml")
     build(
-        cli.datamodule,
-        output_dir=args.output if storage.is_remote(args.output) else os.path.abspath(args.output),
+        datamodule,
+        output_dir=output,
         parts=parse_parts(args.parts) if args.parts else None,
         num_workers=args.num_workers,
         chunk_bytes=args.chunk_bytes,
