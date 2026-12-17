@@ -71,6 +71,13 @@ def main() -> int:
                         "eval": "'groups: ' + (document.querySelector('.ck-card .grps')?.closest('.card').innerText.replace(/\\s+/g, ' ') || 'none')"
                     }
                 )
+                # One split of a group: a click on its head selects its chunks, a second group's adds to them
+                steps.append(
+                    {
+                        "eval": "(() => { const v = [...document.querySelectorAll('.ck-card .grp-split')].filter((b) => b.dataset.s === 'val'); if (!v.length) return 'no split heads'; v[0].click(); const one = document.querySelector('.ck-sheet')?.innerText.split('\\n')[0]; if (v[1]) v[1].click(); const r = 'split selected: ' + one + ' then ' + (document.querySelector('.ck-sheet')?.innerText || 'no pane').toLowerCase().replace(/\\s+/g, ' ') + ' | marked ' + document.querySelectorAll('.grp-split.on').length; document.querySelector('[data-clear]')?.click(); return r; })()",
+                        "settle": 0.5,
+                    }
+                )
                 # The chunk view (if the dataset has one): open the first group over the page, with the time it took
                 steps.append(
                     {
