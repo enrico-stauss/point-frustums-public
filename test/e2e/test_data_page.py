@@ -123,6 +123,10 @@ def _js(code: str) -> dict:
     return {"eval": code, "settle": 0.3}
 
 
+# The chunk boxes are in the group's overlay: open the (only) group first
+OPEN_GROUP = {"eval": "document.querySelector('.ck-card [data-gopen]').click(); 1", "settle": 0.5}
+
+
 def _box(loc: int) -> str:
     return f"""document.querySelector('.ck-card [data-l="{loc}"][data-c="{CHUNK}"]')"""
 
@@ -163,6 +167,7 @@ def test_sync_and_remove_from_the_data_page(server):
     out = _run(
         server,
         [
+            OPEN_GROUP,
             _js(
                 f"{_box(0)}.dispatchEvent(new MouseEvent('click', {{bubbles: true}})); document.querySelector('.ck-sheet').innerText"
             ),
@@ -172,7 +177,7 @@ def test_sync_and_remove_from_the_data_page(server):
             *_wait_for("3-sync"),
         ],
     )
-    pane, button, seen = out[0], json.loads(out[1]), [s for s in out[2:] if isinstance(s, str)]
+    pane, button, seen = out[1], json.loads(out[2]), [s for s in out[3:] if isinstance(s, str)]
     assert "Sync to" in pane and "r2" in pane
     # The button reacts at once and a second click starts nothing
     assert button == {"text": "Starting…", "disabled": True}
@@ -186,6 +191,7 @@ def test_sync_and_remove_from_the_data_page(server):
     out = _run(
         server,
         [
+            OPEN_GROUP,
             _js(f"{_box(0)}.dispatchEvent(new MouseEvent('click', {{bubbles: true}})); 1"),
             {"eval": "document.querySelector('.ck-dd[data-dd=\"remove\"] > summary').click(); 1", "settle": 0.5},
             {"eval": remove, "settle": 0.5},
