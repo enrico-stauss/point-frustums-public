@@ -63,7 +63,8 @@ descriptors = ["litdata/*/dataset.json"]
 describe = ["{python}", "-m", "point_frustums.dataloaders.describe", "--stream", "litdata/nuscenes-trainval-lidar",
     "--remote", "s3://nuscenes-trainval/nuscenes-trainval-lidar", "--remote-id", "r2", "--profile", "pf-r2-ro",
     "--also", "litdata"]
-describe_full = ["--full", "--config", "configs/point_frustums.yaml"]
+# Full mode reads the dataset settings from the stream (build_config.yaml), not from a training config
+describe_full = ["--full"]
 
 # [locks]
 # disk_margin_gb = 10   # space a job leaves free on a filesystem (besides what running jobs reserved)

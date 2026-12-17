@@ -22,7 +22,8 @@ local stream, into the bucket, or both (a local build with --mirror to the bucke
 optimizes the files on disk. It refuses the parts whose chunks the catalog of the output holds (a group "1-5" covers
 the parts 1 to 5) and a stream pinned to another version or chunk size (build_config.yaml), and warns about parts that another copy
 of the stream holds (a copy there is cheaper than a build, and a build next to it gives chunks of the same names with
-other content). The disk space it asks for: the raw files of the largest part in the data root (of all parts with
+other content). An existing stream is built from its own pinned settings (no --config in the argv); only a new
+stream takes the dataset settings of the training config (CONFIG), which its first build pins. The disk space it asks for: the raw files of the largest part in the data root (of all parts with
 keep_raw: they stay), and the stored size of the parts in a local output (the mean over the groups of its catalog, else
 a default).
 
@@ -241,8 +242,10 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
     if data_root is None:
         # The build would ask for it on stdin, which a job does not have
         errors.append(f"no data root for {DATASET} {version} in .data-root.yaml; add it there")
-    config = os.path.abspath(CONFIG)
-    if not os.path.isfile(config):
+    # An existing stream is built from its own settings (build_config.yaml); a new one from the dataset settings of the
+    # config, pinned at its first build
+    config = None if (pinned or {}).get("dataset") else os.path.abspath(CONFIG)
+    if config is not None and not os.path.isfile(config):
         errors.append(f"{config} does not exist (the check runs in the repository)")
     if errors:
         return {"ok": False, "errors": errors, "warnings": warnings}
@@ -270,7 +273,7 @@ def check_build(params: dict, local_streams: Optional[str] = None) -> dict[str, 
     argv += ["--keep-raw"] if keep_raw else []
     argv += ["--source-dir", source_dir] if source_dir is not None else []
     argv += _profile_args(params)
-    argv += ["--config", config, f"--data.dataset.version={version}"]
+    argv += ["--config", config, f"--data.dataset.version={version}"] if config is not None else []
     return {
         "ok": True,
         "errors": [],

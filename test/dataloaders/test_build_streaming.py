@@ -458,6 +458,28 @@ def test_build_config_is_pinned(tmp_path):
     assert "sensors.LIDAR_TOP" not in message and "coos" not in message
 
 
+def test_a_stream_defines_its_dataset(tmp_path, monkeypatch):
+    """
+    Ensure that the dataset settings a stream pins give a DatasetConfig with the same stored settings (the loader-side
+    fields empty), and that building more of an existing stream needs no training config, while a new stream does.
+    """
+    config = _dataset_config()
+    stored = build_streaming.stored_sample_config(config)
+    again = build_streaming.dataset_config_from_stored(stored)
+    assert build_streaming.stored_sample_config(again) == stored
+    assert again.sensors["LIDAR_TOP"].channels_out == [] and set(again.sensors) == {"LIDAR_TOP"}
+
+    output = tmp_path / "stream"
+    calls = []
+    monkeypatch.setattr(build_streaming, "build", lambda datamodule, **kwargs: calls.append((datamodule, kwargs)))
+    monkeypatch.setattr(build_streaming, "stream_datamodule", lambda path: ("from the stream", path))
+    with pytest.raises(SystemExit):
+        build_streaming.main(["--output", str(output), "--parts", "2"])
+    build_streaming.check_build_config(str(output), config, "64MB")
+    build_streaming.main(["--output", str(output), "--parts", "2"])
+    assert calls[0][0] == ("from the stream", str(output)) and calls[0][1]["parts"] == [2]
+
+
 def test_build_config_is_pinned_for_existing_stream(tmp_path):
     # Streams built before build_config.yaml existed are accepted and pinned to the current settings
     (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1, 2, 3]}))

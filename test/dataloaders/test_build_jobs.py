@@ -84,11 +84,8 @@ def test_check_build(tmp_path, check_env):
     argv = result["argv"]
     assert argv[:3] == build_jobs.NICE and argv[4:6] == ["-m", "point_frustums.dataloaders.build_streaming"]
     assert argv[argv.index("--parts") + 1] == "4-5" and argv[argv.index("--output") + 1] == str(output)
-    assert argv[-2:] == [
-        os.path.normpath(os.path.join(REPO, build_jobs.CONFIG)),
-        "--data.dataset.version=v1.0-trainval",
-    ]
-    assert "--source-dir" not in argv and "--mirror" not in argv
+    # The stream pins its dataset settings: the build reads them from there, not from the training config
+    assert "--config" not in argv and "--source-dir" not in argv and "--mirror" not in argv
 
     # A new stream: the default size per part; archives from a directory are read there
     source_dir = tmp_path / "downloads"
@@ -100,6 +97,11 @@ def test_check_build(tmp_path, check_env):
         {**params, "parts": ["1"], "local": str(tmp_path / "new"), "source_dir": str(source_dir)}
     )
     assert result["ok"] and result["disk"][1]["bytes"] == build_jobs.DEFAULT_PART_BYTES
+    # A new stream takes the dataset settings of the training config, pinned at its first build
+    assert result["argv"][-2:] == [
+        os.path.normpath(os.path.join(REPO, build_jobs.CONFIG)),
+        "--data.dataset.version=v1.0-trainval",
+    ]
     assert result["disk"][0]["bytes"] == round(100 * build_jobs.RAW_PER_ARCHIVE_BYTE)
     assert result["argv"][result["argv"].index("--source-dir") + 1] == str(source_dir)
     assert result["reads"] == [str(data_root), str(source_dir)]
@@ -157,6 +159,18 @@ def test_check_build_chunk_size_and_keep_raw(tmp_path, check_env):
     assert build_jobs.check_build({**params, "chunk_bytes": "64MB"})["ok"]
     refused = build_jobs.check_build({**params, "chunk_bytes": "128MB"})
     assert not refused["ok"] and "is built with chunk_bytes 64MB" in refused["errors"][0]
+
+
+def test_check_build_of_an_existing_stream_reads_no_training_config(tmp_path, check_env):
+    """Ensure that a stream with pinned dataset settings is built from them, a new one from the training config."""
+    params = {"parts": ["5"], "target": "local", "local": str(tmp_path / "new"), "num_workers": 2}
+    result = build_jobs.check_build(params)
+    assert result["ok"] and "--config" in result["argv"], result
+    output = tmp_path / "stream"
+    _stream(output, {"1": {}})  # pins its dataset (build_config.yaml)
+    result = build_jobs.check_build({**params, "local": str(output)})
+    assert result["ok"], result
+    assert "--config" not in result["argv"] and not any(a.startswith("--data.") for a in result["argv"]), result
 
 
 def test_stored_bytes_per_part():
