@@ -228,10 +228,11 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .grp-seg { display: block; min-width: 28px; cursor: pointer; padding: 3px; margin: -3px; border-radius: 3px; }
 .grp-seg:hover { background: var(--surface-2); }
 .grp-seg.on { box-shadow: 0 0 0 2px var(--accent); }
-.grp-bars.ul .grp-seg { height: 4px; padding: 0; margin: -2px 0 0; border-radius: 2px; box-sizing: content-box; }
+.grp-bars.ul { margin-top: -4px; }
+.grp-bars.ul .grp-seg { height: 2px; padding: 0; margin: 0; border-radius: 1px; box-sizing: content-box; }
 /* The neon glow: the colour itself, blurred around the line */
-.ul.s0, .sw.s0 { box-shadow: 0 0 6px var(--split-0); } .ul.s1, .sw.s1 { box-shadow: 0 0 6px var(--split-1); }
-.ul.s2, .sw.s2 { box-shadow: 0 0 6px var(--split-2); } .ul.s3, .sw.s3 { box-shadow: 0 0 6px var(--split-3); }
+.ul.s0, .sw.s0 { box-shadow: 0 0 3px var(--split-0); } .ul.s1, .sw.s1 { box-shadow: 0 0 3px var(--split-1); }
+.ul.s2, .sw.s2 { box-shadow: 0 0 3px var(--split-2); } .ul.s3, .sw.s3 { box-shadow: 0 0 3px var(--split-3); }
 .grp-bars.ul .grp-seg.on { box-shadow: 0 0 0 2px var(--accent); }
 .grp-bars.ul .grp-seg.on { box-shadow: 0 0 0 2px var(--accent); }
 .ul.s0, .sw.s0 { background: var(--split-0); } .ul.s1, .sw.s1 { background: var(--split-1); }
@@ -240,7 +241,8 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .grp-leg { border: 0; background: transparent; padding: 2px 8px 2px 4px; min-height: 28px; font-size: 12px; border-radius: 4px; }
 .grp-leg:hover { background: var(--surface-2); }
 .grp-leg.on { background: color-mix(in srgb, var(--accent) 16%, transparent); box-shadow: inset 0 0 0 1px var(--accent); }
-.sw { display: inline-block; width: 14px; height: 4px; border-radius: 2px; vertical-align: 3px; margin-right: 6px; }
+.sw { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: 4px; margin-right: 6px; }
+.ck-ov-legend { flex-basis: 100%; margin-top: 0; }
 .grp-copies .ck-lname { width: auto; max-width: 90px; }
 .grp-bar { display: block; width: 100%; height: 12px; border-radius: 2px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--grid); }
 .grp-bar.stale { opacity: .5; }

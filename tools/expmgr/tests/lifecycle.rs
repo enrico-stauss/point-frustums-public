@@ -2182,6 +2182,8 @@ async fn web_pages_have_no_errors() {
     // A click on a group opens its chunks over the page (a box per chunk and copy); Select all there opens the pane with
     // their objects per class and the copies to sync them to (r2 lacks all but one) and remove them from
     assert!(stdout.lines().any(|l| l.contains("group open: 230 chunk boxes")), "{stdout}");
+    // In the open group the legend selects that group's split only (group 1: 3 val chunks)
+    assert!(stdout.lines().any(|l| l.contains("overlay legend: 3 chunks")), "{stdout}");
     let pane = |l: &str| l.contains("group selected: ") && l.contains("115 chunks") && l.contains("objects per class");
     assert!(stdout.lines().any(|l| pane(l) && l.contains("sync to") && l.contains("remove from")), "{stdout}");
 }

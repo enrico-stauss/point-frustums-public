@@ -108,10 +108,10 @@ function boxes(chunks, i, cols, keys) {
   return `<div class="ck-boxes" style="grid-template-columns:repeat(${cols || "auto-fill"}, var(--ck))">${cells.join("")}</div>`;
 }
 /* The chunks of one group in one split: a box per chunk and copy */
-function splitBlock(split, chunks, gi, model, keys) {
+function splitBlock(split, chunks, gi, model, keys, colour = 0) {
   const wide = chunks.length > BOX_COLS, cols = wide ? 0 : chunks.length;
   const rows = model.locs.map((l, i) => `<div class="ck-row${l.status === "unreachable" ? " stale" : ""}"><span class="ck-lname" title="${esc(l.uri)}${l.status === "ok" ? "" : ` (${esc(l.status)})`}">${esc(l.id)}</span>${boxes(chunks, i, cols, keys)}</div>`);
-  return `<div class="ck-split"><button class="ck-head" data-gsel="${gi}" data-s="${esc(split)}" title="Select the ${countText(chunks)} of this group in ${esc(split)}"><b>${esc(split)}</b> <span class="faint small">${countText(chunks)}</span></button>
+  return `<div class="ck-split"><button class="ck-head" data-gsel="${gi}" data-s="${esc(split)}" title="Select the ${countText(chunks)} of this group in ${esc(split)}"><i class="sw s${colour}"></i><b>${esc(split)}</b> <span class="faint small">${countText(chunks)}</span></button>
     <div class="ck-group${wide ? " wide" : ""}">${rows.join("")}</div></div>`;
 }
 
@@ -208,13 +208,17 @@ function groupBlock(g, gi, model, label, splitIdx) {
 }
 
 /* The chunks of the open group, over the page (from the bottom on a phone); the selection pane opens over it */
-function overlay(g, gi, model, keys) {
+function overlay(g, gi, model, keys, splitIdx) {
   const splits = [...new Set(g.chunks.map((c) => c.split))];
+  // The legend of the open group: an entry selects that split in this group only (again: takes it out)
+  const legend = splits.map((sp) => { const n = g.chunks.filter((c) => c.split === sp).length;
+    return `<button class="grp-leg" data-gsel="${gi}" data-s="${esc(sp)}" data-toggle title="Select the ${n.toLocaleString("en-US")} ${esc(sp)} chunks of group ${esc(groupName(g.group))} (click again to take them out)"><i class="sw s${splitIdx.get(sp) ?? 0}"></i>${esc(sp)} <span class="faint">${n.toLocaleString("en-US")}</span></button>`; }).join("");
   return `<div class="ck-ov"><div class="ck-ov-back" data-close></div><div class="ck-ov-panel card" role="dialog" aria-label="Chunks of group ${esc(groupName(g.group))}">
     <div class="ck-ov-head"><div class="grow"><b>Group ${esc(groupName(g.group))}</b>${g.parts.length ? ` <span class="small faint">${g.parts.length === 1 ? "part" : "parts"} ${esc(span(g.parts))}</span>` : ""} <span class="small faint">· ${countText(g.chunks)}</span></div>
-      <button data-gsel="${gi}" title="Select every chunk of the group">Select all</button><button data-close title="Back to the groups (Esc)">Close</button></div>
+      <button data-gsel="${gi}" title="Select every chunk of the group">Select all</button><button data-close title="Back to the groups (Esc)">Close</button>
+      <div class="grp-legend ck-ov-legend">${legend}</div></div>
     <div class="ck-ov-body">${LEGEND}
-      ${splits.map((s) => splitBlock(s, g.chunks.filter((c) => c.split === s), gi, model, keys)).join("")}
+      ${splits.map((s) => splitBlock(s, g.chunks.filter((c) => c.split === s), gi, model, keys, splitIdx.get(s) ?? 0)).join("")}
       <div class="small faint ck-hint">Click a chunk or a split to select it (Shift or Ctrl/Cmd adds to the selection); its details and actions open at the bottom.</div></div></div></div>`;
 }
 
@@ -306,7 +310,7 @@ export function chunkCard(desc, stream, jobs = []) {
     <div class="grp-legend">${splitKeys}</div>
     ${unlisted.length ? `<div class="small faint">${unlisted.join(", ")}: no chunk list in the descriptor (not shown).</div>` : ""}
     <div class="grps">${groups.map((g, gi) => groupBlock(g, gi, model, label, splitIdx)).join("")}</div>${note}
-    ${oi >= 0 ? overlay(groups[oi], oi, model, keys) : ""}
+    ${oi >= 0 ? overlay(groups[oi], oi, model, keys, splitIdx) : ""}
     <div class="ck-pane">${sheet(cardId, model, classes)}</div></div>`;
 }
 

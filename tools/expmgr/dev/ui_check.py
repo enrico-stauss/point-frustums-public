@@ -86,6 +86,13 @@ def main() -> int:
                     }
                 )
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-group.png")})
+                # The open group's legend: val selects only this group's val chunks
+                steps.append(
+                    {
+                        "eval": "(() => { const b = document.querySelector('.ck-ov-legend [data-s=\\'val\\']'); if (!b) return 'overlay legend: none'; b.click(); const r = 'overlay legend: ' + (document.querySelector('.ck-sheet')?.innerText.split('\\n')[0] || 'no pane'); b.click(); return r; })()",
+                        "settle": 0.3,
+                    }
+                )
                 # Select the open group: the pane opens over it with its objects per class and actions
                 steps.append(
                     {

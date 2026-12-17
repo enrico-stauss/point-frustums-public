@@ -173,7 +173,7 @@ as wide as its share of the group's chunks, apart by a gap and underlined in the
 card's one legend; no chunk state uses these colours), and per split the count the copy holds. A click on a split's
 stretch or underline selects the group's chunks of that split, a second click takes them out again; several splits and
 groups add up without a modifier key (e.g. val of two groups, to remove from one copy); a legend entry selects the
-split in every group;
+split in every group, and in an open group (below) the legend in its header selects the split of that group only;
 below, the parts no copy holds. Without a catalog a Parts card lists the part tags each copy reports.
 A click on a group opens its chunks over the page (from the bottom; Close or Esc): one box per chunk and copy, per
 split (a split of more than 20 chunks fills the width), present, missing, or a conflict (another hash than another
