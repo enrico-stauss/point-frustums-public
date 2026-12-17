@@ -466,6 +466,25 @@ def remove(
     return result
 
 
+def write_job_progress(state: dict) -> None:
+    """
+    Started as an expmgr job (EXPMGR_PROGRESS set): the progress in the file expmgr reads (format expmgr.job.progress,
+    not imported: point_frustums does not depend on expmgr), the bytes copied of all bytes to copy, so the Data page
+    shows a bar with the rate and the time left. Atomic, the server never reads half a file; a failure only warns.
+    """
+    path = os.environ.get("EXPMGR_PROGRESS")
+    if not path:
+        return
+    value = {"done": state["done"], "total": state["total"], "unit": "bytes", "phase": state["phase"]}
+    value["safe_to_cancel"] = state.get("safe_to_cancel", True)
+    try:
+        with open(f"{path}.tmp", "w", encoding="utf-8") as f:
+            json.dump(value, f)
+        os.replace(f"{path}.tmp", path)
+    except OSError as err:
+        log.warning("Could not write the progress to %s: %s", path, err)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("src", help="Local directory or s3:// URL of the stream")
@@ -491,6 +510,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if time.monotonic() - last[0] > 5.0 or state["phase"] != "chunks":
             last[0] = time.monotonic()
             log.info("progress %s", json.dumps(state))
+            write_job_progress(state)
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
