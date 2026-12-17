@@ -37,6 +37,9 @@ pub struct Settings {
     pub reimport_every: std::time::Duration,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
     pub caffeinate: bool,
+    /// A preview (`serve --read-only`): no scheduler, no jobs, no import; every request that changes something is
+    /// refused but logging in. It serves a snapshot of the real state's database in its own state directory
+    pub read_only: bool,
     /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
     pub manifest: Manifest,
 }
@@ -83,6 +86,7 @@ impl Settings {
             stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
             reimport_every: std::time::Duration::from_secs(300),
             caffeinate: cfg!(target_os = "macos"),
+            read_only: false,
             manifest,
             repo,
         }
@@ -90,6 +94,15 @@ impl Settings {
 
     pub fn db_path(&self) -> PathBuf {
         self.state.join("expmgr.db")
+    }
+
+    /// The name of the login cookie: browsers keep cookies per host, not per port, so a second server on the same
+    /// machine (a preview) needs its own name, or its login replaces the other's. The default port keeps the plain name
+    pub fn cookie_name(&self) -> String {
+        match self.bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+            Some(port) if port != 8770 => format!("expmgr_session_{port}"),
+            _ => "expmgr_session".into(),
+        }
     }
 
     /// The CLI key (see auth.rs); the server creates it
@@ -142,6 +155,16 @@ pub fn lock_state(state: &Path) -> Result<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cookie_name_per_port() {
+        let mut s = Settings::with_manifest(std::env::temp_dir(), Manifest::default());
+        for (bind, name) in [("0.0.0.0:8770", "expmgr_session"), ("127.0.0.1:8771", "expmgr_session_8771"), ("nonsense", "expmgr_session")] {
+            s.bind = bind.into();
+            assert_eq!(s.cookie_name(), name);
+        }
+    }
+
     #[test]
     fn one_server_per_state_dir() {
         let tmp = tempfile::tempdir().unwrap();

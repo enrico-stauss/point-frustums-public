@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
 use axum::Extension;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
@@ -139,6 +139,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/icon.svg", get(|| async { asset("icon.svg", ICON, "image/svg+xml") }))
         .nest("/api", api)
         .layer(tower_http::compression::CompressionLayer::new())
+        .layer(middleware::from_fn_with_state(app.clone(), read_only))
         .layer(middleware::from_fn_with_state(app.clone(), network))
         .with_state(app)
 }

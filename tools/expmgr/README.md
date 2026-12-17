@@ -233,6 +233,19 @@ snapshot ("Not recorded" for older runs); a dataset's snapshot table lists the r
 - `--public-url URL` sets the address the pairing links and QR code use (default: this machine's address in its
   network, e.g. `http://192.168.178.40:8770`; give the Mac a fixed address in the router, or use its name). A
   session belongs to the host name it was paired with: pair the phone with the address you will bookmark.
+- **The login cookie is named per port** (`expmgr_session` on 8770, `expmgr_session_<port>` on any other): browsers
+  keep cookies per host, not per port, so two servers on one machine would otherwise replace each other's login.
+
+### Read-only preview
+
+`expmgr serve --read-only --bind 0.0.0.0:8771 --allow 192.168.178.0/24` runs a second server next to the real one,
+e.g. to look at a UI change of a branch on the phone before it is merged (run the binary built in that worktree, the
+web UI is compiled in). It takes a snapshot of the real state's database into `<state>/preview` at start (without
+the logins; `--state DIR` uses that directory as it is, e.g. one with mock data) and shows the real experiments,
+metrics and datasets. It starts nothing (no scheduler, queue, jobs, import, no caffeinate) and refuses every request
+that changes something (403 "read-only preview") but logging in, pairing and ending a session; every page says
+"read-only preview". Pair its devices with a code of its own: `EXPMGR_TOKEN=$(cat <state>/preview/cli-key) expmgr
+pair --url http://127.0.0.1:8771`.
 
 Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
 

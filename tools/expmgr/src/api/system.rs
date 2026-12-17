@@ -71,6 +71,7 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "disk_free": procs::disk_free_bytes(&app.settings.experiments),
         "repo": app.settings.repo,
         "version": env!("CARGO_PKG_VERSION"),
+        "read_only": app.settings.read_only,
         "project": project(&app),
     })))
 }

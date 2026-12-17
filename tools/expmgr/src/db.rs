@@ -421,6 +421,25 @@ pub struct Db {
     pub conn: Connection,
 }
 
+/// A consistent copy of a live database (`VACUUM INTO`, safe while the server writes it) for a read-only preview,
+/// without the logins of the original (the preview pairs its own devices)
+pub fn snapshot(src: &Path, dst: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", dst.display()));
+    }
+    let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {src:?}"))?;
+    conn.execute("VACUUM INTO ?1", [dst.to_string_lossy()]).with_context(|| format!("snapshot {src:?} into {dst:?}"))?;
+    let copy = Connection::open(dst)?;
+    for table in ["sessions", "pairing_codes"] {
+        let exists: bool = copy.query_row("SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))?;
+        if exists {
+            copy.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -999,6 +1018,21 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_copies_the_state_without_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.db"), dir.path().join("b.db"));
+        let db = Db::open(&src).unwrap();
+        db.conn.execute_batch("CREATE TABLE sessions (id TEXT); INSERT INTO sessions VALUES ('s1');").unwrap();
+        db.conn.execute("INSERT INTO state (key, value) VALUES ('hold', '1')", []).unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        snapshot(&src, &dst).unwrap();
+        let copy = Connection::open(&dst).unwrap();
+        let n = |sql: &str| copy.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((n("SELECT count(*) FROM state"), n("SELECT count(*) FROM sessions")), (1, 0));
+    }
+
     use super::*;
 
     fn db() -> (tempfile::TempDir, Db) {
