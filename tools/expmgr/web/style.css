@@ -220,7 +220,12 @@ input[type=range] { width: 100%; padding: 0; min-height: 24px; }
 .grp-open:hover { background: var(--surface-2); }
 .grp-about { margin: 0 0 4px; overflow-wrap: anywhere; }
 .grp-acts { display: flex; gap: 6px; }
-.grp-copies { display: grid; grid-template-columns: max-content minmax(0, 1fr) 72px; gap: 4px 8px; align-items: center; }
+.grp-copies { display: grid; gap: 4px 8px; align-items: center; }
+.grp-split { grid-column: span 2; justify-self: start; border: 0; background: transparent; padding: 2px 6px; margin-left: -6px; min-height: 26px; font-size: 12px; font-weight: 500; }
+.grp-split:hover, .grp-cell:hover { background: var(--surface-2); }
+.grp-split.on { background: color-mix(in srgb, var(--accent) 16%, transparent); box-shadow: inset 0 0 0 1px var(--accent); }
+.grp-cell { display: block; cursor: pointer; padding: 3px; margin: -3px; border-radius: 3px; }
+.grp-cell.on { box-shadow: 0 0 0 2px var(--accent); }
 .grp-copies .ck-lname { width: auto; max-width: 90px; }
 .grp-bar { display: block; width: 100%; height: 12px; border-radius: 2px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--grid); }
 .grp-bar.stale { opacity: .5; }

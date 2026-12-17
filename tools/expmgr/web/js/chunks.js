@@ -183,16 +183,22 @@ function groupBlock(g, gi, model, label) {
   g.chunks.forEach((c) => (bySplit[c.split] = (bySplit[c.split] || 0) + (c.items || 0)));
   const { sync, remove } = selectionActions(model, new Set(g.chunks.map((c) => c.key)));
   const about = [countText(g.chunks), g.parts.length ? labelRange(g.parts.map((p) => label.get(p))) : "", Object.entries(bySplit).map(([sp, n]) => `${esc(sp)} ${n.toLocaleString("en-US")}`).join(" · ") + " samples"].filter(Boolean);
-  const copies = model.locs.map((l, i) => {
-    const n = g.chunks.filter((c) => c.held[i]).length, pending = g.chunks.filter((c) => c.pending[i]).length;
-    const text = l.status === "unreachable" ? `<span title="unreachable: last known state">?</span>` : n === g.chunks.length ? "all" : n ? `${n.toLocaleString("en-US")} / ${g.chunks.length.toLocaleString("en-US")}` : "none";
-    return `<span class="ck-lname" title="${esc(l.uri)}">${esc(l.id)}</span>${stripes(g.chunks, i, l)}<span class="grp-n num small${n === g.chunks.length ? " full" : ""}" title="${n.toLocaleString("en-US")} of the ${g.chunks.length.toLocaleString("en-US")} chunks${pending ? `; a job is pending for ${pending}` : ""}">${text}</span>`;
-  });
+  // Per split a column: its head and each copy's stripes select the group's chunks of that split (a click adds or
+  // takes them away again, so several splits and groups can be selected without a modifier key)
+  const splits = [...new Set(g.chunks.map((c) => c.split))].map((split) => ({ split, chunks: g.chunks.filter((c) => c.split === split) }));
+  const pick = (sp) => `data-gsel="${gi}" data-s="${esc(sp.split)}" data-toggle`;
+  const heads = splits.map((sp) => `<button class="grp-split" ${pick(sp)} title="Select the ${countText(sp.chunks)} of group ${esc(groupName(g.group))} in ${esc(sp.split)} (click again to take them out)">${esc(sp.split)} <span class="faint">${sp.chunks.length.toLocaleString("en-US")}</span></button>`);
+  const cell = (sp, i, l) => {
+    const cs = sp.chunks, n = cs.filter((c) => c.held[i]).length, pending = cs.filter((c) => c.pending[i]).length;
+    const text = l.status === "unreachable" ? `<span title="unreachable: last known state">?</span>` : n === cs.length ? "all" : n ? `${n.toLocaleString("en-US")} / ${cs.length.toLocaleString("en-US")}` : "none";
+    return `<span class="grp-cell" ${pick(sp)}>${stripes(cs, i, l)}</span><span class="grp-n num small${n === cs.length ? " full" : ""}" title="${esc(l.id)} holds ${n.toLocaleString("en-US")} of the ${cs.length.toLocaleString("en-US")} ${esc(sp.split)} chunks${pending ? `; a job is pending for ${pending}` : ""}">${text}</span>`;
+  };
+  const copies = [`<span></span>${heads.join("")}`, ...model.locs.map((l, i) => `<span class="ck-lname" title="${esc(l.uri)}">${esc(l.id)}</span>${splits.map((sp) => cell(sp, i, l)).join("")}`)];
   const acts = `${sync.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to copy them to">Sync…</button>` : ""}${remove.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to remove them from">Remove…</button>` : ""}`;
   return `<div class="grp">
     <div class="grp-head"><button class="grp-open" data-gopen="${gi}" title="Show the group's chunks"><b>${esc(groupName(g.group))}</b>${g.parts.length ? ` <span class="small faint">${g.parts.length === 1 ? "part" : "parts"} ${esc(span(g.parts))}</span>` : ""} <span class="faint">›</span></button><span class="grow"></span><span class="grp-acts">${acts}</span></div>
     ${about.length ? `<div class="small faint grp-about" title="${esc(g.parts.map((p) => label.get(p)).join("\n"))}">${about.join(" · ")}</div>` : ""}
-    <div class="grp-copies">${copies.join("")}</div></div>`;
+    <div class="grp-copies" style="grid-template-columns:max-content repeat(${splits.length}, minmax(0, 1fr) max-content)">${copies.join("")}</div></div>`;
 }
 
 /* The chunks of the open group, over the page (from the bottom on a phone); the selection pane opens over it */
@@ -287,7 +293,7 @@ export function chunkCard(desc, stream, jobs = []) {
   const oi = groups.findIndex((g) => g.group === t.open);
   return `<div class="card section ck-card${keys.size ? " has-sel" : ""}" data-card="${esc(cardId)}"><div class="row" style="flex-wrap:wrap"><h3 class="grow">Groups <span class="faint small">${esc(stream.id)}</span></h3>
       <button data-all title="Select every chunk of the stream">Select all</button></div>
-    <div class="small faint">A group is one build run, named by the parts it covered. Per copy one stripe per chunk: <span class="nowrap"><i class="swatch present"></i> present</span> <span class="nowrap"><i class="swatch missing"></i> missing</span> <span class="nowrap"><i class="swatch pending"></i> job pending</span> <span class="nowrap"><i class="swatch conflict"></i> conflict</span>. Click a group for its chunks.</div>
+    <div class="small faint">A group is one build run, named by the parts it covered. Per copy one stripe per chunk: <span class="nowrap"><i class="swatch present"></i> present</span> <span class="nowrap"><i class="swatch missing"></i> missing</span> <span class="nowrap"><i class="swatch pending"></i> job pending</span> <span class="nowrap"><i class="swatch conflict"></i> conflict</span>. Click a split (its name or stripes) to select it, again to take it out; a group's name for its chunks.</div>
     ${unlisted.length ? `<div class="small faint">${unlisted.join(", ")}: no chunk list in the descriptor (not shown).</div>` : ""}
     <div class="grps">${groups.map((g, gi) => groupBlock(g, gi, model, label)).join("")}</div>${note}
     ${oi >= 0 ? overlay(groups[oi], oi, model, keys) : ""}
@@ -324,6 +330,11 @@ export function wireChunks(root, redraw) {
       open.forEach((role) => { const d = card.querySelector(`.ck-dd[data-dd="${role}"]`); if (d) d.open = true; });
       card.classList.toggle("has-sel", keys.size > 0);
       card.querySelectorAll("[data-c]").forEach((b) => b.classList.toggle("sel", keys.has(b.dataset.c)));
+      // A split of a group whose chunks are all selected: its head and stripes marked
+      card.querySelectorAll("[data-toggle]").forEach((b) => {
+        const cs = groups[+b.dataset.gsel].chunks.filter((c) => c.split === b.dataset.s);
+        b.classList.toggle("on", keys.size > 0 && cs.every((c) => keys.has(c.key)));
+      });
       // The page ends above the pane, so the last chunks stay reachable under it; toasts show above it
       const pane = card.querySelector(".ck-sheet"), h = pane ? pane.offsetHeight + 8 : 0;
       document.body.style.paddingBottom = h ? `${h}px` : "";
@@ -380,7 +391,10 @@ export function wireChunks(root, redraw) {
       if (target.dataset.c) choose(model.chunks.filter((c) => c.key === target.dataset.c), ev);
       else if (target.dataset.gopen !== undefined) { t.open = group(target.dataset.gopen).group; redrawAll(); }
       else if (target.hasAttribute("data-close")) { t.open = null; redrawAll(); }
-      else if (target.dataset.gsel !== undefined) choose(group(target.dataset.gsel).chunks.filter((c) => !target.dataset.s || c.split === target.dataset.s), ev);
+      else if (target.dataset.gsel !== undefined) {
+        const cs = group(target.dataset.gsel).chunks.filter((c) => !target.dataset.s || c.split === target.dataset.s);
+        choose(cs, target.hasAttribute("data-toggle") ? { shiftKey: true } : ev);
+      }
       // A group-wise action: the group's chunks selected, the pane with the copies to act on
       else if (target.dataset.gact !== undefined) choose(group(target.dataset.gact).chunks, {});
       else if (target.hasAttribute("data-all")) choose(model.chunks, {});
