@@ -86,7 +86,8 @@ slot = "data"
 kill_after_s = 900
 check = ["{python}", "-m", "point_frustums.dataloaders.build_jobs", "check-build", "--local-streams", "litdata"]
 argv = ["nice", "-n", "10", "{python}", "-m", "point_frustums.dataloaders.build_streaming", "--output", "{param.local}",
-    "--parts", "{param.parts}", "--num-workers", "{param.num_workers}", "--config", "configs/point_frustums.yaml",
+    "--parts", "{param.parts}", "--num-workers", "{param.num_workers}", "--chunk-bytes", "{param.chunk_bytes}",
+    "--config", "configs/point_frustums.yaml",
     "--data.dataset.version={param.version}"]
 
 [[jobs.params]]
@@ -142,6 +143,21 @@ min = 1
 max = 8
 default = 2
 help = "Optimize workers (each holds the metadata in memory)"
+
+[[jobs.params]]
+name = "chunk_bytes"
+label = "Chunk size"
+type = "enum"
+choices = ["32MB", "64MB", "128MB", "256MB"]
+default = "64MB"
+help = "The size of the stream's chunks (the unit of sync, remove and download); a stream keeps the size of its first build, the check refuses another"
+
+[[jobs.params]]
+name = "keep_raw"
+label = "Keep raw files"
+type = "bool"
+default = false
+help = "Keep the extracted raw files of each part in the data root (~1.35x the archive) instead of deleting them after the part"
 
 [[jobs.params]]
 name = "profile"

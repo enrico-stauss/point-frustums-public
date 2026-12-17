@@ -432,8 +432,10 @@ def test_build_config_is_pinned(tmp_path):
     assert pinned["dataset"]["annotations"]["coos"] == "LIDAR_TOP" and pinned["dataset"]["load_can"] is True
     assert pinned["chunk_bytes"] == "64MB" and "commit" in pinned
 
-    # Settings that do not change the stored samples (and chunk_bytes) are accepted
-    build_streaming.check_build_config(output, _dataset_config(), "16MB")
+    # Another chunk size is refused: a stream keeps one
+    with pytest.raises(RuntimeError, match="a stream keeps one chunk size"):
+        build_streaming.check_build_config(output, _dataset_config(), "16MB")
+    # Settings that do not change the stored samples are accepted
     channels = _dataset_config(
         sensors=lambda sensors: {
             **sensors,
