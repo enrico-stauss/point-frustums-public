@@ -129,9 +129,9 @@ check runs, is refused with that job's id: a second click never starts the same 
 - Locks (`src/locks.rs`). Locations are absolute paths, `s3://bucket/prefix` or `ssh://<alias>/<abs path>`; two
   overlap when one lies inside the other (local paths canonicalised, URIs by component within scheme and host). A job
   waits while its `writes` overlap what a started job reads or writes (or its `reads` what one writes), what a
-  queued or active experiment reads (every location in its resolved config and in the files of `[worktree].link`),
-  or while a training outside of expmgr runs. The queue head waits while a started job writes what it reads
-  (`/system` → `queue_waiting`).
+  queued or active experiment reads (locations in its resolved config and in the files of `[worktree].link`, with
+  relative paths resolved against the repository root), or while a training outside of expmgr runs. The queue head waits
+  while a started job writes what it reads (`/system` → `queue_waiting`).
 - Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
   (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (else it fails).
 
