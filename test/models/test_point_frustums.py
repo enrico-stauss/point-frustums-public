@@ -3,9 +3,10 @@ from math import pi
 from unittest.mock import Mock
 
 import torch
+from torchvision.ops import sigmoid_focal_loss
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
-from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize
+from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, Loss, Losses
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.geometry.rotation_matrix import random_rotation_matrix
 from point_frustums.models.point_frustums import PointFrustums
@@ -139,6 +140,76 @@ class TestPointFrustumsLosses:
         assert not torch.isclose(losses["center_radial"], zero).any()
         assert not torch.isclose(losses["center_polar"], zero).any()
         assert not torch.isclose(losses["center_azimuthal"], zero).any()
+
+    def test_focal_loss_kwargs(self):
+        """Ensure that get_losses forwards losses.label.kwargs and losses.attribute.kwargs to sigmoid_focal_loss."""
+        n_classes, n_attributes = 3, 2
+        label_kwargs = {"alpha": 0.75, "gamma": 3.0}
+        attribute_kwargs = {"alpha": 0.1, "gamma": 0.5}
+
+        mock = Mock()
+        mock.discretization = self.module_mock.discretization
+        mock.feature_vectors_angular_centers = self.module_mock.feature_vectors_angular_centers
+        mock.annotations.n_classes = n_classes
+        mock.annotations.n_attributes = n_attributes
+        mock.trainer.training = False
+        mock.target_assignment.strategy = "optimal_transport"
+        mock.losses = Losses(label=Loss(kwargs=label_kwargs), attribute=Loss(kwargs=attribute_kwargs), vfl=Loss())
+        for name in ("_flatten_output_channels_last", "_one_hot", "_broadcast_targets", "_encode_wlh", "_decode_wlh"):
+            setattr(mock, name, getattr(PointFrustums, name))
+        for name in (
+            "_encode_center",
+            "_decode_center",
+            "_encode_orientation",
+            "_decode_orientation",
+            "_encode_velocity",
+            "_loss_center",
+            "_loss_wlh",
+            "_loss_orientation",
+            "_loss_velocity",
+        ):
+            setattr(mock, name, partial(getattr(PointFrustums, name), mock))
+
+        assigned = torch.tensor([0, -1, -1, 1, -1, -1, -1, -1, 0, -1], dtype=torch.long)
+        mock._assign_target_index_to_features = Mock(return_value=[assigned])
+
+        gen = torch.Generator().manual_seed(0)
+        channels = {"class": n_classes, "attribute": n_attributes, "vfl": n_classes, "center": 3, "wlh": 3}
+        channels.update({"orientation": 6, "velocity": 2})
+        output = {
+            head: {"l0": torch.randn((1, c, 2, 4), generator=gen), "l1": torch.randn((1, c, 1, 2), generator=gen)}
+            for head, c in channels.items()
+        }
+        targets = [
+            {
+                "class": torch.tensor([0, 2], dtype=torch.long),
+                "attribute": torch.tensor([1, 0], dtype=torch.long),
+                "center": torch.tensor([[10.0, 1.0, 0.0], [5.0, -2.0, 0.5]]),
+                "wlh": torch.tensor([[2.0, 4.0, 1.5], [1.0, 1.0, 1.8]]),
+                "orientation": torch.eye(3).repeat(2, 1, 1),
+                "velocity": torch.zeros((2, 3)),
+            }
+        ]
+        losses = PointFrustums.get_losses(mock, output=output, targets=targets, ego_velocities=[torch.zeros(3)])
+
+        flat = PointFrustums._flatten_output_channels_last(output)
+        n_fg = int((assigned >= 0).sum())
+        expected_targets_label = PointFrustums._one_hot(targets[0]["class"], n_classes, assigned)[None]
+        expected_targets_attr = PointFrustums._one_hot(targets[0]["attribute"], n_attributes, assigned)[None]
+
+        expected_class = (
+            sigmoid_focal_loss(flat["class"], expected_targets_label, reduction="sum", **label_kwargs) / n_fg
+        )
+        expected_attr = (
+            sigmoid_focal_loss(flat["attribute"], expected_targets_attr, reduction="sum", **attribute_kwargs) / n_fg
+        )
+        default_class = sigmoid_focal_loss(flat["class"], expected_targets_label, reduction="sum") / n_fg
+        default_attr = sigmoid_focal_loss(flat["attribute"], expected_targets_attr, reduction="sum") / n_fg
+
+        assert not torch.allclose(expected_class, default_class)
+        assert not torch.allclose(expected_attr, default_attr)
+        assert torch.allclose(losses["class"], expected_class)
+        assert torch.allclose(losses["attribute"], expected_attr)
 
 
 class TestPointsInBoxAssignment:
