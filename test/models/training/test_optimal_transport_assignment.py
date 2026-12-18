@@ -17,6 +17,7 @@ from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, T
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
 from point_frustums.geometry.utils import get_corners_3d, get_featuremap_projection_boundaries, iou_vol_3d
+from point_frustums.metrics.detection.featuremap_level_assignments import MissedTargets, PreassignmentOutflows
 from point_frustums.models.point_frustums import PointFrustums
 from point_frustums.models.training.target_assignment import dynamic_k, match_target_projection_to_receptive_field
 
@@ -288,3 +289,100 @@ def test_render_target_assignment_without_a_3d_logger(monkeypatch):
     m.loggers = [object(), type("Spy3DLogger", (), {})()]
     assert torch.equal(assign(m, targets, predictions, torch.device("cpu")), index)
     assert len(rendered) == 1 and len(rendered[0].target_corners) == targets["class"].numel()
+
+
+def test_assignment_with_no_premapped_candidates():
+    """Ensure that a sample whose targets all fall outside the polar FOV assigns background and counts them as missed."""
+    device = torch.device("cpu")
+    m = module(device)
+    well_targets, predictions = scene(m, "well_trained")
+    # Place targets directly above the sensor (polar angle ~0 deg, far outside the 80-120 deg polar FOV)
+    outside_targets = {
+        **well_targets,
+        "center": torch.tensor([[0.0, 0.0, 50.0], [1.0, 0.0, 50.0]]),
+        "wlh": well_targets["wlh"][:2],
+        "orientation": well_targets["orientation"][:2],
+        "class": well_targets["class"][:2],
+    }
+    assert not pre_mapping(m, outside_targets).any()
+
+    m.trainer.training = True
+    m._assignment_stats = {"k": []}
+    m.missed_targets = MissedTargets()
+    m.preassignment_outflows = PreassignmentOutflows()
+
+    alone = assign(m, outside_targets, predictions, device)
+    assert (alone == -1).all()
+    assert m.missed_targets.compute().item() == 2
+    assert m.preassignment_outflows.outflow.item() == 0
+
+    # Mixed with a normal sample in the same batch: the normal sample is unaffected
+    m.trainer.training = False
+    batch = assign_batch(m, [(outside_targets, predictions), (well_targets, predictions)], device)
+    assert (batch[0] == -1).all()
+    assert torch.equal(batch[1], assign(m, well_targets, predictions, device))
+
+
+@pytest.mark.parametrize("case", ["exact", "exceeds"])
+def test_assignment_when_supply_reaches_or_exceeds_total_size(case: str):
+    """Ensure that target supply reaching or exceeding total_size neither produces NaN nor inverts background."""
+    device = torch.device("cpu")
+    base = module(device)
+    total_size = base.featuremap_parametrization.total_size
+    n_targets = 4
+    min_k = total_size // n_targets if case == "exact" else total_size // 2
+    assignment = dataclasses.replace(ASSIGNMENT, min_k=min_k, max_k=min_k)
+    m = module(device, assignment)
+    targets, predictions = scene(m, "well_trained")
+
+    index = assign(m, targets, predictions, device)
+    candidates = pre_mapping(m, targets)
+    positive = index >= 0
+    per_target = torch.bincount(index[positive], minlength=n_targets)
+
+    assert (per_target >= 2).all(), per_target
+    assert (~positive).any()
+    assert candidates[positive.nonzero()[:, 0], index[positive]].all()
+
+
+def test_match_transport_plan_guards_zero_and_negative_columns():
+    """Ensure that _match_transport_plan does not produce NaN or invert a column whose max is zero or negative."""
+    device = torch.device("cpu")
+    m = module(device)
+    n, n_targets = 6, 2
+    bpm = torch.zeros((n, n_targets), dtype=torch.bool)
+    bpm[0, 0] = True
+    bpm[1, 1] = True
+    k = torch.ones(n_targets)
+    corners = torch.zeros((n, 8, 3))
+    target_corners = torch.zeros((n_targets, 8, 3))
+
+    # Zero column (e.g. underflowed target 1): must not turn into NaN and hijack all rows
+    pi_zero = torch.tensor(
+        [
+            [0.9, 0.0, 0.1],
+            [0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.8],
+            [0.0, 0.0, 0.8],
+            [0.0, 0.0, 0.8],
+            [0.0, 0.0, 0.0],  # all-zero row must fall back to background (-1)
+        ]
+    )
+    idx_zero = m._match_transport_plan(pi_zero, bpm, k, target_corners, corners)
+    assert idx_zero.tolist() == [0, -1, -1, -1, -1, -1]
+
+    # Negative background column: must not invert into >1 values that override valid foreground
+    pi_neg = torch.tensor(
+        [
+            [0.9, 0.1, -0.5],
+            [0.1, 0.8, -0.5],
+            [0.0, 0.0, -0.1],
+            [0.0, 0.0, -0.9],
+            [0.0, 0.0, -0.9],
+            [0.0, 0.0, -0.9],
+        ]
+    )
+    idx_neg = m._match_transport_plan(pi_neg, bpm, k, target_corners, corners)
+    assert idx_neg[0].item() == 0
+    assert idx_neg[1].item() == 1
+    assert (idx_neg[2:] == -1).all()
