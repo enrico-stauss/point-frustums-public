@@ -1,6 +1,8 @@
 """The remote agent on a temp dir: launch/status/stop of a detached process, the exit record, a snapshot of a store
 under a concurrent writer, the checkpoint listing."""
 
+import builtins
+import io
 import json
 import os
 import sqlite3
@@ -158,3 +160,159 @@ def test_ckpts(tmp_path):
     rel = os.path.join("lightning_logs", "version_0", "checkpoints")
     assert [(c["rel"], c["bytes"]) for c in found] == [(os.path.join(rel, "a.ckpt"), 10),
                                                        (os.path.join(rel, "last.ckpt"), 3)]  # fmt: skip
+
+
+def test_macos_boottime_drift_stays_alive(tmp_path):
+    """Ensure that a small macOS kern.boottime drift still counts as the same boot while a reboot does not."""
+    run = tmp_path / "run"
+    run.mkdir()
+    record_path = run / remote.RECORD
+    with open(record_path, "w", encoding="utf-8") as fp:
+        json.dump({"pid": os.getpid(), "boot_id": "sec = 1795809442, usec = 81194", "log": str(run / "run.log")}, fp)
+    drifted = remote.dir_status(str(run), "sec = 1795809444, usec = 500000")
+    assert drifted["alive"] is True
+    rebooted = remote.dir_status(str(run), "sec = 1795810000, usec = 0")
+    assert rebooted["alive"] is False
+    # Linux UUIDs still require an exact match
+    uuid = "3f8c2a1b-4d5e-6f7a-8b9c-0d1e2f3a4b5c"
+    with open(record_path, "w", encoding="utf-8") as fp:
+        json.dump({"pid": os.getpid(), "boot_id": uuid, "log": str(run / "run.log")}, fp)
+    assert remote.dir_status(str(run), uuid)["alive"] is True
+    assert remote.dir_status(str(run), "00000000-0000-0000-0000-000000000000")["alive"] is False
+
+
+def test_stop_group_kills_orphaned_worker_after_leader_exits(tmp_path):
+    """Ensure that stop --group signals remaining workers after the group leader has exited and been reaped."""
+    worker_pid_file = tmp_path / "worker.pid"
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, subprocess, sys; "
+                "w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(w.pid))"
+            ),
+        ],
+        start_new_session=True,
+    )
+    leader.wait(timeout=10)
+    worker_pid = int(worker_pid_file.read_text().strip())
+    try:
+        # Leader is reaped, so getpgid(leader.pid) fails while the worker still lives in process group leader.pid
+        try:
+            os.getpgid(leader.pid)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("expected leader process to be reaped")
+        assert agent("stop", "--pid", str(leader.pid), "--signal", "TERM", "--group") == {"sent": True}
+        wait_for(lambda: not remote._pid_alive(worker_pid), timeout=5.0)
+    finally:
+        try:
+            os.kill(worker_pid, 9)
+        except ProcessLookupError:
+            pass
+
+
+def test_stop_rejects_nonpositive_pid(monkeypatch):
+    """Ensure that stop rejects pid <= 0 without signalling its own process group."""
+    for args in (["stop", "--pid", "0", "--signal", "TERM", "--group"], ["stop", "--pid", "-1", "--signal", "TERM"]):
+        # Run in a new session so a broken remote.py cannot kill the test runner
+        proc = subprocess.run(
+            [sys.executable, "-I", REMOTE, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            start_new_session=True,
+        )
+        assert proc.returncode == 0
+        assert json.loads(proc.stdout) == {"sent": False}
+    called = []
+    monkeypatch.setattr(os, "kill", lambda *a: called.append(("kill", a)))
+    monkeypatch.setattr(os, "killpg", lambda *a: called.append(("killpg", a)))
+    assert remote.stop(0, "TERM", group=True) == {"sent": False}
+    assert remote.stop(-5, "TERM", group=False) == {"sent": False}
+    assert called == []
+
+
+def test_pid_alive_rejects_zombies_and_permission_errors(monkeypatch):
+    """Ensure that _pid_alive returns False for zombies, PermissionError, and non-positive PIDs."""
+    assert remote._pid_alive(os.getpid()) is True
+    assert remote._pid_alive(0) is False
+    assert remote._pid_alive(-1) is False
+
+    # Exited child, not yet reaped: a zombie process
+    child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
+    try:
+        child.stdout.read()
+        wait_for(lambda: not remote._pid_alive(child.pid), timeout=2.0)
+    finally:
+        child.wait()
+
+    # A PID owned by another user (PermissionError) cannot be our training after PID reuse
+    def deny(pid, sig):
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(os, "kill", deny)
+    assert remote._pid_alive(12345) is False
+
+
+def test_is_zombie_parses_linux_proc_stat(monkeypatch):
+    """Ensure that _is_zombie parses Linux /proc/<pid>/stat even when the process name contains parentheses."""
+    real_open = builtins.open
+    stat_by_pid = {
+        "/proc/101/stat": "101 (worker (0)) Z 1 101 101 0\n",
+        "/proc/102/stat": "102 (worker (0)) S 1 102 102 0\n",
+    }
+
+    def fake_open(path, *args, **kwargs):
+        if path in stat_by_pid:
+            return io.StringIO(stat_by_pid[path])
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    assert remote._is_zombie(101) is True
+    assert remote._is_zombie(102) is False
+
+
+def test_status_survives_non_json_meta_values(tmp_path):
+    """Ensure that non-JSON values in metrics.db meta do not crash status."""
+    bad = tmp_path / "bad"
+    good = tmp_path / "good"
+    bad.mkdir()
+    con = sqlite3.connect(str(bad / "metrics.db"))
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute("INSERT INTO meta VALUES ('status', 'running')")
+    con.execute("INSERT INTO meta VALUES ('exit_code', '{corrupt')")
+    con.commit()
+    con.close()
+
+    store = MetricsStore(str(good / "metrics.db"), flush_secs=0)
+    store.set_meta("status", "completed")
+    store.set_meta("exit_code", 0)
+    store.close()
+
+    s = agent("status", "--dir", str(bad), "--dir", str(good), "--disk", str(tmp_path))
+    assert s["dirs"][str(bad)]["status"] == "running"
+    assert s["dirs"][str(bad)]["meta_exit_code"] == "{corrupt"
+    assert s["dirs"][str(good)]["status"] == "completed"
+    assert s["dirs"][str(good)]["meta_exit_code"] == 0
+
+
+def test_ckpts_skips_vanished_checkpoint(tmp_path, monkeypatch):
+    """Ensure that ckpts skips a checkpoint removed between directory listing and stat."""
+    keep = tmp_path / "keep.ckpt"
+    vanished = tmp_path / "vanished.ckpt"
+    keep.write_bytes(b"ok")
+    vanished.write_bytes(b"gone")
+    real_stat = os.stat
+
+    def flaky_stat(path, *args, **kwargs):
+        if os.fspath(path) == str(vanished):
+            raise FileNotFoundError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", flaky_stat)
+    found = remote.ckpts(str(tmp_path))["ckpts"]
+    assert [c["rel"] for c in found] == ["keep.ckpt"]
