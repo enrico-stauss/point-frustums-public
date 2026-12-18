@@ -50,19 +50,30 @@ impl App {
                 waiting = gate;
             } else {
                 if let Some(next) = next {
-                    if !self.is_busy(&next.name) {
-                        self.db().update(&next.name, &[("status", s("preparing")), ("error", null())])?;
-                        let app = self.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = app.clone().launch(&next.name).await {
-                                tracing::error!("launch {}: {e:#}", next.name);
-                                let _ = app.db().update(
-                                    &next.name,
-                                    &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))],
-                                );
+                    // Mark busy before writing `preparing` so write_config, rebase and delete cannot race with launch
+                    if let Ok(busy) = self.mark_busy_for_task(&next.name) {
+                        let still_queued = {
+                            let db = self.db();
+                            if db.get(&next.name)?.is_some_and(|e| e.status == Status::Queued) {
+                                db.update(&next.name, &[("status", s("preparing")), ("error", null())])?;
+                                true
+                            } else {
+                                false
                             }
-                            app.busy.lock().unwrap().remove(&next.name);
-                        });
+                        };
+                        if still_queued {
+                            let app = self.clone();
+                            tokio::spawn(async move {
+                                let _busy = busy;
+                                if let Err(e) = app.clone().launch(&next.name).await {
+                                    tracing::error!("launch {}: {e:#}", next.name);
+                                    let _ = app.db().update(
+                                        &next.name,
+                                        &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))],
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
             }

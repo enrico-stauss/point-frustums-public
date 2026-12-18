@@ -47,12 +47,13 @@ impl App {
     }
 
     pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
+        let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind == "imported" {
             return self.delete_imported(&e, delete_run).await;
         }
-        if e.status.active() || e.status == Status::Creating || self.is_busy(name) {
-            bail!("{name} is {}; stop it first", e.status.as_str());
+        if e.status.active() || matches!(e.status, Status::Creating | Status::Queued) {
+            bail!("{name} is {}; stop it first (expmgr stop {name})", e.status.as_str());
         }
         if e.kind == "managed" {
             if let Some(wt) = &e.worktree {

@@ -100,19 +100,19 @@ pub(crate) struct BusyGuard<'a> {
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.app.busy.lock().unwrap().remove(&self.name);
+        self.app.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
     }
 }
 
 /// A busy mark moved into a background task: released when the task ends, also if it panics
-struct TaskBusy {
+pub(super) struct TaskBusy {
     app: Arc<App>,
     name: String,
 }
 
 impl Drop for TaskBusy {
     fn drop(&mut self) {
-        self.app.busy.lock().unwrap().remove(&self.name);
+        self.app.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
     }
 }
 
@@ -167,20 +167,22 @@ impl App {
         self.db().must_get(name)
     }
 
-    fn mark_busy_for_task(self: &Arc<Self>, name: &str) -> Result<TaskBusy> {
-        std::mem::forget(self.mark_busy(name)?);
+    pub(super) fn mark_busy_for_task(self: &Arc<Self>, name: &str) -> Result<TaskBusy> {
+        if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
+            bail!("{name} is busy (creation, validation or preparation in progress)");
+        }
         Ok(TaskBusy { app: self.clone(), name: name.to_string() })
     }
 
     pub(crate) fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
-        if !self.busy.lock().unwrap().insert(name.to_string()) {
+        if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
             bail!("{name} is busy (creation, validation or preparation in progress)");
         }
         Ok(BusyGuard { app: self, name: name.to_string() })
     }
 
     pub fn is_busy(&self, name: &str) -> bool {
-        self.busy.lock().unwrap().contains(name)
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
     pub fn manifest(&self) -> Arc<Manifest> {
