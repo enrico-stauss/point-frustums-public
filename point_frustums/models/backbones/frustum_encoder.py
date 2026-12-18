@@ -393,9 +393,11 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         # The position of each point within its frustum
         position = torch.arange(n_points, device=i_inv.device) - (torch.cumsum(counts, dim=0) - counts)[i_inv]
         if self.training:
-            # Shuffle the points within their frustum: sort by the frustum index plus a random fraction. The points
-            # remain grouped by frustum, hence keep their positions; the first max_points_per_frustum are selected.
-            point_index = torch.sort(i_inv.float() + torch.rand(n_points, device=i_inv.device)).indices
+            # Shuffle the points within their frustum: pack the frustum index and a 31-bit random tie-breaker into an
+            # int64 sort key so adjacent frustums never collide (float32 rounds up into the next frustum and MPS lacks
+            # float64). The points stay grouped by frustum; the first max_points_per_frustum of each are selected.
+            rand = torch.randint(0, 1 << 31, (n_points,), device=i_inv.device, dtype=torch.int64)
+            point_index = torch.sort((i_inv.to(torch.int64) << 31) | rand).indices
             return point_index[position < n_max]
         # Evenly spaced subset: every stride-th point of a frustum
         stride = (counts.float() / n_max).clamp(min=1.0)[i_inv]

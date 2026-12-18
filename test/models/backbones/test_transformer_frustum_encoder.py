@@ -50,6 +50,42 @@ def test_select_points(training: bool):
     assert torch.equal(torch.bincount(i_inv[point_index], minlength=len(counts)), counts.clamp(max=5))
 
 
+def test_select_points_preserves_frustum_boundaries_on_large_grid(monkeypatch):
+    """Ensure that training point selection never swaps points across frustums on a 56x480 grid and samples randomly."""
+    n_frustums, points_per_frustum, n_max = 56 * 480, 20, 10
+    tfe = make_tfe(max_points=n_max).train()
+    counts = torch.full((n_frustums,), points_per_frustum, dtype=torch.int64)
+    i_inv = torch.repeat_interleave(torch.arange(n_frustums, dtype=torch.int64), counts)
+    expected_frustums = torch.repeat_interleave(torch.arange(n_frustums, dtype=torch.int64), counts.clamp(max=n_max))
+
+    torch.manual_seed(0)
+    first = tfe._select_points(i_inv, counts)  # pylint: disable=protected-access
+    assert first.unique().numel() == first.numel()
+    assert (i_inv[first].diff() >= 0).all()
+    assert torch.equal(i_inv[first], expected_frustums)
+    assert torch.equal(torch.bincount(i_inv[first], minlength=n_frustums), counts.clamp(max=n_max))
+
+    # Adversarial tie-reversing sort (mimics unstable GPU/MPS radix/bitonic sort reordering equal keys across frustums)
+    orig_sort = torch.sort
+
+    def reverse_tie_sort(values, *args, **kwargs):
+        sorted_values, rev_idx = orig_sort(values.flip(0), *args, **{**kwargs, "stable": True})
+        return torch.return_types.sort((sorted_values, values.shape[0] - 1 - rev_idx))
+
+    monkeypatch.setattr(torch, "sort", reverse_tie_sort)
+    torch.manual_seed(0)
+    adversarial = tfe._select_points(i_inv, counts)  # pylint: disable=protected-access
+    assert adversarial.unique().numel() == adversarial.numel()
+    assert (i_inv[adversarial].diff() >= 0).all()
+    assert torch.equal(i_inv[adversarial], expected_frustums)
+    monkeypatch.undo()
+
+    # Over-full frustums are genuinely randomly sampled across repeated calls, including high-index frustums (>= 2**14)
+    second = tfe._select_points(i_inv, counts)  # pylint: disable=protected-access
+    assert torch.equal(i_inv[second], expected_frustums)
+    assert set(first[-n_max:].tolist()) != set(second[-n_max:].tolist())
+
+
 def test_output_is_invariant_to_the_point_order():
     tfe = make_tfe().eval()
     i_unique, i_inv, counts = frustum_layout([1, 5, 12, 3], [0, 3, 9, 30])
