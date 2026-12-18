@@ -806,7 +806,7 @@ class NuScenesDataModule(LightningDataModule):
         super().__init__()
         self.dataset = dataset
         self.sampling = sampling
-        self.augmentations = augmentations
+        self.augmentations = augmentations or {}
         self.predict_split = predict_split
         if streaming_data_root is not None and not storage.is_remote(streaming_data_root):
             streaming_data_root = os.path.abspath(os.path.expanduser(streaming_data_root))
@@ -908,17 +908,15 @@ class NuScenesDataModule(LightningDataModule):
                             f"No optimized {split} split in {self.streaming_data_root}; build it with "
                             "point_frustums.dataloaders.build_streaming."
                         )
+                    # Populate the split view and litdata's index cache once on local rank 0 before the DDP
+                    # barrier so ranks do not race on litdata's cache directory reset or index copy.
+                    self.streaming_dataset(split, split)
             else:
                 os.makedirs(self.streaming_data_root, exist_ok=True)
                 for split in splits:
                     if not os.path.exists(split_dir := os.path.join(self.streaming_data_root, split)):
                         # Create the optimized version of the split
                         self.optimize_split(output_dir=split_dir, split=split)
-
-            self.train_dataloader = self.train_dataloader_streaming
-            self.val_dataloader = self.val_dataloader_streaming
-            self.test_dataloader = self.test_dataloader_streaming
-            self.predict_dataloader = self.predict_dataloader_streaming
 
     def train_dataloader_standard(self) -> DataLoader:
         dataset = NuScenes(
@@ -1142,7 +1140,22 @@ class NuScenesDataModule(LightningDataModule):
         )
         return dataloader
 
-    train_dataloader = train_dataloader_standard
-    val_dataloader = val_dataloader_standard
-    test_dataloader = test_dataloader_standard
-    predict_dataloader = predict_dataloader_standard
+    def train_dataloader(self) -> StreamingDataLoader | DataLoader:
+        if self.streaming_data_root is not None:
+            return self.train_dataloader_streaming()
+        return self.train_dataloader_standard()
+
+    def val_dataloader(self) -> StreamingDataLoader | DataLoader:
+        if self.streaming_data_root is not None:
+            return self.val_dataloader_streaming()
+        return self.val_dataloader_standard()
+
+    def test_dataloader(self) -> StreamingDataLoader | DataLoader:
+        if self.streaming_data_root is not None:
+            return self.test_dataloader_streaming()
+        return self.test_dataloader_standard()
+
+    def predict_dataloader(self) -> StreamingDataLoader | DataLoader:
+        if self.streaming_data_root is not None:
+            return self.predict_dataloader_streaming()
+        return self.predict_dataloader_standard()
