@@ -42,9 +42,11 @@ async def retrieve_boxes(
     async def get_boxes_coroutine(key):
         await asyncio.sleep(0)  # Yield control to the event loop
         try:
-            val = json.loads(store.get(key))
-        except store.DistStoreError:  # Replace with actual error class if different
+            raw = store.get(key)
+        except (dist.DistStoreError, RuntimeError):
             val = []
+        else:
+            val = json.loads(raw)
         return {key: val}
 
     tasks = [get_boxes_coroutine(k) for k in keys]
@@ -60,7 +62,7 @@ def preprocess_boxes(boxes: Boxes) -> Boxes:
     :param boxes:
     :return:
     """
-    boxes["wlh"].clamp_min(1e-8)
+    boxes["wlh"] = boxes["wlh"].clamp_min(1e-8)
     boxes["orientation"] = quaternion_from_rotation_matrix(boxes["orientation"])
     return boxes
 
@@ -133,17 +135,17 @@ class CreateNuScenesSubmission(Callback):
         self.use_map = use_map
         self.use_external = use_external
         self.store = None
+        self._local_detections: Optional[dict[str, list[dict]]] = None
 
     def on_epoch_start(self, log_dir: Optional[str] = None):
         if dist.is_initialized():
-            master_addr = os.environ["MASTER_ADDR"]
-            master_port = os.environ["MASTER_PORT"]
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            self.store = dist.TCPStore(master_addr, master_port, world_size, rank == 0)
+            self.store = None
+            self._local_detections = {}
         elif log_dir is not None:
+            self._local_detections = None
             self.store = dist.FileStore(os.path.join(log_dir, "submission"))
         else:
+            self._local_detections = None
             self.store = dist.HashStore()
 
     @override
@@ -159,7 +161,10 @@ class CreateNuScenesSubmission(Callback):
             sample_token, sample_detections = parse_sample_detections(
                 sample_detections, sample_metadata, annotations=annotations
             )
-            self.store.set(sample_token, json.dumps(sample_detections))
+            if self._local_detections is not None:
+                self._local_detections[sample_token] = sample_detections
+            else:
+                self.store.set(sample_token, json.dumps(sample_detections))
 
     @override
     def on_test_batch_end(
@@ -188,30 +193,47 @@ class CreateNuScenesSubmission(Callback):
     def on_epoch_end(self, trainer: Trainer, dataset: NuScenes):
         if trainer.sanity_checking or bool(trainer.fast_dev_run):  # NOQA
             self.store = None
+            self._local_detections = None
             return
 
         try:
-            sample_tokens = dataset.sample_tokens
-        except AttributeError as err:
-            raise AttributeError("Cannot create a NuScenes submission.") from err
-        # TODO: This seems to be very slow for a larger number of keys
-        all_detections = asyncio.run(retrieve_boxes(store=self.store, keys=sample_tokens))
-        modalities = {s.modality for s in dataset.dataset.sensors.values()}
-        submission_metadata = {
-            "use_camera": "camera" in modalities,
-            "use_lidar": "lidar" in modalities,
-            "use_radar": "radar" in modalities,
-            "use_map": self.use_map,
-            "use_external": self.use_external,
-        }
-        submission = {"meta": submission_metadata, "results": all_detections}
-        save_dir = os.path.join(first_logger_dir(trainer), "submissions")
-        submission_filename = f"epoch={trainer.current_epoch}-step={trainer.global_step}.json"
-        os.makedirs(save_dir, exist_ok=True)
-        with open(os.path.join(save_dir, submission_filename), "w", encoding="utf-8") as f:
-            json.dump(submission, f, indent=2)
+            try:
+                sample_tokens = dataset.sample_tokens
+            except AttributeError as err:
+                raise AttributeError("Cannot create a NuScenes submission.") from err
 
-        self.store = None
+            if dist.is_initialized():
+                rank = dist.get_rank()
+                world_size = dist.get_world_size()
+                gathered: Optional[list[dict[str, list[dict]]]] = [None] * world_size if rank == 0 else None
+                dist.gather_object(self._local_detections or {}, gathered, dst=0)
+                if rank != 0:
+                    return
+                merged: dict[str, list[dict]] = {}
+                for rank_detections in gathered:
+                    merged.update(rank_detections)
+                all_detections = {token: merged.get(token, []) for token in sample_tokens}
+            else:
+                # TODO: This seems to be very slow for a larger number of keys
+                all_detections = asyncio.run(retrieve_boxes(store=self.store, keys=sample_tokens))
+
+            modalities = {s.modality for s in dataset.dataset.sensors.values() if s.active}
+            submission_metadata = {
+                "use_camera": "camera" in modalities,
+                "use_lidar": "lidar" in modalities,
+                "use_radar": "radar" in modalities,
+                "use_map": self.use_map,
+                "use_external": self.use_external,
+            }
+            submission = {"meta": submission_metadata, "results": all_detections}
+            save_dir = os.path.join(first_logger_dir(trainer), "submissions")
+            submission_filename = f"epoch={trainer.current_epoch}-step={trainer.global_step}.json"
+            os.makedirs(save_dir, exist_ok=True)
+            with open(os.path.join(save_dir, submission_filename), "w", encoding="utf-8") as f:
+                json.dump(submission, f, indent=2)
+        finally:
+            self.store = None
+            self._local_detections = None
 
     @override
     def on_test_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
