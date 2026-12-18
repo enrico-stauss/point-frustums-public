@@ -84,6 +84,7 @@ impl App {
         let branch = format!("exp/{id}");
         let dir = self.settings.experiment_dir(&id);
         let (worktree, run_dir) = (dir.join("code"), dir.join("run"));
+        let busy = self.mark_busy_for_task(&id)?;
         {
             let db = self.db();
             if db.get(&id)?.is_some() {
@@ -115,10 +116,9 @@ impl App {
             )?;
         }
         let job = self.db().job_start(Some(&id), "create")?;
-        let guard_name = id.clone();
-        self.busy.lock().unwrap().insert(guard_name.clone());
         let app = self.clone();
         tokio::spawn(async move {
+            let _busy = busy;
             let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel, &config_files).await;
             let db = app.db();
             match result {
@@ -132,7 +132,6 @@ impl App {
                     let _ = db.job_end(job, false, &msg, None);
                 }
             }
-            app.busy.lock().unwrap().remove(&guard_name);
         });
         Ok(job)
     }
@@ -382,6 +381,7 @@ impl App {
 
     /// Queue without validation (API option; the validation costs ~15 s)
     pub fn enqueue_now(&self, name: &str) -> Result<()> {
+        let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Draft | Status::Error) {
             bail!("{name} cannot be started in status {}", e.status.as_str());
