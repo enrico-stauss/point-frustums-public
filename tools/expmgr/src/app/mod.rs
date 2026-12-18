@@ -33,6 +33,14 @@ pub use storage::tree_size;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
 
+/// Cached progress for one metrics store, with the timestamp it was computed at for TTL expiry
+pub(super) struct CachedProgress {
+    pub(super) stamp: u128,
+    pub(super) alive: Option<bool>,
+    pub(super) cached_at: f64,
+    pub(super) progress: metrics::Progress,
+}
+
 pub struct App {
     pub settings: Settings,
     /// The project manifest in effect (re-read by POST /reload)
@@ -56,8 +64,8 @@ pub struct App {
     last_running: Mutex<HashSet<String>>,
     /// One import at a time (overlapping imports of the same run would write the same files)
     import_lock: tokio::sync::Mutex<()>,
-    /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
-    progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
+    /// Cache of progress per metrics store path, with stamp, alive flag and computation time
+    progress_cache: Mutex<HashMap<String, CachedProgress>>,
     /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
     /// Jobs whose slot is free but the pre-start hook said wait: the reason
