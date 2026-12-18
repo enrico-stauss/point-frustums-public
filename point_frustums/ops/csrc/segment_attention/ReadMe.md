@@ -17,7 +17,7 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
 | xFormers `BlockDiagonalMask` | O(N) | yes | – | ✓ | – |
 | `torch.nn.attention.varlen.varlen_attn`, nested (jagged) tensors | O(N) | yes | – | ✓ (fp16/bf16) | – |
 | FlexAttention with a document mask | O(N) | yes | – | ✓ (Triton) | – |
-| **This kernel** | **O(N)** | **yes** | ✓ | ✓ (untested) | ✓ |
+| **This kernel** | **O(N)** | **yes** | ✓ | ✓ | ✓ |
 
 ## Design
 
@@ -53,7 +53,7 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
 **Correctness** (`test/ops/test_segment_attention.py`):
 - Forward and all gradients match a dense float64 reference to ~1e-6 on CPU and MPS, including with dropout (the
   mask is reproduced by a Python port of the hash).
-- The CUDA kernel compiles from the same header but has not been built or run (no CUDA machine available).
+- CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`).
 
 **Performance:**
 - MPS, synthetic layout: 232k points, 7000 segments up to 650 points (Σn² = 22M), H = 2, D = 16.
@@ -70,7 +70,9 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   macOS, so `at::parallel_for` probably runs single-threaded; the CPU path is meant for testing.
 
 **Open points:**
-- Build and test on CUDA.
+- CUDA, measured on a T4 for the synthetic layout above (D = 16): 2.4 ms forward, 12 ms forward + backward.
+  - D >= 32 is costly with one thread per row: up to 216 registers at D = 32, spills at D = 64. Before training such a
+    TFE, switch the CUDA kernels to a group of D/4 lanes per row (`float4` per lane, dot products by shuffles), which
+    also allows D = 128.
   - Compare against `varlen_attn` (needs fp16/bf16) and decide whether to use the native path there.
-  - For long segments, a tiled version (keys in shared memory, one warp per query block) would be faster.
 - Half precision inputs are converted to float32; the kernels compute in float32.
