@@ -20,7 +20,7 @@ OTA-style assignment: cost = classification + (1 - IoU) + center distance, suppl
 
 - Config: `point_frustums/config_dataclasses/point_frustums.py:61` (alpha/beta/gamma weights, kappa, min_k/max_k, epsilon, rho, RF bound multipliers, strategy).
 - Pre-mapping: `point_frustums/models/training/target_assignment.py:4`.
-- Solver: [sinkhorn](../ops/sinkhorn.md) via `point_frustums/models/point_frustums.py:574`.
+- Solver: [sinkhorn](../ops/sinkhorn.md), one call for all samples of a batch in `_assign_target_index_to_features` (`point_frustums/models/point_frustums.py:469`); per sample `_optimal_transport_problem` (`:516`) builds demand, supply and cost, `_match_transport_plan` (`:623`) decodes the plan.
 - Leftover: the Python `sinkhorn` at `point_frustums/models/training/target_assignment.py:73` is not called anywhere.
 - Quality-mass dynamic k (`dynamic_k`, `quality_exponents`, `limit_positives_to_k`) is on branch `ot-quality-mass-k`, not on `main`.
 

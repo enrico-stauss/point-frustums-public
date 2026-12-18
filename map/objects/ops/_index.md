@@ -3,4 +3,4 @@
 
 - [3D IoU and NMS](box-iou-nms.md) - Exact oriented 3D IoU and 3D NMS (CPU, Metal, CUDA) (verified)
 - [Segment attention](segment-attention.md) - Exact block-diagonal attention over packed frustum segments; CPU, Metal (MPS) and CUDA from one header (verified)
-- [Sinkhorn solver](sinkhorn.md) - Translation-invariant unbalanced Sinkhorn solver (Metal kernels, PyTorch fallback), replaces POT (verified)
+- [Sinkhorn solver](sinkhorn.md) - Translation-invariant unbalanced Sinkhorn solver, batched kernels for Metal, CPU and CUDA, replaces POT (verified)

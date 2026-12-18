@@ -1,15 +1,17 @@
 # Translation Invariant Unbalanced Sinkhorn (Metal · PyTorch)
 
 The optimal transport target assignment (`TargetAssignment.strategy: optimal_transport`) matches the predictions of
-the network to the targets by solving an **unbalanced optimal transport (OT) problem** per sample. This directory
-contains the Metal kernels of its solver, [`point_frustums/ops/sinkhorn.py`](../../sinkhorn.py) the host code and
-a PyTorch implementation of the same iteration for all other devices.
+the network to the targets by solving an **unbalanced optimal transport (OT) problem** per sample; the problems of
+all samples of a batch are solved together. This directory contains the solver's kernels for every device: Metal
+(`sinkhorn.metal`, compiled at runtime), CPU (`sinkhorn_cpu.cpp`) and CUDA (`sinkhorn_cuda.cu`), the latter two as the
+extension's op `torch.ops.point_frustums.sinkhorn_unbalanced_ti` (`sinkhorn.h`).
+[`point_frustums/ops/sinkhorn.py`](../../sinkhorn.py) holds the host code and the same iteration in plain PyTorch
+(`_sinkhorn_torch`), the reference of the tests.
 
 ```python
-from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti, sinkhorn_unbalanced_ti_batch
+from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti_batch
 
-plan = sinkhorn_unbalanced_ti(a, b, M, reg=0.1, reg_m=(1.0, 1.0), stop_thr=1e-3, max_iter=1000)  # (N, C)
-plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M), ...], reg=0.1)  # several problems in one launch
+plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M), ...], reg=0.1, reg_m=(1.0, 1.0), stop_thr=1e-3)
 ```
 
 Before, the assignment used `ot.unbalanced.sinkhorn_unbalanced_translation_invariant` from POT. For the
@@ -165,39 +167,55 @@ code did not seem to match the paper.
 
 ## From the Derivation to the Code
 
-### PyTorch (`_sinkhorn_torch`, CPU/CUDA and the fallback)
+### PyTorch (`_sinkhorn_torch`, the reference)
 
-The updates above, line by line. The stopping criterion and the error check stay on the device: a problem that is
-done (converged or numerical error) is frozen with `torch.where`, and the host only checks every `check_every = 10`
-iterations whether to stop. The result is the same as with a check in every iteration (POT synchronizes with the
-device several times per iteration).
+The updates above, line by line, for one problem. A problem that is done (converged or numerical error) is frozen
+with `torch.where`, and the host only checks every `check_every = 10` iterations whether to stop. The result is the
+same as with a check in every iteration (POT synchronizes with the device several times per iteration).
 
-### Metal (`sinkhorn.metal`)
+### Two passes per iteration
 
-All problems of a batch are concatenated, the rows of every problem are split into blocks of 256 rows (one
-threadgroup each, a threadgroup never spans two problems). Sums over the rows are written as one partial per block and
-reduced by the next kernel, so the result is deterministic (no atomics). One iteration consists of five launches:
+The kernels do not compute `ū` explicitly. The normalization of `û` is one scalar per problem,
+`norm = (B / Â)^{θ₂}`, so
 
-| Kernel | Grid | Computes |
+```
+Kᵀ ū = norm · Kᵀ û,        A = <a, ū^{-ε/ρ₁}> = norm^{-ε/ρ₁} · Â
+```
+
+and both `Kᵀ û` and `Â` follow from the rows alone: one pass over the rows computes `K v̄`, `û` and the sums, one pass
+over the columns of each problem does the rest. The translation `u = ū t = û · norm · t` is applied by the next rows
+pass, which reads the old `û` before it overwrites it (and so also yields the change of `u` for the stopping
+criterion); the columns pass then decides convergence of the previous iteration before it computes the next one.
+
+| Pass | Per | Computes |
 |---|---|---|
-| `sinkhorn_rows_u_hat` | blocks | `û_i = (a_i / (K v̄)_i)^{φ₁}` (one thread per row), partials of `Â` |
-| `sinkhorn_rows_ktu` | blocks | `ū = û (B/Â)^{θ₂}`, partials of `Kᵀ ū` and of `A = <a, ū^{-ε/ρ₁}>`, error flags |
-| `sinkhorn_columns` | problems | `Kᵀ ū`, `v̂`, `v̄ = v̂ (A/B̂)^{θ₁}`, `B` of the next iteration, `t`, `v = v̄/t`, the change of `v` |
-| `sinkhorn_rows_translate` | blocks | `u = ū t`, partials of the change of `u` |
-| `sinkhorn_finalize` | problems | `err`, the iteration count and the stopping decision |
+| rows | block of 256 rows | `u` of the previous iteration and its change, `(K v̄)_i`, `û_i`, partials of `Kᵀ û`, `Â`, `max û` and a non-finite flag |
+| columns | problem | convergence of the previous iteration; `B`, `norm`, `A`, `Kᵀ ū`, `v̂`, `v̄`, `t`, `v` and their change |
 
-- **State on the device:** every kernel first reads the status of its problem and returns immediately if it is not
-  running anymore. The host enqueues the iterations and synchronizes only every `check_every = 5` iterations to see
-  whether all problems are done.
-- **Reading `K`:** `K` is read twice per iteration (`K v̄` and `Kᵀ ū`) and never written during the iteration. For
-  `K v̄`, each thread computes the dot product of one row (the rows' powers are then evaluated by all lanes in
-  parallel). For `Kᵀ ū`, a simdgroup takes 32 rows, the lanes scale `ū` of their row in parallel and broadcast it,
-  then the columns are distributed over the lanes (accumulated in registers, `C ≤ 256`), so that each row is read
-  coalesced. The accumulators are reduced over the simdgroups in threadgroup memory.
-- **In place:** `M` is turned into `K` and finally into the plan in place.
-- **Fast math:** the Metal compiler assumes that there are no NaNs, which can remove `isnan`/`isinf`. The error check
-  tests the bit pattern of the exponent instead.
-- **Limits:** 32 bit indices; problems with more than 256 columns use the PyTorch implementation.
+- **Shared math:** every formula of the iteration is one function of `sinkhorn_math.h`, used by all three backends
+  (the Metal source is compiled with it prepended) and tested on its own (`test/ops/csrc/test_sinkhorn_math.cpp`).
+- **Errors as in POT:** a zero in `Kᵀ ū` or a non-finite `ū` or `v̄` stops the problem and keeps the previous `u, v`.
+  `ū = û · norm` overflows somewhere exactly if it overflows at the largest `û` (the product is monotonic), so the
+  rows pass reduces `max û` instead of testing each `ū`.
+- **Deterministic:** sums over the rows of a problem go through one partial per block, reduced in block order.
+- **State on the device:** each pass first reads the status of its problem and returns at once if it is done; the
+  GPU hosts synchronize only every 8 iterations to see whether all problems are done.
+- **Layout** (`sinkhorn.py: _layout`, the same for all backends): the problems concatenated, the rows of each problem
+  in blocks of 256 (a block never spans two problems), 32 bit indices (the host refuses larger batches).
+- **In place:** `M` is turned into `K` and in the end into the plan.
+- **Empty problems** (no rows or no columns) take no iteration, as in the PyTorch implementation.
+- **Fast math** may remove `isnan`/`isinf`, so `not_finite` tests the bit pattern of the exponent.
+
+### Backends
+
+- **GPU (Metal, CUDA):** a block of 256 rows is one threadgroup of 8 simdgroups (warps), 32 rows each. A simdgroup
+  reads each of its rows with the lanes over the columns (coalesced): once for `K v̄` (a simdgroup sum), once more
+  from the cache for `Kᵀ û`, a tile of 256 columns at a time with the accumulators in registers and `û` of row `r`
+  broadcast from lane `r`; the accumulators are then summed over the simdgroups in threadgroup (shared) memory. The
+  columns pass is one threadgroup per problem. CUDA uses warp shuffles, `__ldg` and CUB's block reductions; Metal its
+  simdgroup functions.
+- **CPU:** the rows pass is parallel over the blocks; per row, a vectorized dot product (`at::vec`) and the
+  accumulation of `Kᵀ û` while the row is still in the L1 cache. The columns pass is parallel over the problems.
 
 ## Performance
 
@@ -212,7 +230,10 @@ targets, `ε = 0.1`, `stop_thr = 1e-3`, about 20 to 30 iterations), Apple M-seri
 | Metal, batch of 4 problems | 6-7 ms |
 
 The whole loss of a training step (including the cost matrices and the other losses) went from about 590 ms to
-about 255 ms per batch, measured with `get_losses` on 8 real batches.
+about 255 ms per batch, measured with `get_losses` on 8 real batches. These numbers are from the earlier five-pass
+Metal kernels called once per sample; the model now solves all samples of a batch in one call with the two-pass
+kernels. On a T4 (CUDA), a batch of 8 such problems takes about 12 ms, against 220 ms for the PyTorch iteration called
+once per problem (`map/findings/2026-12-18-sinkhorn-kernels-on-t4.md`).
 
 ## References
 
