@@ -1,11 +1,13 @@
 from functools import partial
 from math import pi
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from torch import nn
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
-from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize
+from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, Predictions
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.geometry.rotation_matrix import random_rotation_matrix
 from point_frustums.models.point_frustums import PointFrustums
@@ -194,3 +196,42 @@ class TestPointsInBoxAssignment:
         # The last column (7) is closest to the node column round(3.5) = 4 -> wraps to 0 on the 4 columns of l1
         index = self.assign(centers=[[20.0, 0.0, 0.0]], frustum=[7], target=[0], radial=[19.0])
         assert index[32 + 0] == 0
+
+
+def test_top_k_and_n_detections_follow_device_moves():
+    """Ensure that top_k and n_detections are non-persistent buffers that move with the module across devices."""
+
+    class StubModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            discretize = ConfigDiscretize(
+                n_splits_pol=4, n_splits_azi=8, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100)
+            )
+            layer = ConfigFPNLayer(n_blocks=1, n_channels=1, downsampling_horizontal=True, downsampling_vertical=True)
+            self.backbone = SimpleNamespace(lidar=SimpleNamespace(discretize=discretize))
+            self.neck = SimpleNamespace(
+                fpn=SimpleNamespace(strides={"l0": (2, 2)}, layers={"l0": layer}, extra_layers={})
+            )
+            self.head = SimpleNamespace(n_convolutions_classification=1, n_convolutions_regression=1)
+
+    module = PointFrustums(
+        model=StubModel(),
+        target_assignment=Mock(),
+        losses=Mock(),
+        predictions=Predictions(top_k=50, n_detections=10),
+        logging=Mock(),
+    )
+
+    assert module.top_k.device.type == "cpu"
+    assert module.n_detections.device.type == "cpu"
+    assert int(module.top_k) == 50
+    assert int(module.n_detections) == 10
+
+    buffers = dict(module.named_buffers())
+    assert "top_k" in buffers and "n_detections" in buffers
+    assert "top_k" not in module.state_dict() and "n_detections" not in module.state_dict()
+
+    module.to("meta")
+    assert module.top_k.device.type == "meta"
+    assert module.n_detections.device.type == "meta"

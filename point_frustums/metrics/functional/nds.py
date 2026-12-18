@@ -50,16 +50,23 @@ def _calc_tp_err_scale(detections: torch.Tensor, targets: torch.Tensor) -> torch
     return 1 - intersection / union
 
 
-def _calc_tp_err_orientation(detections: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+def _calc_tp_err_orientation(
+    detections: torch.Tensor, targets: torch.Tensor, is_barrier: torch.Tensor | None = None
+) -> torch.Tensor:
     """
     The NDS extracts the yaw from detections and targets and calculates the difference.
+    Barrier orientation is symmetric under 180-degree rotation (modulo pi in the official nuScenes devkit).
     :param detections: The orientation of the detections in form of rotation matrices
     :param targets: The target orientation in form of rotation matrices
+    :param is_barrier: Optional boolean mask identifying barrier matches (evaluated modulo pi)
     :return:
     """
     detections_yaw = rotation_matrix_to_yaw(detections)
     targets_yaw = rotation_matrix_to_yaw(targets)
-    return angle_to_neg_pi_to_pi(detections_yaw - targets_yaw).abs()
+    err = angle_to_neg_pi_to_pi(detections_yaw - targets_yaw).abs()
+    if is_barrier is not None:
+        err = torch.where(is_barrier, torch.minimum(err, torch.pi - err), err)
+    return err
 
 
 def _calc_tp_err_velocity(detections: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
