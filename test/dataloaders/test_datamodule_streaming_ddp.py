@@ -255,8 +255,10 @@ def test_remote_s3_dispatch_and_prepare_data_without_moto(tmp_path, monkeypatch)
 
 # TEMPORARY: see map/temporary.md. litdata joins remote chunk paths with os.path.join on Windows.
 @pytest.mark.skipif(sys.platform == "win32", reason="litdata builds S3 keys with os.path.join (a backslash on Windows)")
-def test_streaming_dataloaders_work_without_prepare_data_s3(tmp_path, bucket):
+def test_streaming_dataloaders_work_without_prepare_data_s3(tmp_path, bucket, monkeypatch):
     """Ensure that streaming dataloaders dispatch to streaming without prepare_data() for an s3:// bucket."""
+    # litdata's obstore prefetch client rejects http:// endpoints (moto) unless AWS_ALLOW_HTTP is enabled
+    monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
     stream = _make_nuscenes_stream(tmp_path / "stream", include_test=True)
     stream_sync.sync(str(stream), bucket)
 
@@ -344,9 +346,11 @@ def test_ddp_spawn_local_streaming_all_ranks(tmp_path, with_sampling, with_selec
 # TEMPORARY: see map/temporary.md. litdata joins remote chunk paths with os.path.join on Windows.
 @pytest.mark.skipif(sys.platform == "win32", reason="litdata builds S3 keys with os.path.join (a backslash on Windows)")
 @pytest.mark.parametrize("with_selection", [False, True])
-def test_ddp_spawn_s3_streaming_all_ranks(tmp_path, bucket, with_selection):
+def test_ddp_spawn_s3_streaming_all_ranks(tmp_path, bucket, monkeypatch, with_selection):
     """Ensure that all ranks in 2-process CPU DDP stream cleanly from an s3:// bucket with shared cache and
     optional selection."""
+    # litdata's obstore prefetch client rejects http:// endpoints (moto) unless AWS_ALLOW_HTTP is enabled
+    monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
     stream = _make_nuscenes_stream(tmp_path / "stream", include_test=False)
     stream_sync.sync(str(stream), bucket)
     out_dir = tmp_path / "out"
