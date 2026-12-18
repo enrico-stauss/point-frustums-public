@@ -17,8 +17,9 @@ Context probes (--probes true, the default): two more forward passes per frame
 - ghost: all points inside the (slightly enlarged) annotated boxes removed. An object that is still "found" is
   detected from its context alone (surroundings, shadow / free space along the rays).
 - solo: only the points inside the enlarged boxes kept. Measures whether the object's own points suffice.
-- void: no points at all (a single point far outside the range, so that the model runs). What the model "expects"
-  at a location without any evidence: the learned prior. A context-only detection counts if it beats this baseline.
+- void: no points at all (a single point far outside both the xy grid and the polar FOV, so that the model runs). What
+  the model "expects" at a location without any evidence: the learned prior. A context-only detection counts if it beats
+  this baseline.
 Their matched scores are `score_ghost`, `score_solo` and `score_void`. A probe that fails (e.g. a model that cannot run
 without points) logs a warning and leaves its scores empty (NULL); the ledger continues, meta `probe_failures` counts
 the frames per probe.
@@ -54,6 +55,7 @@ import yaml
 from expmgr import job
 from expmgr.pointcloud import encode_points
 
+from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.logging.frames import dataset_id, denormalized_points
 from point_frustums.utils import catalog
 
@@ -75,6 +77,7 @@ MATCH_DISTANCE = 2.0
 MARGIN = 0.25  # m, the enlargement of the boxes for the probes (points on the surface, small annotation errors)
 MIN_SCORE = 0.05
 MAX_DETS = 150
+VOID_XYZ = (500.0, 500.0, 5000.0)  # outside PointPillars' xy grid and FrustumEncoder's polar FOV (~8 deg)
 
 
 def yaw_of(orientation: np.ndarray) -> np.ndarray:
@@ -216,15 +219,25 @@ def load(config_file: str, ckpt: str, threads: int):
     return model, dm, checkpoint
 
 
-def normalization_xyz(metadata: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """Mean and std of x, y, z of the lidar normalization (identity if the points are not normalized)"""
-    mean, std = torch.zeros(3), torch.ones(3)
+def void_cloud(raw: torch.Tensor, metadata: dict) -> torch.Tensor:
+    """One lidar point outside both PointPillars' xy grid and FrustumEncoder's polar FOV, with physically consistent
+    spherical channels and the sample's Normalize transform applied."""
+    n_channels = raw.shape[1]
+    point = raw.new_zeros((1, n_channels))
+    xyz = torch.tensor([VOID_XYZ], dtype=raw.dtype, device=raw.device)
+    point[:, :3] = xyz
+    if n_channels >= 8:
+        point[:, 5:8] = cart_to_sph_torch(xyz).to(dtype=raw.dtype)
     normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
     if normalization is not None:
-        for c, m, s in zip(normalization["channels"], normalization["mean"], normalization["std"]):
-            if c < 3:
-                mean[c], std[c] = m, s
-    return mean, std
+        channels = list(normalization["channels"])
+        mean = torch.as_tensor(normalization["mean"], dtype=raw.dtype, device=raw.device)
+        std = torch.as_tensor(normalization["std"], dtype=raw.dtype, device=raw.device)
+        keep = [i for i, c in enumerate(channels) if c < n_channels]
+        if keep:
+            cols = [channels[i] for i in keep]
+            point[:, cols] = (point[:, cols] - mean[keep]) / std[keep]
+    return point
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,7 +296,6 @@ def main(argv: list[str] | None = None) -> int:
             metadata = batch["metadata"][0]
             raw = batch["lidar"]["LIDAR_TOP"][0]
             points = denormalized_points(raw, metadata)
-            mean3, std3 = normalization_xyz(metadata)
             t = {
                 k: v.detach().float().cpu().numpy()
                 for k, v in batch["targets"][0].items()
@@ -300,8 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.probes and len(o_cls):
                 near = in_boxes(points[:, :3].numpy(), t["center"], t["wlh"], t["orientation"], MARGIN).any(axis=1)
                 near = torch.from_numpy(near)
-                far = raw[:1].clone()
-                far[:, :3] = (torch.tensor([500.0, 500.0, 0.0]) - mean3) / std3  # one point far out of range
+                far = void_cloud(raw, metadata)
                 for name, keep in (("ghost", ~near), ("solo", near), ("void", None)):
                     if keep is None:
                         lidar = {**batch["lidar"], "LIDAR_TOP": [far]}
