@@ -35,7 +35,7 @@ export async function experimentPage(main, name, tab) {
   btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
   btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
   if (!managed) btns.push(`<button title="Move this imported run into another group" id="move">Move to group…</button>`);
-  if (!["running", "preparing", "stopping", "creating"].includes(e.status)) {
+  if (!["running", "preparing", "stopping", "creating", "queued"].includes(e.status)) {
     btns.push(`<button title="Hide it from the lists (nothing is deleted; unarchive any time)" id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
     if (managed || !e.alive) btns.push(`<button title="Delete it (asks what to remove)" class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
   }

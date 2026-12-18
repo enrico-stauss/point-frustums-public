@@ -238,8 +238,10 @@ pub struct Experiment {
     pub error: Option<String>,
     pub options: serde_json::Value,
     pub stop_requested: bool,
-    /// When the stop was requested (the tick sends SIGINT, then SIGTERM and SIGKILL by its age)
+    /// When the current stop stage began (the tick escalates SIGINT -> SIGTERM -> SIGKILL from this timestamp)
     pub stop_requested_at: Option<f64>,
+    /// Requested stop escalation stage (0 adapter signal, 1 SIGTERM, 2 SIGKILL)
+    pub stop_stage: u8,
     pub archived: bool,
     /// The group (first part of the id `<group>/<name>`)
     pub group: String,
@@ -285,7 +287,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at";
+    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -326,6 +328,7 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         executor: row.get(26)?,
         executor_state: row.get::<_, Option<String>>(27)?.and_then(|t| serde_json::from_str(&t).ok()),
         stop_requested_at: row.get(28)?,
+        stop_stage: row.get::<_, i64>(29)?.clamp(0, 2) as u8,
     })
 }
 
@@ -512,6 +515,10 @@ impl Db {
         // When a stop was requested: the tick escalates its signals by this age, also after a server restart
         if !self.has_column("experiments", "stop_requested_at")? {
             self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN stop_requested_at REAL;")?;
+        }
+        // Requested stop stage (0 adapter signal, 1 SIGTERM, 2 SIGKILL): survives restarts without shifting timestamps
+        if !self.has_column("experiments", "stop_stage")? {
+            self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN stop_stage INTEGER NOT NULL DEFAULT 0;")?;
         }
         // Detached jobs (jobs.rs): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {
@@ -1209,10 +1216,12 @@ mod tests {
             ALTER TABLE jobs ADD COLUMN log_path TEXT; ALTER TABLE jobs ADD COLUMN progress_path TEXT;
             ALTER TABLE jobs ADD COLUMN slot TEXT; ALTER TABLE jobs ADD COLUMN started REAL;
             ALTER TABLE jobs ADD COLUMN cancelled_at REAL;";
+        const STOP_AT: &str = "ALTER TABLE experiments ADD COLUMN stop_requested_at REAL;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
             ("before stop escalation", vec![GROUPS, EXECUTOR, JOBS]),
+            ("before stop stage", vec![GROUPS, EXECUTOR, JOBS, STOP_AT]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1233,7 +1242,11 @@ mod tests {
             }
             let db = Db::open(&path).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             let e = db.must_get("g/run").unwrap();
-            assert_eq!((e.status, e.pid, e.stop_requested, e.stop_requested_at), (Status::Stopping, Some(42), true, None), "{stage}");
+            assert_eq!(
+                (e.status, e.pid, e.stop_requested, e.stop_requested_at, e.stop_stage),
+                (Status::Stopping, Some(42), true, None, 0),
+                "{stage}"
+            );
             assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");
             let jobs = db.jobs(Some("g/run"), 10).unwrap();
             assert_eq!((jobs.len(), jobs[0].status.as_str(), jobs[0].slot.as_deref()), (1, "done", None), "{stage}");

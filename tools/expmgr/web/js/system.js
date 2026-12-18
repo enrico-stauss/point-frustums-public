@@ -130,7 +130,7 @@ export async function storageViews(top, bottom) {
         ${r.store ? `<tr><td>Import (metrics store)</td><td class="n num">${gb(r.store)}</td><td></td></tr>` : ""}
         ${r.worktree ? `<tr><td>Code (worktree)</td><td class="n num">${gb(r.worktree)}</td><td></td></tr>` : ""}</tbody></table>
       ${pathRow("Run directory", r.run_dir)}${pathRow("Code", r.kind === "managed" ? r.worktree_dir : null)}${pathRow("Import", r.store_dir)}
-      <div class="row" style="margin-top:8px">${["running", "preparing", "stopping", "creating"].includes(r.status) ? `<span class="faint small">running: stop it before deleting</span>` : `
+      <div class="row" style="margin-top:8px">${["running", "preparing", "stopping", "creating", "queued"].includes(r.status) ? `<span class="faint small">${r.status === "queued" ? "queued: unqueue it before deleting" : "running: stop it before deleting"}</span>` : `
         <button class="icon" data-arch="${esc(r.name)}" data-to="${r.archived ? 0 : 1}" title="Hide it from the lists (nothing is deleted) / show it again">${r.archived ? "Unarchive" : "Archive"}</button>
         <button class="icon danger" data-del="${esc(r.name)}" title="Delete it (asks what to remove)">Delete…</button>`}</div>`;
   };
@@ -183,7 +183,7 @@ export async function storageViews(top, bottom) {
   $("#st-refresh").onclick = refresh;
 
   // The table (all experiments, largest first)
-  const busy = (r) => ["running", "preparing", "stopping", "creating"].includes(r.status);
+  const busy = (r) => ["running", "preparing", "stopping", "creating", "queued"].includes(r.status);
   const colorOf = new Map(gs.map((g) => [g.name, g.color]));
   bottom.innerHTML = `<div class="card" style="padding:0">
       <div class="row" style="padding:14px 16px 6px"><h3 class="grow" style="margin:0">All experiments by size</h3></div>

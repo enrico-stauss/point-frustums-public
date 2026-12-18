@@ -1370,6 +1370,10 @@ struct FakeExecutor {
     ended: std::sync::Mutex<Option<i32>>,
     /// Hangs in its teardown: only SIGKILL ends it
     stubborn: std::sync::atomic::AtomicBool,
+    /// Optional pause inside spawn: signals entry, then waits before returning the handle
+    spawn_gate: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    /// Panic inside spawn (tests RAII cleanup of the busy mark)
+    panic_on_spawn: std::sync::atomic::AtomicBool,
 }
 
 impl Executor for FakeExecutor {
@@ -1378,9 +1382,17 @@ impl Executor for FakeExecutor {
     }
 
     fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
+        if self.panic_on_spawn.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected spawn panic");
+        }
         self.spawned.lock().unwrap().push(p.clone());
+        let gate = self.spawn_gate.lock().unwrap().take();
         let log = p.log.display().to_string();
         Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             Ok(Handle { executor: "fake".into(), pid: 4242, boot_id: "b".into(), started: 1.0, run_dir: String::new(), log })
         })
     }
@@ -2346,4 +2358,102 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let scalars = h.get("/api/experiments/n/a/scalars?tags=loss").await;
     let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
     assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
+}
+
+/// Stop arriving during `Preparing` after the pre-spawn check (while spawn is in flight) must not be wiped out when
+/// `launch()` persists the new handle: the newly spawned training is stopped immediately
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_during_spawn_stops_the_new_training() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *fake.spawn_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let h = harness_with(repo.path(), Some(fake.clone())).await;
+
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/g/a/start?validate=0", json!({})).await;
+
+    // Wait until launch() is inside executor.spawn() (past the pre-spawn stop_requested check)
+    tokio::time::timeout(Duration::from_secs(30), entered_rx).await.expect("spawn was never reached").unwrap();
+    assert_eq!(h.get("/api/experiments/g/a").await["status"], "preparing");
+    let res = h.send(Method::POST, "/api/experiments/g/a/stop", json!({})).await;
+    assert_eq!(res["result"], "stop requested (preparing)", "{res}");
+    // Let spawn finish and persist the handle
+    let _ = release_tx.send(());
+
+    let e = h.wait_status("g/a", &["stopped"], 10).await;
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
+    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+}
+
+/// Repeated Stop clicks on a stubborn training escalate SIGINT -> SIGTERM -> SIGKILL via explicit `stop_stage`
+/// (never shifting `stop_requested_at` backwards), return the matching signal message, and survive a restart
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    fake.stubborn.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Long grace periods so only explicit Stop clicks trigger escalation during the test
+    let h = harness_tuned(repo.path(), Some(fake.clone()), |s| {
+        s.stop_grace = [Duration::from_secs(60), Duration::from_secs(60)];
+    })
+    .await;
+
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
+    h.wait_status("g/s", &["running"], 30).await;
+
+    // 1st Stop: stage 0 (SIGINT)
+    let r1 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
+    assert_eq!(r1["result"], "stopping (SIGINT)", "{r1}");
+    let s1 = h.app.get("g/s").unwrap();
+    assert_eq!(s1.stop_stage, 0);
+    wait_until("SIGINT sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT]).await;
+
+    // 2nd Stop: stage 1 (SIGTERM), timestamp recorded at the transition (not shifted backwards)
+    let r2 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
+    assert_eq!(r2["result"], "stopping (SIGTERM)", "{r2}");
+    let s2 = h.app.get("g/s").unwrap();
+    assert_eq!(s2.stop_stage, 1);
+    assert!(s2.stop_requested_at.unwrap() >= s1.stop_requested_at.unwrap());
+    wait_until("SIGTERM sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT, libc::SIGTERM]).await;
+
+    // 3rd Stop (immediately, no sleep needed): stage 2 (SIGKILL)
+    let r3 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
+    assert_eq!(r3["result"], "stopping (SIGKILL)", "{r3}");
+    let s3 = h.app.get("g/s").unwrap();
+    assert_eq!(s3.stop_stage, 2);
+    let e = h.wait_status("g/s", &["stopped"], 10).await;
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
+    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT, libc::SIGTERM, libc::SIGKILL]);
+}
+
+/// Deleting a queued experiment is refused (so delete cannot race with tick() launching it), and a panic inside
+/// launch() still releases the busy mark via its RAII guard
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_refuses_queued_experiment_and_launch_panic_releases_busy() {
+    let repo = project();
+    let fake = Arc::new(FakeExecutor::default());
+    let h = harness_with(repo.path(), Some(fake.clone())).await;
+
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
+    assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+
+    // Queued experiments must be stopped/unqueued before deletion
+    let (status, body) = h.call(Method::DELETE, "/api/experiments/g/q", None, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("queued"), "{body}");
+    assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+
+    // A panic in launch() must still drop the busy mark so the experiment is not permanently stuck busy
+    fake.panic_on_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+    wait_until("preparing reached", async || h.get("/api/experiments/g/q").await["status"] == "preparing").await;
+    wait_until("busy cleared after panic", async || !h.app.is_busy("g/q")).await;
 }

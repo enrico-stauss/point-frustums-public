@@ -132,16 +132,19 @@ impl App {
             bail!("{group} has no draft or queued experiments");
         }
         let onto = onto.filter(|o| !o.is_empty()).unwrap_or("main").to_string();
-        // All busy until their turn: none is launched with the old base meanwhile
-        let names: Vec<(String, bool)> = names.into_iter().map(|n| (n.clone(), self.busy.lock().unwrap().insert(n))).collect();
+        // All busy until their turn: none is launched with the old base meanwhile, and TaskBusy guards release on panic
+        let targets: Vec<(String, Option<TaskBusy>)> =
+            names.into_iter().map(|n| {
+                let guard = self.mark_busy_for_task(&n).ok();
+                (n, guard)
+            }).collect();
         let job = self.db().job_start(None, "rebase")?;
         let (app, group) = (self.clone(), group.to_string());
         tokio::spawn(async move {
             let (mut reports, mut log, mut ok) = (vec![], String::new(), true);
-            for (name, marked) in names {
-                let report = if marked {
+            for (name, guard) in targets {
+                let report = if let Some(_busy) = guard {
                     let r = app.rebase(&name, &onto).await;
-                    app.busy.lock().unwrap().remove(&name);
                     r.unwrap_or_else(|e| json!({"name": name, "ok": false, "error": format!("{e:#}")}))
                 } else {
                     json!({"name": name, "ok": false, "error": format!("{name} is busy")})
