@@ -887,15 +887,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         frustum_assignments: list[dict[str, torch.Tensor] | None] | None = None,
     ) -> dict[str, torch.Tensor]:
         output = self._flatten_output_channels_last(output=output)
-        feat_center_decoded = sph_to_cart_torch(self._decode_center(output["center"]))
-        feat_wlh_decoded = self._decode_wlh(output["wlh"])
-        feat_orientation_decoded = self._decode_orientation(output["orientation"])
-
-        feat_corners = get_corners_3d(
-            centers=feat_center_decoded,
-            wlh=feat_wlh_decoded,
-            orientation=feat_orientation_decoded,
-        )
 
         targets_indices = []
         indices = []
@@ -904,8 +895,18 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         targets_attribute = []
         targets_iou = []
         batch_size = output["class"].shape[0]
-        # Assign the index of a target/the background to each prediction
+        # Decode boxes, assign targets and build target tensors without autograd (losses read raw `output` below)
         with torch.no_grad():
+            feat_center_decoded = sph_to_cart_torch(self._decode_center(output["center"]))
+            feat_wlh_decoded = self._decode_wlh(output["wlh"])
+            feat_orientation_decoded = self._decode_orientation(output["orientation"])
+
+            feat_corners = get_corners_3d(
+                centers=feat_center_decoded,
+                wlh=feat_wlh_decoded,
+                orientation=feat_orientation_decoded,
+            )
+
             all_target_labels = [self._one_hot(t["class"], self.annotations.n_classes) for t in targets]
             all_target_corners = [get_corners_3d(t["center"], t["wlh"], t["orientation"]) for t in targets]
             if self.target_assignment.strategy == "points_in_box":
@@ -925,41 +926,41 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                     feat_centers=feat_center_decoded,
                     feat_corners=feat_corners,
                 )
-        for i in range(batch_size):
-            index, target_labels, target_corners = assigned[i], all_target_labels[i], all_target_corners[i]
-            indices.append(index)
-            fg = torch.ge(index, 0)
-            foreground.append(fg)
-            target_indices = index[fg]
-            targets_indices.append(target_indices)
+            for i in range(batch_size):
+                index, target_labels, target_corners = assigned[i], all_target_labels[i], all_target_corners[i]
+                indices.append(index)
+                fg = torch.ge(index, 0)
+                foreground.append(fg)
+                target_indices = index[fg]
+                targets_indices.append(target_indices)
 
-            if target_labels.numel() == 0:
-                targets_label.append(target_labels.new_full(index.shape + (self.annotations.n_classes,), 0).float())
-                targets_attribute.append(
-                    targets[i]["attribute"].new_full(index.shape + (self.annotations.n_attributes,), 0).float()
-                )
-                targets_iou.append(target_labels.new_full(index.shape + (self.annotations.n_classes,), 0).float())
-                continue
+                if target_labels.numel() == 0:
+                    targets_label.append(target_labels.new_full(index.shape + (self.annotations.n_classes,), 0).float())
+                    targets_attribute.append(
+                        targets[i]["attribute"].new_full(index.shape + (self.annotations.n_attributes,), 0).float()
+                    )
+                    targets_iou.append(target_labels.new_full(index.shape + (self.annotations.n_classes,), 0).float())
+                    continue
 
-            target_labels = target_labels[index, :]
-            target_labels[~fg, :] = 0
-            targets_label.append(target_labels)
-            targets_attribute.append(self._one_hot(targets[i]["attribute"], self.annotations.n_attributes, index))
-            iou = torch.zeros_like(index, dtype=torch.float)
-            iou[fg] = iou_vol_3d(feat_corners[i, fg, ...], target_corners[target_indices, ...])[0]
-            if self.trainer.training:
-                self._assignment_stats["positives"].append(
-                    torch.bincount(target_indices, minlength=targets[i]["class"].shape[0])
-                )
-                self._assignment_stats["iou"].append(iou[fg].detach())
-            # Take the one-hot encoded and broadcasted target labels from this sample and scale with the IoU
-            targets_iou.append(targets_label[-1] * iou[:, None])
+                target_labels = target_labels[index, :]
+                target_labels[~fg, :] = 0
+                targets_label.append(target_labels)
+                targets_attribute.append(self._one_hot(targets[i]["attribute"], self.annotations.n_attributes, index))
+                iou = torch.zeros_like(index, dtype=torch.float)
+                iou[fg] = iou_vol_3d(feat_corners[i, fg, ...], target_corners[target_indices, ...])[0]
+                if self.trainer.training:
+                    self._assignment_stats["positives"].append(
+                        torch.bincount(target_indices, minlength=targets[i]["class"].shape[0])
+                    )
+                    self._assignment_stats["iou"].append(iou[fg])
+                # Take the one-hot encoded and broadcasted target labels from this sample and scale with the IoU
+                targets_iou.append(targets_label[-1] * iou[:, None])
 
-        foreground = torch.stack(foreground, dim=0)
-        foreground_idx = foreground.nonzero()[:, 1]
-        targets_label = torch.stack(targets_label, dim=0)
-        targets_attribute = torch.stack(targets_attribute, dim=0)
-        targets_iou = torch.stack(targets_iou, dim=0).detach()
+            foreground = torch.stack(foreground, dim=0)
+            foreground_idx = foreground.nonzero()[:, 1]
+            targets_label = torch.stack(targets_label, dim=0)
+            targets_attribute = torch.stack(targets_attribute, dim=0)
+            targets_iou = torch.stack(targets_iou, dim=0)
 
         self._log_featuremap_assignments(foreground_idx)
 
@@ -1031,6 +1032,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         sample_mask[score.argsort(descending=True)[top_k:]] = False
         return sample_mask
 
+    @torch.no_grad()
     def get_detections(
         self,
         output: dict[
@@ -1169,8 +1171,17 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             ego_velocities=ego_velocities,
             frustum_assignments=[sample.get("frustum_assignment") for sample in batch["metadata"]],
         )
-        losses["sum"] = self.sum_losses(losses)
-        return {"loss": losses["sum"], "losses": losses, "network_output": network_output}
+        loss = self.sum_losses(losses)
+        losses["sum"] = loss
+        detached_output = {
+            head: {layer: tensor.detach() for layer, tensor in layers.items()}
+            for head, layers in network_output.items()
+        }
+        return {
+            "loss": loss,
+            "losses": {k: v.detach() for k, v in losses.items()},
+            "network_output": detached_output,
+        }
 
     def on_train_batch_end(self, outputs: TRAIN_STEP_OUTPUT, batch: Any, batch_idx: int):
         self._post_loss(step_output=outputs, batch=batch, mode="train")
