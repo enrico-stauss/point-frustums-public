@@ -19,11 +19,11 @@ Placement must be a launch property, not part of the experiment (decision [expmg
 ## Shape
 
 - Methods: `spawn`, `launch`, `adopt` (by the run's log since a time), `poll` → `Alive | Gone{exit} | Unreachable`, `signal`, `signal_main`, `checkpoints` (by the adapter's rule).
-- Local: a waiter shell starts the process in its own group, writes `<log>.pid` and atomically `<log>.exit`; a handle is pid + boot id + start time, and a pid of another boot is never alive (boot ids compared with a tolerance).
+- Local: a double-forked waiter shell (`detach_waiter`, avoiding shell `&` so SIGINT/SIGQUIT stay at `SIG_DFL`) runs the process in the foreground of its own session/group, writes `<log>.waiter`, `<log>.pid` and atomically `<log>.exit`; a handle is pid + boot id + start time, and a pid of another boot is never alive (boot ids compared with a tolerance).
 - Framework adapter (`[adapter]` of `expmgr.toml`, `src/adapter.rs`): the training's argv, the config resolver (optional; without one a config is stored as given), output-dir keys, checkpoint entries (file or directory, completeness marker, step, newest rule), how a resume passes a checkpoint (path or step), the stop signal, and the declared mappings of members (multi-process env) and placements (hardware overlay). `kind = "lightning-cli"` (default: today's behaviour) or `"argv"`; the numpy loop test proves a project needs neither torch nor Lightning. The goal is framework-agnostic, with JAX as the yardstick (decision [expmgr framework-agnostic](../../decisions/2026-12-14-expmgr-framework-agnostic.md)).
 - Left outside the adapter: `procs.rs` recognises outside trainings by `expmgr.launch` / `--print_config`; the checkpoint jobs (`jobs.rs`) accept `.ckpt` files only; the TensorBoard import reads `lightning_logs`; `configdocs` reads LightningCLI configs.
 
-Citations: `tools/expmgr/src/executor/mod.rs:99` (trait), `:80` (RunState), `tools/expmgr/src/executor/local.rs:21` (waiter), `:43` (boot id), `:131` (adopt), `tools/expmgr/src/adapter.rs:27` (Adapter), `:141` (defaults), `tools/expmgr/src/app/mod.rs:219` (resolve_config)
+Citations: `tools/expmgr/src/executor/mod.rs:99` (trait), `:80` (RunState), `tools/expmgr/src/executor/local.rs:21` (waiter), `:47` (boot id), `:111` (detach), `:203` (adopt), `tools/expmgr/src/adapter.rs:27` (Adapter), `:141` (defaults), `tools/expmgr/src/app/mod.rs:219` (resolve_config)
 
 ## Connected to
 
