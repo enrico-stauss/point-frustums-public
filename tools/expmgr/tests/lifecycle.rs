@@ -2347,3 +2347,388 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
     assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
 }
+
+/// Two pending jobs in different slots (or without a slot) whose reads/writes overlap must serialize in order rather
+/// than both entering `job_starting` and livelocking on each other
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_jobs_across_slots_serialize_without_livelock() {
+    let repo = job_project();
+    let root = repo.path().canonicalize().unwrap();
+    let shared = root.join("shared_data");
+    let marker = root.join("writer_done");
+    let mut s = settings::Settings::new(repo.path()).unwrap();
+    s.block_on_external = false;
+    s.caffeinate = false;
+    s.tick = Duration::from_millis(100);
+    let app = App::new(s).unwrap();
+
+    // Submit both BEFORE the job runner ticks so both are pending in the same `jobs_tick`
+    let writer_spec = expmgr::jobs::JobSpec {
+        kind: "toy.writer".into(),
+        slot: Some("data".into()),
+        argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.3; touch {}", marker.display())],
+        cwd: root.clone(),
+        writes: vec![shared.display().to_string()],
+        kill_after_s: 2,
+        ..Default::default()
+    };
+    let reader_spec = expmgr::jobs::JobSpec {
+        kind: "toy.reader".into(),
+        slot: Some("analysis".into()),
+        argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker.display())],
+        cwd: root.clone(),
+        reads: vec![shared.display().to_string()],
+        kill_after_s: 2,
+        ..Default::default()
+    };
+    let writer_id = app.submit_job(writer_spec).unwrap();
+    let reader_id = app.submit_job(reader_spec).unwrap();
+
+    // A single tick must reserve ONLY the writer, never both overlapping jobs at once
+    app.jobs_tick().await.unwrap();
+    let probe = app
+        .check_with_locks(expmgr::jobs::CheckResult {
+            ok: true,
+            writes: vec![shared.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let holders: Vec<i64> = probe["blocked_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["job"].as_array().and_then(|j| j[0].as_i64()))
+        .collect();
+    assert_eq!(holders, vec![writer_id], "only the older overlapping job should be active/starting: {probe}");
+
+    let ticker = app.clone();
+    let tick_loop = tokio::spawn(async move {
+        loop {
+            let _ = ticker.jobs_tick().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    });
+    let wait_done = |id: i64| {
+        let app = app.clone();
+        async move {
+            for _ in 0..100 {
+                let j = app.db().job(id).unwrap().unwrap();
+                if j.status != "running" {
+                    return j;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("job {id} livelocked / did not finish");
+        }
+    };
+    let w = wait_done(writer_id).await;
+    let r = wait_done(reader_id).await;
+    assert_eq!(w.status, "done", "writer: {}", w.log);
+    assert_eq!(r.status, "done", "reader must run after writer finished: {}", r.log);
+    assert!(r.started.unwrap() >= w.ended.unwrap() - 0.1, "reader started before writer ended: w={w:?} r={r:?}");
+
+    // Also with `slot: None` (unslotted jobs)
+    let marker2 = root.join("writer2_done");
+    let a = app
+        .submit_job(expmgr::jobs::JobSpec {
+            kind: "toy.w2".into(),
+            slot: None,
+            argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.2; touch {}", marker2.display())],
+            cwd: root.clone(),
+            writes: vec![shared.display().to_string()],
+            kill_after_s: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    let b = app
+        .submit_job(expmgr::jobs::JobSpec {
+            kind: "toy.r2".into(),
+            slot: None,
+            argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker2.display())],
+            cwd: root.clone(),
+            reads: vec![shared.display().to_string()],
+            kill_after_s: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    let a = wait_done(a).await;
+    let b = wait_done(b).await;
+    tick_loop.abort();
+    assert_eq!((a.status.as_str(), b.status.as_str()), ("done", "done"), "a={} b={}", a.log, b.log);
+}
+
+/// Two pending jobs in different slots whose combined disk need exceeds free space (while each fits alone) serialize
+/// instead of permanently failing; a single job exceeding total free space still fails immediately
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_reservations_serialize_pending_jobs_instead_of_failing() {
+    let repo = job_project();
+    let root = repo.path().canonicalize().unwrap();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}\n[locks]\ndisk_margin_gb = 0\n")).unwrap();
+    let mut s = settings::Settings::new(repo.path()).unwrap();
+    s.block_on_external = false;
+    s.caffeinate = false;
+    s.tick = Duration::from_millis(100);
+    let app = App::new(s).unwrap();
+
+    let free = expmgr::procs::disk_free_bytes(&root).unwrap();
+    assert!(free > 4 << 30, "the test needs some free space");
+    let sixty = free / 2 + (1 << 30);
+    let over = free.saturating_add(10 << 30);
+
+    let disk_job = |slot: &str, name: &str, bytes: u64, cmd: &str| expmgr::jobs::JobSpec {
+        kind: format!("toy.{name}"),
+        slot: Some(slot.into()),
+        argv: vec!["/bin/sh".into(), "-c".into(), cmd.into()],
+        cwd: root.clone(),
+        writes: vec![root.join(name).display().to_string()],
+        disk: vec![expmgr::jobs::DiskNeed { path: root.join(name).display().to_string(), bytes }],
+        kill_after_s: 2,
+        ..Default::default()
+    };
+
+    // Submit both before `job_runner` starts so both are pending on the same tick
+    let first = app.submit_job(disk_job("data", "d1", sixty, "sleep 0.3; echo first")).unwrap();
+    let second = app.submit_job(disk_job("analysis", "d2", sixty, "echo second")).unwrap();
+    tokio::spawn(app.clone().job_runner());
+
+    let wait_done = |id: i64| {
+        let app = app.clone();
+        async move {
+            for _ in 0..100 {
+                let j = app.db().job(id).unwrap().unwrap();
+                if j.status != "running" {
+                    return j;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("job {id} did not finish");
+        }
+    };
+    let j1 = wait_done(first).await;
+    let j2 = wait_done(second).await;
+    assert_eq!(j1.status, "done", "first failed: {}", j1.log);
+    assert_eq!(j2.status, "done", "second failed instead of waiting: {}", j2.log);
+    assert!(j2.started.unwrap() >= j1.ended.unwrap() - 0.1, "second overlapped first: j1={j1:?} j2={j2:?}");
+
+    // A single job exceeding total free space with reserved == 0 fails immediately
+    let impossible = app.submit_job(disk_job("data", "huge", over, "echo never")).unwrap();
+    let j3 = wait_done(impossible).await;
+    assert_eq!(j3.status, "failed", "{j3:?}");
+    assert!(j3.log.contains("not enough disk space"), "{}", j3.log);
+}
+
+/// An executor that inspects `App` state inside `spawn()`, before `job_started()` persists the handle
+struct SpawnProbeExecutor {
+    on_spawn: std::sync::Mutex<Option<Box<dyn Fn(&ProcSpec) + Send>>>,
+}
+
+impl Executor for SpawnProbeExecutor {
+    fn id(&self) -> &str {
+        "local"
+    }
+
+    fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
+        if let Some(cb) = self.on_spawn.lock().unwrap().as_ref() {
+            cb(p);
+        }
+        let log = p.log.display().to_string();
+        Box::pin(async move {
+            Ok(Handle { executor: "local".into(), pid: 4242, boot_id: "b".into(), started: 1.0, run_dir: String::new(), log })
+        })
+    }
+
+    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, RunState> {
+        Box::pin(async { RunState::Gone { exit: Some(0) } })
+    }
+
+    fn signal<'a>(&'a self, _h: &'a Handle, _sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+}
+
+/// Pre-start `check` updating `writes`/`reads`/`disk` must be persisted and visible to `active_jobs` and `queue_gate`
+/// BEFORE `executor.spawn()` runs
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_start_check_spec_update_is_visible_before_spawn() {
+    let repo = job_project();
+    let root = repo.path().canonicalize().unwrap();
+    let late_write = root.join("late_write");
+    let late_read = root.join("late_read");
+    let counter = root.join("check_count");
+    let check_script = root.join("dynamic_check.sh");
+    std::fs::write(
+        &check_script,
+        format!(
+            "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{lw}\"], \"reads\": [\"{lr}\"], \"disk\": [{{\"path\": \"{lw}\", \"bytes\": 123456}}]}}'\nfi\n",
+            c = counter.display(),
+            r = root.display(),
+            lw = late_write.display(),
+            lr = late_read.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}\n", late_write.display())).unwrap();
+    let manifest = format!(
+        "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.dynamic\"\nargv = [\"/bin/sh\", \"-c\", \"echo ok\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
+        check_script.display()
+    );
+    std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
+
+    let probe = Arc::new(SpawnProbeExecutor { on_spawn: std::sync::Mutex::new(None) });
+    let h = harness_with(repo.path(), Some(probe.clone())).await;
+
+    // Create a draft experiment that reads `late_write` (draft so it does NOT block `toy.dynamic` from starting,
+    // allowing us to inspect `queue_gate(&exp)` right at the moment `spawn()` is called)
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "e"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let exp = h.app.get("g/e").unwrap();
+
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let (app_ref, obs_ref, lw_str, lr_str) = (h.app.clone(), observed.clone(), late_write.display().to_string(), late_read.display().to_string());
+    *probe.on_spawn.lock().unwrap() = Some(Box::new(move |_p| {
+        // Check what concurrent gate checks see while `spawn()` is running (before `job_started()` persists handle):
+        // a concurrent writer to `late_read` must be blocked, and `disk_check` must include the 123456 reservation
+        let check = app_ref
+            .check_with_locks(expmgr::jobs::CheckResult {
+                ok: true,
+                writes: vec![lr_str.clone()],
+                disk: vec![expmgr::jobs::DiskNeed { path: lw_str.clone(), bytes: 1000 }],
+                ..Default::default()
+            })
+            .unwrap();
+        let qg = app_ref.queue_gate(&exp);
+        *obs_ref.lock().unwrap() = Some((check, qg));
+    }));
+
+    let id = run_job(&h, "toy.dynamic", json!({})).await;
+    let job = h.wait_job(id).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    let (check, qg) = observed.lock().unwrap().take().expect("spawn was called");
+    let blockers = check["blocked_by"].as_array().unwrap();
+    assert!(
+        blockers.iter().any(|b| b["reason"].as_str().is_some_and(|r| r.contains("late_read"))),
+        "pre-start check reads must block concurrent writers before spawn: {check}"
+    );
+    assert_eq!(
+        check["disk_check"][0]["reserved"].as_u64(),
+        Some(123456),
+        "pre-start check disk reservation must be visible before spawn: {check}"
+    );
+    assert!(qg.as_deref().is_some_and(|w| w.contains("late_write")), "queue_gate saw stale spec: {qg:?}");
+}
+
+/// Two jobs in different slots whose initial specs are disjoint both enter `start_job` concurrently, and both
+/// pre-start checks expand to write the same shared location: `gate_and_reserve` serializes them without double-start
+/// or livelock
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
+    let repo = job_project();
+    let root = repo.path().canonicalize().unwrap();
+    let shared = root.join("shared_out");
+    let active_lock = root.join("running.lock");
+    let check_script = root.join("expand_check.sh");
+    // 1st call per tag (at submission): disjoint writes; subsequent calls (pre-start): both write `shared`
+    std::fs::write(
+        &check_script,
+        format!(
+            "#!/bin/sh\ntag=\"$1\"\nif [ ! -f {r}/seen_$tag ]; then\n  touch {r}/seen_$tag\n  echo '{{\"ok\": true, \"writes\": [\"{r}/init_'\"$tag\"'\"]}}'\nelse\n  sleep 0.15\n  echo '{{\"ok\": true, \"writes\": [\"{s}\"]}}'\nfi\n",
+            r = root.display(),
+            s = shared.display(),
+        ),
+    )
+    .unwrap();
+    let manifest = format!(
+        "{TOY_MANIFEST}{TOY_JOBS}\n\
+         [[jobs]]\nkind = \"toy.exp1\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"one\"]\n\
+         [[jobs]]\nkind = \"toy.exp2\"\nslot = \"analysis\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"two\"]\n",
+        l = active_lock.display(),
+        c = check_script.display(),
+    );
+    std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
+    let h = harness(repo.path()).await;
+
+    let (id1, id2) = tokio::join!(run_job(&h, "toy.exp1", json!({})), run_job(&h, "toy.exp2", json!({})));
+    let (j1, j2) = tokio::join!(h.wait_job(id1), h.wait_job(id2));
+    // `mkdir running.lock` fails if both processes ever overlap
+    assert_eq!(j1["status"], "done", "j1 failed (concurrent overlap?): {j1}");
+    assert_eq!(j2["status"], "done", "j2 failed (concurrent overlap?): {j2}");
+}
+
+/// Restarting the server around the new `job_update_spec` write:
+/// - After `job_update_spec` before `job_starting`: next server starts the pending job with its refreshed spec
+/// - After `spawn()` before `job_started()` with a check-refreshed spec: next server adopts the running process and
+///   keeps the refreshed `writes`
+#[test]
+fn a_job_with_refreshed_check_spec_survives_a_restart() {
+    let repo = job_project();
+    let root = repo.path().canonicalize().unwrap();
+    let refreshed_write = root.join("refreshed_target");
+    let counter = root.join("restart_check_count");
+    let check_script = root.join("restart_check.sh");
+    std::fs::write(
+        &check_script,
+        format!(
+            "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{rw}\"], \"argv\": [\"/bin/sh\", \"-c\", \"sleep 2; echo ok\"]}}'\nfi\n",
+            c = counter.display(),
+            r = root.display(),
+            rw = refreshed_write.display(),
+        ),
+    )
+    .unwrap();
+    let manifest = format!(
+        "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.rchk\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"echo init\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
+        check_script.display()
+    );
+    std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
+
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (adopted_id, pending_id) = rt1.block_on(async {
+        let adopted_id = run_job(&h, "toy.rchk", json!({})).await;
+        wait_until("adopted_id runs", async || h.get(&format!("/api/jobs/{adopted_id}")).await["progress"]["started"].is_f64()).await;
+        // Pending job with its spec already updated via `job_update_spec` before `job_starting`
+        let pending_id = h
+            .app
+            .submit_job(expmgr::jobs::JobSpec {
+                kind: "toy.pending_refreshed".into(),
+                slot: Some("data".into()),
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo pending_ok".into()],
+                cwd: root.clone(),
+                writes: vec![root.join("initial_pending").display().to_string()],
+                kill_after_s: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut pspec = App::job_spec(&h.app.db().job(pending_id).unwrap().unwrap()).unwrap();
+        pspec.writes = vec![refreshed_write.display().to_string()];
+        h.app.db().job_update_spec(pending_id, &serde_json::to_value(&pspec).unwrap()).unwrap();
+        (adopted_id, pending_id)
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+
+    // Simulate crash between `spawn()` and `job_started()` for `adopted_id` (spec already persisted before spawn)
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE jobs SET executor_state = NULL, started = started - 1 WHERE id = ?", [adopted_id])
+        .unwrap();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let j1 = h.wait_job(adopted_id).await;
+        assert_eq!(j1["status"], "done", "{j1}");
+        assert_eq!(j1["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j1}");
+        let j2 = h.wait_job(pending_id).await;
+        assert_eq!(j2["status"], "done", "{j2}");
+        assert_eq!(j2["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j2}");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}

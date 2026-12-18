@@ -60,6 +60,8 @@ pub struct App {
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
     /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
+    /// Serializes the synchronous gate + reserve / post-check spec update in `jobs.rs` (never held across `.await`)
+    pub(crate) job_gate_lock: Mutex<()>,
     /// Jobs whose slot is free but the pre-start hook said wait: the reason
     pub(crate) job_waiting: Mutex<HashMap<i64, String>>,
     pub(crate) pre_start: RwLock<Vec<crate::jobs::PreStartHook>>,
@@ -139,6 +141,7 @@ impl App {
             import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
             job_starting: Mutex::new(HashSet::new()),
+            job_gate_lock: Mutex::new(()),
             job_waiting: Mutex::new(HashMap::new()),
             pre_start: RwLock::new(vec![]),
             job_wake: tokio::sync::Notify::new(),

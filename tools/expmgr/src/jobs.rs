@@ -14,7 +14,7 @@
 //! Policy lives here (params, check, slots, the pre-start hook, cancel escalation, final status); the executor only
 //! starts, polls and signals.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -102,6 +102,7 @@ pub struct CheckResult {
 }
 
 /// The answer of a pre-start hook (locks, disk space: plan 3) for a job whose slot is free
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gate {
     Go,
     /// Not yet (the reason is shown while it waits); asked again at the next tick
@@ -487,18 +488,18 @@ impl App {
         Ok(())
     }
 
-    /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free. An error with
-    /// one job is logged and the others go on (it would otherwise stop every later job from finishing or starting)
-    pub async fn jobs_tick(self: &Arc<Self>) -> Result<()> {
-        let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
-        let mut pending = vec![];
-        for j in &jobs {
+    /// Poll started jobs (finish gone ones, escalate cancels) and return `(pending, finished_ids)`
+    async fn poll_running_jobs<'a>(&self, jobs: &'a [Job]) -> (Vec<&'a Job>, HashSet<i64>) {
+        let (mut pending, mut finished) = (vec![], HashSet::new());
+        for j in jobs {
             let Some(h) = Self::job_handle(j) else {
                 pending.push(j);
                 continue;
             };
             let result = match self.executor.poll(&h).await {
-                RunState::Gone { exit } => self.finish_job(j, &h, exit).await,
+                RunState::Gone { exit } => self.finish_job(j, &h, exit).await.map(|()| {
+                    finished.insert(j.id);
+                }),
                 RunState::Alive => {
                     let kill_after = Self::job_spec(j).map_or(5, |s| s.kill_after_s) as f64;
                     if j.cancelled_at.is_some_and(|t| now() >= t + kill_after) {
@@ -514,38 +515,69 @@ impl App {
                 tracing::error!("job {}: {err:#}", j.id);
             }
         }
-        let starting = self.job_starting.lock().unwrap().clone();
+        (pending, finished)
+    }
+
+    /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free. An error with
+    /// one job is logged and the others go on (it would otherwise stop every later job from finishing or starting)
+    pub async fn jobs_tick(self: &Arc<Self>) -> Result<()> {
+        let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
+        let (pending, finished) = self.poll_running_jobs(&jobs).await;
         let slots = self.manifest().slots();
         let mut used: HashMap<String, u32> = HashMap::new();
-        for j in jobs.iter().filter(|j| j.executor_state.is_some() || starting.contains(&j.id)) {
-            if let Some(s) = &j.slot {
-                *used.entry(s.clone()).or_default() += 1;
+        {
+            let starting = self.job_starting.lock().unwrap();
+            for j in jobs.iter().filter(|j| !finished.contains(&j.id) && (j.executor_state.is_some() || starting.contains(&j.id))) {
+                if let Some(s) = &j.slot {
+                    *used.entry(s.clone()).or_default() += 1;
+                }
             }
         }
-        for j in pending.into_iter().filter(|j| !starting.contains(&j.id)) {
+        // Gate and reserve each pending job sequentially (oldest first by id) before inserting into `job_starting`, so
+        // concurrent starts across slots cannot see each other as blockers and livelock or double-count disk needs
+        for j in pending {
+            if self.job_starting.lock().unwrap().contains(&j.id) {
+                continue;
+            }
             if j.cancelled_at.is_some() {
                 if let Err(err) = self.db().job_finish(j.id, "cancelled", "cancelled before it started", None) {
                     tracing::error!("job {}: {err:#}", j.id);
                 }
+                self.job_waiting.lock().unwrap().remove(&j.id);
+                continue;
+            }
+            if j.slot.as_ref().is_some_and(|s| used.get(s).copied().unwrap_or(0) >= slots.get(s).copied().unwrap_or(1)) {
+                continue;
+            }
+            let Some(spec) = Self::job_spec(j) else {
+                let _ = self.db().job_finish(j.id, "failed", "the job has no spec", None);
+                continue;
+            };
+            let (app, id) = (self.clone(), j.id);
+            let go = match tokio::task::spawn_blocking(move || app.gate_and_reserve(id, &spec, false)).await {
+                Ok(Ok(go)) => go,
+                Ok(Err(err)) => {
+                    tracing::error!("job {}: {err:#}", j.id);
+                    false
+                }
+                Err(err) => {
+                    tracing::error!("job {}: gate task panicked: {err}", j.id);
+                    false
+                }
+            };
+            if !go {
                 continue;
             }
             if let Some(s) = &j.slot {
-                let n = used.entry(s.clone()).or_default();
-                if *n >= slots.get(s).copied().unwrap_or(1) {
-                    continue;
-                }
-                *n += 1;
+                *used.entry(s.clone()).or_default() += 1;
             }
-            self.job_starting.lock().unwrap().insert(j.id);
             let (app, id) = (self.clone(), j.id);
             tokio::spawn(async move {
-                let r = app.start_job(id).await;
-                app.job_starting.lock().unwrap().remove(&id);
-                if let Err(e) = r {
+                let _starting = StartingGuard { app: app.clone(), id };
+                if let Err(e) = app.start_job(id).await {
                     app.job_waiting.lock().unwrap().remove(&id);
                     let _ = app.db().job_finish(id, "failed", &format!("{e:#}"), None);
                 }
-                app.job_wake.notify_one();
             });
         }
         Ok(())
@@ -563,37 +595,79 @@ impl App {
             .collect())
     }
 
-    fn gate(&self, id: i64, spec: &JobSpec) -> Result<Option<String>> {
+    fn gate(&self, id: i64, spec: &JobSpec) -> Result<Gate> {
         let others = self.active_jobs(id)?;
         for hook in self.pre_start.read().unwrap_or_else(|e| e.into_inner()).iter() {
             match hook(spec, &others) {
                 Gate::Go => {}
-                Gate::Wait(reason) => return Ok(Some(reason)),
-                Gate::Fail(reason) => bail!("{reason}"),
+                other => return Ok(other),
             }
         }
-        Ok(None)
+        Ok(Gate::Go)
     }
 
-    /// Its slot is free: the pre-start hook, the check once more, then the process
-    async fn start_job(&self, id: i64) -> Result<()> {
+    /// Gate a job under `job_gate_lock`: when `persist` is false (initial reservation in `jobs_tick`), inserts `id`
+    /// into `job_starting` on `Go`; when `persist` is true (post-check re-gate in `start_job`), persists the refreshed
+    /// `spec` first and releases `job_starting` unless `Go`
+    fn gate_and_reserve(&self, id: i64, spec: &JobSpec, persist: bool) -> Result<bool> {
+        let _guard = self.job_gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let release = || {
+            if persist {
+                self.job_starting.lock().unwrap().remove(&id);
+            }
+        };
+        if !persist && self.job_starting.lock().unwrap().contains(&id) {
+            return Ok(false);
+        }
+        let Some(cur) = self.db().job(id)? else {
+            release();
+            return Ok(false);
+        };
+        if cur.status != "running" || cur.cancelled_at.is_some() || (!persist && cur.executor_state.is_some()) {
+            release();
+            return Ok(false);
+        }
+        if persist {
+            self.db().job_update_spec(id, &serde_json::to_value(spec)?)?;
+        }
+        match self.gate(id, spec)? {
+            Gate::Go => {
+                self.job_starting.lock().unwrap().insert(id);
+                self.job_waiting.lock().unwrap().remove(&id);
+                Ok(true)
+            }
+            Gate::Wait(reason) => {
+                self.job_waiting.lock().unwrap().insert(id, reason);
+                release();
+                Ok(false)
+            }
+            Gate::Fail(reason) => {
+                self.job_waiting.lock().unwrap().remove(&id);
+                self.db().job_finish(id, "failed", &reason, None)?;
+                release();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Its slot is free and it passed the initial gate: re-run its check (if any) and re-gate, then start the process
+    async fn start_job(self: &Arc<Self>, id: i64) -> Result<()> {
         let j = self.db().job(id)?.with_context(|| format!("job {id} was deleted while it was starting"))?;
         if j.status != "running" || j.cancelled_at.is_some() {
             return Ok(()); // the next tick ends it
         }
         let mut spec = Self::job_spec(&j).context("the job has no spec")?;
-        if let Some(reason) = self.gate(id, &spec)? {
-            self.job_waiting.lock().unwrap().insert(id, reason);
-            return Ok(());
-        }
         if let (Some(check), Some(params)) = (spec.check.clone(), spec.params_path.clone()) {
             let base: Vec<(String, String)> = spec.env.iter().filter(|(k, _)| !k.starts_with("EXPMGR_JOB") && k != "EXPMGR_PROGRESS" && k != "EXPMGR_RESULT").cloned().collect();
             let r = self.run_check(&check, &spec.cwd, &base, &params).await?;
             ensure!(r.ok, "the check before the start refused: {}", r.errors.join("; "));
             apply_check(&mut spec, r);
-            // What it touches may have changed
-            if let Some(reason) = self.gate(id, &spec)? {
-                self.job_waiting.lock().unwrap().insert(id, reason);
+            // Persist the refreshed locations/disk before re-gating and spawning so concurrent gates see them
+            let (app, updated) = (self.clone(), spec.clone());
+            let go = tokio::task::spawn_blocking(move || app.gate_and_reserve(id, &updated, true))
+                .await
+                .context("re-gate task panicked")??;
+            if !go {
                 return Ok(());
             }
         }
@@ -723,6 +797,19 @@ impl App {
         let mut buf = vec![];
         file.read_to_end(&mut buf)?;
         Ok(json!({"text": String::from_utf8_lossy(&buf), "size": size, "path": path}))
+    }
+}
+
+/// Releases `job_starting` and wakes the runner when a `start_job` task ends (even on panic)
+struct StartingGuard {
+    app: Arc<App>,
+    id: i64,
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        self.app.job_starting.lock().unwrap().remove(&self.id);
+        self.app.job_wake.notify_one();
     }
 }
 

@@ -883,6 +883,12 @@ impl Db {
         Ok(())
     }
 
+    /// Update a detached job's stored spec (e.g. after its pre-start check refreshed reads, writes or disk needs)
+    pub fn job_update_spec(&self, id: i64, spec: &serde_json::Value) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET spec = ? WHERE id = ?", params![spec.to_string(), id])?;
+        Ok(())
+    }
+
     /// The job's process is about to be started (a restart before job_started leaves it unknown whether it exists)
     pub fn job_starting(&self, id: i64) -> Result<()> {
         self.conn.execute("UPDATE jobs SET started = ? WHERE id = ?", params![now(), id])?;
