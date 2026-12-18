@@ -2347,3 +2347,68 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
     assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
 }
+
+/// Creating an experiment refuses config_files outside the repository (absolute paths, `../` traversal, and symlinks
+/// escaping the repo) before creating a worktree, branch or DB row, while allowing valid paths inside the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_refuses_config_files_outside_repository() {
+    let repo = project();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.yaml");
+    std::fs::write(&secret, "trainer:\n  max_epochs: 99\n").unwrap();
+    let escape_link = repo.path().join("escape.yaml");
+    std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+
+    // Relative path from the repo root up to the outside secret file
+    let repo_canon = repo.path().canonicalize().unwrap();
+    let secret_canon = secret.canonicalize().unwrap();
+    let depth = repo_canon.components().count();
+    let mut traversal = PathBuf::new();
+    for _ in 0..depth {
+        traversal.push("..");
+    }
+    for c in secret_canon.components().skip(1) {
+        traversal.push(c);
+    }
+
+    let h = harness(repo.path()).await;
+
+    for (name, bad_path) in [
+        ("abs-hosts", "/etc/hosts".to_string()),
+        ("abs-secret", secret.display().to_string()),
+        ("rel-hosts", "../../../../../../../etc/hosts".to_string()),
+        ("rel-secret", traversal.display().to_string()),
+        ("symlink", "escape.yaml".to_string()),
+    ] {
+        let id = format!("sec/{name}");
+        let (status, body) = h
+            .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": name, "config_files": [bad_path]})), true)
+            .await;
+        assert!(status.is_client_error(), "{name}: expected 4xx, got {status}: {body}");
+        assert!(body.to_string().contains("outside the repository"), "{name}: unexpected error body: {body}");
+        assert!(!h.app.settings.experiment_dir(&id).exists(), "{name}: experiment dir must not be created");
+        assert_eq!(sh(repo.path(), &["git", "branch", "--list", &format!("exp/{id}")]), "", "{name}: branch must not be created");
+        let (get_status, _) = h.call(Method::GET, &format!("/api/experiments/{id}"), None, true).await;
+        assert_eq!(get_status, StatusCode::NOT_FOUND, "{name}: experiment must not be registered");
+    }
+
+    // Directories and missing files are also refused before creating a worktree
+    for (name, bad_path) in [("dir", "configs"), ("missing", "configs/does-not-exist.yaml")] {
+        let id = format!("sec/{name}");
+        let (status, body) = h
+            .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": name, "config_files": [bad_path]})), true)
+            .await;
+        assert!(status.is_client_error(), "{name}: expected 4xx, got {status}: {body}");
+        assert!(!h.app.settings.experiment_dir(&id).exists(), "{name}: experiment dir must not be created");
+    }
+
+    // Valid relative, normalized `..`, and absolute paths inside the repository still work
+    let abs_inside = repo.path().join("overlay.yaml").display().to_string();
+    for (name, ok_path) in [("rel-ok", "overlay.yaml".to_string()), ("dotdot-ok", "configs/../overlay.yaml".to_string()), ("abs-ok", abs_inside)] {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "sec", "name": name, "config_files": [ok_path]})).await;
+        let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+        assert_eq!(job["status"], "done", "{name}: {job}");
+        let cfg = h.get(&format!("/api/experiments/sec/{name}/config")).await;
+        assert!(cfg.as_str().unwrap().contains("max_epochs: 2"), "{name}: {cfg}");
+    }
+}
