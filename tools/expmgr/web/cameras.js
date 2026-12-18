@@ -53,12 +53,15 @@
       const token = ++this.token;
       this.el.hidden = !this.views.length;
       if (!this.views.length) { this.el.innerHTML = ""; return; }
-      this.el.innerHTML = `<div class="camtools"><label class="check"><input type="checkbox" class="campts" ${this.settings.points ? "checked" : ""}> Lidar points</label><span class="faint">click an image to enlarge</span></div>` + this.views.map((v, i) => `<div class="camtile" data-i="${i}"><canvas></canvas><span class="camlabel">${v.sensor.replace("CAM_", "").replace(/_/g, " ").toLowerCase()}</span></div>`).join("");
+      this.el.innerHTML = `<div class="camtools"><label class="check"><input type="checkbox" class="campts" ${this.settings.points ? "checked" : ""}> Lidar points</label><span class="faint">click an image to enlarge</span></div>` + this.views.map((_, i) => `<div class="camtile" data-i="${i}"><canvas></canvas><span class="camlabel"></span></div>`).join("");
       this.el.querySelector(".campts").onchange = (ev) => {
         localStorage.setItem("camPoints", ev.target.checked ? "1" : "0");
         this.update({ points: ev.target.checked });
       };
-      this.tiles = [...this.el.querySelectorAll(".camtile")].map((tile, i) => ({ tile, canvas: tile.querySelector("canvas"), view: this.views[i], img: null }));
+      this.tiles = [...this.el.querySelectorAll(".camtile")].map((tile, i) => {
+        tile.querySelector(".camlabel").textContent = String(this.views[i].sensor ?? "").replace("CAM_", "").replace(/_/g, " ").toLowerCase();
+        return { tile, canvas: tile.querySelector("canvas"), view: this.views[i], img: null };
+      });
       for (const t of this.tiles) {
         t.tile.onclick = () => { t.tile.classList.toggle("big"); this.redraw(); };
         loadImage(t.view.file).then((img) => { if (token === this.token) { t.img = img; this.drawTile(t); } })

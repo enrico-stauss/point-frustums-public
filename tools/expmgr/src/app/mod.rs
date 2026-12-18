@@ -58,6 +58,8 @@ pub struct App {
     import_lock: tokio::sync::Mutex<()>,
     /// Cache of progress per metrics store: (mtime of the store and its WAL, alive) -> progress
     progress_cache: Mutex<HashMap<String, ((u128, Option<bool>), metrics::Progress)>>,
+    /// Cache of each run's `datasets` meta entry per metrics store: path -> (db+WAL stamp, datasets value)
+    pub(crate) run_datasets_cache: Mutex<HashMap<String, (crate::datasets::MetricsStamp, Option<Value>)>>,
     /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
     /// Jobs whose slot is free but the pre-start hook said wait: the reason
@@ -138,6 +140,7 @@ impl App {
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
+            run_datasets_cache: Mutex::new(HashMap::new()),
             job_starting: Mutex::new(HashSet::new()),
             job_waiting: Mutex::new(HashMap::new()),
             pre_start: RwLock::new(vec![]),
