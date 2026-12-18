@@ -46,7 +46,6 @@ def interpolate_to_support(
     support_nonzero_mask = x_lower_bound & x_upper_bound
     # Subset the support points accordingly
     support_nonzero = support[support_nonzero_mask]
-    # If no support points fall inside the range of x, return all-zero
 
     # Get the indices of the closest point to the left for each support point
     support_insert_indices = torch.searchsorted(x, support_nonzero, side="right") - 1
@@ -62,9 +61,8 @@ def interpolate_to_support(
     # Pad values to the left and right of the x-range
     left_padding = left if left is not None else y[0]
     right_padding = right if right is not None else y[-1]
-    left_index, right_index = x_lower_bound.nonzero()[0], x_upper_bound.nonzero()[-1]
-    support_values[:left_index] = left_padding
-    support_values[right_index + 1 :] = right_padding  # NOQA: Whitespace before ':'
+    support_values[~x_lower_bound] = left_padding
+    support_values[~x_upper_bound] = right_padding
 
     if order == "decreasing":
         support_values = support_values.flip(dims=(0,))

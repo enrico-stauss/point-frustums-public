@@ -1,6 +1,5 @@
 # pylint: disable=too-many-lines
 from copy import deepcopy
-from functools import cached_property
 from math import exp, isclose, prod
 from typing import Any, Literal
 
@@ -114,6 +113,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self._train_losses: dict[str, list[torch.Tensor]] = {}
         self._register_featuremap_arange()
         self._register_featuremap_bounds()
+        self.register_buffer("top_k", torch.tensor(self.predictions.top_k, dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "n_detections", torch.tensor(self.predictions.n_detections, dtype=torch.long), persistent=False
+        )
 
     def _register_featuremap_bounds(self) -> None:
         featuremap_bounds = torch.tensor([0] + self.featuremap_parametrization.layer_sizes_flat).cumsum(0)
@@ -329,14 +332,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :return:
         """
         return self.get_buffer("feat_center_pol_azi")
-
-    @cached_property
-    def top_k(self):
-        return torch.tensor(self.predictions.top_k, device=self.device)
-
-    @cached_property
-    def n_detections(self):
-        return torch.tensor(self.predictions.n_detections, device=self.device)
 
     @staticmethod
     def _one_hot(label: torch.Tensor, num_classes: int, index: torch.Tensor | None = None) -> torch.Tensor:
