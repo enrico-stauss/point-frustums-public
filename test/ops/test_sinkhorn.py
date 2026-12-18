@@ -4,9 +4,8 @@ import pytest
 import torch
 from ot.unbalanced import sinkhorn_unbalanced, sinkhorn_unbalanced_translation_invariant
 
-from point_frustums.ops.sinkhorn import _sinkhorn_torch, sinkhorn_unbalanced_ti, sinkhorn_unbalanced_ti_batch
+from point_frustums.ops.sinkhorn import _sinkhorn_torch, sinkhorn_unbalanced_ti_batch
 
-mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is not available")
 DEVICES = (
     ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []) + (["cuda"] if torch.cuda.is_available() else [])
 )
@@ -87,78 +86,89 @@ def test_unequal_penalties_converge_to_the_optimum(reg_m):
     torch.testing.assert_close(plan, reference, rtol=1e-7, atol=1e-9)
 
 
-@mps
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("reg_m", [(1.0, 3.0), (3.0, 1.0)])
-def test_metal_unequal_penalties_converge_to_the_optimum(reg_m):
+def test_kernel_unequal_penalties_converge_to_the_optimum(device: str, reg_m):
+    """Ensure that the kernels of each device converge to the optimum for unequal penalties."""
     a, b, M = assignment_problem(600, 8, seed=2)
     reference = optimum(a.double(), b.double(), M.double(), reg_m).float()
-    plans, _ = sinkhorn_unbalanced_ti_batch([(a.to("mps"), b.to("mps"), M.to("mps"))], 0.1, reg_m, 1e-7, 20000)
+    plans, _ = sinkhorn_unbalanced_ti_batch([(a.to(device), b.to(device), M.to(device))], 0.1, reg_m, 1e-7, 20000)
     assert_plans_close(plans[0], reference)
 
 
-@mps
-@pytest.mark.parametrize("n, m", [(500, 7), (3000, 40), (22725, 63), (300, 255), (1000, 1)])
-def test_metal_matches_pot(n: int, m: int):
-    a, b, M = assignment_problem(n, m, seed=n + m, device="mps")
-    reference, n_iter_pot = pot(a, b, M)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("n, m", [(500, 7), (3000, 40), (22725, 63), (300, 255), (300, 600), (1000, 1)])
+def test_kernel_matches_pot(device: str, n: int, m: int):
+    """Ensure that the kernels of each device take POT's iterations and reach its plan and assignment, also for more
+    columns than a tile of the GPU kernels holds."""
+    a, b, M = assignment_problem(n, m, seed=n + m, device=device)
+    reference, n_iter_pot = pot(a.cpu(), b.cpu(), M.cpu())
     plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.1, (1.0, 1.0), 1e-3, 1000)
     assert n_iter[0] == n_iter_pot
     assert_plans_close(plans[0], reference)
-    assert torch.equal(assign(plans[0]), assign(reference))
+    assert torch.equal(assign(plans[0].cpu()), assign(reference))
 
 
-@mps
-def test_metal_batch_of_different_shapes():
-    """A batch mixes problems of different sizes (one threadgroup never spans two problems) and the problems with more
-    than 256 columns, which are solved with the PyTorch implementation."""
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_batch_of_different_shapes(device: str):
+    """Ensure that a batch mixes problems of different sizes (a row block never spans two problems), each solved as if
+    it were alone."""
     problems = [
-        assignment_problem(n, m, seed=i, device="mps")
+        assignment_problem(n, m, seed=i, device=device)
         for i, (n, m) in enumerate([(700, 5), (257, 33), (5000, 80), (300, 300), (1, 3)])
     ]
     plans, n_iter = sinkhorn_unbalanced_ti_batch(problems, 0.1, (1.0, 1.0), 1e-3, 1000)
     for (a, b, M), plan, it in zip(problems, plans, n_iter):
-        reference, n_iter_pot = pot(a, b, M)
+        reference, n_iter_pot = pot(a.cpu(), b.cpu(), M.cpu())
         assert plan.shape == M.shape
         assert it == n_iter_pot
         assert_plans_close(plan, reference)
 
 
-@mps
-def test_metal_numerical_error_keeps_the_previous_iterate():
-    """A row with a cost that underflows exp(-M / reg) makes K v zero: as POT, stop and keep the previous iterate (here
-    the initial one, the plan is K itself)."""
-    a, b, M = assignment_problem(400, 6, seed=3, device="mps")
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_empty_problems(device: str):
+    """Ensure that a problem without rows or columns takes no iteration and gives an empty plan, next to a regular
+    one that is solved as if it were alone."""
+    regular = assignment_problem(400, 6, seed=6, device=device)
+    no_rows = (torch.ones(0, device=device), torch.ones(4, device=device), torch.ones(0, 4, device=device))
+    no_cols = (torch.ones(5, device=device), torch.ones(0, device=device), torch.ones(5, 0, device=device))
+    plans, n_iter = sinkhorn_unbalanced_ti_batch([no_rows, regular, no_cols], 0.1, (1.0, 1.0), 1e-3, 1000)
+    assert [tuple(p.shape) for p in plans] == [(0, 4), (400, 7), (5, 0)]
+    reference, n_iter_pot = pot(*(x.cpu() for x in regular))
+    assert n_iter == [0, n_iter_pot, 0]
+    assert_plans_close(plans[1], reference)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_numerical_error_keeps_the_previous_iterate(device: str):
+    """Ensure that a row with a cost that underflows exp(-M / reg) (K v is zero) stops the iteration and keeps the
+    previous iterate, as POT does (here the initial one, the plan is K itself)."""
+    a, b, M = assignment_problem(400, 6, seed=3)
     M[5] = 1e4
     reference, n_iter_pot = pot(a, b, M)
-    plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.1, (1.0, 1.0), 1e-3, 1000)
+    plans, n_iter = sinkhorn_unbalanced_ti_batch([(a.to(device), b.to(device), M.to(device))], 0.1, (1.0, 1.0), 1e-3)
     assert n_iter[0] == n_iter_pot == 0
     assert_plans_close(plans[0], reference)
 
 
-@mps
-def test_metal_detects_nan():
-    """A negative background supply makes v NaN in the first iteration: stop as POT does (the fast math of the Metal
-    compiler must not optimize the check away)."""
-    a, b, M = assignment_problem(400, 6, seed=4, device="mps")
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_detects_nan(device: str):
+    """Ensure that a negative background supply, which makes v NaN in the first iteration, stops the iteration as POT
+    does (fast math must not optimize the check away)."""
+    a, b, M = assignment_problem(400, 6, seed=4)
     b[-1] = -10.0
     reference, n_iter_pot = pot(a, b, M)
-    plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.1, (1.0, 1.0), 1e-3, 1000)
+    plans, n_iter = sinkhorn_unbalanced_ti_batch([(a.to(device), b.to(device), M.to(device))], 0.1, (1.0, 1.0), 1e-3)
     assert n_iter[0] == n_iter_pot == 0
     # POT builds K from log(a b^T), which is NaN in the column with the negative supply: compare the others
     assert_plans_close(plans[0][:, :-1], reference[:, :-1])
 
 
-def test_single_problem_api_on_cpu():
-    a, b, M = assignment_problem(200, 4, seed=5)
-    plan = sinkhorn_unbalanced_ti(a, b, M, reg=0.1, reg_m=(1.0, 1.0), stop_thr=1e-3, max_iter=1000)
-    assert_plans_close(plan, pot(a, b, M)[0])
-
-
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("reg_m", [(1.0, 1.0), (10.0, 10.0), (1.0, 3.0)])
-@pytest.mark.parametrize("n, m", [(500, 7), (3000, 40), (300, 255)])
+@pytest.mark.parametrize("n, m", [(500, 7), (3000, 40), (300, 255), (300, 600)])
 def test_matches_pure_torch_reference(device: str, reg_m, n: int, m: int):
-    """The solver on each device (the Metal kernels on MPS, the PyTorch implementation on the CPU and CUDA) against the
+    """Ensure that the kernels of each device (Metal on MPS, the extension on the CPU and CUDA) reach the plan of the
     pure PyTorch implementation in float64 on the CPU, both run to convergence."""
     a, b, M = assignment_problem(n, m, seed=n + m)
     reference, _ = _sinkhorn_torch(a.double(), b.double(), M.double(), 0.1, reg_m, 1e-10, 20000)

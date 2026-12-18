@@ -38,7 +38,7 @@ from point_frustums.metrics.detection.featuremap_level_assignments import (
 )
 from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore
 from point_frustums.ops.nms import nms_3d
-from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti
+from point_frustums.ops.sinkhorn import sinkhorn_unbalanced_ti_batch
 from point_frustums.utils.custom_types import Targets
 
 from .backbones import PointFrustumsBackbone
@@ -468,26 +468,66 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def _assign_target_index_to_features(
         self,
+        targets: list[Targets],
+        target_labels: list[torch.Tensor],
+        target_corners: list[torch.Tensor],
+        feat_labels: torch.Tensor,
+        feat_centers: torch.Tensor,
+        feat_corners: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        """
+        Assign a target to each feature vector of the concatenated featuremaps, by optimal transport, for each sample of
+        the batch. The transport problems of all samples are solved together.
+        :param targets: Per sample
+        :param target_labels: Per sample, one-hot
+        :param target_corners: Per sample
+        :param feat_labels: [B, N, n_classes]
+        :param feat_centers: [B, N, 3]
+        :param feat_corners: [B, N, 8, 3]
+        :return: Per sample, an integer tensor where -1 represents background and all values >= 0 correspond to one of
+            the targets.
+        """
+        problems = {
+            i: self._optimal_transport_problem(
+                targets[i], target_labels[i], target_corners[i], feat_labels[i], feat_centers[i], feat_corners[i]
+            )
+            for i in range(len(targets))
+            if target_labels[i].numel() > 0
+        }
+        plans, _ = sinkhorn_unbalanced_ti_batch(
+            [problem for problem, _, _ in problems.values()],
+            reg=self.target_assignment.epsilon,
+            reg_m=tuple(self.target_assignment.rho),
+            stop_thr=self.target_assignment.threshold,
+            max_iter=self.target_assignment.max_iter,
+        )
+        plans = dict(zip(problems, plans))
+        indices = []
+        for i in range(len(targets)):
+            if i not in problems:
+                indices.append(torch.full((self.featuremap_parametrization.total_size,), -1, device=self.device))
+                continue
+            _, binary_pre_mapping, k = problems[i]
+            indices.append(
+                self._match_transport_plan(plans[i], binary_pre_mapping, k, target_corners[i], feat_corners[i])
+            )
+        return indices
+
+    def _optimal_transport_problem(
+        self,
         targets: Targets,
         target_labels: torch.Tensor,
         target_corners: torch.Tensor,
         feat_labels: torch.Tensor,
         feat_centers: torch.Tensor,
         feat_corners: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
         """
-        Assign a target to each feature vector of the concatenated featuremaps. Apply to a single sample from the batch.
-        :param targets:
-        :param target_corners:
-        :param target_labels:
-        :param feat_labels:
-        :param feat_centers:
-        :param feat_corners:
-        :return: An integer tensor where -1 represents background and all values >= 0 correspond to one of the targets.
+        The unbalanced transport problem of one sample with at least one target (the derivation and references:
+        point_frustums/ops/csrc/sinkhorn/ReadMe.md).
+        :return: The demand [N], supply [T + 1] and cost [N, T + 1], the receptive field pre-mapping [N, T] and the
+            dynamic k of each target [T]
         """
-        if target_labels.numel() == 0:
-            return torch.full((self.featuremap_parametrization.total_size,), -1, device=self.device)
-
         targets_spherical_projection = get_featuremap_projection_boundaries(
             centers=targets["center"],
             wlh=targets["wlh"],
@@ -578,18 +618,21 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         unassigned_supply = self.featuremap_parametrization.total_size - supply.sum()
         supply = torch.cat((supply, unassigned_supply[None]))
 
-        # Evaluate the transport plan PI of the unbalanced optimal transport problem (translation invariant Sinkhorn,
-        # the derivation and references: point_frustums/ops/csrc/sinkhorn/ReadMe.md)
-        pi = sinkhorn_unbalanced_ti(
-            a=demand,
-            b=supply,
-            M=cost,
-            reg=self.target_assignment.epsilon,
-            reg_m=tuple(self.target_assignment.rho),
-            stop_thr=self.target_assignment.threshold,
-            max_iter=self.target_assignment.max_iter,
-        )
+        return (demand, supply, cost), binary_pre_mapping, k
 
+    def _match_transport_plan(
+        self,
+        pi: torch.Tensor,
+        binary_pre_mapping: torch.Tensor,
+        k: torch.Tensor,
+        target_corners: torch.Tensor,
+        feat_corners: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        The target of each feature vector of one sample from its transport plan.
+        :param pi: The transport plan [N, T + 1], the last column is the background
+        :return: An integer tensor where -1 represents background and all values >= 0 correspond to one of the targets.
+        """
         # Rescale s.t. the maximum pi for each target equals 1.
         scale_factor, _ = pi.max(dim=0)
         pi = pi / scale_factor[None, :]
@@ -860,25 +903,30 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         targets_label = []
         targets_attribute = []
         targets_iou = []
-        for i in range(output["class"].shape[0]):
-            # Assign the index of a target/the background to each prediction
-            with torch.no_grad():
-                target_labels = self._one_hot(targets[i]["class"], self.annotations.n_classes)
-                target_corners = get_corners_3d(targets[i]["center"], targets[i]["wlh"], targets[i]["orientation"])
-                if self.target_assignment.strategy == "points_in_box":
-                    index = self._assign_points_in_box(
+        batch_size = output["class"].shape[0]
+        # Assign the index of a target/the background to each prediction
+        with torch.no_grad():
+            all_target_labels = [self._one_hot(t["class"], self.annotations.n_classes) for t in targets]
+            all_target_corners = [get_corners_3d(t["center"], t["wlh"], t["orientation"]) for t in targets]
+            if self.target_assignment.strategy == "points_in_box":
+                assigned = [
+                    self._assign_points_in_box(
                         targets=targets[i],
                         assignment=frustum_assignments[i] if frustum_assignments is not None else None,
                     )
-                else:
-                    index = self._assign_target_index_to_features(
-                        targets=targets[i],
-                        target_labels=target_labels,
-                        target_corners=target_corners,
-                        feat_labels=output["class"][i, ...],
-                        feat_centers=feat_center_decoded[i, ...],
-                        feat_corners=feat_corners[i, ...],
-                    )
+                    for i in range(batch_size)
+                ]
+            else:
+                assigned = self._assign_target_index_to_features(
+                    targets=targets,
+                    target_labels=all_target_labels,
+                    target_corners=all_target_corners,
+                    feat_labels=output["class"],
+                    feat_centers=feat_center_decoded,
+                    feat_corners=feat_corners,
+                )
+        for i in range(batch_size):
+            index, target_labels, target_corners = assigned[i], all_target_labels[i], all_target_corners[i]
             indices.append(index)
             fg = torch.ge(index, 0)
             foreground.append(fg)

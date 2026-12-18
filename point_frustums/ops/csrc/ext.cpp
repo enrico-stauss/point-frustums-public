@@ -1,6 +1,7 @@
 #include "iou_box3d/iou_box3d.h"
 #include "nms/nms.h"
 #include "segment_attention/segment_attention.h"
+#include "sinkhorn/sinkhorn.h"
 #include <torch/extension.h>
 
 namespace point_frustums {
@@ -79,5 +80,6 @@ TORCH_LIBRARY(point_frustums, m) {
   m.def("nms", &NMS);
   m.def("segment_attention_forward", &SegmentAttentionForward);
   m.def("segment_attention_backward", &SegmentAttentionBackward);
+  m.def("sinkhorn_unbalanced_ti", &SinkhornUnbalancedTI);
 }
 } // namespace point_frustums

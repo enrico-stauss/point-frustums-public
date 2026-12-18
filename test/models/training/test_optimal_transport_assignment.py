@@ -76,6 +76,8 @@ def module(device: torch.device, assignment: TargetAssignment = ASSIGNMENT) -> M
     m.target_assignment = assignment
     m.trainer.training = False
     m.logging.render_target_assignment = False
+    m._optimal_transport_problem = partial(PointFrustums._optimal_transport_problem, m)
+    m._match_transport_plan = partial(PointFrustums._match_transport_plan, m)
     return m
 
 
@@ -132,17 +134,23 @@ def scene(m: Mock, state: str, seed: int = 0) -> tuple[dict, ...]:
     return targets, predictions
 
 
-def assign(m: Mock, targets: dict, predictions: dict, device: torch.device) -> torch.Tensor:
-    targets = {k: v.to(device) for k, v in targets.items()}
-    return PointFrustums._assign_target_index_to_features(
+def assign_batch(m: Mock, samples: list[tuple[dict, dict]], device: torch.device) -> list[torch.Tensor]:
+    """The assignment of a batch of (targets, predictions)"""
+    targets = [{k: v.to(device) for k, v in t.items()} for t, _ in samples]
+    indices = PointFrustums._assign_target_index_to_features(
         m,
         targets=targets,
-        target_labels=torch.nn.functional.one_hot(targets["class"], N_CLASSES).float(),
-        target_corners=get_corners_3d(targets["center"], targets["wlh"], targets["orientation"]),
-        feat_labels=predictions["labels"].to(device),
-        feat_centers=predictions["centers"].to(device),
-        feat_corners=predictions["corners"].to(device),
-    ).cpu()
+        target_labels=[torch.nn.functional.one_hot(t["class"], N_CLASSES).float() for t in targets],
+        target_corners=[get_corners_3d(t["center"], t["wlh"], t["orientation"]) for t in targets],
+        feat_labels=torch.stack([p["labels"] for _, p in samples]).to(device),
+        feat_centers=torch.stack([p["centers"] for _, p in samples]).to(device),
+        feat_corners=torch.stack([p["corners"] for _, p in samples]).to(device),
+    )
+    return [index.cpu() for index in indices]
+
+
+def assign(m: Mock, targets: dict, predictions: dict, device: torch.device) -> torch.Tensor:
+    return assign_batch(m, [(targets, predictions)], device)[0]
 
 
 def pre_mapping(m: Mock, targets: dict) -> torch.Tensor:
@@ -243,6 +251,20 @@ def test_assignment_of_poorly_and_well_trained_predictions(state: str, dynamic: 
     if device.type != "cpu":
         # The GPU kernels (IoU, Sinkhorn) yield the same assignment as the CPU implementation
         assert torch.equal(index, evaluate(state, torch.device("cpu"), assignment)["index"])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_batch_assigns_each_sample_as_alone(device: str):
+    """Ensure that the samples of a batch, whose transport problems are solved together, are assigned as if each
+    were alone, and that a sample without targets is all background."""
+    device = torch.device(device)
+    m = module(device)
+    poorly, well = scene(m, "poorly_trained", seed=1), scene(m, "well_trained", seed=2)
+    empty_targets = {k: v[:0] for k, v in poorly[0].items()}
+    batch = assign_batch(m, [poorly, (empty_targets, poorly[1]), well], device)
+    assert torch.equal(batch[0], assign(m, *poorly, device))
+    assert (batch[1] == -1).all()
+    assert torch.equal(batch[2], assign(m, *well, device))
 
 
 def test_render_target_assignment_without_a_3d_logger(monkeypatch):

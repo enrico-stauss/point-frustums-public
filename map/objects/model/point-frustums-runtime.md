@@ -19,7 +19,7 @@ The thesis contribution is the output encoding in spherical coordinates: center,
 ## Shape
 
 - Encoding pairs: `_encode_center`/`_decode_center` (`:351`/`:378`), `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity` (`:434`).
-- Assignment: `_assign_target_index_to_features` (`:469`) calls the receptive-field pre-mapping (`:500`) and the Sinkhorn solver (`:583`); `points_in_box` alternative at `:625`.
+- Assignment: `_assign_target_index_to_features` (`:469`) builds each sample's problem (`_optimal_transport_problem`, `:516`, with the receptive-field pre-mapping at `:540`), solves all in one Sinkhorn call (`:497`) and decodes each plan (`_match_transport_plan`, `:623`); `points_in_box` alternative at `:668`.
 - Losses: `get_losses` (`:837`), vfl (`point_frustums/models/training/losses.py:5`). Detections: `get_detections` (`:986`), scored with `score_vfl_factor`, then 3D NMS.
 - Optimizer: AdamW (wd 0.01) or Muon for the hidden weight matrices (`optimizer`), with OneCycle or warmup (`:1194`). OneCycle spans `trainer.estimated_stepping_batches` (per-rank batches under DDP, `accumulate_grad_batches`, `limit_train_batches`, `max_steps`; `test/models/test_ddp_cpu.py`).
 - DDP logging: the validation losses use `sync_dist`; the per-step train logs are written by rank 0 only; the NDS and the assignment counters are torchmetrics, gathered in `compute()`.
