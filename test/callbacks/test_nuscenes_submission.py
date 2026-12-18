@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import socket
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -105,15 +104,9 @@ def _sample_metadata(token: str) -> dict:
     }
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _ddp_submission_worker(rank: int, port: int, base_dir: str):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=60))
+def _ddp_submission_worker(rank: int, base_dir: str):
+    store = dist.FileStore(os.path.join(base_dir, "ddp_store"), 2)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
         rank_dir = os.path.join(base_dir, f"rank{rank}")
         os.makedirs(rank_dir, exist_ok=True)
@@ -163,6 +156,8 @@ def test_preprocess_boxes_enforces_positive_wlh():
 @pytest.mark.parametrize("store_kind", ["hash", "file"])
 def test_retrieve_boxes_returns_empty_list_for_missing_keys(tmp_path, store_kind):
     """Ensure that retrieve_boxes returns an empty list for keys missing from HashStore or FileStore."""
+    if store_kind == "hash" and not hasattr(dist, "HashStore"):
+        pytest.skip("torch.distributed.HashStore is not available on this platform")
     store = dist.HashStore() if store_kind == "hash" else dist.FileStore(str(tmp_path / "submission"))
     store.set("present", json.dumps([{"sample_token": "present"}]))
     result = asyncio.run(retrieve_boxes(store=store, keys=["present", "missing"], timeout=timedelta(milliseconds=50)))
@@ -199,7 +194,7 @@ def test_submission_meta_respects_active_sensors(tmp_path):
 
 def test_submission_ddp_gathers_all_ranks_and_writes_only_on_rank_zero(tmp_path):
     """Ensure that CreateNuScenesSubmission gathers detections across DDP ranks and writes the JSON only on rank 0."""
-    mp.spawn(_ddp_submission_worker, args=(_free_port(), str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_ddp_submission_worker, args=(str(tmp_path),), nprocs=2, join=True)
 
     rank0_submission = tmp_path / "rank0" / "submissions" / "epoch=0-step=0.json"
     rank1_submissions_dir = tmp_path / "rank1" / "submissions"

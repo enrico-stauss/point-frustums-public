@@ -43,7 +43,7 @@ async def retrieve_boxes(
         await asyncio.sleep(0)  # Yield control to the event loop
         try:
             raw = store.get(key)
-        except (dist.DistStoreError, RuntimeError):
+        except (getattr(dist, "DistStoreError", RuntimeError), RuntimeError):
             val = []
         else:
             val = json.loads(raw)
