@@ -70,10 +70,10 @@ def _calculate_twist(q: torch.Tensor, axis: torch.Tensor) -> torch.Tensor:
     # -> Omit division by ||axis||==1
     # -> Extract the sign of the rotation
     projection = torch.einsum("...i,...i->...", q_im, axis)[..., None]
-    sign_of_rotation = projection.sign()
+    q_re = torch.where(projection < 0, -q_re, q_re)
     projection = projection * axis
 
-    return torch.nn.functional.normalize(torch.cat((sign_of_rotation * q_re, projection), dim=-1))
+    return torch.nn.functional.normalize(torch.cat((q_re, projection), dim=-1), dim=-1)
 
 
 def quaternion_to_swing_twist(q: torch.Tensor, axis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -102,7 +102,7 @@ def quaternion_to_roll(q: torch.Tensor) -> torch.Tensor:
 
 
 def _quaternion_to_pitch(w: torch.Tensor, i: torch.Tensor, j: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    return torch.arcsin(2.0 * (j * w - k * i))
+    return torch.arcsin((2.0 * (j * w - k * i)).clamp(-1.0, 1.0))
 
 
 def quaternion_to_pitch(q: torch.Tensor) -> torch.Tensor:
@@ -148,7 +148,7 @@ def quaternion_xy_projection_angle(q: torch.Tensor) -> torch.Tensor:
     :param q:
     :return:
     """
-    q = q * q[..., [0]].sign()
+    q = torch.where(q[..., 0:1] < 0, -q, q)
     return 2 * torch.arctan2(q[..., 3], q[..., 0])  # * q[..., 3].sign()
 
 
@@ -236,7 +236,7 @@ def apply_quaternion_to_quaternion(q1: torch.Tensor, q2: torch.Tensor) -> torch.
     q1_re, q1_im = q1.split([1, 3], dim=-1)
     q2_re, q2_im = q2.split([1, 3], dim=-1)
     q_out = torch.zeros_like(q2)
-    q_out[..., 0] = (q1_re * q2_re).squeeze() - torch.einsum("...i,...i->...", q1_im, q2_im)
+    q_out[..., 0] = (q1_re * q2_re).squeeze(-1) - torch.einsum("...i,...i->...", q1_im, q2_im)
     q_out[..., 1:] += q1_re * q2_im + q2_re * q1_im
     q_out[..., 1:] += torch.linalg.cross(q1_im, q2_im, dim=-1)  # pylint: disable=not-callable
     return q_out
@@ -284,11 +284,11 @@ def quaternion_allclose(q1: torch.Tensor, q2: torch.Tensor, **kwargs) -> bool:
 
 def standardize_quaternion(q: torch.Tensor) -> torch.Tensor:
     """
-    Ensure that the real part of the quaternion is positive and normalize to unit length.
+    Ensure that the real part of the quaternion is non-negative and normalize to unit length.
     :param q:
     :return:
     """
-    return torch.nn.functional.normalize(q * q[..., [0]].sign(), dim=-1)
+    return torch.nn.functional.normalize(torch.where(q[..., 0:1] < 0, -q, q), dim=-1)
 
 
 def rotate_3d_spherical(theta: torch.Tensor, phi: torch.Tensor, x: torch.Tensor) -> torch.Tensor:

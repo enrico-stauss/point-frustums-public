@@ -1,8 +1,10 @@
 from functools import partial
 from math import pi
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from torch import nn
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
 from point_frustums.config_dataclasses.point_frustums import (
@@ -317,3 +319,42 @@ class TestPointFrustumsAutograd:
         for head, layers in output.items():
             assert layers["l0"].grad is not None and torch.isfinite(layers["l0"].grad).all()
             assert layers["l0"].grad.abs().sum() > 0, f"head {head!r} received an all-zero gradient"
+
+
+def test_top_k_and_n_detections_follow_device_moves():
+    """Ensure that top_k and n_detections are non-persistent buffers that move with the module across devices."""
+
+    class StubModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            discretize = ConfigDiscretize(
+                n_splits_pol=4, n_splits_azi=8, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100)
+            )
+            layer = ConfigFPNLayer(n_blocks=1, n_channels=1, downsampling_horizontal=True, downsampling_vertical=True)
+            self.backbone = SimpleNamespace(lidar=SimpleNamespace(discretize=discretize))
+            self.neck = SimpleNamespace(
+                fpn=SimpleNamespace(strides={"l0": (2, 2)}, layers={"l0": layer}, extra_layers={})
+            )
+            self.head = SimpleNamespace(n_convolutions_classification=1, n_convolutions_regression=1)
+
+    module = PointFrustums(
+        model=StubModel(),
+        target_assignment=Mock(),
+        losses=Mock(),
+        predictions=Predictions(top_k=50, n_detections=10),
+        logging=Mock(),
+    )
+
+    assert module.top_k.device.type == "cpu"
+    assert module.n_detections.device.type == "cpu"
+    assert int(module.top_k) == 50
+    assert int(module.n_detections) == 10
+
+    buffers = dict(module.named_buffers())
+    assert "top_k" in buffers and "n_detections" in buffers
+    assert "top_k" not in module.state_dict() and "n_detections" not in module.state_dict()
+
+    module.to("meta")
+    assert module.top_k.device.type == "meta"
+    assert module.n_detections.device.type == "meta"
