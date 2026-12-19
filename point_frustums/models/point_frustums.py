@@ -620,14 +620,12 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             quality_exponents=tuple(self.target_assignment.quality_exponents),
         )
         k = supply
-        total_size = self.featuremap_parametrization.total_size
-        # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor).
-        # Every entry of the supply marginal must stay strictly positive or Sinkhorn halts on iteration 0.
-        unassigned_supply = total_size - supply.sum()
-        if unassigned_supply <= 0:
-            unassigned_supply = (~binary_pre_mapping.any(dim=1)).sum().to(supply).clamp(min=1.0)
-            fg_budget = (total_size - unassigned_supply).clamp(min=1.0)
-            supply = supply * (fg_budget / supply.sum())
+        # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor)
+        unassigned_supply = self.featuremap_parametrization.total_size - supply.sum()
+        assert unassigned_supply > 0, (
+            f"Target supply ({supply.sum().item()}) must be smaller than "
+            f"total_size ({self.featuremap_parametrization.total_size})."
+        )
         supply = torch.cat((supply, unassigned_supply[None]))
 
         return (demand, supply, cost), binary_pre_mapping, k
@@ -645,15 +643,14 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param pi: The transport plan [N, T + 1], the last column is the background
         :return: An integer tensor where -1 represents background and all values >= 0 correspond to one of the targets.
         """
-        # Rescale s.t. the maximum pi for each target equals 1 (guard zero/non-positive columns against 0/0 NaN).
-        scale_factor = pi.max(dim=0).values
-        valid = scale_factor > 0
-        pi = torch.where(valid[None, :], pi / torch.where(valid, scale_factor, 1.0)[None, :], 0.0)
-        # Select the target with the highest value of PI for each patch (if the last column -> background)
-        max_pi, match_index = pi.max(dim=1)
+        # Rescale s.t. the maximum pi for each target equals 1.
+        scale_factor, _ = pi.max(dim=0)
+        pi = pi / scale_factor[None, :]
+        # Select the target with the highest value of PI for each patch (if the last row -> background)
+        _, match_index = pi.max(dim=1)
 
-        # Assign entries that matched the last/background column (or had no positive mass) to the background i.e. -1
-        foreground_index = (match_index != binary_pre_mapping.shape[1]) & (max_pi > 0)
+        # Assign entries that matched the last/background row to the background i.e. -1
+        foreground_index = match_index != binary_pre_mapping.shape[1]
         match_index[~foreground_index] = -1
         if self.target_assignment.limit_positives_to_k:
             match_index = limit_positives_to_k(match_index, pi[:, :-1], k)
@@ -662,7 +659,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         if self.trainer.training:
             self._assignment_stats["k"].append(k.detach())
             self.preassignment_outflows((~binary_pre_mapping[foreground_index, match_index[foreground_index]]).sum())
-            self.missed_targets(binary_pre_mapping.shape[1] - match_index[foreground_index].unique().numel())
+            self.missed_targets(binary_pre_mapping.shape[1] - (match_index.unique().numel() - 1))
 
         if self.logging.render_target_assignment:
             # Only loggers with a 3D viewer (wandb) take it, the others skip it
