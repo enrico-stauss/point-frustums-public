@@ -26,18 +26,18 @@ __global__ void SegmentAttentionForwardKernel(const float *__restrict__ q, const
 template <int D>
 __global__ void SegmentAttentionBackwardQueryKernel(const float *__restrict__ grad_out, const float *__restrict__ q,
                                                     const float *__restrict__ k, const float *__restrict__ v,
-                                                    const float *__restrict__ lse, const float *__restrict__ delta,
+                                                    const float *__restrict__ out, const float *__restrict__ lse,
                                                     const int64_t *__restrict__ segment,
                                                     const int64_t *__restrict__ cu, const int64_t N, const int64_t H,
                                                     const float scale, const float p_drop, const uint32_t seed,
-                                                    float *__restrict__ grad_q) {
+                                                    float *__restrict__ delta, float *__restrict__ grad_q) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= N * H) {
     return;
   }
   const int64_t h = row / N, i = row % N;
   const int64_t s = segment[i];
-  segment_attention::BackwardQueryRow<D>(grad_out, q, k, v, lse, delta, grad_q, i, h, cu[s], cu[s + 1], H, scale,
+  segment_attention::BackwardQueryRow<D>(grad_out, q, k, v, out, lse, delta, grad_q, i, h, cu[s], cu[s + 1], H, scale,
                                          p_drop, seed);
 }
 
@@ -122,16 +122,16 @@ SegmentAttentionBackwardCuda(const at::Tensor &grad_out, const at::Tensor &q, co
   if (N == 0 || H == 0) {
     return {grad_q, grad_k, grad_v};
   }
-  const at::Tensor delta = (grad_out * out).sum(-1).contiguous();
+  at::Tensor delta = at::empty({N, H}, q.options());
   const int threads = 128;
   const int64_t blocks = (N * H + threads - 1) / threads;
   const float scale_ = static_cast<float>(scale), p_drop = static_cast<float>(dropout_p);
   const uint32_t seed_ = static_cast<uint32_t>(seed);
   SEGMENT_ATTENTION_CUDA_DISPATCH(D, SegmentAttentionBackwardQueryKernel, blocks, threads, stream,
                                   grad_out.data_ptr<float>(), q.data_ptr<float>(), k.data_ptr<float>(),
-                                  v.data_ptr<float>(), lse.data_ptr<float>(), delta.data_ptr<float>(),
+                                  v.data_ptr<float>(), out.data_ptr<float>(), lse.data_ptr<float>(),
                                   segment_ids.data_ptr<int64_t>(), cu_seqlens.data_ptr<int64_t>(), N, H, scale_, p_drop,
-                                  seed_, grad_q.data_ptr<float>());
+                                  seed_, delta.data_ptr<float>(), grad_q.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   SEGMENT_ATTENTION_CUDA_DISPATCH(D, SegmentAttentionBackwardKeyValueKernel, blocks, threads, stream,
                                   grad_out.data_ptr<float>(), q.data_ptr<float>(), k.data_ptr<float>(),
