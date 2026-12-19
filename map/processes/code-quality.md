@@ -18,7 +18,7 @@ Input: a change in a worktree, ready to commit. Movement: check it against the r
 
 ## Why this shape
 
-The line count of expmgr grew fast with its features, and the quality review of 2026-12-13 (`training_logs/code-expmgr-quality/REVIEW.md`, 49 findings) traced most bugs to a few habits: several copies of one loop drifting apart, multi-step changes without a restart story, partial updates that replaced state, and refusals without the next step. Each rule below names the findings it would have prevented, so it can be dropped once it prevents nothing.
+The line count of expmgr grew fast with its features, and the quality review of 2026-12-13 (`training_logs/code-expmgr-quality/REVIEW.md`, 49 findings) traced most bugs to a few habits: several copies of one loop drifting apart, multi-step changes without a restart story, partial updates that replaced state, and refusals without the next step. The fix sweep of 2026-12-19 (PRs #129-#152) found most remaining bugs on paths the daily setup (one Mac, MPS, one process, default config, ordinary inputs) never runs: degenerate inputs, config keys without effect, DDP and CUDA, and untrusted web input. Each rule below names the findings or PRs it would have prevented, so it can be dropped once it prevents nothing.
 
 ## Steps
 
@@ -36,6 +36,9 @@ The line count of expmgr grew fast with its features, and the quality review of 
 8. **Tests.** Every behaviour change ships a test that fails without it; every bug fix ships the test that reproduces the bug. Where that is not possible yet (no web tests), the PR says so. A Python test has a short docstring that starts with "Ensure that" and names the behaviour it expects (`"""Ensure that a resumed run keeps its first dataset record."""`).
 9. **Errors explain the fix** in one sentence: what was refused, for which id, and the next command (Y1, B9).
 10. **Docs move with code.** A change to a mapped object updates its card, and a changed CLI command or route updates the README, in the same PR.
+11. **Degenerate inputs.** An op, loss, metric or assignment change gets a test with an empty batch, zero mass or no candidates, and NaN/Inf where they can arrive; float32 keys, sums and angles are checked at their limits (#132, #137, #144, #146, #150).
+12. **A config key has an effect.** A new or changed key gets a test that a non-default value changes the behaviour; values are passed on, not dropped, and paths are resolved against a stated base (#131, #133, #136, #148). An exception is caught only by its type, and an unexpected one is raised again (#148).
+13. **Name the paths you did not run.** The PR says which of DDP, CUDA and a device move (`.to()`, buffers vs plain attributes) the change touches and which were run; an untested one gets a CPU test that imitates it (`ddp_spawn` on gloo, a mock runtime) or is named as untested (#136, #143, #144).
 
 ### expmgr (`tools/expmgr`)
 
@@ -51,7 +54,8 @@ The line count of expmgr grew fast with its features, and the quality review of 
 10. **UI, CLI and API parity.** A new action lands in all three, or the PR names the gap; `every_ui_action_has_a_command` in `tools/expmgr/src/cli.rs` lists them (D3, T9).
 11. **No project knowledge in the core.** No dataset, model or framework names in `src/` or `python/expmgr/` outside adapters (A4 of ARCHITECTURE.md; the open leaks are D4).
 12. **Argv only.** Commands are argv vectors; paths are never interpolated into shell strings.
-13. **Web:** no function over ~80 lines; a redraw never discards what the user typed (`morph` in `web/js/core.js`, B14); a page change is checked with `dev/ui_check.py` against a rehearsal server, with no JavaScript errors.
+13. **Untrusted input stays contained.** A path from a request resolves inside the repo or the state dir, or is refused; every field the UI shows from a run, a config or a dataset is escaped (`esc`, `textContent`), and a link is checked before it becomes an `href` (#134, #151).
+14. **Web:** no function over ~80 lines; a redraw never discards what the user typed (`morph` in `web/js/core.js`, B14); a page change is checked with `dev/ui_check.py` against a rehearsal server, with no JavaScript errors.
 
 ## If you change this
 

@@ -25,11 +25,10 @@ The server restarts often while trainings run for days. So trainings run detache
 - Interrupted trainings found at startup hold the queue until the user resumes or releases them.
 - Each status change is an event (`experiment.<status>`, a trigger on `experiments.status`): a new status is a new event kind for listeners.
 
-Citations: `tools/expmgr/src/app/queue.rs:23` (tick), `tools/expmgr/src/app/lifecycle.rs:55` (recover), `:124` (launch), `:243` (finalize), `:294` (stop), `:329` (restart), `:373` (resume), `tools/expmgr/src/app/rebase.rs:243` (rebase recovery), `tools/expmgr/src/settings.rs:127` (one server per state dir)
+Citations: `tools/expmgr/src/app/queue.rs::tick`, `tools/expmgr/src/app/lifecycle.rs::recover`, `launch`, `finalize`, `stop`, `restart`, `resume`, `tools/expmgr/src/app/rebase.rs::recover_rebases` (rebase recovery), `tools/expmgr/src/settings.rs::lock_state` (one server per state dir)
 
 ## Connected to
 
-- **owned-by:** [expmgr](expmgr.md)
 - **joins:** [expmgr-executor](expmgr-executor.md) (spawn, poll, signal, adopt), [expmgr-jobs-locks](expmgr-jobs-locks.md) (the queue gate), [expmgr-store](expmgr-store.md) (the run's record read by finalize)
 
 ## If you change this

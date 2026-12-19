@@ -18,15 +18,14 @@ Frustum sizes are very uneven (tens to ~650 points). Padded SDPA does not fit on
 
 ## Shape
 
-- Python entry: `segment_attention` (`point_frustums/ops/segment_attention.py:55`), autograd `:33`; `segment_softmax_pooling` (`:105`, the cross attention, plain scatter ops).
-- Kernels: `point_frustums/ops/csrc/segment_attention/segment_attention_utils.h` (algorithm), `segment_attention_cpu.cpp`, `segment_attention_cuda.cu`; Metal compiled via `torch.mps.compile_shader` in `point_frustums/ops/metal.py:295`.
-- Registered as `torch.ops.point_frustums.segment_attention_{forward,backward}` (`point_frustums/ops/csrc/ext.cpp:80`).
+- Python entry: `segment_attention` (`point_frustums/ops/segment_attention.py::segment_attention`), autograd `SegmentAttentionFunction`; `segment_softmax_pooling` (`segment_softmax_pooling`, the cross attention, plain scatter ops).
+- Kernels: `point_frustums/ops/csrc/segment_attention/segment_attention_utils.h` (algorithm), `segment_attention_cpu.cpp`, `segment_attention_cuda.cu`; Metal compiled via `torch.mps.compile_shader` in `point_frustums/ops/metal.py::_segment_attention_library`.
+- Registered as `torch.ops.point_frustums.segment_attention_{forward,backward}` (`point_frustums/ops/csrc/ext.cpp::TORCH_LIBRARY`).
 - Head dims D = channels / heads in {4, 8, 16, 32, 64}; half inputs are computed in float32. The TFE runs use 64 channels over 4 heads, D = 16.
 - CUDA: one thread per (point, head) row. Tested on a T4, where D = 16 is clean (63–127 registers); D = 32 needs up to 216 registers and D = 64 spills ([finding](../../findings/2026-12-18-cuda-ops-tested-on-t4.md)).
 
 ## Connected to
 
-- **owned-by:** [frustum-encoder](../model/frustum-encoder.md) (TFE).
 - **joins:** [box-iou-nms](box-iou-nms.md) (shares the Metal address-space macros and `metal.py`).
 
 ## If you change this
@@ -34,12 +33,6 @@ Frustum sizes are very uneven (tens to ~650 points). Padded SDPA does not fit on
 - **Hits:** the compiled extension (expmgr caches `_C*.so` keyed by the hash of `point_frustums/ops/csrc` and `setup.py`; a change rebuilds at the next experiment start), TFE numerics, dropout reproducibility (hash ported in the test).
 - **Does not hit:** the PointNet-like encoder path.
 - **Before a TFE with D >= 32 on CUDA:** rewrite the CUDA kernels to a group of D/4 lanes per row (`float4` per lane, dot products by shuffles in the group), so registers no longer grow with D; then extend D to 128 in `segment_attention.h` and in the assertion of `frustum_encoder.py`. Plan and checks in the [finding](../../findings/2026-12-18-cuda-ops-tested-on-t4.md).
-
-## Surfaces
-
-| Surface | Role |
-|---|---|
-| `test/ops/test_segment_attention.py` | dense float64 reference on CPU, MPS and CUDA |
 
 ## See
 

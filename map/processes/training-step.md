@@ -22,11 +22,11 @@ Assignment depends on the current predictions (OT cost uses classification and I
 
 ## Steps
 
-1. Augment (train list in `configs/datasets/nuscenes.yaml:11`), collate (`point_frustums/dataloaders/nuscenes.py:713`).
-2. Encode frustums: `FrustumEncoder.forward` (`point_frustums/models/backbones/frustum_encoder.py:720`).
-3. FPN and head (`point_frustums/models/necks/spherical_coos_fpn.py:57`, `point_frustums/models/heads/__init__.py:25`).
-4. Assign: receptive-field pre-mapping, cost, Sinkhorn (`point_frustums/models/point_frustums.py:470`).
-5. Losses: `get_losses` (`point_frustums/models/point_frustums.py:801`), `sum_losses` (`:927`); `training_step` (`:1070`).
+1. Augment (train list in `configs/datasets/nuscenes.yaml::augmentations`), collate (`point_frustums/dataloaders/nuscenes.py::partial_collate_fn`).
+2. Encode frustums: `point_frustums/models/backbones/frustum_encoder.py::FrustumEncoder.forward`.
+3. FPN and head (`point_frustums/models/necks/spherical_coos_fpn.py::FPN`, `point_frustums/models/heads/__init__.py::PointFrustumsHead`).
+4. Assign: receptive-field pre-mapping, cost, Sinkhorn (`point_frustums/models/point_frustums.py::_assign_target_index_to_features`).
+5. Losses: `get_losses` (`point_frustums/models/point_frustums.py::get_losses`), `sum_losses` (`sum_losses`); `training_step` (`training_step`).
 
 ## If you change this
 

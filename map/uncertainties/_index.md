@@ -7,7 +7,7 @@
 - [Resolution or encoder?](2026-12-03-finer-resolution-vs-stronger-encoder.md) - Would a finer frustum grid help small objects more than a stronger encoder? Hypothesis from the extent test (open)
 - [PointPillars comparability](2026-12-05-pointpillars-comparability.md) - Is cmp/pointpillars comparable? ~11% of targets lie outside its grid and the repo NDS has no range filter (open)
 - [Insertion: help or shortcut?](2026-12-06-insertion-shortcut-learning.md) - Does synthetic object insertion help, or does the model learn a shortcut on the simple shapes? (open)
-- [Do the CUDA paths work?](2026-12-08-cuda-paths-untested.md) - CUDA kernels (IoU, NMS, segment attention) compile from shared headers but were never built or run on CUDA (open)
+- [Do the CUDA paths work?](2026-12-08-cuda-paths-untested.md) - CUDA kernels (IoU, NMS, segment attention) compile from shared headers but were never built or run on CUDA (resolved)
 - [Is the TFE a learned mean?](2026-12-08-does-tfe-only-average.md) - Does the TFE do more than average its frustum? Resolved - its attention is used (uniform self attention NDS 0.102 -> 0.079), but it gains nothing over a mean overall (resolved)
 - [Which part of cmp-tfe-rope-muon matters?](2026-12-08-tfe-rope-muon-confounded.md) - cmp-tfe-rope-muon changes RoPE, TFE width (64/4/3) and the optimizer at once - a gain cannot be attributed (open)
 - [Velocity and orientation by range](2026-12-08-velocity-orientation-per-range.md) - How much velocity and orientation are learned per range - no metric yet; aggregate mAVE/mAOE hide it (open)

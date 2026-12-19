@@ -24,11 +24,10 @@ A file per run keeps runs portable (copy the run dir, keep the history) and keep
 - Data record: at train start the callback writes meta `datasets` (id, stream, uri, split fingerprints, weight, and per cataloged split the `chunks` read as `[[name, sha256], ...]`) from the local litdata streams named in the config's `data` block (`rundata.py`, no project code); a cataloged split's fingerprint is the chunk-hash fingerprint (`sha256:`, equal across copies), else the sha1 of its `index.json`; a data module that reads a selection names its chunks by `selected_chunks()`. A resume keeps the first record and logs `datasets_changed`. `src/datasets.rs` resolves it against the dataset snapshots per request (nothing stored).
 - A remote run is planned to mirror its store into the same local `run/` (snapshot, then rsync); checkpoints come home by policy or on request.
 
-Citations: `tools/expmgr/python/expmgr/store.py:24` (schema version), `:47` (MetricsStore), `tools/expmgr/python/expmgr/lightning.py:26` (logger), `:98` (callback), `tools/expmgr/src/metrics.rs`
+Citations: `tools/expmgr/python/expmgr/store.py::SCHEMA_VERSION`, `MetricsStore`, `tools/expmgr/python/expmgr/lightning.py::SQLiteLogger` (logger), `ExpmgrCallback` (callback), `tools/expmgr/src/metrics.rs`
 
 ## Connected to
 
-- **owned-by:** [expmgr](expmgr.md)
 - **joins:** [point-frustums-runtime](../model/point-frustums-runtime.md) (logged tag names), [nuscenes-data](../data/nuscenes-data.md) (the stream directory `streaming_data_root` and its `dataset.json`), [expmgr-lifecycle](expmgr-lifecycle.md) (finalize reads the run's record)
 
 ## If you change this

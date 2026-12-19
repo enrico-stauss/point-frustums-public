@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-14
 description: checkpoints of remote trainings are pulled to the local run directory - per-experiment policy or a button per checkpoint
-related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr-store.md]
+related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr.md]
 superseded_by:
 ---
 

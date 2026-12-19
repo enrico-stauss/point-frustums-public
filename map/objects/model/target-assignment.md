@@ -18,15 +18,14 @@ OTA-style assignment: cost = classification + (1 - IoU) + center distance, suppl
 
 ## Shape
 
-- Config: `point_frustums/config_dataclasses/point_frustums.py:61` (alpha/beta/gamma weights, kappa, min_k/max_k, epsilon, rho, RF bound multipliers, strategy).
-- Pre-mapping: `point_frustums/models/training/target_assignment.py:4`.
-- Solver: [sinkhorn](../ops/sinkhorn.md), one call for all samples of a batch in `_assign_target_index_to_features` (`point_frustums/models/point_frustums.py:469`); per sample `_optimal_transport_problem` (`:516`) builds demand, supply and cost, `_match_transport_plan` (`:623`) decodes the plan.
-- Leftover: the Python `sinkhorn` at `point_frustums/models/training/target_assignment.py:73` is not called anywhere.
+- Config: `point_frustums/config_dataclasses/point_frustums.py::TargetAssignment` (alpha/beta/gamma weights, kappa, min_k/max_k, epsilon, rho, RF bound multipliers, strategy).
+- Pre-mapping: `point_frustums/models/training/target_assignment.py::match_target_projection_to_receptive_field`.
+- Solver: [sinkhorn](../ops/sinkhorn.md), one call for all samples of a batch in `point_frustums/models/point_frustums.py::_assign_target_index_to_features`; per sample `_optimal_transport_problem` builds demand, supply and cost, `_match_transport_plan` decodes the plan.
+- Leftover: the Python `sinkhorn` at `point_frustums/models/training/target_assignment.py::sinkhorn` is not called anywhere.
 - Quality-mass dynamic k (`dynamic_k`, `quality_exponents`, `limit_positives_to_k`) is on branch `ot-quality-mass-k`, not on `main`.
 
 ## Connected to
 
-- **owned-by:** [point-frustums-runtime](point-frustums-runtime.md).
 - **joins:** [box-iou-nms](../ops/box-iou-nms.md) (IoU for the cost), [fpn-neck-head](fpn-neck-head.md) (receptive fields).
 - **looks-like-but-is-not:** the NDS matching in [nds-metric](nds-metric.md) (center distance, evaluation only).
 
@@ -39,7 +38,6 @@ OTA-style assignment: cost = classification + (1 - IoU) + center distance, suppl
 
 | Surface | Role |
 |---|---|
-| `test/models/training/test_target_assignment.py`, `test/ops/test_sinkhorn.py` | tests |
 | `training_logs/ot-screen/` | screening scripts that replay the assignment on checkpoints |
 
 ## See

@@ -12,7 +12,7 @@ superseded_by:
 
 ## Result
 
-`get_detections` scores with `sigmoid(class + score_vfl_factor * vfl)` (`point_frustums/models/point_frustums.py:965`); the losses use the full featuremap and never see this score. With `score_vfl_factor: 0` the vfl head is trained but does nothing at inference. A rising vfl loss is expected: its IoU targets come from the predicted boxes, so its floor rises as the boxes improve.
+`get_detections` scores with `sigmoid(class + score_vfl_factor * vfl)` (`point_frustums/models/point_frustums.py::get_detections`); the losses use the full featuremap and never see this score. With `score_vfl_factor: 0` the vfl head is trained but does nothing at inference. A rising vfl loss is expected: its IoU targets come from the predicted boxes, so its floor rises as the boxes improve.
 
 ## How it was measured
 

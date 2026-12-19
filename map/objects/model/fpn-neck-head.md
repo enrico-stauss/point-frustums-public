@@ -18,14 +18,13 @@ The azimuth axis is a closed circle, so convolutions pad circularly in azimuth (
 
 ## Shape
 
-- FPN: `point_frustums/models/necks/spherical_coos_fpn.py:57`; bottleneck blocks `:9`; spherical conv and upsampling `point_frustums/ops/spherical_coos_convolutions.py:9`, `:35`.
-- Level config: `point_frustums/config_dataclasses/fpn.py:5`. Repo default has l0-l4; the cmp series uses l0-l3 with strides 1/2/4/8.
-- Head: `point_frustums/models/heads/__init__.py:25`; `share_weights` (`:34`, default True; repo config `configs/models/point_frustums.yaml:60` True; the cmp series ran with False).
-- Ghost: `MapCameraFeatures`, `MapRadarFeatures` are empty stubs on `main` (`point_frustums/models/necks/__init__.py:13`, `:17`); camera/radar fusion lives on branch `camera-fusion`.
+- FPN: `point_frustums/models/necks/spherical_coos_fpn.py::FPN`; bottleneck blocks `BottleneckRangeImage`; spherical conv and upsampling `point_frustums/ops/spherical_coos_convolutions.py::Conv2dSpherical`, `UpsampleSpherical`.
+- Level config: `point_frustums/config_dataclasses/fpn.py::ConfigFPNLayer`. Repo default has l0-l4; the cmp series uses l0-l3 with strides 1/2/4/8.
+- Head: `point_frustums/models/heads/__init__.py::PointFrustumsHead`; `share_weights` (default True; repo config `configs/models/point_frustums.yaml::share_weights` True; the cmp series ran with False).
+- Ghost: `MapCameraFeatures`, `MapRadarFeatures` are empty stubs on `main` (`point_frustums/models/necks/__init__.py::MapCameraFeatures`, `MapRadarFeatures`); camera/radar fusion lives on branch `camera-fusion`.
 
 ## Connected to
 
-- **owned-by:** `PointFrustumsModel`.
 - **joins:** [frustum-encoder](frustum-encoder.md) (input), [point-frustums-runtime](point-frustums-runtime.md) (receptive fields per level drive the assignment).
 - **looks-like-but-is-not:** the stub fusion classes in the neck are not the fusion implementation.
 
@@ -34,13 +33,6 @@ The azimuth axis is a closed circle, so convolutions pad circularly in azimuth (
 - **Hits:** receptive fields and therefore which level a target can be assigned to ([target-assignment](target-assignment.md)); parameter count; checkpoints.
 - **Does not hit:** the box encoding.
 
-## Surfaces
-
-| Surface | Role |
-|---|---|
-| `test/ops/test_spherical_coos_convolutions.py` | tests |
-
 ## See
 
-- Source: `point_frustums/models/necks/spherical_coos_fpn.py`
 - Finding: [FPN level usage](../../findings/2026-12-01-fpn-level-usage.md)

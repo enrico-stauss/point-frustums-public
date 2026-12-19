@@ -22,16 +22,16 @@ and per evaluator, instead of one per pair.
 
 ## Shape
 
-- **Sample** (`point_frustums/dataloaders/nuscenes.py:97`): `lidar` ({sensor: points}), `camera`, `radar`, `targets`,
+- **Sample** (`point_frustums/dataloaders/nuscenes.py::Sample`): `lidar` ({sensor: points}), `camera`, `radar`, `targets`,
   `metadata`.
 - **Points:** `[N, 8]` with the channels `x, y, z, intensity, timestamp, r, theta, phi` (stored compactly as
-  `xyz` + `intensity_timestamp`, `:47`, restored by `expand_lidar` `:60`). Intensity is in [0, 255]; `timestamp` is the
+  `xyz` + `intensity_timestamp` by `compact_lidar`, restored by `expand_lidar`). Intensity is in [0, 255]; `timestamp` is the
   sweep's offset. A dataset without a channel fills it (single sweeps: timestamp 0).
-- **Boxes / Targets** (`point_frustums/utils/custom_types.py:5`): dicts of tensors `class [N]` (index into the class
+- **Boxes / Targets** (`point_frustums/utils/custom_types.py::Targets`): dicts of tensors `class [N]` (index into the class
   aliases), `center [N, 3]`, `wlh [N, 3]`, `orientation [N, 3, 3]` (a rotation matrix; annotations are stored as
-  quaternions and converted on load, `nuscenes.py:377`), `velocity [N, 3]`, `attribute [N]`; detections add `score`.
+  quaternions and converted on load), `velocity [N, 3]`, `attribute [N]`; detections add `score`.
 - **Classes:** `annotations.class_aliases` is the model's taxonomy (names, in index order) and
-  `annotations.alias_to_class` maps a native class to an alias (`point_frustums/config_dataclasses/dataset.py:24`).
+  `annotations.alias_to_class` maps a native class to an alias (`point_frustums/config_dataclasses/dataset.py::class_aliases`).
   A second dataset maps its native classes into the same aliases; unmapped classes are dropped.
 - **Coordinate frame:** a dataset setting, `annotations.coos` (`EGO` or a sensor such as `LIDAR_TOP`); the mini stream
   is in EGO, the trainval stream in LIDAR_TOP.
@@ -57,12 +57,6 @@ and per evaluator, instead of one per pair.
 - **Hits:** every reader above; a change of the point channels also hits the streamed format (a re-export) and the
   normalization statistics; a change of the class aliases changes the model's output layer.
 - **Does not hit:** expmgr, as long as the writers it is given still receive names and boxes.
-
-## Surfaces
-
-| Surface | Role |
-|---|---|
-| `test/dataloaders/` | the dataset's output shape |
 
 ## See
 

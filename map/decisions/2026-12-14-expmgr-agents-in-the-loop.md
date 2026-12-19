@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-14
 description: agents follow expmgr through an event feed and a watcher that wakes only on significant events; expmgr starting an agent itself is anticipated, not built
-related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr.md, ../objects/tooling/expmgr-lifecycle.md]
+related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr.md]
 superseded_by:
 ---
 

@@ -15,7 +15,7 @@ Applies here, adapted:
 - **Environment.** If a tool is missing, look for `.venv` at the repo root (here: the main checkout's `.venv`, Python 3.14); don't install alternatives, ask.
 - **Commits.** Commit only when asked; no bullet list of changes; explain the root cause for bug fixes and say how it was tested, with the literal commands. (Upstream asks to disclose AI authorship in the PR; this repo's hard rule 1 forbids attribution trailers, so disclosure happens only where the user chooses, e.g. a credits line in a README.)
 - **Scratch space.** Upstream uses a git-ignored `agent_space/`; here use the session scratchpad, or `training_logs/` for anything that must survive.
-- **Accelerator-generic code** (from `torch/distributed/AGENTS.md`): no CUDA-only assumptions, bounded waits instead of sleeps, `torch.load(..., weights_only=True)` for checkpoints where possible. This repo trains on MPS and has CUDA paths that are untested (see [the uncertainty](../uncertainties/2026-12-08-cuda-paths-untested.md)).
+- **Accelerator-generic code** (from `torch/distributed/AGENTS.md`): no CUDA-only assumptions, bounded waits instead of sleeps, `torch.load(..., weights_only=True)` for checkpoints where possible. This repo trains on MPS; its CUDA paths are tested by hand on a Colab T4, not in CI (see [the uncertainty](../uncertainties/2026-12-08-cuda-paths-untested.md)).
 
 Does not apply: `spin`/`lintrunner`, ghstack, `.pyi.in` stubs, Dynamo config patching, `trace_structured`, `cuda::ptx`, the GitHub AI policy for PyTorch's own tracker.
 
