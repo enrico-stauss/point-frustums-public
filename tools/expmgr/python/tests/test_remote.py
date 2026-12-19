@@ -1,8 +1,6 @@
 """The remote agent on a temp dir: launch/status/stop of a detached process, the exit record, a snapshot of a store
 under a concurrent writer, the checkpoint listing."""
 
-import builtins
-import io
 import json
 import os
 import sqlite3
@@ -236,19 +234,11 @@ def test_stop_rejects_nonpositive_pid(monkeypatch):
     assert called == []
 
 
-def test_pid_alive_rejects_zombies_and_permission_errors(monkeypatch):
-    """Ensure that _pid_alive returns False for zombies, PermissionError, and non-positive PIDs."""
+def test_pid_alive_rejects_permission_errors_and_nonpositive_pids(monkeypatch):
+    """Ensure that _pid_alive returns False for PermissionError and non-positive PIDs."""
     assert remote._pid_alive(os.getpid()) is True
     assert remote._pid_alive(0) is False
     assert remote._pid_alive(-1) is False
-
-    # Exited child, not yet reaped: a zombie process
-    child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
-    try:
-        child.stdout.read()
-        wait_for(lambda: not remote._pid_alive(child.pid), timeout=2.0)
-    finally:
-        child.wait()
 
     # A PID owned by another user (PermissionError) cannot be our training after PID reuse
     def deny(pid, sig):
@@ -256,24 +246,6 @@ def test_pid_alive_rejects_zombies_and_permission_errors(monkeypatch):
 
     monkeypatch.setattr(os, "kill", deny)
     assert remote._pid_alive(12345) is False
-
-
-def test_is_zombie_parses_linux_proc_stat(monkeypatch):
-    """Ensure that _is_zombie parses Linux /proc/<pid>/stat even when the process name contains parentheses."""
-    real_open = builtins.open
-    stat_by_pid = {
-        "/proc/101/stat": "101 (worker (0)) Z 1 101 101 0\n",
-        "/proc/102/stat": "102 (worker (0)) S 1 102 102 0\n",
-    }
-
-    def fake_open(path, *args, **kwargs):
-        if path in stat_by_pid:
-            return io.StringIO(stat_by_pid[path])
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", fake_open)
-    assert remote._is_zombie(101) is True
-    assert remote._is_zombie(102) is False
 
 
 def test_status_survives_non_json_meta_values(tmp_path):

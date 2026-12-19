@@ -168,28 +168,6 @@ def supervise(log: str, fd: int, argv: list[str]) -> int:
 
 
 # --- status ---------------------------------------------------------------------------------------------------------
-def _is_zombie(pid: int) -> bool:
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as fp:
-            stat = fp.read()
-    except FileNotFoundError:
-        if os.path.isdir("/proc"):
-            return True
-    except OSError:
-        return False
-    else:
-        _, sep, rest = stat.rpartition(")")
-        return bool(sep) and rest.lstrip().startswith(("Z", "X"))
-    try:
-        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if out.returncode != 0:
-        return True
-    state = out.stdout.strip()
-    return not state or state.startswith("Z")
-
-
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -197,7 +175,7 @@ def _pid_alive(pid: int) -> bool:
         os.kill(pid, 0)
     except (ProcessLookupError, PermissionError):
         return False
-    return not _is_zombie(pid)
+    return True
 
 
 def _db_meta(db: str, keys: tuple[str, ...]) -> dict:
