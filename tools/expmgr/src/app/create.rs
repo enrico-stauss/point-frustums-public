@@ -17,6 +17,27 @@ pub fn check_client_options(options: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a config file path against `repo` and verify it is a regular file inside the repository
+/// (canonicalizing both ends so `..` segments and symlinks cannot escape).
+pub(crate) fn repo_config_file(repo: &Path, file: &str) -> Result<PathBuf> {
+    let root = repo.canonicalize().with_context(|| format!("repository {}", repo.display()))?;
+    let path = root
+        .join(file)
+        .canonicalize()
+        .with_context(|| format!("no such config file {file}: pass a file inside the repository {}", root.display()))?;
+    ensure!(
+        path.starts_with(&root),
+        "{file} is outside the repository {}: configs are read from the repository only; pass a path inside the repository",
+        root.display()
+    );
+    ensure!(
+        path.is_file(),
+        "{file} is not a regular file: pass a config file inside the repository {}",
+        root.display()
+    );
+    Ok(path)
+}
+
 #[derive(Deserialize, Debug, Default)]
 pub struct CreateRequest {
     /// The name within the group
@@ -50,6 +71,12 @@ impl App {
             _ => "default".into(),
         };
         validate_name(&group)?;
+        // Only files of the repository: the paths reach the config resolver / trainer command line
+        let config_files: Vec<String> = req
+            .config_files
+            .iter()
+            .map(|f| repo_config_file(&self.settings.repo, f).map(|p| p.display().to_string()))
+            .collect::<Result<_>>()?;
         let id = format!("{group}/{}", req.name);
         // Everything an experiment writes into its branch lives under its own path: branches of different
         // experiments merge without conflicts
@@ -92,7 +119,7 @@ impl App {
         self.busy.lock().unwrap().insert(guard_name.clone());
         let app = self.clone();
         tokio::spawn(async move {
-            let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel).await;
+            let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel, &config_files).await;
             let db = app.db();
             match result {
                 Ok(log) => {
@@ -117,6 +144,7 @@ impl App {
         worktree: &Path,
         run_dir: &Path,
         config_rel: &str,
+        config_files: &[String],
     ) -> Result<String> {
         let repo = &self.settings.repo;
         let mut log = String::new();
@@ -203,12 +231,7 @@ impl App {
                     .to_string()
             }
         } else {
-            let files: Vec<String> = req
-                .config_files
-                .iter()
-                .map(|f| if Path::new(f).is_absolute() { f.clone() } else { repo.join(f).display().to_string() })
-                .collect();
-            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let files: Vec<&str> = config_files.iter().map(String::as_str).collect();
             self.resolve_config(worktree, true, &files).await?.check("resolving the config")?.stdout
         };
         let config = self.manifest().adapter.rewrite_output_paths(&config, run_dir);
@@ -265,13 +288,7 @@ impl App {
             (None, Some(file)) => {
                 let worktree = e.worktree_dir()?;
                 // Only files of the repository (its worktrees included): the path ends up in the trainer's command line
-                let path = self.settings.repo.join(file).canonicalize().with_context(|| format!("no such file {file}"))?;
-                ensure!(
-                    path.starts_with(&self.settings.repo),
-                    "{file} is outside the repository {}: configs are read from the repository only",
-                    self.settings.repo.display()
-                );
-                let path = path.display().to_string();
+                let path = repo_config_file(&self.settings.repo, file)?.display().to_string();
                 self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
@@ -375,5 +392,59 @@ impl App {
         self.db().enqueue(name)?;
         self.wake.notify_one();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_config_file_enforces_repository_containment() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        let sibling = base.path().join("repo-evil");
+        std::fs::create_dir_all(repo.join("configs")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let inside = repo.join("configs/base.yaml");
+        let secret = sibling.join("secret.yaml");
+        std::fs::write(&inside, "a: 1\n").unwrap();
+        std::fs::write(&secret, "a: 2\n").unwrap();
+
+        // Symlinks: one staying inside the repo, one escaping to a sibling directory, and a symlinked repo path
+        let link_ok = repo.join("ok-link.yaml");
+        let link_escape = repo.join("escape-link.yaml");
+        let repo_alias = base.path().join("repo-alias");
+        std::os::unix::fs::symlink(&inside, &link_ok).unwrap();
+        std::os::unix::fs::symlink(&secret, &link_escape).unwrap();
+        std::os::unix::fs::symlink(&repo, &repo_alias).unwrap();
+
+        let inside_canon = inside.canonicalize().unwrap();
+        assert_eq!(repo_config_file(&repo, "configs/base.yaml").unwrap(), inside_canon);
+        assert_eq!(repo_config_file(&repo, "configs/../configs/base.yaml").unwrap(), inside_canon);
+        assert_eq!(repo_config_file(&repo, &inside.display().to_string()).unwrap(), inside_canon);
+        assert_eq!(repo_config_file(&repo, "ok-link.yaml").unwrap(), inside_canon);
+        // Uncanonicalized repo path and absolute path via alias still resolve cleanly
+        assert_eq!(repo_config_file(&repo_alias, &repo_alias.join("configs/base.yaml").display().to_string()).unwrap(), inside_canon);
+
+        // Escapes: sibling prefix, relative traversal, absolute path outside, symlink escape
+        for bad in [
+            secret.display().to_string(),
+            "../repo-evil/secret.yaml".to_string(),
+            "escape-link.yaml".to_string(),
+            "/etc/hosts".to_string(),
+        ] {
+            let err = repo_config_file(&repo, &bad).unwrap_err().to_string();
+            assert!(err.contains("outside the repository"), "{bad}: {err}");
+        }
+
+        // Directories and missing files are refused
+        for dir in ["configs", ".", ""] {
+            let err = repo_config_file(&repo, dir).unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{dir:?}: {err}");
+        }
+        let err = repo_config_file(&repo, "configs/missing.yaml").unwrap_err().to_string();
+        assert!(err.contains("no such config file"), "{err}");
     }
 }
