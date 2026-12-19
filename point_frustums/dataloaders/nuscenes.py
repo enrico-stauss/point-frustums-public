@@ -398,22 +398,22 @@ class NuScenes(Dataset):
         pose, indexer_timestamp = None, None
         try:
             # Load the pose data for the current scene from the CAN bus API
-            pose = self.can_bus_api.get_messages(scene_name, message, print_warnings=False)
-            pose = pd.DataFrame.from_records(pose)
+            records = self.can_bus_api.get_messages(scene_name, message, print_warnings=False)
+            df = pd.DataFrame.from_records(records)
+            if "utime" not in df.columns:
+                return None, None
             # Create a datetime index from the CAN log timestamps
             indexer_timestamp = pd.to_datetime(
-                pose["utime"].array,
+                df["utime"].array,
                 utc=True,
                 unit="us",
                 origin="unix",
             )
-        except KeyError as err:
-            # The CAN Bus API returns an empty list for some scenes (e.g. scene-0061) which will produce an error when
-            # trying to access the 'utime' key of the DataFrame
-            assert "KeyError: 'utime'" == str(err)
+            pose = df
         except Exception as err:  # pylint: disable=locally-disabled, broad-exception-caught
             # The CAN Bus API raises base exception if data is missing
-            assert f"Error: {scene_name} does not have any CAN bus data!" == str(err)
+            if str(err) != f"Error: {scene_name} does not have any CAN bus data!":
+                raise
 
         return pose, indexer_timestamp
 
@@ -442,7 +442,7 @@ class NuScenes(Dataset):
         if self.dataset.load_can:
             # Try to load the velocity from CAN data
             pose, indexer_timestamp = self.load_pose_from_can(scene["name"], "pose")
-            if pose is not None:
+            if pose is not None and indexer_timestamp is not None:
                 # Convert the timestamp to a datetime object
                 t = pd.to_datetime(sample["timestamp"], utc=True, unit="us", origin="unix")
                 # Retrieve the velocity of the closest record by using the indexer and convert to m/s
@@ -974,7 +974,7 @@ class NuScenesDataModule(LightningDataModule):
         annotations.
         """
         dataset = NuScenes(
-            db=self.nuscenes_database,
+            db=self.nuscenes_database_test,
             dataset=self.dataset,
             load_annotations=False,
             augmentations=self.augmentations.get("test"),
@@ -1000,7 +1000,7 @@ class NuScenesDataModule(LightningDataModule):
             dataset=self.dataset,
             load_annotations=False,
             augmentations=self.augmentations.get("predict"),
-            split="val",
+            split=self.predict_split,
         )
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=False)
         dataloader = DataLoader(
@@ -1127,7 +1127,7 @@ class NuScenesDataModule(LightningDataModule):
         return dataloader
 
     def predict_dataloader_streaming(self) -> StreamingDataLoader:
-        dataset = self.streaming_dataset("val", "val")
+        dataset = self.streaming_dataset(self.predict_split, "predict")
         collate_fn = partial(partial_collate_fn, sensors=self.dataset.sensors, load_annotations=False)
         dataloader = StreamingDataLoader(
             dataset=dataset,
