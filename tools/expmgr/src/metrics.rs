@@ -24,6 +24,20 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open a metrics store read-only
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("open metrics {path:?}"))?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(conn)
+}
+
+/// One entry of the `meta` table (JSON-decoded, falling back to string), without loading large keys like `config`
+pub fn meta_key(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = conn.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0)).optional()?;
+    Ok(raw.map(|v| serde_json::from_str(&v).unwrap_or(Value::String(v))))
+}
+
 pub fn meta(conn: &Connection) -> Result<BTreeMap<String, Value>> {
     let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

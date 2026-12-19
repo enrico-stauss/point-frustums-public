@@ -66,6 +66,8 @@ pub struct App {
     import_lock: tokio::sync::Mutex<()>,
     /// Cache of progress per metrics store path, with stamp, alive flag and computation time
     progress_cache: Mutex<HashMap<String, CachedProgress>>,
+    /// Cache of each run's `datasets` meta entry per metrics store: path -> (db+WAL stamp, datasets value)
+    pub(crate) run_datasets_cache: Mutex<HashMap<String, (crate::datasets::MetricsStamp, Option<Value>)>>,
     /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
     /// Serializes the synchronous gate + reserve / post-check spec update in `jobs.rs` (never held across `.await`)
@@ -148,6 +150,7 @@ impl App {
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),
             progress_cache: Mutex::new(HashMap::new()),
+            run_datasets_cache: Mutex::new(HashMap::new()),
             job_starting: Mutex::new(HashSet::new()),
             job_gate_lock: Mutex::new(()),
             job_waiting: Mutex::new(HashMap::new()),
