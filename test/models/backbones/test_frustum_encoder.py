@@ -65,6 +65,27 @@ def test_decorator_distance_to_mean():
     assert torch.allclose(result, expected_mean), f"Expected {expected_mean}, but got {result}"
 
 
+def test_decorator_distance_to_mean_with_empty_frustums():
+    """Ensure that decorator_distance_to_mean handles empty frustums (counts == 0) without division by zero."""
+    pc_channel = torch.tensor([1.0, 3.0, 10.0, 14.0])
+    n_frustums = 5
+    i_frustum = torch.tensor([1, 1, 4, 4])
+    i_unique, i_inv, counts = i_frustum.unique_consecutive(return_inverse=True, return_counts=True)
+    counts_padded = torch.zeros(n_frustums, dtype=counts.dtype)
+    counts_padded[i_unique] = counts
+    result = decorator_distance_to_mean(
+        pc_channel,
+        n_frustums=n_frustums,
+        counts_padded=counts_padded,
+        i_frustum=i_frustum,
+        i_unique=i_unique,
+        i_inv=i_inv,
+        std=2.0,
+    )
+    expected = torch.tensor([-0.5, 0.5, -1.0, 1.0])[:, None]
+    torch.testing.assert_close(result, expected)
+
+
 class TestFrustumEncoder:
     channels_in = ["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"]
     discretize = ConfigDiscretize(n_splits_azi=180, n_splits_pol=40, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100))
