@@ -21,7 +21,7 @@ Problems at the size of `configs/models/point_frustums.yaml`: N = 35700 feature 
 | 16 (549) | 1984-2187 ms | 375-411 ms |
 
 - **Same problems:** pre-mapping, dynamic k and supply are equal; the cost differs by at most 4.8e-7 (the order of the float sums). The rewritten receptive-field pre-mapping equals main's on 80 samples.
-- **Where the time went before:** the classification cost broadcast the focal loss to [N, T, n_classes] (87 M elements at B=8). It is now the loss against all-zero labels plus a [N, n_classes] x [n_classes, T] product of the per-class difference (loss against 1 minus loss against 0), exact for one-hot labels.
+- **Where the time went before:** the classification cost broadcast the focal loss to [N, T, n_classes] (87 M elements at B=8). It is now the loss against all-zero labels plus the per-class difference (loss against 1 minus loss against 0) gathered at each target's class, exact for one-hot labels.
 - **Left after:** mostly elementwise passes over [N, T] (pre-mapping, cost assembly) and the IoU of the pre-mapped pairs.
 
 ## How it was measured

@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: Training target assignment - receptive-field pre-mapping plus unbalanced optimal transport (or points_in_box)
-verified: 2026-12-19 @ ot-cost-batched
+verified: 2026-12-19 @ 0f3d6a9
 entity: point_frustums/models/training/target_assignment.py
 ---
 
