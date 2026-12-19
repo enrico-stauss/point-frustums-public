@@ -13,8 +13,8 @@
 //! - Disk: per filesystem, the job's needs plus the reservations of the started jobs plus `[locks].disk_margin_gb` must
 //!   fit in the free space.
 //!
-//! A job that a lock holds waits (and starts when the holder ends); one without the space, or with a location that is
-//! none, fails.
+//! A job held by a lock or another job's disk reservation waits (and starts when the holder ends); one that cannot fit
+//! even alone, or with a location that is none, fails.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -199,6 +199,13 @@ pub struct DiskCheck {
     pub ok: bool,
 }
 
+impl DiskCheck {
+    /// Fits on this filesystem once other jobs' reservations are released
+    pub fn fits_alone(&self) -> bool {
+        self.free.is_some_and(|f| self.need.saturating_add(self.margin) <= f)
+    }
+}
+
 impl std::fmt::Display for DiskCheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
@@ -266,9 +273,20 @@ impl Verdict {
     fn disk_errors(&self) -> Vec<String> {
         self.disk.iter().filter(|d| !d.ok).map(|d| format!("not enough disk space: {d}")).collect()
     }
+
+    /// Filesystems where the job cannot fit even with no other jobs running (`need + margin > free`, or unknown)
+    fn disk_impossible(&self) -> Vec<String> {
+        self.disk.iter().filter(|d| !d.ok && !d.fits_alone()).map(|d| format!("not enough disk space: {d}")).collect()
+    }
+
+    /// Filesystems where the job fits alone, but running/starting jobs reserve the remaining space
+    fn disk_waiting(&self) -> Vec<String> {
+        self.disk.iter().filter(|d| !d.ok && d.fits_alone()).map(|d| format!("waiting for disk space: {d}")).collect()
+    }
 }
 
-/// The locks as a pre-start hook: a lock holds the job, a missing location or missing space fails it
+/// The locks as a pre-start hook: a lock or another job's disk reservation holds the job; an invalid location or space
+/// that cannot fit even alone fails it
 pub fn hook(app: &Arc<App>) -> PreStartHook {
     let app = Arc::downgrade(app);
     Arc::new(move |spec, others| {
@@ -281,9 +299,13 @@ pub fn hook(app: &Arc<App>) -> PreStartHook {
         if !v.blocked_by.is_empty() {
             return Gate::Wait(v.blocked_by.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
         }
-        let disk = v.disk_errors();
-        if !disk.is_empty() {
-            return Gate::Fail(disk.join("; "));
+        let impossible = v.disk_impossible();
+        if !impossible.is_empty() {
+            return Gate::Fail(impossible.join("; "));
+        }
+        let waiting = v.disk_waiting();
+        if !waiting.is_empty() {
+            return Gate::Wait(waiting.join("; "));
         }
         Gate::Go
     })
@@ -501,5 +523,38 @@ mod tests {
         assert_eq!(Manifest::parse(&format!("{train}[locks]\ndisk_margin_gb = 2.5\n")).unwrap().locks.disk_margin_gb, 2.5);
         assert!(Manifest::parse("[locks]\ndisk_margin_gb = -1\n").is_err());
         assert!(Manifest::parse("[locks]\nmargin = 1\n").is_err());
+    }
+
+    #[test]
+    fn disk_hook_waits_for_reservations_and_fails_when_impossible_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n[locks]\ndisk_margin_gb = 0\n";
+        std::fs::write(dir.path().join("expmgr.toml"), manifest).unwrap();
+        let mut s = crate::settings::Settings::new(dir.path()).unwrap();
+        s.block_on_external = false;
+        let app = App::new(s).unwrap();
+        let h = hook(&app);
+
+        let free = procs::disk_free_bytes(dir.path()).unwrap();
+        assert!(free > 4 << 30, "the test needs some free space");
+        let sixty = free / 2 + (1 << 30);
+        let over = free.saturating_add(10 << 30);
+        let spec = |path: &str, bytes: u64| JobSpec {
+            kind: "toy.disk".into(),
+            writes: vec![dir.path().join(path).display().to_string()],
+            disk: vec![DiskNeed { path: dir.path().join(path).display().to_string(), bytes }],
+            ..Default::default()
+        };
+
+        // Fits alone: Go
+        let a = spec("a", sixty);
+        assert!(matches!(h(&a, &[]), Gate::Go));
+        // Another job holds 60% on a disjoint path on the same filesystem: Wait, not Fail
+        let other = (1, spec("b", sixty));
+        assert!(matches!(h(&a, std::slice::from_ref(&other)), Gate::Wait(_)));
+        // Impossible even alone (reserved == 0, or reserved > 0): Fail immediately
+        let huge = spec("c", over);
+        assert!(matches!(h(&huge, &[]), Gate::Fail(_)));
+        assert!(matches!(h(&huge, &[other]), Gate::Fail(_)));
     }
 }

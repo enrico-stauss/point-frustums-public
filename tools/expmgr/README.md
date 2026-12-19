@@ -133,7 +133,8 @@ check runs, is refused with that job's id: a second click never starts the same 
   or while a training outside of expmgr runs. The queue head waits while a started job writes what it reads
   (`/system` → `queue_waiting`).
 - Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
-  (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (else it fails).
+  (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (where a deficit
+  caused only by running jobs' reservations makes it wait, while a need that cannot fit even alone fails it).
 
 Renders and ledgers are the project's jobs: the render route (Point clouds tab, `expmgr render`) starts the job that
 `produces = "frames/v1"` with the parameters `indices` and `split`, the ledger route (Duel tab, `expmgr ledger`) the
