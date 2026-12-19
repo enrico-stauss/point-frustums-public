@@ -4,8 +4,6 @@ use super::*;
 
 /// Recompute time-dependent progress (running/stalled phase and ETA) after this many seconds without a store write
 const PROGRESS_CACHE_TTL: f64 = 10.0;
-/// Upper bound on cached metrics store paths so deleted or transient paths cannot grow the map without limit
-const PROGRESS_CACHE_MAX: usize = 512;
 
 /// The run's own record (the `meta` table of its metrics store: status, exit code, config, ...); empty without one
 pub fn run_record(e: &Experiment) -> std::collections::BTreeMap<String, Value> {
@@ -189,7 +187,6 @@ impl App {
             ],
         )?;
         self.run_states.lock().unwrap().insert(name.to_string(), RunState::Alive);
-        self.evict_progress(&e);
         if resume.is_some() {
             let mut options = self.get(name)?.options;
             if let Some(o) = options.as_object_mut() {
@@ -278,7 +275,6 @@ impl App {
             ],
         )?;
         self.run_states.lock().unwrap().remove(name);
-        self.evict_progress(&e);
         self.stop_sent.lock().unwrap().remove(name);
         tracing::info!("{name} ended: {} ({code:?})", status.as_str());
         Ok(())
@@ -357,7 +353,6 @@ impl App {
             ],
         )?;
         self.run_states.lock().unwrap().remove(name);
-        self.evict_progress(&e);
         tracing::info!("{name}: restarted (draft again; the old run is in {})", kept.as_deref().unwrap_or("-"));
         Ok(kept)
     }
@@ -411,12 +406,6 @@ impl App {
         }
     }
 
-    pub(super) fn evict_progress(&self, e: &Experiment) {
-        if let Some(path) = e.metrics_db.as_deref() {
-            self.progress_cache.lock().unwrap().remove(path);
-        }
-    }
-
     pub fn progress(&self, e: &Experiment, alive: Option<bool>) -> Option<metrics::Progress> {
         self.progress_at(e, alive, now())
     }
@@ -432,7 +421,6 @@ impl App {
         };
         let stamp = mtime(path) ^ mtime(&format!("{path}-wal")).rotate_left(1);
         if stamp == 0 {
-            self.progress_cache.lock().unwrap().remove(path);
             return None;
         }
         // Cached until the store changes, or until PROGRESS_CACHE_TTL passes for runs whose phase/ETA depends on time
@@ -449,18 +437,10 @@ impl App {
         }
         let conn = metrics::open(Path::new(path)).ok()?;
         let p = metrics::progress(&conn, alive, at).ok()?;
-        let mut cache = self.progress_cache.lock().unwrap();
-        if !cache.contains_key(path) && cache.len() >= PROGRESS_CACHE_MAX {
-            cache.retain(|p, _| Path::new(p).exists());
-            if cache.len() >= PROGRESS_CACHE_MAX {
-                if let Some(oldest) =
-                    cache.iter().min_by(|a, b| a.1.cached_at.total_cmp(&b.1.cached_at)).map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest);
-                }
-            }
-        }
-        cache.insert(path.to_string(), CachedProgress { stamp, alive, cached_at: at, progress: p.clone() });
+        self.progress_cache
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), CachedProgress { stamp, alive, cached_at: at, progress: p.clone() });
         Some(p)
     }
 }
@@ -545,93 +525,5 @@ mod tests {
         assert_eq!(app.progress_at(&e, Some(false), t0 + 1.0).unwrap().phase, "unknown");
         assert_eq!(app.progress_at(&e, Some(false), t0 + 1000.0).unwrap().phase, "unknown");
         assert_eq!(app.progress_cache.lock().unwrap()[e.metrics_db.as_deref().unwrap()].cached_at, t0 + 1.0);
-    }
-
-    #[test]
-    fn progress_cache_is_bounded() {
-        let (_dir, app) = test_app();
-        let run_dir = app.settings.experiment_dir("g/a").join("run");
-        let db_path = run_dir.join("metrics.db");
-        let t0 = 1_700_000_000.0;
-        write_metrics_db(&db_path, "finished", t0);
-
-        app.db()
-            .insert_managed("g/a", "c.yaml", "", None, "main", "exp/g/a", "/w", run_dir.to_str().unwrap(), &json!({}))
-            .unwrap();
-        let e = app.get("g/a").unwrap();
-
-        // Fill with non-existent paths up to PROGRESS_CACHE_MAX: inserting a new path prunes the dead ones
-        {
-            let mut cache = app.progress_cache.lock().unwrap();
-            for i in 0..PROGRESS_CACHE_MAX {
-                cache.insert(
-                    format!("/nonexistent/run-{i}/metrics.db"),
-                    CachedProgress { stamp: 1, alive: Some(false), cached_at: i as f64, progress: Default::default() },
-                );
-            }
-        }
-        assert!(app.progress_at(&e, Some(false), t0 + 1.0).is_some());
-        assert_eq!(app.progress_cache.lock().unwrap().len(), 1);
-
-        // Fill with existing paths up to PROGRESS_CACHE_MAX: inserting a new path evicts the oldest entry
-        let other_db = app.settings.experiment_dir("g/b").join("run/metrics.db");
-        write_metrics_db(&other_db, "finished", t0);
-        let dir = app.settings.state.join("many");
-        std::fs::create_dir_all(&dir).unwrap();
-        {
-            let mut cache = app.progress_cache.lock().unwrap();
-            cache.clear();
-            for i in 0..PROGRESS_CACHE_MAX {
-                let p = dir.join(format!("{i}.db"));
-                std::fs::write(&p, b"").unwrap();
-                cache.insert(
-                    p.display().to_string(),
-                    CachedProgress { stamp: 1, alive: Some(false), cached_at: (i + 1) as f64, progress: Default::default() },
-                );
-            }
-        }
-        let mut e2 = e.clone();
-        e2.metrics_db = Some(other_db.display().to_string());
-        assert!(app.progress_at(&e2, Some(false), t0 + 1.0).is_some());
-        let cache = app.progress_cache.lock().unwrap();
-        assert_eq!(cache.len(), PROGRESS_CACHE_MAX);
-        assert!(!cache.contains_key(&dir.join("0.db").display().to_string()));
-        assert!(cache.contains_key(&other_db.display().to_string()));
-    }
-
-    #[tokio::test]
-    async fn progress_cache_evicts_deleted_and_restarted_runs() {
-        let (_dir, app) = test_app();
-        let run_dir = app.settings.experiment_dir("g/a").join("run");
-        let db_path = run_dir.join("metrics.db");
-        let t0 = 1_700_000_000.0;
-        write_metrics_db(&db_path, "running", t0);
-
-        app.db()
-            .insert_managed("g/a", "c.yaml", "", None, "main", "exp/g/a", "", run_dir.to_str().unwrap(), &json!({}))
-            .unwrap();
-        app.db().update("g/a", &[("status", s("failed")), ("worktree", null()), ("branch", null())]).unwrap();
-        let e = app.get("g/a").unwrap();
-        let key = e.metrics_db.clone().unwrap();
-
-        assert!(app.progress_at(&e, Some(false), t0 + 1.0).is_some());
-        assert!(app.progress_cache.lock().unwrap().contains_key(&key));
-
-        // Restart moves the run aside and evicts its cached progress
-        app.restart("g/a").unwrap();
-        assert!(!app.progress_cache.lock().unwrap().contains_key(&key), "restart should evict progress_cache");
-
-        // Recreate metrics.db, cache it, then remove the file: stamp == 0 evicts the entry
-        write_metrics_db(&db_path, "finished", t0);
-        assert!(app.progress_at(&e, Some(false), t0 + 1.0).is_some());
-        std::fs::remove_file(&db_path).unwrap();
-        assert!(app.progress_at(&e, Some(false), t0 + 2.0).is_none());
-        assert!(!app.progress_cache.lock().unwrap().contains_key(&key), "missing file should evict progress_cache");
-
-        // Recreate metrics.db, cache it, then delete the experiment: delete evicts the entry
-        write_metrics_db(&db_path, "finished", t0);
-        assert!(app.progress_at(&e, Some(false), t0 + 1.0).is_some());
-        app.delete("g/a", true).await.unwrap();
-        assert!(!app.progress_cache.lock().unwrap().contains_key(&key), "delete should evict progress_cache");
     }
 }
