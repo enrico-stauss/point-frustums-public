@@ -203,11 +203,14 @@ impl Executor for LocalExecutor {
     }
 
     fn adopt<'a>(&'a self, log: &'a Path, since: f64) -> BoxFuture<'a, Option<Handle>> {
+        // Coarse filesystems (1 s mtime) and Linux kernel mtime ticks (trailing CLOCK_REALTIME by several ms) can
+        // stamp `.waiter` slightly earlier than `since`
+        const MTIME_SLACK_S: f64 = 2.0;
         Box::pin(async move {
             let file = waiter_path(log);
             let started = std::fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
             // Written by a spawn of this launch, not left over from an earlier run with the same log
-            if started < since {
+            if started < (since - MTIME_SLACK_S).max(0.0) {
                 return None;
             }
             let pid = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
@@ -394,5 +397,27 @@ except KeyboardInterrupt:
         let c = LocalExecutor::new(false).checkpoints(&h, &rule).await.unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].rel.as_str(), c[0].bytes), ("lightning_logs/version_0/checkpoints/last.ckpt", 3));
+    }
+
+    #[tokio::test]
+    async fn adopt_tolerates_coarse_mtime_and_rejects_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        let waiter = super::waiter_path(&log);
+        std::fs::write(&waiter, "12345\n").unwrap();
+        let mtime = std::fs::metadata(&waiter)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let ex = LocalExecutor::new(false);
+        // Coarse filesystem / kernel mtime tick slightly behind `since`: still adopted
+        let adopted = ex.adopt(&log, mtime + 0.5).await;
+        assert_eq!(adopted.as_ref().map(|h| h.pid), Some(12345), "coarse mtime should be adopted");
+        // Truly stale pre-launch waiter file: rejected
+        assert!(ex.adopt(&log, mtime + 5.0).await.is_none(), "stale waiter file must be rejected");
+        assert!(ex.adopt(&log, f64::INFINITY).await.is_none(), "unknown since must not adopt");
     }
 }

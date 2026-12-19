@@ -41,15 +41,18 @@ impl App {
         }
         let mut interrupted = vec![];
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        for e in active {
-            // Preparing: the server may have gone down after the spawn but before it stored the handle
+        for mut e in active {
+            // Preparing: the server may have gone down after the spawn but before it stored the handle. Reload and
+            // fall through so an adopted training whose process died (e.g. a reboot) still triggers the queue hold
             if e.status == Status::Preparing && self.adopt_launch(&e).await? {
-                continue;
+                e = self.get(&e.name)?;
             }
-            let gone = !matches!(self.poll(&e).await, RunState::Alive | RunState::Unreachable { .. });
+            let RunState::Gone { exit } = self.poll(&e).await else { continue };
             match e.status {
-                Status::Preparing if gone => self.db().set_status(&e.name, Status::Queued)?,
-                Status::Running | Status::Stopping if !e.stop_requested && gone && ended_unexpectedly(&e) => {
+                Status::Preparing => self.db().set_status(&e.name, Status::Queued)?,
+                Status::Running | Status::Stopping
+                    if !e.stop_requested && ended_unexpectedly(&e) && stopped_from_outside(exit.map(i64::from)) =>
+                {
                     interrupted.push(e.name.clone())
                 }
                 _ => {}
@@ -75,15 +78,18 @@ impl App {
         if let Some(o) = options.as_object_mut() {
             o.remove("resume_from");
         }
+        let status = if e.stop_requested { "stopping" } else { "running" };
+        let stop_at = e.stop_requested.then(|| e.stop_requested_at.unwrap_or_else(now)).map_or(null(), f);
         self.db().update(
             &e.name,
             &[
-                ("status", s("running")),
+                ("status", s(status)),
                 ("pid", handle.pid.into()),
                 ("started", f(handle.started)),
                 ("ended", null()),
                 ("exit_code", null()),
                 ("error", null()),
+                ("stop_requested_at", stop_at),
                 ("executor", s(handle.executor.clone())),
                 ("executor_state", s(serde_json::to_string(&handle)?)),
                 ("options", options.to_string().into()),
