@@ -5,7 +5,6 @@ import { route } from "./main.js";
 // --- utilities ------------------------------------------------------------------------------------------------------
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-export const safeHref = (u) => (/^https?:\/\//i.test(String(u ?? "").trim()) ? String(u).trim() : null);
 export const enc = encodeURIComponent;
 // Experiment ids are <group>/<name>: in URL paths each part is encoded
 export const ep = (id) => String(id).split("/").map(enc).join("/");
@@ -67,13 +66,13 @@ export function jobProgress(j) {
   const p = j.progress;
   if (!p || p.started === null || p.started === undefined) return `<span class="small faint">${p && p.waiting ? `waiting: ${esc(p.waiting)}` : "waiting for its turn"}</span>`;
   const what = [p.phase, p.message].filter(Boolean).map(esc).join(" · ");
-  if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}${p.done ? ` · ${esc(p.done)} ${esc(p.unit || "")}` : ""}${what ? ` · ${what}` : ""}</span>`;
-  const rawF = (p.done || 0) / p.total, f = Number.isFinite(rawF) ? Math.max(0, Math.min(1, rawF)) : 0, unit = esc(p.unit || "");
+  if (!p.total) return `<span class="small faint">running for ${dur(now() - p.started)}${p.done ? ` · ${p.done} ${esc(p.unit || "")}` : ""}${what ? ` · ${what}` : ""}</span>`;
+  const f = Math.min(1, (p.done || 0) / p.total), unit = esc(p.unit || "");
   // Bytes (a sync, a build) as sizes and a throughput: "8.4 / 9.4 GB · 12 MB/s · 2m left"
   const bytes = /^(bytes|B)$/.test(p.unit || "");
-  const counts = bytes ? `${size(p.done || 0)} / ${size(p.total)}` : `${esc(p.done || 0)}/${esc(p.total)} ${unit}`;
-  const rate = bytes ? `${size((p.done || 0) / Math.max(1, now() - p.started))}/s` : `${esc(p.seconds_per_unit)} s/${unit.replace(/s$/, "")}`;
-  const info = p.done ? `${counts} · ${rate} · ${dur(p.eta)} left` : `${bytes ? `0 / ${size(p.total)}` : `0/${esc(p.total)} ${unit}`} · loading`;
+  const counts = bytes ? `${size(p.done || 0)} / ${size(p.total)}` : `${p.done || 0}/${p.total} ${unit}`;
+  const rate = bytes ? `${size((p.done || 0) / Math.max(1, now() - p.started))}/s` : `${p.seconds_per_unit} s/${unit.replace(/s$/, "")}`;
+  const info = p.done ? `${counts} · ${rate} · ${dur(p.eta)} left` : `${bytes ? `0 / ${size(p.total)}` : `0/${p.total} ${unit}`} · loading`;
   return `<div class="pbar" style="min-width:180px"><div class="head"><span class="i">${info}${what ? ` · ${what}` : ""}</span></div>
     <div class="progress"><div style="width:${(100 * f).toFixed(1)}%"></div></div></div>`;
 }

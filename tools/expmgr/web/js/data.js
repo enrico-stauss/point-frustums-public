@@ -1,5 +1,5 @@
 /* expmgr web UI: The Data page: dataset descriptors and their locations */
-import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, project, safeHref, toast } from "./core.js";
+import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, project, toast } from "./core.js";
 import { showError } from "./experiments.js";
 import { gb } from "./system.js";
 import { buildButtons, chunkCard, DATA_JOBS, dataJobs, dataKind, labelRange, partsOf, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
@@ -36,11 +36,7 @@ export function wireRefresh(root, jobs, redraw) {
 /* The terms of use of the streams' data (from their catalogs), each once */
 export function termsLine(streams) {
   const seen = new Map((streams || []).filter((s) => s.terms).map((s) => [JSON.stringify(s.terms), s.terms]));
-  return [...seen.values()].map((t) => {
-    const href = safeHref(t.url);
-    const label = href ? `<a href="${esc(href)}" target="_blank" rel="noopener">${esc(t.license || href)}</a>` : esc(t.license || "?");
-    return `<div class="small" title="The terms of use of the data: they bind every copy and every model trained on it">Terms: ${label}${t.restriction ? ` · <b>${esc(t.restriction)}</b>` : ""}</div>`;
-  }).join("");
+  return [...seen.values()].map((t) => `<div class="small" title="The terms of use of the data: they bind every copy and every model trained on it">Terms: ${t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.license || t.url)}</a>` : esc(t.license || "?")}${t.restriction ? ` · <b>${esc(t.restriction)}</b>` : ""}</div>`).join("");
 }
 /* How a copy compares with the local one by chunk hashes (the producer's compare), per split */
 export const compareLine = (l) => Object.entries(l.compare || {}).map(([s, c]) => `<div class="small faint" title="Compared with the local copy by chunk hashes">${esc(s)}: ${int(c.same)} same · ${int(c.only_here)} only here · ${int(c.only_local)} only local${(c.conflicts || []).length ? ` · <span class="badge failed" title="${esc(c.conflicts.join(", "))}">${c.conflicts.length} conflict${c.conflicts.length === 1 ? "" : "s"}</span>` : ""}</div>`).join("");

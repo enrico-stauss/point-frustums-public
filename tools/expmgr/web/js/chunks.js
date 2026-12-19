@@ -180,7 +180,7 @@ function groupBlock(g, gi, model, label, splitIdx) {
   const bySplit = {};
   g.chunks.forEach((c) => (bySplit[c.split] = (bySplit[c.split] || 0) + (c.items || 0)));
   const { sync, remove } = selectionActions(model, new Set(g.chunks.map((c) => c.key)));
-  const about = [countText(g.chunks), g.parts.length ? esc(labelRange(g.parts.map((p) => label.get(p)))) : "", Object.entries(bySplit).map(([sp, n]) => `${esc(sp)} ${n.toLocaleString("en-US")}`).join(" · ") + " samples"].filter(Boolean);
+  const about = [countText(g.chunks), g.parts.length ? labelRange(g.parts.map((p) => label.get(p))) : "", Object.entries(bySplit).map(([sp, n]) => `${esc(sp)} ${n.toLocaleString("en-US")}`).join(" · ") + " samples"].filter(Boolean);
   // One bar per copy: per split a column as wide as its share of the group's chunks (grid fr units, at least 28 px),
   // apart by the column gap, underlined in the split's colour (the card's legend names it). A stretch or its
   // underline select the group's chunks of that split (a click adds or takes them away again, so several can be

@@ -24,8 +24,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Open a metrics store read-only without URI parsing (safe for `?`/`#` in paths, and never writes or checkpoints
-/// WAL/SHM during read-only previews)
+/// Open a metrics store read-only
 pub fn open_readonly(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("open metrics {path:?}"))?;
@@ -33,33 +32,10 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Open a cleanly-closed read-only WAL store (no non-empty `-wal`) with `immutable=1` so SQLite does not fail trying
-/// to create a `-shm` file next to a `0444` DB or inside a read-only directory
-fn open_immutable(path: &Path) -> Result<Connection> {
-    let encoded = path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23");
-    let uri = format!("file:{encoded}?immutable=1");
-    Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .with_context(|| format!("open immutable metrics {path:?}"))
-}
-
 /// One entry of the `meta` table (JSON-decoded, falling back to string), without loading large keys like `config`
 pub fn meta_key(conn: &Connection, key: &str) -> Result<Option<Value>> {
     let raw: Option<String> = conn.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0)).optional()?;
     Ok(raw.map(|v| serde_json::from_str(&v).unwrap_or(Value::String(v))))
-}
-
-/// Read one `meta` key from `path` read-only. When neither `-wal` nor `-shm` exists (a cleanly-closed store), open
-/// with `immutable=1` so SQLite reads `path` directly without creating `-wal`/`-shm` sidecars (works on `0444` files,
-/// read-only directories and `--read-only` previews). When `-wal` or `-shm` exists (an active WAL writer), open with
-/// plain `SQLITE_OPEN_READ_ONLY` so live WAL frames are seen.
-pub fn read_meta_key(path: &Path, key: &str) -> Result<Option<Value>> {
-    let wal_active = Path::new(&format!("{}-wal", path.display())).exists()
-        || Path::new(&format!("{}-shm", path.display())).exists();
-    let conn = if wal_active { open_readonly(path)? } else { open_immutable(path)? };
-    meta_key(&conn, key)
 }
 
 pub fn meta(conn: &Connection) -> Result<BTreeMap<String, Value>> {

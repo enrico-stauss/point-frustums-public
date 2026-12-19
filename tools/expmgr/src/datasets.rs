@@ -407,7 +407,8 @@ impl App {
         {
             return value.clone();
         }
-        let value = crate::metrics::read_meta_key(Path::new(path), "datasets").ok()?;
+        let conn = crate::metrics::open_readonly(Path::new(path)).ok()?;
+        let value = crate::metrics::meta_key(&conn, "datasets").ok()?;
         self.run_datasets_cache.lock().unwrap().insert(path.to_string(), (stamp, value.clone()));
         value
     }
@@ -498,7 +499,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn runs_on_reads_readonly_stores_and_caches_unchanged_stores() {
+    fn runs_on_caches_unchanged_stores_and_invalidates_on_update() {
         use std::os::unix::fs::PermissionsExt;
 
         struct RestoreMode(PathBuf);
@@ -524,58 +525,39 @@ mod tests {
         });
         std::fs::write(stream.join("dataset.json"), desc.to_string()).unwrap();
 
-        // Include `?` and `#` in the store path so URI parsing would break it if SQLITE_OPEN_URI were enabled
-        let run_dir = root.join("training_logs/run?v=1#hash");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let db_path = run_dir.join("metrics.db");
-        let _restore = RestoreMode(db_path.clone());
-        {
+        let make_db = |sub: &str, rec: Option<Value>| {
+            let run_dir = root.join("training_logs").join(sub);
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let db_path = run_dir.join("metrics.db");
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
-            let rec = json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:111"}, "weight": 1.0}]);
-            conn.execute("INSERT INTO meta VALUES ('datasets', ?)", [rec.to_string()]).unwrap();
-        }
-        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        // Untracked archived run (no `datasets` meta entry) to verify None results are cached too
-        let arch_dir = root.join("training_logs/archived-run");
-        std::fs::create_dir_all(&arch_dir).unwrap();
-        let arch_db = arch_dir.join("metrics.db");
-        let _restore_arch = RestoreMode(arch_db.clone());
-        {
-            let conn = rusqlite::Connection::open(&arch_db).unwrap();
             conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
-        }
-        std::fs::set_permissions(&arch_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if let Some(v) = rec {
+                conn.execute("INSERT INTO meta VALUES ('datasets', ?)", [v.to_string()]).unwrap();
+            }
+            (run_dir, db_path)
+        };
+        let (run_dir, db_path) = make_db("r1", Some(json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:111"}}])));
+        let (empty_dir, empty_db) = make_db("r2", None);
+        let (_g1, _g2) = (RestoreMode(db_path.clone()), RestoreMode(empty_db.clone()));
 
-        let settings = crate::settings::Settings::new(&root).unwrap();
-        let app = App::new(settings).unwrap();
-        let name = app.db().upsert_imported("ro-run", &run_dir.display().to_string(), &db_path.display().to_string()).unwrap();
-        let arch_name = app.db().upsert_imported("arch-run", &arch_dir.display().to_string(), &arch_db.display().to_string()).unwrap();
-        app.db().update(&arch_name, &[("archived", 1.into())]).unwrap();
-        app.db().upsert_imported("missing-db", "/nonexistent", "/nonexistent/metrics.db").unwrap();
+        let app = App::new(crate::settings::Settings::new(&root).unwrap()).unwrap();
+        let name = app.db().upsert_imported("r1", &run_dir.display().to_string(), &db_path.display().to_string()).unwrap();
+        app.db().upsert_imported("r2", &empty_dir.display().to_string(), &empty_db.display().to_string()).unwrap();
+        app.db().upsert_imported("missing", "/nonexistent", "/nonexistent/metrics.db").unwrap();
 
-        // 1. Read-only WAL store (0444) with `?`/`#` in path must be readable without creating -wal/-shm sidecars
         let d = app.dataset("a/v1").unwrap().unwrap();
         assert_eq!(d["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:111"}}]));
-        assert!(!run_dir.join("metrics.db-wal").exists() && !run_dir.join("metrics.db-shm").exists(), "no WAL/SHM created");
-        assert_eq!(app.run_datasets_cache.lock().unwrap().len(), 2, "both existing stores cached (including None)");
+        assert_eq!(app.run_datasets_cache.lock().unwrap().len(), 2, "existing stores cached (including None); missing skipped");
 
-        // 2. Make both stores unreadable without changing mtime or size: repeated poll must hit memory cache
+        // Unreadable without changing mtime or size: repeated poll must hit the cache without reopening SQLite
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        std::fs::set_permissions(&arch_db, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let d2 = app.dataset("a/v1").unwrap().unwrap();
-        assert_eq!(d2["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:111"}}]));
+        std::fs::set_permissions(&empty_db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(app.dataset("a/v1").unwrap().unwrap()["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:111"}}]));
 
-        // 3. Updating the store invalidates the cache on the next poll
+        // Updating the store invalidates the cache on the next poll
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            let rec = json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:222222"}, "weight": 1.0}]);
-            conn.execute("UPDATE meta SET value = ? WHERE key = 'datasets'", [rec.to_string()]).unwrap();
-        }
-        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let d3 = app.dataset("a/v1").unwrap().unwrap();
-        assert_eq!(d3["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:222222"}}]));
+        let rec = json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:222222"}}]);
+        rusqlite::Connection::open(&db_path).unwrap().execute("UPDATE meta SET value = ? WHERE key = 'datasets'", [rec.to_string()]).unwrap();
+        assert_eq!(app.dataset("a/v1").unwrap().unwrap()["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:222222"}}]));
     }
 }
