@@ -118,30 +118,38 @@ struct Solver {
     float b_mass = 0.0f;
     for (int j = 0; j < P.c; ++j) b_mass += sinkhorn::mass(bp[j], vb[j], p.ratio_2);
     const float norm = sinkhorn::u_norm(a_hat, b_mass, p);
-    error = error || sinkhorn::not_finite(u_max * norm);
     const float a_mass = sinkhorn::scaled_mass(a_hat, norm, p.ratio_1);
+    error = error || sinkhorn::not_positive_finite(a_hat) || sinkhorn::not_positive_finite(b_mass) ||
+            sinkhorn::not_finite(norm) || sinkhorn::not_finite(u_max * norm) || sinkhorn::not_positive_finite(a_mass);
 
     float b_hat = 0.0f;
     for (int j = 0; j < P.c; ++j) {
       float g = 0.0f;
-      for (int k = 0; k < P.n_blocks; ++k) g += partial_cols[P.pcol + k * P.c + j];
+      for (int k = 0; k < P.n_blocks; ++k) g += partial_cols[P.pcol + int64_t(k) * P.c + j];
       const float ktu = norm * g;
-      error = error || ktu == 0.0f;
+      error = error || (bp[j] != 0.0f && ktu == 0.0f);
       vn[j] = sinkhorn::v_hat(bp[j], ktu, p);
       b_hat += sinkhorn::mass(bp[j], vn[j], p.ratio_2);
     }
     const float v_scale = sinkhorn::v_norm(a_mass, b_hat, p);
+    error = error || sinkhorn::not_positive_finite(b_hat) || sinkhorn::not_finite(v_scale);
     b_mass = 0.0f;
+    float v_max = 0.0f;
     for (int j = 0; j < P.c; ++j) {
       vn[j] *= v_scale;
+      v_max = std::max(v_max, std::abs(vn[j]));
       error = error || sinkhorn::not_finite(vn[j]);
       b_mass += sinkhorn::mass(bp[j], vn[j], p.ratio_2);
     }
+    const float t = sinkhorn::translation(a_mass, b_mass, p);
+    const float u_scale = norm * t;
+    error = error || sinkhorn::not_positive_finite(b_mass) || sinkhorn::not_positive_finite(t) ||
+            sinkhorn::not_finite(u_scale) || sinkhorn::not_finite(u_max * u_scale) ||
+            sinkhorn::not_finite(v_max / t);
     if (error) {
       status[prob] = sinkhorn::kNumericalError; // u and v stay those of the previous iteration (as POT)
       return;
     }
-    const float t = sinkhorn::translation(a_mass, b_mass, p);
     float d = 0.0f, m = 0.0f;
     for (int j = 0; j < P.c; ++j) {
       const float v_next = vn[j] / t, v_prev = v[P.col + j];
@@ -150,7 +158,7 @@ struct Solver {
       v[P.col + j] = v_next;
       vb[j] = vn[j];
     }
-    scale[prob] = norm * t, dv[prob] = d, mv[prob] = m;
+    scale[prob] = u_scale, dv[prob] = d, mv[prob] = m;
     n_iter[prob] += 1;
   }
 };

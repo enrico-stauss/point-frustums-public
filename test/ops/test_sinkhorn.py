@@ -176,3 +176,107 @@ def test_matches_pure_torch_reference(device: str, reg_m, n: int, m: int):
     assert plans[0].device.type == device
     assert_plans_close(plans[0], reference.float())
     assert torch.equal(assign(plans[0].cpu()), assign(reference))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sinkhorn_zero_demand_row_and_zero_supply_col(device: str):
+    """Ensure that zero-demand rows (a_i == 0) and zero-supply columns (b_j == 0) converge cleanly to 0 rows/cols."""
+    a, b, M = assignment_problem(300, 6, seed=21)
+    a_z = a.clone()
+    b_z = b.clone()
+    a_z[10] = 0.0
+    a_z[120] = 0.0
+    b_z[2] = 0.0
+
+    # Reference: solve the positive subproblem without the zero rows/cols
+    row_keep = a_z > 0
+    col_keep = b_z > 0
+    ref_sub, _ = _sinkhorn_torch(
+        a_z[row_keep].double(), b_z[col_keep].double(), M[row_keep][:, col_keep].double(), 0.1, (1.0, 1.0), 1e-10, 20000
+    )
+    ref_full, _ = _sinkhorn_torch(a_z.double(), b_z.double(), M.double(), 0.1, (1.0, 1.0), 1e-10, 20000)
+    torch.testing.assert_close(ref_full[row_keep][:, col_keep], ref_sub, rtol=1e-7, atol=1e-9)
+    assert (ref_full[~row_keep] == 0).all() and (ref_full[:, ~col_keep] == 0).all()
+
+    plans, n_iter = sinkhorn_unbalanced_ti_batch(
+        [(a_z.to(device), b_z.to(device), M.to(device))], 0.1, (1.0, 1.0), 1e-6, 20000
+    )
+    plan = plans[0].cpu()
+    assert n_iter[0] > 0
+    assert torch.isfinite(plan).all()
+    assert (plan[~row_keep] == 0).all() and (plan[:, ~col_keep] == 0).all()
+    assert_plans_close(plan[row_keep][:, col_keep], ref_sub.float())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sinkhorn_translation_overflow_keeps_previous_iterate(device: str):
+    """Ensure that translation t overflow is detected before overwriting v/u and leaves a finite plan."""
+    # Large shift = rho_1 * rho_2 / ((rho_1 + rho_2) * reg) = 5000 causes t = (a_mass / b_mass)^shift to overflow/underflow
+    a = torch.tensor([1.0, 1.0, 1.0, 1.0], device=device)
+    b = torch.tensor([100.0, 1.0], device=device)
+    M = torch.tensor([[0.1, 2.0], [0.2, 1.9], [0.3, 1.8], [0.4, 1.7]], device=device)
+
+    ref_plan, _ = _sinkhorn_torch(a.cpu(), b.cpu(), M.cpu(), 0.01, (100.0, 100.0), 1e-6, 100)
+    assert torch.isfinite(ref_plan).all()
+
+    plans, _ = sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.01, (100.0, 100.0), 1e-6, 100)
+    assert torch.isfinite(plans[0]).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sinkhorn_requires_grad_does_not_corrupt_autograd(device: str):
+    """Ensure that passing tensors with requires_grad=True returns detached plans and leaves autograd intact."""
+    a, b, M = assignment_problem(100, 4, seed=22, device=device)
+    M.requires_grad_(True)
+    y = M * 2.0
+    plans, n_iter = sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.1, (1.0, 1.0), 1e-3, 100)
+    assert n_iter[0] > 0
+    assert not plans[0].requires_grad
+    y.sum().backward()
+    assert M.grad is not None and torch.allclose(M.grad, torch.full_like(M, 2.0))
+
+
+def test_sinkhorn_rejects_invalid_inputs():
+    """Ensure that sinkhorn_unbalanced_ti_batch and the C++ op validate shapes, devices, and parameters."""
+    a, b, M = assignment_problem(10, 3, seed=23)
+    with pytest.raises(ValueError):
+        sinkhorn_unbalanced_ti_batch([(a[:-1], b, M)], 0.1)
+    with pytest.raises(ValueError):
+        sinkhorn_unbalanced_ti_batch([(a, b[:-1], M)], 0.1)
+    with pytest.raises(ValueError):
+        sinkhorn_unbalanced_ti_batch([(a[:, None], b, M)], 0.1)
+    with pytest.raises(ValueError):
+        sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.1, max_iter=-1)
+    with pytest.raises(ValueError):
+        sinkhorn_unbalanced_ti_batch([(a, b, M)], 0.0)
+
+    # C++ op rejects non-CPU/CUDA (meta) tensors instead of segfaulting
+    info = torch.tensor([[2, 2, 0, 0, 0, 0, 1, 0]], dtype=torch.int32)
+    blocks = torch.tensor([[0, 0, 2]], dtype=torch.int32)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.sinkhorn_unbalanced_ti(
+            torch.empty(2, device="meta"),
+            torch.empty(2, device="meta"),
+            torch.empty(4, device="meta"),
+            info,
+            blocks,
+            0.1,
+            1.0,
+            1.0,
+            1e-3,
+            10,
+        )
+    if torch.backends.mps.is_available():
+        with pytest.raises(ValueError):
+            sinkhorn_unbalanced_ti_batch([(a.to("mps"), b, M.to("mps"))], 0.1)
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.sinkhorn_unbalanced_ti(
+                a.to("mps"), b.to("mps"), M.reshape(-1).to("mps"), info, blocks, 0.1, 1.0, 1.0, 1e-3, 10
+            )
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError):
+            sinkhorn_unbalanced_ti_batch([(a.cuda(), b, M.cuda())], 0.1)
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.sinkhorn_unbalanced_ti(
+                a.cuda(), b, M.reshape(-1).cuda(), info, blocks, 0.1, 1.0, 1.0, 1e-3, 10
+            )

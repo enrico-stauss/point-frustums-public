@@ -69,3 +69,106 @@ def test_nms_matches_cpu(distance_threshold: float):
     assert keep_mps.device.type == "mps"
     assert torch.equal(keep_mps.cpu(), keep_cpu)
     assert keep_cpu.sum() < 400
+
+
+def test_metal_non_contiguous_inputs_and_async_scratch_safety():
+    """Ensure that non-contiguous inputs and scratch buffers remain valid when queued asynchronously on MPS."""
+    b1 = random_boxes(32, seed=21)
+    b2 = random_boxes(32, seed=22)
+    # Non-contiguous slices (step 2)
+    b1_nc = b1.to("mps")[::2]
+    b2_nc = b2.to("mps")[::2]
+    assert not b1_nc.is_contiguous()
+    vol_cpu, iou_cpu = torch.ops.point_frustums.iou_box3d_pairwise(b1[::2], b2[::2])
+    vol_mps, iou_mps = metal.iou_box3d_pairwise(b1_nc, b2_nc)
+    # Immediately allocate and copy from CPU to MPS to stress allocator reuse
+    _clobber = torch.full((16, 8, 3), -999.0).to("mps")
+    torch.testing.assert_close(vol_mps.cpu(), vol_cpu, rtol=0, atol=1e-6)
+    torch.testing.assert_close(iou_mps.cpu(), iou_cpu, rtol=0, atol=1e-6)
+
+    # Non-contiguous segment attention forward + backward
+    cu = torch.tensor([0, 4, 11, 16], dtype=torch.int64)
+    sids = torch.repeat_interleave(torch.arange(3), torch.tensor([4, 7, 5]))
+    q_full = torch.randn(32, 2, 16)
+    k_full = torch.randn(32, 2, 16)
+    v_full = torch.randn(32, 2, 16)
+    go_full = torch.randn(32, 2, 16)
+    out_c, lse_c = torch.ops.point_frustums.segment_attention_forward(
+        q_full[::2], k_full[::2], v_full[::2], sids, cu, 0.25, 0.0, 0
+    )
+    dq_c, dk_c, dv_c = torch.ops.point_frustums.segment_attention_backward(
+        go_full[::2], q_full[::2], k_full[::2], v_full[::2], out_c, lse_c, sids, cu, 0.25, 0.0, 0
+    )
+    out_m, lse_m = metal.segment_attention_forward(
+        q_full.to("mps")[::2],
+        k_full.to("mps")[::2],
+        v_full.to("mps")[::2],
+        sids.to("mps"),
+        cu.to("mps"),
+        0.25,
+        0.0,
+        0,
+    )
+    dq_m, dk_m, dv_m = metal.segment_attention_backward(
+        go_full.to("mps")[::2],
+        q_full.to("mps")[::2],
+        k_full.to("mps")[::2],
+        v_full.to("mps")[::2],
+        out_m,
+        lse_m,
+        sids.to("mps"),
+        cu.to("mps"),
+        0.25,
+        0.0,
+        0,
+    )
+    _clobber2 = torch.full((16, 2), -999.0).to("mps")
+    torch.testing.assert_close(out_m.cpu(), out_c, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dq_m.cpu(), dq_c, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dk_m.cpu(), dk_c, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dv_m.cpu(), dv_c, rtol=1e-5, atol=1e-5)
+
+
+def test_metal_input_validation_errors():
+    """Ensure that metal.nms and metal.segment_attention_* reject invalid devices, shapes, dtypes, and dropout."""
+    bx = torch.zeros((4, 8, 3), device="mps")
+    lbl = torch.zeros(4, dtype=torch.int32, device="mps")
+    sc = torch.zeros(4, device="mps")
+    with pytest.raises(ValueError):
+        metal.nms(lbl.cpu(), sc, bx, 0.5, 1.0)
+    with pytest.raises(ValueError):
+        metal.nms(lbl, sc.cpu(), bx, 0.5, 1.0)
+    with pytest.raises(ValueError):
+        metal.nms(lbl[:, None], sc, bx, 0.5, 1.0)
+    with pytest.raises(ValueError):
+        metal.nms(sc, sc, bx, 0.5, 1.0)
+
+    q = torch.zeros((4, 2, 16), device="mps")
+    sids = torch.zeros(4, dtype=torch.int64, device="mps")
+    cu = torch.tensor([0, 4], dtype=torch.int64, device="mps")
+    with pytest.raises(ValueError):
+        metal.segment_attention_forward(q.cpu(), q, q, sids, cu, 0.25, 0.0, 0)
+    with pytest.raises(ValueError):
+        metal.segment_attention_forward(q, q, q, sids.int(), cu, 0.25, 0.0, 0)
+    with pytest.raises(ValueError):
+        metal.segment_attention_forward(q, q, q, sids, cu, 0.25, 1.0, 0)
+    with pytest.raises(ValueError):
+        metal.segment_attention_forward(
+            torch.zeros((4, 2, 12), device="mps"),
+            torch.zeros((4, 2, 12), device="mps"),
+            torch.zeros((4, 2, 12), device="mps"),
+            sids,
+            cu,
+            0.25,
+            0.0,
+            0,
+        )
+
+
+def test_metal_read_header_line_directives_and_include_validation():
+    """Ensure that metal._read_header adds #line directives, strips bundled local includes, and rejects unknown ones."""
+    src = metal._read_header("nms/nms_utils.h", metal._HEADERS)
+    assert src.startswith('#line 1 "nms/nms_utils.h"\n')
+    assert '#include "iou_box3d/iou_utils.h"' not in src
+    with pytest.raises(RuntimeError):
+        metal._read_header("nms/nms_utils.h", ("only_other.h",))
