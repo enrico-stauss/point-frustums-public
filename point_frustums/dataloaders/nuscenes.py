@@ -908,9 +908,6 @@ class NuScenesDataModule(LightningDataModule):
                             f"No optimized {split} split in {self.streaming_data_root}; build it with "
                             "point_frustums.dataloaders.build_streaming."
                         )
-                    # Populate the split view and litdata's index cache once on local rank 0 before the DDP
-                    # barrier so ranks do not race on litdata's cache directory reset or index copy.
-                    self.streaming_dataset(split, split)
             else:
                 os.makedirs(self.streaming_data_root, exist_ok=True)
                 for split in splits:
