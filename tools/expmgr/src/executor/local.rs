@@ -125,6 +125,8 @@ unsafe fn detach_waiter(waiter_file: &CStr) -> std::io::Result<()> {
             unsafe { libc::close(fd) };
         }
         write_all_fd(libc::STDOUT_FILENO, line);
+        // After `_exit(0)`, the grandchild still holds Rust's CLOEXEC error pipe until it execs `/bin/sh`: if that
+        // exec fails, `spawn()` returns an error even though `<log>.waiter` and the pid on stdout were already written.
         unsafe { libc::_exit(0) };
     }
     // Waiter (grandchild): new session and process group (pgid == sid == pid), detached from the server's pipes
