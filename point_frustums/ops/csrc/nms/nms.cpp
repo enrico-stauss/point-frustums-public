@@ -15,16 +15,18 @@
 //  - Evaluate the IoU; if it reaches the threshold, box i is removed (a better scoring duplicate exists)
 at::Tensor NMSCpu(const at::Tensor &labels_t, const at::Tensor &scores, const at::Tensor &boxes,
                   const double iou_threshold, const double distance_threshold) {
-
-  if (labels_t.numel() == 0) {
-    return at::empty({0}, boxes.options().dtype(at::kBool));
-  }
+  TORCH_CHECK(labels_t.dim() == 1 && scores.dim() == 1, "labels and scores must be 1D tensors");
   TORCH_CHECK(boxes.dim() == 3 && boxes.size(1) == 8 && boxes.size(2) == 3, "Boxes must be of shape (N, 8, 3)");
   TORCH_CHECK(boxes.size(0) == scores.size(0), "The number of boxes must equal the number of scores");
   TORCH_CHECK(labels_t.size(0) == scores.size(0), "The number of labels must equal the number of scores");
+  if (labels_t.numel() == 0) {
+    return at::empty({0}, boxes.options().dtype(at::kBool));
+  }
 
   const int64_t N = labels_t.size(0);
   const float *boxes_data = boxes.data_ptr<float>();
+  const float iou_thr = static_cast<float>(iou_threshold);
+  const float dist_thr = static_cast<float>(distance_threshold);
 
   std::vector<float> meta(N * kBoxMetaSize);
   for (int64_t i = 0; i < N; ++i) {
@@ -47,12 +49,12 @@ at::Tensor NMSCpu(const at::Tensor &labels_t, const at::Tensor &scores, const at
       const float *meta_i = meta.data() + kBoxMetaSize * i;
       for (int64_t q = p + 1; q < segment_end[p]; ++q) {
         const int64_t j = order[q];
-        if (ExceedsDistance(meta_i, meta.data() + kBoxMetaSize * j, distance_threshold)) {
+        if (ExceedsDistance(meta_i, meta.data() + kBoxMetaSize * j, dist_thr)) {
           continue;
         }
         float vol, iou;
         iou_box3d::BoxOverlap(boxes_data + 24 * i, boxes_data + 24 * j, vol, iou);
-        if (iou >= iou_threshold) {
+        if (iou >= iou_thr) {
           remains[i] = false;
           break;
         }

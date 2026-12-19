@@ -64,6 +64,7 @@ inline std::tuple<at::Tensor, at::Tensor> SinkhornUnbalancedTI(const at::Tensor 
                                                                const at::Tensor &M, const at::Tensor &info,
                                                                const at::Tensor &blocks, double reg, double rho_1,
                                                                double rho_2, double stop_thr, int64_t max_iter) {
+  TORCH_CHECK(a.dim() == 1 && b.dim() == 1 && M.dim() == 1, "a, b and M must be 1D concatenated tensors");
   TORCH_CHECK(a.scalar_type() == at::kFloat && b.scalar_type() == at::kFloat && M.scalar_type() == at::kFloat,
               "a, b and M must be float32");
   TORCH_CHECK(info.device().is_cpu() && blocks.device().is_cpu() && info.scalar_type() == at::kInt &&
@@ -72,17 +73,23 @@ inline std::tuple<at::Tensor, at::Tensor> SinkhornUnbalancedTI(const at::Tensor 
   TORCH_CHECK(info.dim() == 2 && info.size(1) == sinkhorn::kInfoSize && blocks.dim() == 2 &&
                   blocks.size(1) == sinkhorn::kBlockSize,
               "info must be (P, 8), blocks (B, 3)");
+  TORCH_CHECK(reg > 0.0 && std::isfinite(reg) && rho_1 > 0.0 && std::isfinite(rho_1) && rho_2 > 0.0 &&
+                  std::isfinite(rho_2),
+              "reg, rho_1 and rho_2 must be finite and positive");
+  TORCH_CHECK(max_iter >= 0, "max_iter must be non-negative");
   const sinkhorn::Params p = sinkhorn::make_params(reg, rho_1, rho_2, stop_thr);
-  if (M.is_cuda()) {
-#ifdef WITH_CUDA
+  if (a.is_cuda() || b.is_cuda() || M.is_cuda()) {
+#if defined(WITH_CUDA) || defined(WITH_HIP)
     CHECK_CUDA(a);
     CHECK_CUDA(b);
+    CHECK_CUDA(M);
     return SinkhornUnbalancedTICuda(a.contiguous(), b.contiguous(), M.contiguous(), info.contiguous(),
                                     blocks.contiguous(), p, max_iter);
 #else
     AT_ERROR("Not compiled with GPU support.");
 #endif
   }
+  TORCH_CHECK(a.is_cpu() && b.is_cpu() && M.is_cpu(), "a, b and M must be CPU or CUDA tensors");
   return SinkhornUnbalancedTICpu(a.contiguous(), b.contiguous(), M.contiguous(), info.contiguous(),
                                  blocks.contiguous(), p, max_iter);
 }

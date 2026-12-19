@@ -48,11 +48,18 @@ void test_kernel_entry() {
 void test_u_hat_and_v_hat() {
   CHECK_CLOSE(sinkhorn::u_hat(2.0f, 0.5f, kP), std::pow(4.0, 1.0 / 1.1));
   CHECK_CLOSE(sinkhorn::v_hat(3.0f, 2.0f, kP), std::pow(1.5, 3.0 / 3.1));
-  // K v_bar == 0 (a row of K that underflowed) makes u_hat infinite
+  // K v_bar == 0 (a row of K that underflowed) makes u_hat infinite when a > 0
   CHECK(sinkhorn::not_finite(sinkhorn::u_hat(1.0f, 0.0f, kP)));
+  // Zero-demand rows and zero-supply columns produce finite 0 instead of 0/0 = NaN
+  CHECK(sinkhorn::u_hat(0.0f, 0.0f, kP) == 0.0f);
+  CHECK(sinkhorn::v_hat(0.0f, 0.0f, kP) == 0.0f);
 }
 
-void test_mass() { CHECK_CLOSE(sinkhorn::mass(2.0f, 4.0f, 0.5f), 1.0); }
+void test_mass() {
+  CHECK_CLOSE(sinkhorn::mass(2.0f, 4.0f, 0.5f), 1.0);
+  // Zero marginal weight must contribute 0 even when scaling is 0 (0 * 0^(-r) would be NaN)
+  CHECK(sinkhorn::mass(0.0f, 0.0f, 0.5f) == 0.0f);
+}
 
 void test_scaled_mass_equals_the_mass_of_the_scaled_values() {
   // The kernels reduce the mass of u_hat and scale it by the normalization: sum a (u_hat s)^(-r) from sum a u_hat^(-r)
@@ -91,6 +98,9 @@ void test_not_finite() {
   CHECK(sinkhorn::not_finite(std::numeric_limits<float>::quiet_NaN()));
   CHECK(!sinkhorn::not_finite(std::numeric_limits<float>::max()));
   CHECK(!sinkhorn::not_finite(std::numeric_limits<float>::denorm_min()) && !sinkhorn::not_finite(0.0f));
+  CHECK(sinkhorn::not_positive_finite(0.0f) && sinkhorn::not_positive_finite(-1.0f));
+  CHECK(sinkhorn::not_positive_finite(inf) && sinkhorn::not_positive_finite(std::numeric_limits<float>::quiet_NaN()));
+  CHECK(!sinkhorn::not_positive_finite(1e-6f));
 }
 
 void test_scaled_maximum_detects_every_overflow() {

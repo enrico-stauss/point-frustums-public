@@ -36,15 +36,27 @@ SegmentAttentionBackwardCuda(const at::Tensor &grad_out, const at::Tensor &q, co
                              const at::Tensor &cu_seqlens, double scale, double dropout_p, int64_t seed);
 
 inline void SegmentAttentionCheckInputs(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                                        const at::Tensor &segment_ids, const at::Tensor &cu_seqlens) {
+                                        const at::Tensor &segment_ids, const at::Tensor &cu_seqlens,
+                                        const double dropout_p) {
   TORCH_CHECK(q.dim() == 3 && q.sizes() == k.sizes() && q.sizes() == v.sizes(), "q, k, v must be of shape (N, H, D)");
   TORCH_CHECK(q.scalar_type() == at::kFloat && k.scalar_type() == at::kFloat && v.scalar_type() == at::kFloat,
               "q, k, v must be float32");
   TORCH_CHECK(segment_ids.dim() == 1 && segment_ids.size(0) == q.size(0), "segment_ids must be of shape (N,)");
+  TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.size(0) >= 1, "cu_seqlens must be 1D with at least 1 element");
   TORCH_CHECK(segment_ids.scalar_type() == at::kLong && cu_seqlens.scalar_type() == at::kLong,
               "segment_ids and cu_seqlens must be int64");
+  TORCH_CHECK(dropout_p >= 0.0 && dropout_p < 1.0, "dropout_p must be in [0, 1)");
   const int64_t D = q.size(2);
   TORCH_CHECK(D == 4 || D == 8 || D == 16 || D == 32 || D == 64, "The head dimension must be one of 4, 8, 16, 32, 64");
+}
+
+inline void SegmentAttentionCheckBackwardInputs(const at::Tensor &grad_out, const at::Tensor &q, const at::Tensor &out,
+                                                const at::Tensor &lse) {
+  TORCH_CHECK(grad_out.sizes() == q.sizes() && grad_out.scalar_type() == at::kFloat,
+              "grad_out must be float32 of shape (N, H, D)");
+  TORCH_CHECK(out.sizes() == q.sizes() && out.scalar_type() == at::kFloat, "out must be float32 of shape (N, H, D)");
+  TORCH_CHECK(lse.dim() == 2 && lse.size(0) == q.size(0) && lse.size(1) == q.size(1) && lse.scalar_type() == at::kFloat,
+              "lse must be float32 of shape (N, H)");
 }
 
 // Calls FN<D>() for the runtime head dimension
@@ -80,9 +92,10 @@ inline std::tuple<at::Tensor, at::Tensor> SegmentAttentionForward(const at::Tens
                                                                   const at::Tensor &v, const at::Tensor &segment_ids,
                                                                   const at::Tensor &cu_seqlens, double scale,
                                                                   double dropout_p, int64_t seed) {
-  SegmentAttentionCheckInputs(q, k, v, segment_ids, cu_seqlens);
-  if (q.is_cuda()) {
-#ifdef WITH_CUDA
+  SegmentAttentionCheckInputs(q, k, v, segment_ids, cu_seqlens, dropout_p);
+  if (q.is_cuda() || k.is_cuda() || v.is_cuda() || segment_ids.is_cuda() || cu_seqlens.is_cuda()) {
+#if defined(WITH_CUDA) || defined(WITH_HIP)
+    CHECK_CUDA(q);
     CHECK_CUDA(k);
     CHECK_CUDA(v);
     CHECK_CUDA(segment_ids);
@@ -93,6 +106,8 @@ inline std::tuple<at::Tensor, at::Tensor> SegmentAttentionForward(const at::Tens
     AT_ERROR("Not compiled with GPU support.");
 #endif
   }
+  TORCH_CHECK(q.is_cpu() && k.is_cpu() && v.is_cpu() && segment_ids.is_cpu() && cu_seqlens.is_cpu(),
+              "All inputs to segment_attention_forward must be CPU or CUDA tensors");
   return SegmentAttentionForwardCpu(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids.contiguous(),
                                     cu_seqlens.contiguous(), scale, dropout_p, seed);
 }
@@ -101,9 +116,19 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor>
 SegmentAttentionBackward(const at::Tensor &grad_out, const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
                          const at::Tensor &out, const at::Tensor &lse, const at::Tensor &segment_ids,
                          const at::Tensor &cu_seqlens, double scale, double dropout_p, int64_t seed) {
-  SegmentAttentionCheckInputs(q, k, v, segment_ids, cu_seqlens);
-  if (q.is_cuda()) {
-#ifdef WITH_CUDA
+  SegmentAttentionCheckInputs(q, k, v, segment_ids, cu_seqlens, dropout_p);
+  SegmentAttentionCheckBackwardInputs(grad_out, q, out, lse);
+  if (grad_out.is_cuda() || q.is_cuda() || k.is_cuda() || v.is_cuda() || out.is_cuda() || lse.is_cuda() ||
+      segment_ids.is_cuda() || cu_seqlens.is_cuda()) {
+#if defined(WITH_CUDA) || defined(WITH_HIP)
+    CHECK_CUDA(grad_out);
+    CHECK_CUDA(q);
+    CHECK_CUDA(k);
+    CHECK_CUDA(v);
+    CHECK_CUDA(out);
+    CHECK_CUDA(lse);
+    CHECK_CUDA(segment_ids);
+    CHECK_CUDA(cu_seqlens);
     return SegmentAttentionBackwardCuda(grad_out.contiguous(), q.contiguous(), k.contiguous(), v.contiguous(),
                                         out.contiguous(), lse.contiguous(), segment_ids.contiguous(),
                                         cu_seqlens.contiguous(), scale, dropout_p, seed);
@@ -111,6 +136,9 @@ SegmentAttentionBackward(const at::Tensor &grad_out, const at::Tensor &q, const 
     AT_ERROR("Not compiled with GPU support.");
 #endif
   }
+  TORCH_CHECK(grad_out.is_cpu() && q.is_cpu() && k.is_cpu() && v.is_cpu() && out.is_cpu() && lse.is_cpu() &&
+                  segment_ids.is_cpu() && cu_seqlens.is_cpu(),
+              "All inputs to segment_attention_backward must be CPU or CUDA tensors");
   return SegmentAttentionBackwardCpu(grad_out.contiguous(), q.contiguous(), k.contiguous(), v.contiguous(),
                                      out.contiguous(), lse.contiguous(), segment_ids.contiguous(),
                                      cu_seqlens.contiguous(), scale, dropout_p, seed);

@@ -1,5 +1,6 @@
 #include "sinkhorn/sinkhorn.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cub/block/block_reduce.cuh>
 
@@ -201,35 +202,47 @@ __global__ void __launch_bounds__(kThreads)
 
   float s = 0.0f;
   for (int j = threadIdx.x; j < P.c; j += kThreads) s += sinkhorn::mass(b[P.col + j], v_bar[P.col + j], p.ratio_2);
-  const float norm = sinkhorn::u_norm(a_hat, all.sum(s), p);
+  const float b_mass_prev = all.sum(s);
+  const float norm = sinkhorn::u_norm(a_hat, b_mass_prev, p);
   const float a_mass = sinkhorn::scaled_mass(a_hat, norm, p.ratio_1);
-  bool error = bad > 0.0f || sinkhorn::not_finite(u_max * norm);
+  bool error = bad > 0.0f || sinkhorn::not_positive_finite(a_hat) || sinkhorn::not_positive_finite(b_mass_prev) ||
+               sinkhorn::not_finite(norm) || sinkhorn::not_finite(u_max * norm) ||
+               sinkhorn::not_positive_finite(a_mass);
 
   s = 0.0f;
   for (int j = threadIdx.x; j < P.c; j += kThreads) {
     float g = 0.0f;
     for (int k = 0; k < P.n_blocks; ++k) g += partial_cols[P.pcol + k * P.c + j];
     const float ktu = norm * g;
-    error = error || ktu == 0.0f;
-    const float vh = sinkhorn::v_hat(b[P.col + j], ktu, p);
+    const float bj = b[P.col + j];
+    error = error || (bj != 0.0f && ktu == 0.0f);
+    const float vh = sinkhorn::v_hat(bj, ktu, p);
     v_new[P.col + j] = vh;
-    s += sinkhorn::mass(b[P.col + j], vh, p.ratio_2);
+    s += sinkhorn::mass(bj, vh, p.ratio_2);
   }
-  const float v_scale = sinkhorn::v_norm(a_mass, all.sum(s), p);
+  const float b_hat = all.sum(s);
+  const float v_scale = sinkhorn::v_norm(a_mass, b_hat, p);
+  error = error || sinkhorn::not_positive_finite(b_hat) || sinkhorn::not_finite(v_scale);
   s = 0.0f;
+  float v_max = 0.0f;
   for (int j = threadIdx.x; j < P.c; j += kThreads) {
     const float vb = v_new[P.col + j] * v_scale;
     v_new[P.col + j] = vb;
+    v_max = fmaxf(v_max, fabsf(vb));
     error = error || sinkhorn::not_finite(vb);
     s += sinkhorn::mass(b[P.col + j], vb, p.ratio_2);
   }
   const float b_mass = all.sum(s);
+  v_max = all.max(v_max);
+  const float t = sinkhorn::translation(a_mass, b_mass, p);
+  const float u_scale = norm * t;
+  error = error || sinkhorn::not_positive_finite(b_mass) || sinkhorn::not_positive_finite(t) ||
+          sinkhorn::not_finite(u_scale) || sinkhorn::not_finite(u_max * u_scale) || sinkhorn::not_finite(v_max / t);
   if (all.max(error ? 1.0f : 0.0f) > 0.0f) {
     if (threadIdx.x == 0) status[prob] = sinkhorn::kNumericalError; // u and v stay those of the previous iteration
     return;
   }
 
-  const float t = sinkhorn::translation(a_mass, b_mass, p);
   float dv = 0.0f, mv = 0.0f;
   for (int j = threadIdx.x; j < P.c; j += kThreads) {
     const float vb = v_new[P.col + j], v_next = vb / t, v_prev = v[P.col + j];
@@ -240,7 +253,7 @@ __global__ void __launch_bounds__(kThreads)
   }
   dv = all.max(dv), mv = all.max(mv);
   if (threadIdx.x == 0) {
-    st[0] = norm * t, st[1] = dv, st[2] = mv;
+    st[0] = u_scale, st[1] = dv, st[2] = mv;
     n_iter[prob] += 1;
   }
 }
@@ -270,6 +283,8 @@ std::tuple<at::Tensor, at::Tensor> SinkhornUnbalancedTICuda(const at::Tensor &a,
                                                             const at::Tensor &M, const at::Tensor &info,
                                                             const at::Tensor &blocks, const sinkhorn::Params &p,
                                                             const int64_t max_iter) {
+  at::TensorArg a_t{a, "a", 1}, b_t{b, "b", 2}, M_t{M, "M", 3};
+  at::checkAllSameGPU("SinkhornUnbalancedTICuda", {a_t, b_t, M_t});
   const at::cuda::CUDAGuard guard(M.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int n_problems = info.size(0), n_blocks = blocks.size(0);
@@ -291,9 +306,11 @@ std::tuple<at::Tensor, at::Tensor> SinkhornUnbalancedTICuda(const at::Tensor &a,
   float *partial_cols_ = partial_cols.data_ptr<float>();
 
   init_kernel<<<n_blocks, kThreads, 0, stream>>>(a_, b_, K_, info_, blocks_, p.reg);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   for (int64_t it = 0; it < max_iter; ++it) {
     rows_kernel<<<n_blocks, kThreads, 0, stream>>>(a_, K_, v_bar_, u_hat_, u_, partials_, partial_cols_, state_,
                                                    status_, n_iter_, info_, blocks_, p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     columns_kernel<<<n_problems, kThreads, 0, stream>>>(b_, v_, v_bar_, v_new_, partials_, partial_cols_, state_,
                                                         status_, n_iter_, info_, p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
