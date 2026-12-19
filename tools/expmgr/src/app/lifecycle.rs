@@ -31,6 +31,20 @@ fn stopped_from_outside(code: Option<i64>) -> bool {
     }
 }
 
+/// Effective stop stage (0 adapter signal, 1 SIGTERM, 2 SIGKILL) given the explicitly requested stage, when that
+/// stage began (`at`), the current time (`now_t`), and `[term_grace, kill_grace]`
+fn stop_stage_at(requested_stage: u8, at: f64, now_t: f64, [term, kill]: [std::time::Duration; 2]) -> usize {
+    let age = (now_t - at).max(0.0);
+    match requested_stage {
+        0 if age >= (term + kill).as_secs_f64() => 2,
+        0 if age >= term.as_secs_f64() => 1,
+        0 => 0,
+        1 if age >= kill.as_secs_f64() => 2,
+        1 => 1,
+        _ => 2,
+    }
+}
+
 impl App {
     /// Before the first tick: the trainings of a previous server process. A preparation that did not get to start
     /// its process is queued again; a training that died while no server watched it (crash or reboot of the machine)
@@ -103,9 +117,8 @@ impl App {
         state
     }
 
-    /// Snapshot, extension, spawn
+    /// Snapshot, extension, spawn (caller holds the busy mark)
     pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
-        self.busy.lock().unwrap().insert(name.to_string());
         let e = self.get(name)?;
         let worktree = e.worktree_dir()?;
         let run_dir = e.run_path()?;
@@ -135,12 +148,21 @@ impl App {
             out.check("building the extension (see run/build.log)")?;
             self.ext_to_cache(&worktree, &key)?;
         }
-        if self.get(name)?.stop_requested {
-            self.db().update(
-                name,
-                &[("status", s("stopped")), ("ended", f(now())), ("stop_requested", 0.into()), ("stop_requested_at", null())],
-            )?;
-            return Ok(());
+        {
+            let db = self.db();
+            if db.must_get(name)?.stop_requested {
+                db.update(
+                    name,
+                    &[
+                        ("status", s("stopped")),
+                        ("ended", f(now())),
+                        ("stop_requested", 0.into()),
+                        ("stop_requested_at", null()),
+                        ("stop_stage", 0.into()),
+                    ],
+                )?;
+                return Ok(());
+            }
         }
 
         // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
@@ -168,31 +190,45 @@ impl App {
         let spec = LaunchSpec { commit: commit.clone(), run_dir: run_dir.clone(), proc };
         let handle = self.executor.launch(&e, &spec).await?;
         let pid = handle.pid;
-        self.db().update(
-            name,
-            &[
-                ("status", s("running")),
+        let handle_json = serde_json::to_string(&handle)?;
+        // Check `stop_requested` under the same DB lock that persists the handle: a Stop arriving while spawn was in
+        // flight must transition straight to `stopping` instead of being cleared
+        let stopping = {
+            let db = self.db();
+            let current = db.must_get(name)?;
+            let stopping = current.stop_requested;
+            let mut fields: Vec<(&str, rusqlite::types::Value)> = vec![
+                ("status", s(if stopping { "stopping" } else { "running" })),
                 ("pid", pid.into()),
                 ("started", f(handle.started)),
                 ("ended", null()),
                 ("exit_code", null()),
                 ("error", null()),
-                ("stop_requested", 0.into()),
-                ("stop_requested_at", null()),
+                ("stop_requested", i64::from(stopping).into()),
+                ("stop_requested_at", if stopping { f(current.stop_requested_at.unwrap_or_else(now)) } else { null() }),
+                ("stop_stage", if stopping { i64::from(current.stop_stage).into() } else { 0.into() }),
                 ("executor", s(handle.executor.clone())),
-                ("executor_state", s(serde_json::to_string(&handle)?)),
-            ],
-        )?;
-        self.run_states.lock().unwrap().insert(name.to_string(), RunState::Alive);
-        if resume.is_some() {
-            let mut options = self.get(name)?.options;
-            if let Some(o) = options.as_object_mut() {
-                o.remove("resume_from");
+                ("executor_state", s(handle_json)),
+            ];
+            if resume.is_some() {
+                let mut options = current.options;
+                if let Some(o) = options.as_object_mut() {
+                    o.remove("resume_from");
+                }
+                fields.push(("options", options.to_string().into()));
             }
-            self.db().update(name, &[("options", options.to_string().into())])?;
+            db.update(name, &fields)?;
+            stopping
+        };
+        self.run_states.lock().unwrap().insert(name.to_string(), RunState::Alive);
+        if stopping {
+            self.wake.notify_one();
         }
-        self.busy.lock().unwrap().remove(name);
-        tracing::info!("started {name} (pid {pid}, commit {commit}{})", resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default());
+        tracing::info!(
+            "started {name} (pid {pid}, commit {commit}{}{})",
+            resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default(),
+            if stopping { ", stop already requested" } else { "" },
+        );
         // From here on the scheduler's tick polls it, like every running training (also after a server restart)
         Ok(())
     }
@@ -206,9 +242,9 @@ impl App {
         else {
             return;
         };
-        let [term, kill] = self.settings.stop_grace;
-        let age = now() - at;
-        let stage = if age >= (term + kill).as_secs_f64() { 2 } else if age >= term.as_secs_f64() { 1 } else { 0 };
+        let t = now();
+        let age = (t - at).max(0.0);
+        let stage = stop_stage_at(e.stop_stage, at, t, self.settings.stop_grace);
         if self.stop_sent.lock().unwrap().get(&e.name).is_some_and(|&sent| sent >= stage) {
             return;
         }
@@ -269,6 +305,7 @@ impl App {
                 ("error", error.map_or(null(), s)),
                 ("stop_requested", 0.into()),
                 ("stop_requested_at", null()),
+                ("stop_stage", 0.into()),
             ],
         )?;
         self.run_states.lock().unwrap().remove(name);
@@ -278,41 +315,64 @@ impl App {
     }
 
     pub fn stop(self: &Arc<Self>, name: &str) -> Result<String> {
-        let e = self.get(name)?;
-        match e.status {
-            Status::Queued => {
-                let mut options = e.options.clone();
-                // An unqueued resume is not resumed by a later Start
-                let resumed = options.as_object_mut().and_then(|o| o.remove("resume_from")).is_some();
-                let status = if resumed { "interrupted" } else { "draft" };
-                self.db().update(name, &[("status", s(status)), ("queue_pos", null()), ("options", options.to_string().into())])?;
-                Ok(if resumed { "resume cancelled".into() } else { "unqueued".into() })
+        let stop_signal = self.manifest().adapter.stop_signal;
+        let (msg, wake) = {
+            let db = self.db();
+            let e = db.must_get(name)?;
+            match e.status {
+                Status::Queued => {
+                    let mut options = e.options.clone();
+                    // An unqueued resume is not resumed by a later Start
+                    let resumed = options.as_object_mut().and_then(|o| o.remove("resume_from")).is_some();
+                    let status = if resumed { "interrupted" } else { "draft" };
+                    db.update(name, &[("status", s(status)), ("queue_pos", null()), ("options", options.to_string().into())])?;
+                    (if resumed { "resume cancelled".into() } else { "unqueued".into() }, false)
+                }
+                Status::Preparing => {
+                    db.update(name, &[("stop_requested", 1.into()), ("stop_stage", 0.into())])?;
+                    ("stop requested (preparing)".into(), false)
+                }
+                Status::Running | Status::Stopping => {
+                    Handle::of(&e).context("no process")?;
+                    // The tick sends the signals (stage 0: adapter's, stage 1: SIGTERM, stage 2: SIGKILL) by
+                    // `stop_stage` and how long that stage has run, so a server restart continues the escalation.
+                    // Each repeated Stop advances to the next stage (0 -> 1 -> 2) without shifting timestamps.
+                    let t = now();
+                    let (stage, at, msg) = if e.status == Status::Stopping {
+                        let prev = e.stop_requested_at.unwrap_or(t);
+                        let current = stop_stage_at(e.stop_stage, prev, t, self.settings.stop_grace);
+                        let next = (current + 1).min(2);
+                        let at = if next > current { t } else { prev };
+                        let label = if next == 1 { "SIGTERM" } else { "SIGKILL" };
+                        (next, at, format!("stopping ({label})"))
+                    } else {
+                        (0, t, format!("stopping (SIG{:?})", stop_signal))
+                    };
+                    db.update(
+                        name,
+                        &[
+                            ("stop_requested", 1.into()),
+                            ("stop_requested_at", f(at)),
+                            ("stop_stage", (stage as i64).into()),
+                            ("status", s("stopping")),
+                        ],
+                    )?;
+                    (msg, true)
+                }
+                other => bail!("{name} is not queued or running ({})", other.as_str()),
             }
-            Status::Preparing => {
-                self.db().update(name, &[("stop_requested", 1.into())])?;
-                Ok("stop requested (preparing)".into())
-            }
-            Status::Running | Status::Stopping => {
-                Handle::of(&e).context("no process")?;
-                // The tick sends the signals (the adapter's now, SIGTERM and SIGKILL if it does not end), by the age of the
-                // request: a server restart in between continues the escalation. Stop on a stopping training moves
-                // on to SIGTERM at once
-                let at = match e.stop_requested_at {
-                    Some(_) if e.status == Status::Stopping => now() - self.settings.stop_grace[0].as_secs_f64(),
-                    _ => now(),
-                };
-                self.db().update(name, &[("stop_requested", 1.into()), ("stop_requested_at", f(at)), ("status", s("stopping"))])?;
-                self.wake.notify_one();
-                Ok(format!("stopping (SIG{:?})", self.manifest().adapter.stop_signal))
-            }
-            other => bail!("{name} is not queued or running ({})", other.as_str()),
+        };
+        if wake {
+            self.wake.notify_one();
         }
+        Ok(msg)
     }
 
     /// Start an interrupted, failed or stopped training over: its run directory is kept under a new name next to it
     /// (`run.<status>-<time>`), and the experiment is a draft again, with the same branch and code, so that its config
     /// can be changed before it is queued. Returns where the old run went (None: it had no run directory yet)
     pub fn restart(&self, name: &str) -> Result<Option<String>> {
+        let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be restarted in status {} (only an interrupted, failed or stopped one)", e.status.as_str());
@@ -346,6 +406,7 @@ impl App {
                 ("executor_state", null()),
                 ("stop_requested", 0.into()),
                 ("stop_requested_at", null()),
+                ("stop_stage", 0.into()),
                 ("options", options.to_string().into()),
             ],
         )?;
@@ -358,6 +419,7 @@ impl App {
     /// gets it as the adapter says (lightning-cli: EXPMGR_RESUME, continued in the same log directory by expmgr.launch).
     /// Returns the checkpoint.
     pub fn resume(&self, name: &str) -> Result<String> {
+        let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
@@ -441,5 +503,24 @@ mod tests {
         assert!(stopped_from_outside(Some(143)) && stopped_from_outside(Some(137)), "SIGTERM, SIGKILL");
         assert!(!stopped_from_outside(Some(1)), "a plain error exit");
         assert!(!stopped_from_outside(Some(139)) && !stopped_from_outside(Some(134)), "SIGSEGV, SIGABRT");
+    }
+
+    #[test]
+    fn stop_stage_progresses_by_stage_and_grace() {
+        use super::stop_stage_at;
+        use std::time::Duration;
+        let grace = [Duration::from_secs(120), Duration::from_secs(30)];
+        // Stage 0 (SIGINT): advances to SIGTERM at 120s and SIGKILL at 150s
+        assert_eq!(stop_stage_at(0, 1000.0, 1000.0, grace), 0);
+        assert_eq!(stop_stage_at(0, 1000.0, 1119.9, grace), 0);
+        assert_eq!(stop_stage_at(0, 1000.0, 1120.0, grace), 1);
+        assert_eq!(stop_stage_at(0, 1000.0, 1149.9, grace), 1);
+        assert_eq!(stop_stage_at(0, 1000.0, 1150.0, grace), 2);
+        // Stage 1 (explicit SIGTERM): immediate SIGTERM, auto-SIGKILL after kill grace (30s)
+        assert_eq!(stop_stage_at(1, 1005.0, 1005.0, grace), 1);
+        assert_eq!(stop_stage_at(1, 1005.0, 1034.9, grace), 1);
+        assert_eq!(stop_stage_at(1, 1005.0, 1035.0, grace), 2);
+        // Stage 2 (explicit SIGKILL): always SIGKILL immediately
+        assert_eq!(stop_stage_at(2, 1005.0, 1005.0, grace), 2);
     }
 }
