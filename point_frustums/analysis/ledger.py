@@ -220,23 +220,17 @@ def load(config_file: str, ckpt: str, threads: int):
 
 
 def void_cloud(raw: torch.Tensor, metadata: dict) -> torch.Tensor:
-    """One lidar point outside both PointPillars' xy grid and FrustumEncoder's polar FOV, with physically consistent
-    spherical channels and the sample's Normalize transform applied."""
-    n_channels = raw.shape[1]
-    point = raw.new_zeros((1, n_channels))
-    xyz = torch.tensor([VOID_XYZ], dtype=raw.dtype, device=raw.device)
-    point[:, :3] = xyz
-    if n_channels >= 8:
-        point[:, 5:8] = cart_to_sph_torch(xyz).to(dtype=raw.dtype)
+    """One lidar point outside both PointPillars' xy grid and FrustumEncoder's polar FOV, with consistent spherical
+    channels and the sample's Normalize transform applied."""
+    point = raw.new_zeros((1, raw.shape[1]))
+    point[:, :3] = torch.tensor([VOID_XYZ], dtype=raw.dtype, device=raw.device)
+    point[:, 5:8] = cart_to_sph_torch(point[:, :3]).to(raw.dtype)
     normalization = metadata.get("augmentations", {}).get("Normalize", {}).get("lidar")
     if normalization is not None:
         channels = list(normalization["channels"])
         mean = torch.as_tensor(normalization["mean"], dtype=raw.dtype, device=raw.device)
         std = torch.as_tensor(normalization["std"], dtype=raw.dtype, device=raw.device)
-        keep = [i for i, c in enumerate(channels) if c < n_channels]
-        if keep:
-            cols = [channels[i] for i in keep]
-            point[:, cols] = (point[:, cols] - mean[keep]) / std[keep]
+        point[:, channels] = (point[:, channels] - mean) / std
     return point
 
 

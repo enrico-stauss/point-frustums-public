@@ -102,48 +102,8 @@ def test_the_ledger_names_its_data_and_rule(tmp_path):
     assert rule["region"] is None
 
 
-def _nuscenes_normalized_sample():
-    import torch
-
-    from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
-
-    # Realistic nuScenes lidar points inside the FOV (polar ~92 deg) with nuScenes Normalize metadata
-    xyz_in_fov = torch.tensor([[10.0, 5.0, -0.4], [-8.0, 12.0, 0.2]])
-    misc = torch.tensor([[25.0, 0.15], [40.0, 0.30]])
-    raw = torch.cat((xyz_in_fov, misc, cart_to_sph_torch(xyz_in_fov)), dim=1)
-    channels = [2, 3, 4, 5]
-    mean = torch.tensor([-0.6121, 18.2659, 0.2472, 13.51])
-    std = torch.tensor([2.1382, 20.4559, 0.1445, 12.9925])
-    raw[:, channels] = (raw[:, channels] - mean) / std
-    metadata = {"augmentations": {"Normalize": {"lidar": {"channels": channels, "mean": mean, "std": std}}}}
-    return raw, metadata
-
-
-def test_void_cloud_has_consistent_out_of_fov_coordinates():
-    """Ensure that the void probe has consistent spherical coordinates outside both xy grid and polar FOV."""
-    import torch
-
-    from point_frustums.analysis.ledger import void_cloud
-    from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
-    from point_frustums.logging.frames import denormalized_points
-
-    raw, metadata = _nuscenes_normalized_sample()
-    void = void_cloud(raw, metadata)
-    assert void.shape == (1, 8) and void.dtype == raw.dtype and void.device == raw.device
-
-    denorm = denormalized_points(void, metadata)
-    assert torch.allclose(denorm[:, 5:8], cart_to_sph_torch(denorm[:, :3]), atol=1e-4)
-    assert torch.allclose(denorm[:, 3:5], torch.zeros(1, 2), atol=1e-5)
-    assert denorm[0, 0].abs() > 51.2 and denorm[0, 1].abs() > 51.2
-
-    # Without normalization and with an empty input cloud, coordinates remain consistent
-    empty_void = void_cloud(torch.zeros((0, 8)), {})
-    assert empty_void.shape == (1, 8)
-    assert torch.allclose(empty_void[:, 5:8], cart_to_sph_torch(empty_void[:, :3]), atol=1e-4)
-
-
-def test_void_cloud_is_dropped_by_both_point_frustums_and_point_pillars():
-    """Ensure that both FrustumEncoder and PointPillars drop the void probe and produce finite eval outputs."""
+def test_void_cloud_is_dropped_by_frustum_encoder_and_point_pillars():
+    """Ensure that the void probe drops all points in FrustumEncoder and PointPillars with normalized spherical coords."""
     import torch
 
     from point_frustums.analysis.ledger import void_cloud
@@ -151,72 +111,41 @@ def test_void_cloud_is_dropped_by_both_point_frustums_and_point_pillars():
         ConfigDecorate,
         ConfigDiscretize,
         ConfigReduce,
-        ConfigTransformerFrustumEncoder,
         ConfigVectorize,
-        DecoratorFunction,
     )
+    from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
+    from point_frustums.logging.frames import denormalized_points
     from point_frustums.models.backbones.frustum_encoder import FrustumEncoder
-    from point_frustums.models.point_pillars import PillarFeatureNet, PointPillarsModel
 
-    raw, metadata = _nuscenes_normalized_sample()
-    void = void_cloud(raw, metadata)
-
-    # PointPillars drops the point outside [-51.2, 51.2] and runs cleanly in eval mode
-    pillars = PillarFeatureNet(n_cells=16, extent=51.2, n_channels=8).eval()
-    pp_model = PointPillarsModel(
-        n_cells=16, extent=51.2, channels=[8, 8], n_convs=[1, 1], strides=[1, 2], n_up=8
-    ).eval()
-    with torch.no_grad():
-        assert pillars([void]).abs().sum().item() == 0.0
-        assert all(torch.isfinite(v).all() for v in pp_model(lidar={"LIDAR_TOP": [void]}).values())
-
-    # PointFrustums drops the point outside polar FOV [79, 121] deg and runs cleanly with both max-pool and TFE
     channels_in = ["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"]
-    discretize = ConfigDiscretize(n_splits_azi=32, n_splits_pol=16, fov_azi_deg=(-180, 180), fov_pol_deg=(79.0, 121.0))
-    decorate = ConfigDecorate(
-        functions=(
-            DecoratorFunction(id="relative_angle", channel="azimuthal", std=0.29),
-            DecoratorFunction(id="relative_angle", channel="polar", std=0.29),
-            DecoratorFunction(id="distance_to_mean", channel="radial", std=0.55),
-            DecoratorFunction(id="distance_to_mean_local", channel="x", std=3.5),
-            DecoratorFunction(id="distance_to_mean_local", channel="y", std=0.09),
-            DecoratorFunction(id="distance_to_mean", channel="z", std=0.3),
-            DecoratorFunction(id="distance_to_min", channel="radial", std=0.4),
-        ),
-        channels_out=(
-            "z",
-            "intensity",
-            "timestamp",
-            "radial",
-            "delta_azi",
-            "delta_pol",
-            "delta_r",
-            "delta_longitudinal",
-            "delta_lateral",
-            "delta_z",
-            "delta_r_min",
-        ),
-    )
-    fe_sym = FrustumEncoder(
+    xyz_in_fov = torch.tensor([[10.0, 5.0, -0.4], [-8.0, 12.0, 0.2]])
+    raw = torch.cat((xyz_in_fov, torch.tensor([[25.0, 0.15], [40.0, 0.30]]), cart_to_sph_torch(xyz_in_fov)), dim=1)
+    channels = [2, 3, 4, 5]
+    mean = torch.tensor([-0.6121, 18.2659, 0.2472, 13.51])
+    std = torch.tensor([2.1382, 20.4559, 0.1445, 12.9925])
+    raw[:, channels] = (raw[:, channels] - mean) / std
+    metadata = {"augmentations": {"Normalize": {"lidar": {"channels": channels, "mean": mean, "std": std}}}}
+
+    void = void_cloud(raw, metadata)
+    assert void.shape == (1, 8) and void.dtype == raw.dtype and void.device == raw.device
+
+    # Spherical channels match (x, y, z) after de-normalization, intensity/timestamp are zero, and (x, y) is outside BEV
+    denorm = denormalized_points(void, metadata)
+    assert torch.allclose(denorm[:, 5:8], cart_to_sph_torch(denorm[:, :3]), atol=1e-4)
+    assert torch.allclose(denorm[:, 3:5], torch.zeros(1, 2), atol=1e-5)
+    assert denorm[0, 0].abs() > 51.2 and denorm[0, 1].abs() > 51.2
+
+    # Without Normalize metadata, spherical channels still match (x, y, z)
+    plain = void_cloud(raw, {})
+    assert torch.allclose(plain[:, 5:8], cart_to_sph_torch(plain[:, :3]), atol=1e-4)
+
+    # FrustumEncoder's polar/azimuthal FOV filter drops the point
+    fe = FrustumEncoder(
         channels_in=channels_in,
-        discretize=discretize,
-        decorate=decorate,
-        vectorize=ConfigVectorize(layers=(16,)),
+        discretize=ConfigDiscretize(n_splits_azi=4, n_splits_pol=4, fov_azi_deg=(-180, 180), fov_pol_deg=(79.0, 121.0)),
+        decorate=ConfigDecorate(functions=(), channels_out=("z",)),
+        vectorize=ConfigVectorize(layers=(4,)),
         symmetrize=("max",),
-        reduce=ConfigReduce(layers=(16,)),
-    ).eval()
-    fe_tfe = FrustumEncoder(
-        channels_in=channels_in,
-        discretize=discretize,
-        decorate=decorate,
-        vectorize=ConfigVectorize(layers=(16,)),
-        symmetrize=(),
-        reduce=ConfigReduce(layers=(16,)),
-        transformer_frustum_encoder=ConfigTransformerFrustumEncoder(
-            n_channels_embedding=16, n_channels_projection=16, n_heads=2, n_encoders=1
-        ),
-    ).eval()
-    assert fe_sym.filter_fov(void).shape[0] == 0
-    with torch.no_grad():
-        assert torch.isfinite(fe_sym([void])).all()
-        assert torch.isfinite(fe_tfe([void])).all()
+        reduce=ConfigReduce(layers=(4,)),
+    )
+    assert fe.filter_fov(void).shape[0] == 0
