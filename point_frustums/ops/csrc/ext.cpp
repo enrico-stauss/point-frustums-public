@@ -36,7 +36,7 @@ std::string get_cuda_version() {
 }
 
 bool has_cuda() {
-#if defined(WITH_CUDA)
+#if defined(WITH_CUDA) || defined(WITH_HIP)
   return true;
 #else
   return false;

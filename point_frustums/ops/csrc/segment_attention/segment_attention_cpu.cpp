@@ -12,7 +12,7 @@ std::tuple<at::Tensor, at::Tensor> SegmentAttentionForwardCpu(const at::Tensor &
   const int64_t N = q.size(0), H = q.size(1), D = q.size(2);
   at::Tensor out = at::empty_like(q);
   at::Tensor lse = at::empty({N, H}, q.options());
-  if (N == 0) {
+  if (N == 0 || H == 0) {
     return {out, lse};
   }
   const float *q_ = q.data_ptr<float>(), *k_ = k.data_ptr<float>(), *v_ = v.data_ptr<float>();
@@ -39,7 +39,7 @@ SegmentAttentionBackwardCpu(const at::Tensor &grad_out, const at::Tensor &q, con
                             const int64_t seed) {
   const int64_t N = q.size(0), H = q.size(1), D = q.size(2);
   at::Tensor grad_q = at::empty_like(q), grad_k = at::empty_like(k), grad_v = at::empty_like(v);
-  if (N == 0) {
+  if (N == 0 || H == 0) {
     return {grad_q, grad_k, grad_v};
   }
   const at::Tensor delta = (grad_out * out).sum(-1).contiguous();

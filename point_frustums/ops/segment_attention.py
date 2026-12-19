@@ -15,13 +15,13 @@ from point_frustums.ops import metal
 
 
 def _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed):
-    if q.device.type == "mps":
+    if any(t.device.type == "mps" for t in (q, k, v, segment_ids, cu_seqlens)):
         return metal.segment_attention_forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed)
     return torch.ops.point_frustums.segment_attention_forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed)
 
 
 def _backward(grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed):
-    if q.device.type == "mps":
+    if any(t.device.type == "mps" for t in (grad_out, q, k, v, out, lse, segment_ids, cu_seqlens)):
         return metal.segment_attention_backward(
             grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed
         )
@@ -39,12 +39,24 @@ class SegmentAttentionFunction(torch.autograd.Function):  # pylint: disable=abst
         return out
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):  # pylint: disable=arguments-differ
+        if not any(ctx.needs_input_grad[:3]):
+            return None, None, None, None, None, None, None, None
         q, k, v, out, lse, segment_ids, cu_seqlens = ctx.saved_tensors
         grad_q, grad_k, grad_v = _backward(
             grad_out.contiguous(), q, k, v, out, lse, segment_ids, cu_seqlens, *ctx.hyper
         )
-        return grad_q, grad_k, grad_v, None, None, None, None, None
+        return (
+            grad_q if ctx.needs_input_grad[0] else None,
+            grad_k if ctx.needs_input_grad[1] else None,
+            grad_v if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def segment_ids_from_cu_seqlens(cu_seqlens: torch.Tensor, n_points: int | None = None) -> torch.Tensor:
@@ -82,7 +94,8 @@ def segment_attention(  # pylint: disable=too-many-arguments
     segment_ids = segment_ids.to(device=q.device, dtype=torch.int64).contiguous()
     seed = 0
     if dropout_p > 0.0:
-        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
+        gen_device = generator.device if generator is not None else "cpu"
+        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator, device=gen_device).item())
     dtype = q.dtype
     q, k, v = (x.float().contiguous() for x in (q, k, v))
     out = SegmentAttentionFunction.apply(q, k, v, segment_ids, cu_seqlens, float(scale), float(dropout_p), seed)

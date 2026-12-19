@@ -10,6 +10,7 @@
 #ifndef __METAL_VERSION__
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 #endif
 
 // Intersection volume of two boxes, shared by the CPU and CUDA
@@ -50,6 +51,20 @@ namespace iou_box3d {
 IOU_CONSTANT constexpr int kMaxFaces = 12;
 IOU_CONSTANT constexpr int kMaxFaceVerts = 32;
 IOU_CONSTANT constexpr int kMaxCapEdges = 32;
+static_assert(kMaxCapEdges <= 32, "uint32_t bitmask in AddCapFace requires kMaxCapEdges <= 32");
+
+// Bit-pattern non-finite check (NaN or +-inf) that survives fast-math on Metal and CUDA.
+IOU_HOST_DEVICE inline bool IsNotFiniteFloat(const float x) {
+#ifdef __METAL_VERSION__
+  const uint bits = as_type<uint>(x);
+#elif defined(__CUDA_ARCH__)
+  const unsigned bits = __float_as_uint(x);
+#else
+  uint32_t bits;
+  memcpy(&bits, &x, sizeof(bits));
+#endif
+  return (bits & 0x7f800000u) == 0x7f800000u;
+}
 
 template <typename T>
 struct Point {
@@ -127,11 +142,18 @@ struct Polyhedron {
   int num_faces;
 };
 
+// Loads 8 corners into `corners` and returns true if any coordinate is NaN or +-inf.
 template <typename T>
-IOU_HOST_DEVICE inline void LoadBox(const IOU_GLOBAL float* box, IOU_THREAD Point<T> corners[8]) {
+IOU_HOST_DEVICE inline bool LoadBox(const IOU_GLOBAL float* box, IOU_THREAD Point<T> corners[8]) {
+  bool non_finite = false;
   for (int i = 0; i < 8; ++i) {
-    corners[i] = {T(box[3 * i]), T(box[3 * i + 1]), T(box[3 * i + 2])};
+    const float x = box[3 * i];
+    const float y = box[3 * i + 1];
+    const float z = box[3 * i + 2];
+    non_finite = non_finite || IsNotFiniteFloat(x) || IsNotFiniteFloat(y) || IsNotFiniteFloat(z);
+    corners[i] = {T(x), T(y), T(z)};
   }
+  return non_finite;
 }
 
 template <typename T>
@@ -423,8 +445,8 @@ IOU_HOST_DEVICE inline bool BoxesDisjoint(
 }
 
 // Computes the intersection volume and IoU of two boxes, each given as 8
-// corners (24 floats). Gives NaN if a fixed-size buffer would overflow, which
-// should not happen for valid boxes.
+// corners (24 floats). Gives NaN if either box contains NaN/inf corners or if
+// a fixed-size buffer would overflow.
 template <typename T>
 IOU_HOST_DEVICE inline void
 BoxOverlap(const IOU_GLOBAL float* box1, const IOU_GLOBAL float* box2, IOU_THREAD T& vol, IOU_THREAD T& iou) {
@@ -432,8 +454,10 @@ BoxOverlap(const IOU_GLOBAL float* box1, const IOU_GLOBAL float* box2, IOU_THREA
   iou = 0;
   Point<T> corners1[8];
   Point<T> corners2[8];
-  LoadBox(box1, corners1);
-  LoadBox(box2, corners2);
+  if (LoadBox(box1, corners1) || LoadBox(box2, corners2)) {
+    vol = iou = T(NAN);
+    return;
+  }
   if (BoxesDisjoint(corners1, corners2)) {
     return;
   }
@@ -479,9 +503,10 @@ BoxOverlap(const IOU_GLOBAL float* box1, const IOU_GLOBAL float* box2, IOU_THREA
 
   // The clipped polyhedron keeps the orientation of box1.
   const T signed_vol = PolyhedronSignedVolume(poly);
-  vol = fmax(signed_vol1 < 0 ? -signed_vol : signed_vol, T(0));
+  vol = T(fmax(signed_vol1 < 0 ? -signed_vol : signed_vol, T(0)));
+  vol = T(fmin(vol, T(fmin(vol1, vol2))));
   const T union_vol = vol1 + vol2 - vol;
-  iou = union_vol > 0 ? vol / union_vol : T(0);
+  iou = union_vol > 0 ? T(fmin(fmax(vol / union_vol, T(0)), T(1))) : T(0);
 }
 
 } // namespace iou_box3d

@@ -7,6 +7,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 constexpr int kWarpSize = 32;
@@ -18,7 +19,7 @@ constexpr int kWarpSize = 32;
 __global__ void BoxesMetaKernel(const float *__restrict__ boxes, // (N, 8, 3)
                                 const int64_t N,
                                 float *__restrict__ meta) { // (N, kBoxMetaSize)
-  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= N) {
     return;
   }
@@ -32,9 +33,9 @@ __global__ void NMSDuplicateKernel(const float *__restrict__ boxes,         // (
                                    const float *__restrict__ meta,          // (N, kBoxMetaSize)
                                    const int64_t *__restrict__ order,       // (N,) by label, then ascending score
                                    const int64_t *__restrict__ segment_end, // (N,) end of the label segment
-                                   const int64_t N, const double iou_threshold, const double distance_threshold,
+                                   const int64_t N, const float iou_threshold, const float distance_threshold,
                                    bool *__restrict__ is_duplicate) { // (N,)
-  const int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.y) + threadIdx.y;
+  const int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
   if (p >= N) {
     return; // uniform within the warp, all lanes share p
   }
@@ -67,6 +68,8 @@ at::Tensor NMSCuda(const at::Tensor &labels, const at::Tensor &scores, const at:
   at::CheckedFrom c = "NMSCuda";
   at::checkAllSameGPU(c, {boxes_t, scores_t, labels_t});
   at::checkAllSameType(c, {boxes_t, scores_t});
+  TORCH_CHECK(boxes.scalar_type() == at::kFloat, "boxes and scores must be float32");
+  TORCH_CHECK(labels.dim() == 1 && scores.dim() == 1, "labels and scores must be 1D tensors");
 
   TORCH_CHECK(boxes.dim() == 3 && boxes.size(1) == 8 && boxes.size(2) == 3, "Boxes must be of shape (N, 8, 3)");
   TORCH_CHECK(boxes.size(0) == scores.size(0), "The number of boxes must equal the number of scores");
@@ -89,17 +92,17 @@ at::Tensor NMSCuda(const at::Tensor &labels, const at::Tensor &scores, const at:
   const int64_t threads_meta = 256;
   BoxesMetaKernel<<<(N + threads_meta - 1) / threads_meta, threads_meta, 0, stream>>>(boxes.data_ptr<float>(), N,
                                                                                          meta.data_ptr<float>());
-  AT_CUDA_CHECK(cudaGetLastError());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // 2. Mark every box that has a better scoring duplicate of its label
   auto is_duplicate = at::zeros({N}, boxes.options().dtype(at::kBool));
   const dim3 threads(kWarpSize, 8); // 8 warps per block, one box per warp
   const int64_t blocks = (N + threads.y - 1) / threads.y;
   TORCH_CHECK(blocks <= 2147483647, "NMSCuda supports at most ", 2147483647LL * threads.y, " boxes");
-  NMSDuplicateKernel<<<blocks, threads, 0, stream>>>(boxes.data_ptr<float>(), meta.data_ptr<float>(),
-                                                     order.data_ptr<int64_t>(), segment_end.data_ptr<int64_t>(), N,
-                                                     iou_threshold, distance_threshold, is_duplicate.data_ptr<bool>());
-  AT_CUDA_CHECK(cudaGetLastError());
+  NMSDuplicateKernel<<<blocks, threads, 0, stream>>>(
+      boxes.data_ptr<float>(), meta.data_ptr<float>(), order.data_ptr<int64_t>(), segment_end.data_ptr<int64_t>(), N,
+      static_cast<float>(iou_threshold), static_cast<float>(distance_threshold), is_duplicate.data_ptr<bool>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // 3. Keep all boxes that are no duplicate
   return is_duplicate.logical_not();
