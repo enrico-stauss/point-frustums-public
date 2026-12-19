@@ -257,11 +257,12 @@ def test_assignment_of_poorly_and_well_trained_predictions(state: str, dynamic: 
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_batch_assigns_each_sample_as_alone(device: str):
+@pytest.mark.parametrize("dynamic", ["iou_sum", "quality_mass"])
+def test_batch_assigns_each_sample_as_alone(device: str, dynamic: str):
     """Ensure that the samples of a batch, whose transport problems are solved together, are assigned as if each
-    were alone, and that a sample without targets is all background."""
+    were alone, with either dynamic k, and that a sample without targets is all background."""
     device = torch.device(device)
-    m = module(device)
+    m = module(device, ASSIGNMENTS[dynamic])
     poorly, well = scene(m, "poorly_trained", seed=1), scene(m, "well_trained", seed=2)
     empty_targets = {k: v[:0] for k, v in poorly[0].items()}
     batch = assign_batch(m, [poorly, (empty_targets, poorly[1]), well], device)

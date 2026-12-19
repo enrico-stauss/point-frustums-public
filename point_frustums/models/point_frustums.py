@@ -548,10 +548,11 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             upper_bound_multiplier=self.target_assignment.upper_bound_multiplier,
             lower_bound_multiplier=self.target_assignment.lower_bound_multiplier,
         )
+        if not binary_pre_mapping.any():
+            return {}
         cost, cost_background, iou = self._assignment_cost(
             sample,
             batch_targets,
-            target_labels,
             torch.cat(target_corners),
             binary_pre_mapping,
             feat_labels,
@@ -598,7 +599,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self,
         sample: torch.Tensor,
         targets: Targets,
-        target_labels: list[torch.Tensor],
         target_corners: torch.Tensor,
         binary_pre_mapping: torch.Tensor,
         feat_labels: torch.Tensor,
@@ -609,7 +609,6 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         The transport cost between the feature vectors and the concatenated targets of a batch.
         :param sample: The sample of each target [T]
         :param targets: The concatenated targets of all samples
-        :param target_labels: Per sample, one-hot
         :param target_corners: The concatenated corners of all samples' targets [T, 8, 3]
         :param binary_pre_mapping: [N, T]
         :return: The cost of the targets [N, T], the cost of the background class [B, N], and the IoU [N, T] (zero
@@ -630,16 +629,16 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         center_distance = torch.zeros_like(binary_pre_mapping, dtype=torch.float)
         center_distance[idx_feat, idx_target] = distance
 
-        # The focal loss summed over the classes, against one-hot labels: since each class contributes its loss against
-        #   0 or 1, it is the loss against all-zero labels plus, for the classes labelled 1, the difference of their
-        #   loss against 1 and against 0. This avoids broadcasting the loss to [N, T, n_classes].
+        # The focal loss summed over the classes, against the one-hot label of each target: since each class contributes
+        #   its loss against 0 or 1, it is the loss against all-zero labels plus, for the target's class, the difference
+        #   of its loss against 1 and against 0. This avoids broadcasting the loss to [N, T, n_classes]. The class is
+        #   clipped as in `_one_hot`, which builds the labels of the losses.
         loss_negative = sigmoid_focal_loss(feat_labels, torch.zeros_like(feat_labels), reduction="none")
         loss_positive = sigmoid_focal_loss(feat_labels, torch.ones_like(feat_labels), reduction="none")
         loss_background = loss_negative.sum(dim=-1)
         loss_difference = loss_positive - loss_negative
-        cost_classification = loss_background[sample].T + torch.cat(
-            [loss_difference[i] @ labels.T for i, labels in enumerate(target_labels)], dim=1
-        )
+        target_class = targets["class"].clip(min=0)
+        cost_classification = loss_background[sample].T + loss_difference[sample, :, target_class].T
 
         # The focal loss against the all-zero labels is the classification cost of the supplementary background class;
         #   shift by the factors beta and gamma to ensure that the pre-assigned background will have no smaller cost
@@ -649,7 +648,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         # Outside its pre-mapping, a target costs at least as much as the costliest pre-mapped pair of its sample
         cost_classification = cost_classification.tanh()
         column_max = cost_classification.masked_fill(~binary_pre_mapping, -torch.inf).amax(dim=0)
-        sample_max = torch.full((feat_labels.shape[0],), -torch.inf, device=self.device)
+        sample_max = column_max.new_full((feat_labels.shape[0],), -torch.inf)
         min_fg_cost = sample_max.scatter_reduce(0, sample, column_max, reduce="amax") + 1e-2
         cost_classification = torch.where(
             binary_pre_mapping, cost_classification, cost_classification.clamp(min=min_fg_cost[sample])
