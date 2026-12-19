@@ -1,5 +1,7 @@
 //! This machine: processes started in their own session through `sh`, re-parented to launchd/init, polled by pid.
 
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -8,18 +10,20 @@ use super::{BoxFuture, Ckpt, Executor, Handle, ProcSpec, RunState, exit_path};
 use crate::db::now;
 use crate::procs;
 
-/// The process runs in the background of a waiter subshell, which the outer shell starts in the background and
-/// reports (the outer shell exits at once, so the waiter is re-parented and outlives the server). The waiter collects
-/// the exit code, which nobody else can (the process is not the server's child), and writes it atomically to
-/// `<log>.exit`. It ignores TERM and HUP only after the process started (the process keeps the dispositions it had
-/// before the waiter existed), so a TERM to the group stops the process but not the record of its end; KILL ends
-/// both, and the end is then unknown, as after a crash. The waiter also records the pid of the process and of the
-/// process group (the outer shell's, `$$`) in `<log>.pid`: a cancel signals the process alone first, and the group
-/// can still be signalled after the waiter ended. The outer shell writes the waiter's pid (the handle's pid) to
-/// `<log>.waiter` before it reports it: if the server goes down before it stores the handle, the next one adopts the
-/// process from that file (`adopt`).
-const WRAPPER: &str = r#"( "$@" </dev/null >>"$EXPMGR_LOG" 2>&1 & p=$!; echo "$p $$" >"$EXPMGR_LOG.pid"; trap '' TERM HUP; wait "$p"; c=$?; echo "$c" >"$EXPMGR_LOG.exit.tmp" && /bin/mv -f "$EXPMGR_LOG.exit.tmp" "$EXPMGR_LOG.exit" ) </dev/null >/dev/null 2>&1 &
-w=$!; echo "$w" >"$EXPMGR_LOG.waiter"; echo "$w""#;
+/// The waiter shell runs in its own session, already reparented to init/launchd by `detach_waiter` (never via `&` in a
+/// non-interactive shell, which POSIX requires to set SIGINT and SIGQUIT to SIG_IGN, breaking Python's
+/// `KeyboardInterrupt` on `expmgr stop`). Trapping with a no-op handler (`:`) rather than `SIG_IGN` (`''`) keeps the
+/// waiter alive across group signals while letting the kernel reset the child's dispositions to SIG_DFL on exec. The
+/// foreground sub-shell records the child's pid and the waiter's process group (`$$`) in `<log>.pid` before `exec "$@"`,
+/// so a cancel can signal the process alone first and lingering workers can still be signalled by group after the waiter
+/// ends. Once the child exits, the waiter ignores INT/QUIT/TERM/HUP while writing `<log>.exit` atomically; KILL ends
+/// both, and the end is then unknown, as after a crash.
+const WRAPPER: &str = concat!(
+    r#"trap ':' INT QUIT TERM HUP; "#,
+    r#"/bin/sh -c 'echo "$$ $1" >"$EXPMGR_LOG.pid"; shift; exec "$@" </dev/null >>"$EXPMGR_LOG" 2>&1' sh "$$" "$@"; "#,
+    r#"c=$?; trap '' INT QUIT TERM HUP; "#,
+    r#"echo "$c" >"$EXPMGR_LOG.exit.tmp" && /bin/mv -f "$EXPMGR_LOG.exit.tmp" "$EXPMGR_LOG.exit""#,
+);
 
 pub struct LocalExecutor {
     /// Wrap processes that keep the machine awake in `caffeinate -i -s` (macOS)
@@ -73,6 +77,78 @@ fn read_pids(log: &Path) -> Option<(i64, i64)> {
     Some((it.next()??, it.next()??))
 }
 
+/// Format a positive pid as `<digits>\n` into `buf` without allocating (async-signal-safe, for `pre_exec`)
+fn format_pid(mut pid: i64, buf: &mut [u8; 32]) -> &[u8] {
+    let mut i = buf.len() - 1;
+    buf[i] = b'\n';
+    while pid > 0 {
+        i -= 1;
+        buf[i] = b'0' + (pid % 10) as u8;
+        pid /= 10;
+    }
+    &buf[i..]
+}
+
+/// Write `buf` to `fd`, retrying on EINTR (async-signal-safe, for `pre_exec`)
+fn write_all_fd(fd: libc::c_int, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes; `write(2)` is async-signal-safe
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+        } else if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Double-fork in `pre_exec` so the waiter is reparented to init/launchd in its own session without a shell `&` (which
+/// would set SIGINT/SIGQUIT to SIG_IGN). The intermediate child records the waiter's pid in `<log>.waiter` (for
+/// `adopt`), reports it on stdout, and exits; the waiter closes its copies of the server's pipes via `/dev/null` and
+/// resets stop signals to SIG_DFL before `Command` execs `/bin/sh`.
+unsafe fn detach_waiter(waiter_file: &CStr) -> std::io::Result<()> {
+    // SAFETY: called inside `Command::pre_exec`; every syscall below is POSIX async-signal-safe
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid > 0 {
+        let mut buf = [0u8; 32];
+        let line = format_pid(i64::from(pid), &mut buf);
+        let fd = unsafe {
+            libc::open(waiter_file.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666 as libc::c_int)
+        };
+        if fd >= 0 {
+            write_all_fd(fd, line);
+            unsafe { libc::close(fd) };
+        }
+        write_all_fd(libc::STDOUT_FILENO, line);
+        // After `_exit(0)`, the grandchild still holds Rust's CLOEXEC error pipe until it execs `/bin/sh`: if that
+        // exec fails, `spawn()` returns an error even though `<log>.waiter` and the pid on stdout were already written.
+        unsafe { libc::_exit(0) };
+    }
+    // Waiter (grandchild): new session and process group (pgid == sid == pid), detached from the server's pipes
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if devnull < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::dup2(devnull, libc::STDOUT_FILENO) } < 0 || unsafe { libc::dup2(devnull, libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if devnull > libc::STDERR_FILENO {
+        unsafe { libc::close(devnull) };
+    }
+    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+    Ok(())
+}
+
 impl Executor for LocalExecutor {
     fn id(&self) -> &str {
         "local"
@@ -84,7 +160,9 @@ impl Executor for LocalExecutor {
             // A record of an earlier run with the same log (a resume appends to it)
             let _ = std::fs::remove_file(exit_path(&p.log));
             let _ = std::fs::remove_file(pid_path(&p.log));
-            let _ = std::fs::remove_file(waiter_path(&p.log));
+            let waiter = waiter_path(&p.log);
+            let _ = std::fs::remove_file(&waiter);
+            let waiter_cstr = CString::new(waiter.as_os_str().as_bytes()).context("waiter path contains NUL")?;
             let mut argv: Vec<String> = vec![];
             if p.keep_awake && self.caffeinate {
                 argv.extend(["/usr/bin/caffeinate", "-i", "-s"].map(String::from));
@@ -104,13 +182,9 @@ impl Executor for LocalExecutor {
             for (k, v) in &p.env {
                 cmd.env(k, v);
             }
-            // SAFETY: setsid in the child before exec: a new session, so the process group is signalled as a whole
-            // and nothing of the server's terminal reaches it
+            // SAFETY: `detach_waiter` calls only POSIX async-signal-safe syscalls before exec
             unsafe {
-                cmd.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
+                cmd.pre_exec(move || detach_waiter(&waiter_cstr));
             }
             let out = cmd.output().await.context("spawn the process")?;
             let pid: i64 = String::from_utf8_lossy(&out.stdout)
@@ -235,6 +309,62 @@ mod tests {
         // A process of an earlier boot is gone, whatever runs under its pid now
         let earlier = Handle { boot_id: "1".into(), pid: std::process::id() as i64, ..h };
         assert!(matches!(ex.poll(&earlier).await, RunState::Gone { .. }));
+    }
+
+    fn test_python() -> String {
+        std::env::var("EXPMGR_TEST_PYTHON").unwrap_or_else(|_| {
+            crate::settings::main_checkout(Path::new(env!("CARGO_MANIFEST_DIR")))
+                .ok()
+                .map(|root| root.join(".venv/bin/python"))
+                .filter(|p| p.exists())
+                .map_or_else(|| "python3".into(), |p| p.display().to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn sigint_reaches_python_child_and_waiter_records_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = LocalExecutor::new(false);
+        let script = r#"
+import signal, sys, time
+assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, f"SIGINT={signal.getsignal(signal.SIGINT)!r}"
+assert signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL, f"SIGQUIT={signal.getsignal(signal.SIGQUIT)!r}"
+print("ready", flush=True)
+try:
+    time.sleep(30)
+except KeyboardInterrupt:
+    sys.exit(42)
+"#;
+        let py_spec = ProcSpec {
+            argv: vec![test_python(), "-c".into(), script.into()],
+            cwd: dir.path().to_path_buf(),
+            env: vec![],
+            pass: None,
+            log: dir.path().join("run.log"),
+            keep_awake: false,
+        };
+        let h = ex.spawn(&py_spec).await.unwrap();
+        let mut ready = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default().contains("ready") {
+                ready = true;
+                break;
+            }
+            if matches!(ex.poll(&h).await, RunState::Gone { .. }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let log = std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default();
+        assert!(ready, "python did not reach ready (SIGINT/SIGQUIT disposition broken?):\n{log}");
+        assert!(ex.signal(&h, libc::SIGINT).await.unwrap());
+        assert_eq!(wait_gone(&ex, &h).await, Some(42), "python did not exit cleanly on KeyboardInterrupt");
+
+        // A child with default SIGINT disposition also dies on SIGINT and the waiter still records 128 + SIGINT
+        let h = ex.spawn(&spec(dir.path(), "sleep 30")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(ex.signal(&h, libc::SIGINT).await.unwrap());
+        assert_eq!(wait_gone(&ex, &h).await, Some(128 + libc::SIGINT));
     }
 
     #[test]
