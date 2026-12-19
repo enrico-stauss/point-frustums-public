@@ -20,10 +20,10 @@ Data preparation and analysis must not corrupt a running training's inputs, and 
 
 - Slots per (executor, slot), counted from the DB; a job holds its slot until its process is gone.
 - Contract with the process: `EXPMGR_PROGRESS`, `EXPMGR_RESULT`, `out`/`out.partial`, SIGTERM to stop at a safe point, SIGKILL of the group after `kill_after_s`.
-- Locks L1-L4 and the disk check are listed at the top of `locks.rs`; a held job waits, an impossible one fails.
-- An optional `check` (dry run) runs before the start and on request.
+- Locks L1-L4 and the disk check are listed at the top of `locks.rs`; a job held by a lock or another job's disk reservation waits, an impossible one (cannot fit even alone, or invalid location) fails.
+- An optional `check` (dry run) runs before the start and on request; its refreshed `reads`/`writes`/`disk` are persisted before re-gating and spawning under `job_gate_lock`.
 
-Citations: `tools/expmgr/src/jobs.rs:1` (contract), `:479` (jobs tick), `:566` (start), `:617` (finish), `tools/expmgr/src/locks.rs:1` (rules), `:380` (queue gate), `tools/expmgr/src/datasets.rs:1` (descriptors)
+Citations: `tools/expmgr/src/jobs.rs:1` (contract), `:523` (jobs tick), `:662` (start), `:712` (finish), `tools/expmgr/src/locks.rs:1` (rules), `:402` (queue gate), `tools/expmgr/src/datasets.rs:1` (descriptors)
 
 ## Connected to
 
