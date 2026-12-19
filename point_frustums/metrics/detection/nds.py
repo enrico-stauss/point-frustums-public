@@ -94,6 +94,7 @@ class NuScenesDetectionScore(Metric):
         # TODO: Detection Config
         #   - Filter by {range, bike-rack, n_points(targets) == 0}
         #   - max_boxes per sample
+        #   - Compute orientation error for traffic cone only up to 180 deg
         self.annotations = annotations
         self.distance_thresholds = distance_thresholds
         self.tp_threshold = tp_threshold
@@ -103,10 +104,6 @@ class NuScenesDetectionScore(Metric):
         self.min_precision = min_precision
         self.nds_map_weight = nds_map_weight
         self.tag = tag
-        try:
-            self._barrier_class_idx: int | None = annotations.classes.from_name("barrier").value
-        except KeyError:
-            self._barrier_class_idx = None
         self.max_range = None
         if class_ranges is not None:
             names = [annotations.classes.from_index(i).name for i in range(n_classes)]
@@ -184,22 +181,17 @@ class NuScenesDetectionScore(Metric):
                 mask_tp = ~mask_fp
                 target_idx = match_idx[mask_tp]
                 # Append the true positive state
-                tp_class = detections["class"][mask_tp]
-                self._append_list_state(reference="tp_class", threshold=i, data=tp_class)
+                self._append_list_state(reference="tp_class", threshold=i, data=detections["class"][mask_tp])
                 self._append_list_state(reference="tp_score", threshold=i, data=detections["score"][mask_tp])
                 # Append the true positive metrics
                 for metric, specification in self.tp_metrics_specification.items():
                     err_fn = specification["err_fn"]
                     attribute_name = specification["attribute"]
-                    if metric == "orientation" and self._barrier_class_idx is not None:
-                        err = err_fn(
-                            detections[attribute_name][mask_tp],
-                            targets[attribute_name][target_idx],
-                            is_barrier=tp_class == self._barrier_class_idx,
-                        )
-                    else:
-                        err = err_fn(detections[attribute_name][mask_tp], targets[attribute_name][target_idx])
-                    self._append_list_state(reference=f"tp_err_{metric}", threshold=i, data=err)
+                    self._append_list_state(
+                        reference=f"tp_err_{metric}",
+                        threshold=i,
+                        data=err_fn(detections[attribute_name][mask_tp], targets[attribute_name][target_idx]),
+                    )
 
     def _get_cat_state(self, state):
         return dim_zero_cat(getattr(self, state))
@@ -330,15 +322,12 @@ class NuScenesDetectionScore(Metric):
         groups = {"Metrics": {}}
 
         for m in self.log_metrics:
-            groups["Metrics"][f"{self.tag}/{m}"] = [
-                f"{self.tag}/{m}/train",
-                f"{self.tag}/{m}/val",
-                f"{self.tag}/{m}/test",
-            ]
+            groups["Metrics"][f"Metric/{m}"] = [f"Metric/{m}/train", f"Metric/{m}/val", f"Metric/{m}/test"]
 
         class_names = [self.annotations.classes.from_index(i).name for i in range(self.n_classes)]
         for m in self.log_per_class_metrics:
-            groups["Metrics"][f"{self.tag}/{m}"] = [f"{self.tag}/{m}/{c}" for c in class_names]
+            for c in class_names:
+                groups["Metrics"][f"Metric/{m}"] = [f"Metric/{m}/{c}", f"Metric/{m}/{c}"]
 
         return groups
 
@@ -364,3 +353,4 @@ class NuScenesDetectionScore(Metric):
     #  Evaluator on the main worker.
     # TODO: I want to add a switch that enables a full 3D mode (for target assignment, distance computation, etc.)
     # TODO: I should add a strict mode that performs on-the-fly filtering (bike-rack, etc.)
+    # TODO: I need to make the orientation error of Traffic Cones only be calculated up to 180°
