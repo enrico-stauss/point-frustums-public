@@ -234,7 +234,7 @@ impl App {
             let files: Vec<&str> = config_files.iter().map(String::as_str).collect();
             self.resolve_config(worktree, true, &files).await?.check("resolving the config")?.stdout
         };
-        let config = self.manifest().adapter.rewrite_output_paths(&config, run_dir);
+        let config = self.manifest().adapter.rewrite_paths(&config, run_dir, repo);
         let path = worktree.join(config_rel);
         std::fs::create_dir_all(path.parent().context("config path")?)?;
         std::fs::write(&path, config)?;
@@ -296,7 +296,7 @@ impl App {
         if text.trim().is_empty() {
             bail!("the source has no config");
         }
-        Ok(self.manifest().adapter.rewrite_output_paths(&text, &run_dir))
+        Ok(self.manifest().adapter.rewrite_paths(&text, &run_dir, &self.settings.repo))
     }
 
     /// Parameter descriptions of an experiment's config, derived from its own code (python/expmgr/configdocs.py),
