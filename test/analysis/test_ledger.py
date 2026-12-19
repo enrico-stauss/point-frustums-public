@@ -100,3 +100,52 @@ def test_the_ledger_names_its_data_and_rule(tmp_path):
     assert rule["rule"] == "center_distance" and rule["max_distance_m"] == 2.0
     assert rule["classes"] == ["car", "bus"] and rule["class_map"] == {"car": "car", "bus": "bus"}
     assert rule["region"] is None
+
+
+def test_void_cloud_is_dropped_by_frustum_encoder_and_point_pillars():
+    """Ensure that the void probe drops all points in FrustumEncoder and PointPillars with normalized spherical coords."""
+    import torch
+
+    from point_frustums.analysis.ledger import void_cloud
+    from point_frustums.config_dataclasses.point_frustums import (
+        ConfigDecorate,
+        ConfigDiscretize,
+        ConfigReduce,
+        ConfigVectorize,
+    )
+    from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
+    from point_frustums.logging.frames import denormalized_points
+    from point_frustums.models.backbones.frustum_encoder import FrustumEncoder
+
+    channels_in = ["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"]
+    xyz_in_fov = torch.tensor([[10.0, 5.0, -0.4], [-8.0, 12.0, 0.2]])
+    raw = torch.cat((xyz_in_fov, torch.tensor([[25.0, 0.15], [40.0, 0.30]]), cart_to_sph_torch(xyz_in_fov)), dim=1)
+    channels = [2, 3, 4, 5]
+    mean = torch.tensor([-0.6121, 18.2659, 0.2472, 13.51])
+    std = torch.tensor([2.1382, 20.4559, 0.1445, 12.9925])
+    raw[:, channels] = (raw[:, channels] - mean) / std
+    metadata = {"augmentations": {"Normalize": {"lidar": {"channels": channels, "mean": mean, "std": std}}}}
+
+    void = void_cloud(raw, metadata)
+    assert void.shape == (1, 8) and void.dtype == raw.dtype and void.device == raw.device
+
+    # Spherical channels match (x, y, z) after de-normalization, intensity/timestamp are zero, and (x, y) is outside BEV
+    denorm = denormalized_points(void, metadata)
+    assert torch.allclose(denorm[:, 5:8], cart_to_sph_torch(denorm[:, :3]), atol=1e-4)
+    assert torch.allclose(denorm[:, 3:5], torch.zeros(1, 2), atol=1e-5)
+    assert denorm[0, 0].abs() > 51.2 and denorm[0, 1].abs() > 51.2
+
+    # Without Normalize metadata, spherical channels still match (x, y, z)
+    plain = void_cloud(raw, {})
+    assert torch.allclose(plain[:, 5:8], cart_to_sph_torch(plain[:, :3]), atol=1e-4)
+
+    # FrustumEncoder's polar/azimuthal FOV filter drops the point
+    fe = FrustumEncoder(
+        channels_in=channels_in,
+        discretize=ConfigDiscretize(n_splits_azi=4, n_splits_pol=4, fov_azi_deg=(-180, 180), fov_pol_deg=(79.0, 121.0)),
+        decorate=ConfigDecorate(functions=(), channels_out=("z",)),
+        vectorize=ConfigVectorize(layers=(4,)),
+        symmetrize=("max",),
+        reduce=ConfigReduce(layers=(4,)),
+    )
+    assert fe.filter_fov(void).shape[0] == 0
