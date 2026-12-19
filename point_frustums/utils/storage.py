@@ -78,11 +78,18 @@ def write_file(local_path: str, path: str, storage_options: Optional[dict[str, A
     if is_remote(path):
         _provider(path, storage_options).upload_file(local_path, path)
         return
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    # Write to a temporary file first so that readers never see a partially written file
-    tmp = f"{path}.tmp"
-    shutil.copyfile(local_path, tmp)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    # Write to a unique temporary file first so concurrent writers never collide and readers never see partial writes
+    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        shutil.copyfile(local_path, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def write_bytes(data: bytes, path: str, storage_options: Optional[dict[str, Any]] = None) -> None:
