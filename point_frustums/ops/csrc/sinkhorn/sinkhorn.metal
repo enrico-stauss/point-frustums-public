@@ -29,7 +29,7 @@ inline Problem problem(device const int* info, int p) {
 }
 
 // eps, rho_1, rho_2, stop_thr
-inline sinkhorn::Params params(device const float* h) { return sinkhorn::make_params(h[0], h[1], h[2], h[3]); }
+inline sinkhorn::Params params(constant float* h) { return sinkhorn::make_params(h[0], h[1], h[2], h[3]); }
 
 // Sum and max over the threadgroup, returned to all threads; scratch: SIMDS floats
 inline float tg_sum(float x, threadgroup float* scratch, uint sg, uint lane) {
@@ -55,7 +55,7 @@ kernel void sinkhorn_init(
     device float* K [[buffer(2)]],
     device const int* info [[buffer(3)]],
     device const int* blocks [[buffer(4)]],
-    device const float* hyper [[buffer(5)]],
+    constant float* hyper [[buffer(5)]],
     uint blk [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -84,7 +84,7 @@ kernel void sinkhorn_rows(
     device const int* n_iter [[buffer(9)]],
     device const int* info [[buffer(10)]],
     device const int* blocks [[buffer(11)]],
-    device const float* hyper [[buffer(12)]],
+    constant float* hyper [[buffer(12)]],
     uint blk [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -180,7 +180,7 @@ kernel void sinkhorn_columns(
     device int* status [[buffer(7)]],
     device int* n_iter [[buffer(8)]],
     device const int* info [[buffer(9)]],
-    device const float* hyper [[buffer(10)]],
+    constant float* hyper [[buffer(10)]],
     uint prob [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],

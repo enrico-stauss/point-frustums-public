@@ -29,9 +29,11 @@ at::Tensor NMSCpu(const at::Tensor &labels_t, const at::Tensor &scores, const at
   const float dist_thr = static_cast<float>(distance_threshold);
 
   std::vector<float> meta(N * kBoxMetaSize);
-  for (int64_t i = 0; i < N; ++i) {
-    ComputeBoxMeta(boxes_data + 24 * i, meta.data() + kBoxMetaSize * i);
-  }
+  at::parallel_for(0, N, 256, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      ComputeBoxMeta(boxes_data + 24 * i, meta.data() + kBoxMetaSize * i);
+    }
+  });
 
   const auto [order_t, segment_end_t] = ClassSegments(labels_t, scores);
   const int64_t *order = order_t.data_ptr<int64_t>();

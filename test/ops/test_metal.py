@@ -71,6 +71,22 @@ def test_nms_matches_cpu(distance_threshold: float):
     assert keep_cpu.sum() < 400
 
 
+@pytest.mark.parametrize("n", [0, 1, 3, 7, 8, 9, 33])
+def test_nms_small_and_non_multiple_of_eight(n: int):
+    """Ensure that metal.nms with group_size=(32, 8) matches CPU for empty, tiny, and non-multiple-of-8 inputs."""
+    generator = torch.Generator().manual_seed(17 + n)
+    boxes = random_boxes(n, spread=2.0, yaw_only=True, seed=17 + n) if n > 0 else torch.empty((0, 8, 3))
+    labels = (
+        torch.randint(0, 2, (n,), dtype=torch.int32, generator=generator)
+        if n > 0
+        else torch.empty((0,), dtype=torch.int32)
+    )
+    scores = torch.rand(n, generator=generator) if n > 0 else torch.empty((0,))
+    keep_cpu = nms_3d(labels, scores, boxes, 0.3, 1.0)
+    keep_mps = metal.nms(labels.to("mps"), scores.to("mps"), boxes.to("mps"), 0.3, 1.0)
+    assert torch.equal(keep_mps.cpu(), keep_cpu)
+
+
 def test_metal_non_contiguous_inputs_and_async_scratch_safety():
     """Ensure that non-contiguous inputs and scratch buffers remain valid when queued asynchronously on MPS."""
     b1 = random_boxes(32, seed=21)
@@ -100,14 +116,7 @@ def test_metal_non_contiguous_inputs_and_async_scratch_safety():
         go_full[::2], q_full[::2], k_full[::2], v_full[::2], out_c, lse_c, sids, cu, 0.25, 0.0, 0
     )
     out_m, lse_m = metal.segment_attention_forward(
-        q_full.to("mps")[::2],
-        k_full.to("mps")[::2],
-        v_full.to("mps")[::2],
-        sids.to("mps"),
-        cu.to("mps"),
-        0.25,
-        0.0,
-        0,
+        q_full.to("mps")[::2], k_full.to("mps")[::2], v_full.to("mps")[::2], sids.to("mps"), cu.to("mps"), 0.25, 0.0, 0
     )
     dq_m, dk_m, dv_m = metal.segment_attention_backward(
         go_full.to("mps")[::2],
