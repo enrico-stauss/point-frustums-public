@@ -18,9 +18,9 @@ Geometric augmentations must move points, boxes, velocities and camera extrinsic
 
 ## Shape
 
-- Base: `point_frustums/augmentations/augmentations.py:12`, `:87`.
-- Geometric: `RandomFlipHorizontal` (`point_frustums/augmentations/augmentations_geometric.py:15`), `RandomRotate` (`:72`).
-- Other: `Normalize` (`point_frustums/augmentations/augmentations_other.py:43`; mean/std from config), `SubsampleData` (`:76`), `KeepSweeps` (`:120`), `AssignFrustumsToTargets` (`:152`, needed by `points_in_box`).
+- Base: `point_frustums/augmentations/augmentations.py::Augmentation`, `RandomAugmentation`.
+- Geometric: `RandomFlipHorizontal` (`point_frustums/augmentations/augmentations_geometric.py::RandomFlipHorizontal`), `RandomRotate` (`RandomRotate`).
+- Other: `Normalize` (`point_frustums/augmentations/augmentations_other.py::Normalize`; mean/std from config), `SubsampleData` (`SubsampleData`), `KeepSweeps` (`KeepSweeps`), `AssignFrustumsToTargets` (`AssignFrustumsToTargets`, needed by `points_in_box`).
 - Synthetic object insertion is on branch `object-insertion`, not on `main`.
 
 ## Connected to
@@ -33,13 +33,6 @@ Geometric augmentations must move points, boxes, velocities and camera extrinsic
 - **Hits:** `Normalize` mean/std changes the input distribution of every model; flips/rotations must keep velocity and orientation targets consistent.
 - **Does not hit:** validation (augmentations other than Normalize are train-only in the configs).
 
-## Surfaces
-
-| Surface | Role |
-|---|---|
-| `test/augmentations/` | tests |
-
 ## See
 
-- Source: `point_frustums/augmentations/`
 - Finding: [lidar normalization stats](../../findings/2026-12-04-lidar-normalization-stats.md)

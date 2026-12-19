@@ -22,12 +22,10 @@ A spherical grid matches how the lidar samples, so a frustum is never half empty
 - Symmetric functions: `symmetrize_max` (scatter `amax` onto a zero init, so negative maxima clip to 0 on `main`), `symmetrize_mean`, `symmetrize_std`.
 - TFE: self attention within each frustum via the segment-attention op, then a cross attention with one learned query per frustum row (`segment_softmax_pooling`).
 
-Citations: `point_frustums/models/backbones/frustum_encoder.py:473` (FrustumEncoder), `:133` (TFE), `:296` (self attention), `:347` (pooling), `:21` and `:45` (max with zero init), `point_frustums/config_dataclasses/point_frustums.py:104` (ConfigDiscretize), `:179` (ConfigTransformerFrustumEncoder).
+Citations: `point_frustums/models/backbones/frustum_encoder.py::FrustumEncoder`, `TransformerFrustumEncoder` (TFE), `_encoder_block` (self attention), `_pool` (pooling), `symmetrize_max` and `frustum_max` (max with zero init), `point_frustums/config_dataclasses/point_frustums.py::ConfigDiscretize`, `ConfigTransformerFrustumEncoder`.
 
 ## Connected to
 
-- **owns:** decorators, symmetric functions, TFE.
-- **owned-by:** `PointFrustumsBackbone` (`point_frustums/models/backbones/__init__.py:6`).
 - **joins:** [segment-attention](../ops/segment-attention.md); input normalization from [augmentations](../data/augmentations.md) (`Normalize`); decorator `std` values come from the lidar statistics.
 - **looks-like-but-is-not:** the FPN neck ([fpn-neck-head](fpn-neck-head.md)) also works on the grid, but never sees points.
 
@@ -40,10 +38,8 @@ Citations: `point_frustums/models/backbones/frustum_encoder.py:473` (FrustumEnco
 
 | Surface | Role |
 |---|---|
-| `test/models/backbones/` | tests (symmetric functions, decorators, TFE) |
 | `training_logs/attention-probe/probe.py` | reads TFE attention of trained runs (outside the repo) |
 
 ## See
 
-- Source: `point_frustums/models/backbones/frustum_encoder.py`
 - Findings: [max vs mean+std](../../findings/2026-12-01-encoder-capacity-max-vs-meanstd.md), [TFE no gain](../../findings/2026-12-02-tfe-no-gain-over-max.md), [frustum geometry](../../findings/2026-12-08-frustum-geometry.md)

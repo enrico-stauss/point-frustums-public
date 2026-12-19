@@ -22,7 +22,7 @@ produces: []
 
 ## Steps
 
-1. {Cite `{path}:{line}`.}
+1. {Cite `{path}::{Symbol}`.}
 
 ## If you change this
 
@@ -38,4 +38,3 @@ produces: []
 ## See
 
 - Objects: {links}
-- Source: `{path}`

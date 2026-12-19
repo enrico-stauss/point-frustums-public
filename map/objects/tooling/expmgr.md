@@ -3,63 +3,74 @@ type: object
 cluster: tooling
 universe: live
 status: verified
-description: Experiment manager (Rust axum server, web UI, CLI, Python SQLite logger) in tools/expmgr
-verified: 2026-12-14 @ expmgr-callback-slim
+description: Experiment manager (Rust server, web UI, CLI, Python logger) in tools/expmgr - lifecycle, executor and adapter, jobs and locks, run stores
+verified: 2026-12-14 @ 4c7b44b
 entity: tools/expmgr/README.md
 ---
 
 # expmgr
 
-The experiment manager: creates one git worktree and branch per experiment, queues and runs trainings one at a time, logs metrics to SQLite, and renders point clouds, object ledgers and duels in a web UI. It is the live way to run experiments.
+The experiment manager: one git worktree and branch per experiment, a queue that runs one training at a time, detached jobs, a SQLite store per run, and a web UI for charts, point clouds, ledgers and duels. It is the live way to run experiments.
+
+**Read first:** `tools/expmgr/docs/architecture.md` (layers, state chart, restart story, events, jobs, growth path, and in §8 where each concern lives in the code) and `tools/expmgr/README.md` (manifest, adapter, jobs, Data page, workflow, CLI, HTTP API). This card keeps only what those do not say: the reasons, the invariants, the traps, and what a change hits.
 
 ## Why this shape
 
-Experiments must record exactly the code and config that ran, never share the GPU by accident, and stay mergeable: hence a worktree per experiment, a snapshot commit at start, everything an experiment adds under its own `experiments/<group>/<name>/` path, and a single queue.
+- **Exact and mergeable experiments.** An experiment must record exactly the code and config that ran, never share the GPU by accident, and stay mergeable: a worktree per experiment, a snapshot commit at start, everything it adds under its own `experiments/<group>/<name>/`, and a single queue.
+- **Restarts are normal.** The server restarts often while trainings run for days. Trainings and jobs run detached; every multi-step change writes its intent to the DB before the side effect, and `recover` finishes or undoes it at startup ([code-quality](../../processes/code-quality.md), expmgr rules 1-2). One monitoring path: the tick polls every active training, whoever launched it.
+- **Placement is a launch property.** The `Executor` trait is the only way processes are started, polled, signalled and adopted; handles are opaque JSON in the DB, so any executor's processes are re-adopted after a restart. Remote executors come behind the same trait ([architecture decision](../../decisions/2026-12-13-expmgr-architecture.md)).
+- **Framework-agnostic core.** What a training is (argv, config resolver, output keys, checkpoint entries, resume, stop signal) lives in the `[adapter]` of `expmgr.toml`; the core names no dataset, model or framework ([decision](../../decisions/2026-12-14-expmgr-framework-agnostic.md)).
+- **One file per run, one writer.** Each run writes its own `metrics.db`, so runs stay portable and the server stays out of the training loop; only global rank 0 writes (no lock contention, no double records under DDP); the server only reads.
+- **Jobs cannot corrupt a training.** Jobs declare the Locations they read and write (`/path`, `s3://…`, `ssh://alias/path`), so expmgr enforces who may write what without knowing any dataset.
 
-## Shape
+## Conventions
 
-- Code in `tools/expmgr/` on `main`: `src/` (Rust server: `api/` HTTP routes, `app/` lifecycle and scheduler, one module per area, `git.rs` worktrees and snapshots, `auth.rs` device pairing), `web/` (plain JS UI: ES modules in `web/js`, one per page), `python/expmgr/` (`lightning.py` logger and callback, `launch.py`, `importer.py`, `pointcloud.py` frame encoding, `configdocs.py`, `remote.py` stdlib agent run on a remote host over SSH).
-- Lightning side, generic: `ExpmgrLogger` (scalars, hparams, media API `log_image` / `log_pointcloud`) and `ExpmgrCallback` (heartbeats, fit/epoch/validation events, ETA schedule), both configurable in `trainer.logger` / `trainer.callbacks`, appended by `launch.py` if absent (point-frustums' base config lists `ExpmgrLogger` as its only logger; expmgr is a dependency of point-frustums, `tools/expmgr/python` as an editable uv source). expmgr extracts no frames during training: the project pushes them through the logger (point-frustums: `LogFrames`). `EXPMGR_VAL_SAMPLES` / `EXPMGR_TRAIN_PC_EVERY` / `EXPMGR_MAX_POINTS` are deprecated and ignored (one stderr note). The checkpoint render and the ledger are the project's jobs: `point_frustums/analysis/` (`render.py` builds its frames with `logging.frames.build_frame`, `ledger.py`, `cameras.py`), declared in `expmgr.toml` as `[[jobs]]` with `produces = "frames/v1"` / `"ledger/v1"`; the render and ledger routes, buttons and CLI start them by that type (`tools/expmgr/src/app/analysis.rs`). The camera images come through `[[file_roots]]` (`Manifest::root_file`); the core names no dataset there.
-- The point cloud frame type (`pointcloud.py`, `log_pointcloud`, `web/viewer.js`) is dataset-neutral: a byte per named channel (meta `channels`, default and in old frames `["intensity"]`; the viewer colours by any of them), an optional annotated region (meta `region`, e.g. `{"kind": "azimuth_range", "min_deg", "max_deg"}`; points and boxes outside are dimmed and the outside sector hatched) and the dataset id (meta `dataset`). One channel keeps the 8-byte records of before.
-- The Data page (`web/js/data.js`, `web/js/chunks.js`) shows the dataset descriptors (`src/datasets.rs` passes a copy's fields through; the per-chunk lists stay in the descriptor): the terms, per stream a **Groups** card (per catalog group, one build run named by the parts it covered: those parts with their labels, chunks and samples, group-wise Sync…/Remove…, and per copy one fixed-length bar with one stripe per chunk, a stretch per split as wide as its share, underlined in the split's neon colour (one legend per card); a click on a stretch or underline toggles that group×split in the selection, a legend entry the split in every group (in the open group's header: in that group only); below, the parts no copy holds; without a catalog a Parts card), a click on a group opens its chunk view over the page (one box per chunk and copy per split; present, missing, conflict), a selection (the other chunks fade) and a pane at the bottom with its details, its objects per class and the actions **Sync to** / **Remove from** with the copies to tick (asks twice for the last copy; an absent copy is a sync target; a chunk with a pending job is striped and left out of new actions; the buttons say "Starting…" until the jobs exist). The server refuses a job request like a queued or running one (also while its check runs) and describes once after a run of jobs on the same copies, and **Build** / **Add parts**. These start the project's jobs `data.sync`, `data.remove`, `nuscenes.build` by kind, named in one place (`DATA_JOBS` in `chunks.js`, temporary until the manifest names them, see [temporary](../../temporary.md)); one job per split, with the chunk names, never an empty list.
-- `importer.py` (TensorBoard events to a metrics store) is core and generic; only the discovery of legacy runs in `training_logs/` is specific to this repo.
-- Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree. One baseline per group.
-- Server port 8770. Trainings and jobs run detached; a restarted server adopts them, and finishes or undoes launches, stops and rebases it was in the middle of. Use the CLI with JSON output for agent work.
-- State: `training_logs/expmgr/` (central DB, extension cache, imported legacy runs).
-- Events: every status change of an experiment or job and the queue's hold are rows of `events` (SQLite triggers); agents wait on `expmgr watch --until KINDS` (one JSON line, then exit) through a watcher subagent, see [agents in the loop](../../decisions/2026-12-14-expmgr-agents-in-the-loop.md).
+- Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree; one baseline per group.
+- Port 8770; state in `training_logs/expmgr/` (central DB, extension cache, imported legacy runs). Agents use the CLI with JSON output.
+- Statuses: `creating, draft, queued, preparing, running, stopping, finished, failed, stopped, interrupted, error`, and `imported` for read-only TensorBoard rows. Editable: draft, queued, error; active: preparing, running, stopping.
+- Every status change of an experiment or job, and the queue's hold, is a row of `events` (SQLite triggers); agents wait on `expmgr watch --until KINDS` through a watcher subagent ([agents in the loop](../../decisions/2026-12-14-expmgr-agents-in-the-loop.md)).
 
-## Parts
+## Invariants and traps
 
-| Card | What |
-|---|---|
-| [expmgr-lifecycle](expmgr-lifecycle.md) | statuses, queue tick, finalize, resume/restart, restart recovery |
-| [expmgr-executor](expmgr-executor.md) | where processes run; the seam for remote hosts and framework adapters |
-| [expmgr-jobs-locks](expmgr-jobs-locks.md) | detached jobs, slots, locks on data Locations, disk check |
-| [expmgr-store](expmgr-store.md) | the per-run metrics store and the Python side that writes it |
+- **Tick order:** finalize gone trainings, escalate stops by age, then start the queue head only if nothing is active, the queue is not on hold, no outside training runs and no job writes what it reads.
+- **`finalize` takes the strongest evidence:** the run's own record, then the exit code, then absence.
+- **Resume** refuses when the worktree differs from the run's snapshot; **Restart** keeps the old run as `run.<status>-<time>`; interrupted trainings found at startup hold the queue until the user resumes or releases them.
+- **Local handles** are pid + boot id + start time; a pid of another boot is never alive (boot ids compared with a tolerance). The waiter shell starts the process in its own group and writes `<log>.pid` and, atomically, `<log>.exit`.
+- **Relative data paths:** the config keys in `[adapter].path_keys` (point-frustums: `streaming_data_root`, `data_root`, `streaming_cache_dir`) are resolved against the repository root when an experiment is created or a config is taken over, since trainings run in a worktree; experiments created before this keep the paths they stored.
+- **Adapter leaks still outside the adapter:** `procs.rs` recognises outside trainings by `expmgr.launch` / `--print_config`; the checkpoint jobs accept `.ckpt` only; the TensorBoard import reads `lightning_logs`; `configdocs` reads LightningCLI configs.
+- **Job contract:** `EXPMGR_PROGRESS`, `EXPMGR_RESULT`, `out` / `out.partial`, SIGTERM stops at a safe point, SIGKILL of the group after `kill_after_s`. A job holds its slot until its process is gone; locks L1-L4 and the disk check are listed at the top of `locks.rs`; a held job waits, an impossible one fails; an optional `check` (dry run) runs before the start.
+- **Project side:** point-frustums' base config lists `ExpmgrLogger` as its only logger; `launch.py` appends the logger and `ExpmgrCallback` if absent, redirects outputs into `EXPMGR_RUN_DIR`, applies `EXPMGR_RESUME` and saves config.yaml through `SaveConfigToLoggerDir` (also used by `point_frustums/__main__.py`). expmgr extracts no frames: the project pushes them through the logger (`LogFrames`, [logging](logging.md)). `EXPMGR_VAL_SAMPLES` / `EXPMGR_TRAIN_PC_EVERY` / `EXPMGR_MAX_POINTS` are deprecated and ignored.
+- **Render and ledger are project jobs:** `point_frustums/analysis/` declared as `[[jobs]]` with `produces = "frames/v1"` / `"ledger/v1"`; the routes start them by that type. Camera images come through `[[file_roots]]`.
+- **Point cloud frames** are dataset-neutral: a byte per named channel (meta `channels`, default `["intensity"]`), an optional annotated `region` (outside is dimmed and hatched), and the `dataset` id.
+- **Run data record:** at train start the callback writes meta `datasets` (id, stream, uri, split fingerprints, weight, and per cataloged split the chunks read as `[[name, sha256], ...]`) from the local litdata streams named in the config's `data` block; a cataloged split's fingerprint is its chunk-hash fingerprint, else the sha1 of its `index.json`; a selection names its chunks by `selected_chunks()`. A resume keeps the first record and logs `datasets_changed`.
+- **The Data page** names the project's data jobs in one place (`DATA_JOBS`, temporary, see [temporary](../../temporary.md)); its layout is in the README section "Datasets".
 
-For people: `tools/expmgr/docs/architecture.md` (layers, state chart, restart story, growth path).
+Citations: `tools/expmgr/src/app/queue.rs::tick`, `tools/expmgr/src/app/lifecycle.rs::recover`, `finalize`, `resume`, `restart`, `tools/expmgr/src/app/rebase.rs::recover_rebases`, `tools/expmgr/src/settings.rs::lock_state`, `tools/expmgr/src/executor/mod.rs::Executor`, `RunState`, `tools/expmgr/src/executor/local.rs::same_boot`, `adopt`, `tools/expmgr/src/adapter.rs::Adapter`, `tools/expmgr/src/jobs.rs::jobs_tick`, `start_job`, `finish_job`, `tools/expmgr/src/locks.rs::queue_gate`, `tools/expmgr/python/expmgr/store.py::SCHEMA_VERSION`, `MetricsStore`, `tools/expmgr/python/expmgr/lightning.py::ExpmgrCallback`
 
 ## Connected to
 
-- **joins:** [configs](../data/configs.md) (validation with `--print_config`, config diff vs baseline), [training-logs](training-logs.md) (worktrees, imported runs), [point-frustums-runtime](../model/point-frustums-runtime.md) (logged tag names, checkpoints for ledgers and renders).
+- **joins:** [configs](../data/configs.md) (validation with `--print_config`, config diff vs baseline), [training-logs](training-logs.md) (worktrees, imported runs), [point-frustums-runtime](../model/point-frustums-runtime.md) (logged tag names, checkpoints for ledgers and renders), [nuscenes-data](../data/nuscenes-data.md) (the stream directory and its `dataset.json`, the data jobs), [logging](logging.md) (frames).
 - **looks-like-but-is-not:** the older status dashboard `training_logs/dashboard/` (port 8765, gitignored), which expmgr supersedes.
-- **decided:** expmgr owns the media types (frame, image, camera view, ledger), their writers and views; producers live in the project ([decision](../../decisions/2026-12-15-media-types-and-canonical-sample.md)).
 
 ## If you change this
 
 - **Rules:** [code-quality](../../processes/code-quality.md), section expmgr.
-- **Hits:** the queue and every running experiment's monitoring; imported legacy runs depend on their `training_logs/code-*` worktrees to render. Renders and ledgers run `point_frustums.analysis` from the experiment's own code: an experiment whose worktree predates the move (no `point_frustums/analysis`, no `point_frustums/logging`) cannot build them (ModuleNotFoundError in the job log). Frames during training appear only for experiments whose config lists the project's frame callback.
-- **Does not hit:** training numerics (it only adds a logger and a callback; neither reads the model or the batch).
+- **Hits:**
+  - the lifecycle, scheduler or recovery: every running and queued experiment; a new window between two writes needs a test that restarts the server inside it;
+  - the executor or adapter: adoption of every training and job after a restart, every training's command line, config resolution, which checkpoint a resume takes, the stop signal (point-frustums uses the LightningCLI defaults), and the planned remote executor;
+  - jobs and locks: the queue gate (L4), every job kind in `expmgr.toml`; a job that writes what a running training reads must declare it in `writes`;
+  - the store schema: every chart and the progress and ETA of running trainings; old runs if the schema changes incompatibly (bump `SCHEMA_VERSION`);
+  - a renamed status or event: waiting watchers stop silently;
+  - renders and ledgers run `point_frustums.analysis` from the experiment's own code: a worktree that predates it fails with ModuleNotFoundError in the job log; imported legacy runs need their `training_logs/code-*` worktrees.
+- **Does not hit:** training numerics (expmgr adds a logger and a callback; neither reads the model or the batch).
 
 ## Surfaces
 
 | Surface | Role |
 |---|---|
-| user (browser, phone) | runs and compares experiments |
-| agents | `expmgr` CLI: `new`, `config-diff`, `rebase`, `validate`, `start`, `scalars`, `log` |
+| user (browser, phone) | runs and compares experiments, the Data page |
+| agents | the `expmgr` CLI (`new`, `config-diff`, `rebase`, `validate`, `start`, `scalars`, `log`, `watch`); README "For agents" |
 
 ## See
 
-- Source: `tools/expmgr/README.md` (sections "Workflow", "For agents", "CLI")
-- Process: [code-quality](../../processes/code-quality.md)
-- Decision: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md), [expmgr architecture](../../decisions/2026-12-13-expmgr-architecture.md), [framework-agnostic](../../decisions/2026-12-14-expmgr-framework-agnostic.md), [remote checkpoints](../../decisions/2026-12-14-expmgr-remote-checkpoints-come-home.md)
+- Decisions: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md), [architecture](../../decisions/2026-12-13-expmgr-architecture.md), [framework-agnostic](../../decisions/2026-12-14-expmgr-framework-agnostic.md), [remote checkpoints](../../decisions/2026-12-14-expmgr-remote-checkpoints-come-home.md), [media types](../../decisions/2026-12-15-media-types-and-canonical-sample.md)

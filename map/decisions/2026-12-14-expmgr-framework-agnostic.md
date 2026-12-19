@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-14
 description: expmgr must stay connectable to any training framework; a JAX setup is the yardstick (not planned to be built)
-related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr-executor.md, ../objects/tooling/expmgr-store.md]
+related: [2026-12-13-expmgr-architecture.md, ../objects/tooling/expmgr.md]
 superseded_by:
 ---
 

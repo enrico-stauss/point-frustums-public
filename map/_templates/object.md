@@ -20,12 +20,10 @@ entity: {path to the owning file}
 
 - {keys, constraints, or owning files}
 
-Citations: `{path}:{line}`
+Citations: `{path}::{Symbol}`
 
 ## Connected to
 
-- **owns:**
-- **owned-by:**
 - **joins:**
 - **looks-like-but-is-not:**
 
@@ -36,10 +34,12 @@ Citations: `{path}:{line}`
 
 ## Surfaces
 
+{Only readers and writers outside the code and its tests (expmgr, scripts, the user); drop the section if none.}
+
 | Surface | Role |
 |---|---|
-| {who} | {reads / writes / none} |
+| {who} | {reads / writes} |
 
 ## See
 
-- Source: `{path}`
+- {Findings and decisions about this object}

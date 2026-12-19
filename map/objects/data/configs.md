@@ -18,7 +18,7 @@ One resolved YAML per run is the full record of what ran; expmgr stores exactly 
 
 ## Shape
 
-- Model and assignment dataclasses: `point_frustums/config_dataclasses/point_frustums.py` (TargetAssignment `:61`, discretization `:104`, TFE `:179`).
+- Model and assignment dataclasses: `point_frustums/config_dataclasses/point_frustums.py::TargetAssignment`, `ConfigDiscretize`, `ConfigTransformerFrustumEncoder`.
 - Dataset: `point_frustums/config_dataclasses/dataset.py`; FPN levels: `point_frustums/config_dataclasses/fpn.py`.
 - The repo defaults are the baseline of the series after cmp ([decision](../../decisions/2026-12-09-next-series-baseline.md)): cmp-max-muon's settings (Muon, FPN l0-l3 at 64 channels, unshared heads, quality-mass k, LIDAR_TOP frame, weighted sampling, the exact normalization statistics) with 56x480 square 0.75 deg frustums (polar 79..121 deg; 32x480 beam-aligned until 2026-12-11), l1-l3 halving both axes, and ub 4 / lb 1.6. The cmp series ran on 40x360 (polar 80..120 deg) with ub 2 / lb 0.8.
 - Trainer: the callback `point_frustums.logging.LogFrames` (frames: train every 2000 steps, validation samples 0/1000/2000; [logging](../tooling/logging.md)); `ExpmgrLogger` the only logger (no TensorBoard, user's call 2026-12-16; no W&B, 2026-12-10; its `version_N` holds the checkpoints and `config.yaml`; `LogLayout` only writes TensorBoard's chart layout, so it is not listed either), no LSUV initialization; checkpoints of the best validation NDS and the last epoch, as in the cmp series. OneCycle ends at 1e-6 (`final_div_factor: 100` at lr 5e-3).
@@ -40,7 +40,3 @@ One resolved YAML per run is the full record of what ran; expmgr stores exactly 
 | Surface | Role |
 |---|---|
 | expmgr `configdocs.py` | reads dataclass docstrings to describe parameters |
-
-## See
-
-- Source: `configs/`

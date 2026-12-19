@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-13
 description: expmgr's architecture is fixed ahead (A1-A11) - one tool from laptop to cluster, built only as far as needed now
-related: [../objects/tooling/expmgr.md, ../objects/tooling/expmgr-executor.md, 2026-12-14-expmgr-framework-agnostic.md, 2026-12-14-expmgr-remote-checkpoints-come-home.md]
+related: [../objects/tooling/expmgr.md, 2026-12-14-expmgr-framework-agnostic.md, 2026-12-14-expmgr-remote-checkpoints-come-home.md]
 superseded_by:
 ---
 

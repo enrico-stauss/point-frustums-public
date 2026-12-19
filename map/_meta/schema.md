@@ -26,6 +26,6 @@ Clusters of `objects/`: `model`, `ops`, `data`, `tooling`. Add a cluster only wh
 
 - Slugs are kebab-case. Records start with the ISO date: `2026-12-02-tfe-no-gain-over-max.md`; the file name is the record's id.
 - Runs are named by their expmgr id `<group>/<name>` (e.g. `cmp/cmp-mean`) or their legacy `training_logs/<name>` directory.
-- Paths to code are repo-relative in backticks (`point_frustums/ops/nms.py:6`). Paths into `training_logs/` are machine-local evidence: backticks, never markdown links.
+- Paths to code are repo-relative in backticks (`point_frustums/ops/nms.py::nms_3d`). Paths into `training_logs/` are machine-local evidence: backticks, never markdown links.
 - No personal details, credentials, host addresses or private links in any map file.
 - Quote a `description:` that contains ` #`: `index.py` strips YAML comments.

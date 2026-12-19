@@ -11,7 +11,7 @@ superseded_by:
 
 ## Decision
 
-`symmetrize_max` initialized the output with zeros, so negative maxima clipped to 0 (49% of pooled maxima in cmp-max). Fixed with `include_self=False` in 7320cf8 on `nms-half-diagonal`. The user considers it irrelevant and wants it committed with the NMS chain, without an isolated run. `main` still has the old behavior (`point_frustums/models/backbones/frustum_encoder.py:45`).
+`symmetrize_max` initialized the output with zeros, so negative maxima clipped to 0 (49% of pooled maxima in cmp-max). Fixed with `include_self=False` in 7320cf8 on `nms-half-diagonal`. The user considers it irrelevant and wants it committed with the NMS chain, without an isolated run. `main` still has the old behavior (`point_frustums/models/backbones/frustum_encoder.py::frustum_max`).
 
 ## Why
 

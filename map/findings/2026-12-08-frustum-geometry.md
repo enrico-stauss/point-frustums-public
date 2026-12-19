@@ -23,7 +23,7 @@ cmp experiment configs (`n_splits_azi: 360`, `sweeps: 10`); point counts from th
 
 ## Caveats
 
-The `main` default config is 480 x 40 with polar 60..100 deg (`configs/models/point_frustums.yaml:14`), not this. The segment-attention ReadMe quotes 32-52 points on *average* per nonempty frustum on mini: a mean over a skewed distribution on a different subset; not directly comparable.
+The `main` default config is 480 x 40 with polar 60..100 deg (`configs/models/point_frustums.yaml` at the time), not this. The segment-attention ReadMe quotes 32-52 points on *average* per nonempty frustum on mini: a mean over a skewed distribution on a different subset; not directly comparable.
 
 ## Implies
 
