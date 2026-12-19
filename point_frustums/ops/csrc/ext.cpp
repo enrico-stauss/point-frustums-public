@@ -43,6 +43,14 @@ bool has_cuda() {
 #endif
 }
 
+bool has_openmp() {
+#ifdef _OPENMP
+  return true;
+#else
+  return false;
+#endif
+}
+
 // similar to
 // https://github.com/pytorch/pytorch/blob/master/aten/src/ATen/Version.cpp
 std::string get_compiler_version() {
@@ -72,6 +80,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("get_compiler_version", &get_compiler_version, "get_compiler_version");
   m.def("get_cuda_version", &get_cuda_version, "get_cuda_version");
   m.def("has_cuda", &has_cuda, "has_cuda");
+  m.def("has_openmp", &has_openmp, "has_openmp");
 }
 
 TORCH_LIBRARY(point_frustums, m) {
