@@ -1493,6 +1493,8 @@ fn exit_code_is_read_after_a_restart() {
     rt2.block_on(async {
         let e = h.wait_status("g/x", &["interrupted", "failed", "finished"], 30).await;
         assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("failed"), Some(5)), "{e}");
+        // Plain non-zero crash (not an outside stop / reboot): finalized as failed without holding the queue
+        assert_eq!(h.get("/api/system").await["queue_hold"], Value::Null);
     });
     drop(h);
     rt2.shutdown_background();
@@ -2346,4 +2348,64 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let scalars = h.get("/api/experiments/n/a/scalars?tags=loss").await;
     let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
     assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
+}
+
+/// A launch cut short by a reboot (spawn wrote `.waiter`, then machine died before handle was stored): the next server
+/// adopts it, polls it as gone/interrupted, and holds the queue so later queued experiments do not start ahead of it
+#[test]
+fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
+    let repo = project();
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness(repo.path()));
+    let (run_dir, worktree) = rt1.block_on(async {
+        for name in ["w", "q"] {
+            let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
+            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        }
+        let e = h.get("/api/experiments/g/w").await;
+        (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt1.shutdown_background();
+
+    // g/w was Preparing and spawned its process, g/q was waiting in the queue
+    {
+        let db = expmgr::db::Db::open(&db_path).unwrap();
+        db.update("g/w", &[("status", "preparing".to_string().into()), ("queued_at", (expmgr::db::now() - 1.0).into())]).unwrap();
+        db.enqueue("g/q").unwrap();
+    }
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let spec = ProcSpec {
+        argv: ["/bin/sh", "-c", "sleep 30"].map(String::from).into(),
+        cwd: worktree,
+        log: run_dir.join("run.log"),
+        ..Default::default()
+    };
+    let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
+    // Machine reboot / hard crash before handle was persisted: waiter dies without writing `.exit`
+    expmgr::procs::signal_tree(spawned.pid, libc::SIGKILL);
+    for _ in 0..100 {
+        if !expmgr::procs::alive(spawned.pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!run_dir.join("run.log.exit").exists());
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness(repo.path()));
+    rt2.block_on(async {
+        let w = h.wait_status("g/w", &["interrupted", "failed", "finished"], 30).await;
+        assert_eq!(w["status"], "interrupted", "{w}");
+        let sys = h.get("/api/system").await;
+        assert_eq!(sys["queue_hold"]["reason"], "interrupted", "{sys}");
+        assert_eq!(sys["queue_hold"]["experiments"], json!(["g/w"]), "{sys}");
+        // Because the queue is held, g/q must not have started
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+    });
+    drop(h);
+    rt2.shutdown_background();
 }
