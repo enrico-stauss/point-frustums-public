@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Recompute time-dependent progress (running/stalled phase and ETA) after this many seconds without a store write
+const PROGRESS_CACHE_TTL: f64 = 10.0;
+
 /// The run's own record (the `meta` table of its metrics store: status, exit code, config, ...); empty without one
 pub fn run_record(e: &Experiment) -> std::collections::BTreeMap<String, Value> {
     e.metrics_db
@@ -404,6 +407,10 @@ impl App {
     }
 
     pub fn progress(&self, e: &Experiment, alive: Option<bool>) -> Option<metrics::Progress> {
+        self.progress_at(e, alive, now())
+    }
+
+    pub(super) fn progress_at(&self, e: &Experiment, alive: Option<bool>, at: f64) -> Option<metrics::Progress> {
         let path = e.metrics_db.as_deref()?;
         let mtime = |p: &str| {
             std::fs::metadata(p)
@@ -416,30 +423,107 @@ impl App {
         if stamp == 0 {
             return None;
         }
-        // Cached until the store changes; a running ETA is recomputed at most every 10 s anyway
+        // Cached until the store changes, or until PROGRESS_CACHE_TTL passes for runs whose phase/ETA depends on time
         {
             let cache = self.progress_cache.lock().unwrap();
-            if let Some(((st, al), p)) = cache.get(path) {
-                if *st == stamp && *al == alive {
-                    return Some(p.clone());
+            if let Some(entry) = cache.get(path) {
+                let time_dependent = alive == Some(true)
+                    || matches!(entry.progress.phase.as_str(), "training" | "validating" | "stalled");
+                let fresh = !time_dependent || (0.0..PROGRESS_CACHE_TTL).contains(&(at - entry.cached_at));
+                if entry.stamp == stamp && entry.alive == alive && fresh {
+                    return Some(entry.progress.clone());
                 }
             }
         }
         let conn = metrics::open(Path::new(path)).ok()?;
-        let p = metrics::progress(&conn, alive, now()).ok()?;
-        self.progress_cache.lock().unwrap().insert(path.to_string(), ((stamp, alive), p.clone()));
+        let p = metrics::progress(&conn, alive, at).ok()?;
+        self.progress_cache
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), CachedProgress { stamp, alive, cached_at: at, progress: p.clone() });
         Some(p)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn test_app() -> (tempfile::TempDir, Arc<App>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("expmgr.toml"), "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n").unwrap();
+        let mut s = Settings::new(dir.path()).unwrap();
+        s.caffeinate = false;
+        let app = App::new(s).unwrap();
+        (dir, app)
+    }
+
+    fn write_metrics_db(path: &Path, status: &str, last_beat: f64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(crate::metrics::tests::SCHEMA).unwrap();
+        conn.execute("INSERT INTO meta VALUES ('status', ?)", [json!(status).to_string()]).unwrap();
+        let schedule = json!({"max_epochs": 2, "num_training_batches": 100, "estimated_stepping_batches": 200, "accumulate_grad_batches": 1});
+        conn.execute("INSERT INTO meta VALUES ('schedule', ?)", [schedule.to_string()]).unwrap();
+        conn.execute("INSERT INTO progress VALUES (?, 1, 0, 'train', 1, 100)", [last_beat - 2.0]).unwrap();
+        conn.execute("INSERT INTO progress VALUES (?, 2, 0, 'train', 2, 100)", [last_beat]).unwrap();
+    }
+
     #[test]
     fn crashes_are_not_interruptions() {
-        use super::stopped_from_outside;
         assert!(stopped_from_outside(None), "killed hard or a reboot");
         assert!(stopped_from_outside(Some(143)) && stopped_from_outside(Some(137)), "SIGTERM, SIGKILL");
         assert!(!stopped_from_outside(Some(1)), "a plain error exit");
         assert!(!stopped_from_outside(Some(139)) && !stopped_from_outside(Some(134)), "SIGSEGV, SIGABRT");
+    }
+
+    #[test]
+    fn stalled_run_expires_progress_cache() {
+        let (_dir, app) = test_app();
+        let run_dir = app.settings.experiment_dir("g/a").join("run");
+        let db_path = run_dir.join("metrics.db");
+        let t0 = 1_700_000_000.0;
+        write_metrics_db(&db_path, "running", t0);
+
+        app.db()
+            .insert_managed("g/a", "c.yaml", "", None, "main", "exp/g/a", "/w", run_dir.to_str().unwrap(), &json!({}))
+            .unwrap();
+        let e = app.get("g/a").unwrap();
+
+        let p1 = app.progress_at(&e, Some(true), t0 + 1.0).unwrap();
+        assert_eq!(p1.phase, "training");
+
+        // Within TTL, the cached entry is reused without recomputing
+        let p_cached = app.progress_at(&e, Some(true), t0 + 1.0 + PROGRESS_CACHE_TTL - 1.0).unwrap();
+        assert_eq!(p_cached.phase, "training");
+        assert_eq!(app.progress_cache.lock().unwrap()[e.metrics_db.as_deref().unwrap()].cached_at, t0 + 1.0);
+
+        // After > 60 s with no file change, ETA advances once the cache TTL expires
+        let p_eta = app.progress_at(&e, Some(true), t0 + 120.0).unwrap();
+        assert_eq!(p_eta.phase, "training");
+        assert!(p_eta.eta.unwrap() > p1.eta.unwrap(), "expected ETA to shift forward: {p1:?} vs {p_eta:?}");
+
+        // After > STALL_AFTER with no file change, the run transitions to stalled
+        let p_stalled = app.progress_at(&e, Some(true), t0 + metrics::STALL_AFTER + 5.0).unwrap();
+        assert_eq!(p_stalled.phase, "stalled");
+
+        // An imported/unreachable run (alive = None) also expires once its heartbeat ages past STALL_AFTER
+        let imp_db = app.settings.imported_dir().join("old/metrics.db");
+        write_metrics_db(&imp_db, "imported", t0);
+        let mut imp = e.clone();
+        imp.metrics_db = Some(imp_db.display().to_string());
+        assert_eq!(app.progress_at(&imp, None, t0 + 1.0).unwrap().phase, "training");
+        assert_eq!(app.progress_at(&imp, None, t0 + metrics::STALL_AFTER + 5.0).unwrap().phase, "imported");
+        // Once in the terminal imported phase, it stays cached past TTL
+        assert_eq!(app.progress_at(&imp, None, t0 + metrics::STALL_AFTER + 100.0).unwrap().phase, "imported");
+        assert_eq!(
+            app.progress_cache.lock().unwrap()[imp.metrics_db.as_deref().unwrap()].cached_at,
+            t0 + metrics::STALL_AFTER + 5.0
+        );
+
+        // An inactive run (alive = Some(false)) stays cached past TTL while the store is unchanged
+        assert_eq!(app.progress_at(&e, Some(false), t0 + 1.0).unwrap().phase, "unknown");
+        assert_eq!(app.progress_at(&e, Some(false), t0 + 1000.0).unwrap().phase, "unknown");
+        assert_eq!(app.progress_cache.lock().unwrap()[e.metrics_db.as_deref().unwrap()].cached_at, t0 + 1.0);
     }
 }
