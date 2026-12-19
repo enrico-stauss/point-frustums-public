@@ -186,7 +186,6 @@ impl App {
             self.set_ignored_runs(&runs)?;
         }
         self.db().delete(&e.name)?;
-        self.evict_progress(e);
         Ok(())
     }
 }

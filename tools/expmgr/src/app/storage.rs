@@ -78,7 +78,6 @@ impl App {
             }
         }
         self.db().delete(name)?;
-        self.evict_progress(&e);
         Ok(())
     }
 }
