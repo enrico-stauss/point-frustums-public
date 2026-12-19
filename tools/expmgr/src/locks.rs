@@ -6,9 +6,8 @@
 //!   URIs by path component within the same scheme and host. Across schemes nothing overlaps.
 //! - L1: a job's writes may not overlap what another started job reads or writes, nor its reads what one writes.
 //! - L2: a job's writes may not overlap a location in the resolved config (or a file linked into the worktree) of an
-//!   experiment that is queued, preparing, running or stopping. Absolute paths, `s3://` and `ssh://` URIs count under
-//!   any key; relative paths under path-like keys (`*_root`, `*_dir`, `*_path` except `class_path`, ...), explicit
-//!   `./`/`../`/`~/` paths, or existing slash-separated paths resolve against the repository root.
+//!   experiment that is queued, preparing, running or stopping. No config key is hard-coded: every string that is a
+//!   location counts.
 //! - L3: a job that writes does not start while a training outside of expmgr runs (what it reads is unknown).
 //! - L4 (the scheduler, `App::queue_gate`): the queue head does not start while a started job writes what it reads.
 //! - Disk: per filesystem, the job's needs plus the reservations of the started jobs plus `[locks].disk_margin_gb` must
@@ -56,23 +55,6 @@ impl Location {
         p.is_absolute().then(|| Location::Local(canonical(p)))
     }
 
-    /// Like `parse`, also resolving a relative local path (or `~/...`) against `base`
-    pub fn parse_in(s: &str, base: &Path) -> Option<Self> {
-        if let Some(loc) = Self::parse(s) {
-            return Some(loc);
-        }
-        let s = s.trim();
-        if s.is_empty() || s.contains('\n') || s.contains("://") {
-            return None;
-        }
-        let p = if let Some(rest) = s.strip_prefix("~/") {
-            PathBuf::from(std::env::var_os("HOME")?).join(rest)
-        } else {
-            base.join(s)
-        };
-        p.is_absolute().then(|| Location::Local(canonical(&p)))
-    }
-
     /// One lies inside the other, or they are the same
     pub fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
@@ -92,7 +74,7 @@ impl Location {
 
 /// `..` and `.` resolved lexically, then the longest existing ancestor canonicalised: a location that does not exist yet
 /// (a job's output) compares like one that does
-fn canonical(p: &Path) -> PathBuf {
+pub(crate) fn canonical(p: &Path) -> PathBuf {
     let mut lexical = PathBuf::new();
     for c in p.components() {
         match c {
@@ -119,83 +101,24 @@ fn canonical(p: &Path) -> PathBuf {
     }
 }
 
-/// Generic YAML keys whose string values name filesystem locations (excludes Python `class_path` and logger `sub_dir`)
-fn is_path_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if matches!(k.as_str(), "class_path" | "sub_dir") {
-        return false;
-    }
-    matches!(
-        k.as_str(),
-        "path" | "paths" | "dir" | "dirs" | "root" | "roots" | "dirpath" | "uri" | "uris" | "location" | "locations"
-    ) || ["_root", "_roots", "_dir", "_dirs", "_path", "_paths", "_uri", "_uris", "_location", "_locations"]
-        .iter()
-        .any(|suffix| k.ends_with(suffix))
-}
-
-/// Whether a non-absolute YAML string is a relative path rather than a metric tag (`Metric/NDS/val`) or identifier
-fn is_relative_location(key: Option<&str>, s: &str, base: &Path) -> bool {
-    let s = s.trim();
-    if s.is_empty() || s.contains('\n') || s.contains("://") {
-        return false;
-    }
-    if s.starts_with("./") || s.starts_with("../") || s.starts_with("~/") {
-        return true;
-    }
-    if key.is_some_and(is_path_key) {
-        return true;
-    }
-    // Under any other key (e.g. a map of dataset versions to directories): a slash-separated path that exists on disk
-    s.contains('/') && base.join(s).exists()
-}
-
-/// The locations a config names: every absolute path, `s3://` or `ssh://` URI, plus relative path locations resolved
-/// against `base` (canonicalised; `.` and ancestors of `base` are ignored so they never lock the whole repository)
-pub fn locations_in(text: &str, base: &Path) -> Vec<String> {
-    fn walk(
-        v: &serde_yaml::Value,
-        key: Option<&str>,
-        base: &Path,
-        base_canon: &Path,
-        seen: &mut Vec<Location>,
-        out: &mut Vec<String>,
-    ) {
+/// The locations a config names: every string value that is a location, whatever its key
+pub fn locations_in(text: &str) -> Vec<String> {
+    fn walk(v: &serde_yaml::Value, out: &mut Vec<String>) {
         match v {
             serde_yaml::Value::String(s) => {
-                let (loc, rendered) = if let Some(loc) = Location::parse(s) {
-                    (loc, s.trim().to_string())
-                } else if is_relative_location(key, s, base) {
-                    let Some(loc) = Location::parse_in(s, base) else { return };
-                    let Location::Local(ref p) = loc else { return };
-                    // A relative path resolving to `base` itself or an ancestor (`.`, `..`) would lock the whole repo
-                    if base_canon.starts_with(p) {
-                        return;
-                    }
-                    let rendered = p.display().to_string();
-                    (loc, rendered)
-                } else {
-                    return;
-                };
-                if !loc.is_root() && !seen.contains(&loc) {
-                    seen.push(loc);
-                    out.push(rendered);
+                if Location::parse(s).is_some_and(|l| !l.is_root()) && !out.contains(s) {
+                    out.push(s.clone());
                 }
             }
-            serde_yaml::Value::Sequence(xs) => xs.iter().for_each(|x| walk(x, key, base, base_canon, seen, out)),
-            serde_yaml::Value::Mapping(m) => {
-                for (k, x) in m {
-                    walk(x, k.as_str(), base, base_canon, seen, out);
-                }
-            }
-            serde_yaml::Value::Tagged(t) => walk(&t.value, key, base, base_canon, seen, out),
+            serde_yaml::Value::Sequence(xs) => xs.iter().for_each(|x| walk(x, out)),
+            serde_yaml::Value::Mapping(m) => m.values().for_each(|x| walk(x, out)),
+            serde_yaml::Value::Tagged(t) => walk(&t.value, out),
             _ => {}
         }
     }
     let mut out = vec![];
-    let mut seen = vec![];
-    let base_canon = canonical(base);
     if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(text) {
-        walk(&v, None, base, &base_canon, &mut seen, &mut out);
+        walk(&v, &mut out);
     }
     out
 }
@@ -377,14 +300,10 @@ impl App {
                 texts.extend(std::fs::read_to_string(Path::new(worktree).join(link)));
             }
         }
-        let mut seen = vec![];
         let mut out = vec![];
-        for l in texts.iter().flat_map(|t| locations_in(t, &self.settings.repo)) {
-            if let Some(loc) = Location::parse(&l) {
-                if !seen.contains(&loc) {
-                    seen.push(loc);
-                    out.push(l);
-                }
+        for l in texts.iter().flat_map(|t| locations_in(t)) {
+            if !out.contains(&l) {
+                out.push(l);
             }
         }
         out
@@ -520,18 +439,14 @@ mod tests {
 
     #[test]
     fn locations_are_collected_from_a_resolved_config() {
-        let base = Path::new("/work/pf");
-        let found = locations_in(RESOLVED, base);
+        let found = locations_in(RESOLVED);
         assert_eq!(
             found,
             ["/work/pf/training_logs/experiments/cmp/vert32/run", "/work/pf/litdata/nuscenes-trainval-lidar"],
             "each once; class paths, tags (Metric/NDS/val) and sizes are no locations"
         );
-        assert!(
-            locations_in("a: [s3://b/p, {x: ssh://h/d}, /]\nb: !tag /tagged\nc: 3\n", base)
-                == ["s3://b/p", "ssh://h/d", "/tagged"]
-        );
-        assert!(locations_in("not: [yaml", base).is_empty());
+        assert!(locations_in("a: [s3://b/p, {x: ssh://h/d}, /]\nb: !tag /tagged\nc: 3\n") == ["s3://b/p", "ssh://h/d", "/tagged"]);
+        assert!(locations_in("not: [yaml").is_empty());
 
         // A build of part 4 into the stream the training reads waits; one into another stream does not
         let exp = [Holding { holder: Holder::Experiment("cmp/vert32".into()), reads: found, writes: vec![] }];
@@ -542,71 +457,6 @@ mod tests {
         assert!(blockers(&[], &["/work/pf/litdata/nuscenes-trainval-v2".into()], &exp).is_empty());
         // Reading what a training reads is fine
         assert!(blockers(&["/work/pf/litdata/nuscenes-trainval-lidar".into()], &[], &exp).is_empty());
-    }
-
-    #[test]
-    fn relative_streaming_data_root_locks_against_absolute_job_write() {
-        let base = Path::new("/work/pf");
-        let rel = RESOLVED.replace("/work/pf/litdata/nuscenes-trainval-lidar", "litdata/nuscenes-trainval-lidar");
-        let found = locations_in(&rel, base);
-        assert_eq!(
-            found,
-            ["/work/pf/training_logs/experiments/cmp/vert32/run", "/work/pf/litdata/nuscenes-trainval-lidar"]
-        );
-        let exp = [Holding { holder: Holder::Experiment("cmp/vert32".into()), reads: found, writes: vec![] }];
-        let b = blockers(&[], &["/work/pf/litdata/nuscenes-trainval-lidar".into()], &exp);
-        assert_eq!(b.len(), 1, "relative streaming_data_root must lock against absolute job write");
-        assert_eq!(b[0].to_string(), "experiment cmp/vert32 reads /work/pf/litdata/nuscenes-trainval-lidar");
-    }
-
-    #[test]
-    fn relative_locations_normalise_and_ignore_non_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(repo.join("litdata/stream")).unwrap();
-        std::fs::create_dir_all(repo.join("test")).unwrap();
-        std::os::unix::fs::symlink(repo.join("litdata/stream"), repo.join("litdata/link")).unwrap();
-
-        let yaml = format!(
-            concat!(
-                "streaming_data_root: litdata/./foo/../stream\n",
-                "data_root: {}/litdata/link\n",
-                "other_dir: ../shared/ds\n",
-                "data_roots: [litdata/other, ./rel/dir]\n",
-                "NuScenes:\n  v1.0-trainval: litdata/stream\n",
-                "monitor: Metric/NDS/val\n",
-                "class_path: point_frustums.models.PointFrustums\n",
-                "version: v1.0-mini\n",
-                "coos: LIDAR_TOP\n",
-                "predict_split: test\n",
-                "sub_dir: v1\n",
-                "url_uri: https://example.com/a/b\n",
-                "bad_root: .\n",
-                "parent_root: ..\n",
-                "escape_root: a/..\n",
-            ),
-            repo.display()
-        );
-        let found = locations_in(&yaml, dir.path());
-        assert_eq!(
-            found,
-            [
-                repo.join("litdata/stream").display().to_string(),
-                repo.parent().unwrap().join("shared/ds").display().to_string(),
-                repo.join("litdata/other").display().to_string(),
-                repo.join("rel/dir").display().to_string(),
-            ]
-        );
-        // Existing slash-separated path under an arbitrary key (e.g. .data-root.yaml or ToyData.stream)
-        let custom = "stream: litdata/stream\nmissing: litdata/not-there\nsingle: test\n";
-        assert_eq!(locations_in(custom, dir.path()), [repo.join("litdata/stream").display().to_string()]);
-        // parse_in rejects non-s3/ssh URLs and relative bases
-        assert!(Location::parse_in("https://example.com/x", &repo).is_none());
-        assert!(Location::parse_in("litdata/stream", Path::new("rel-base")).is_none());
-        assert_eq!(
-            Location::parse_in("litdata/link/part-1", dir.path()),
-            Some(Location::Local(repo.join("litdata/stream/part-1")))
-        );
     }
 
     #[test]

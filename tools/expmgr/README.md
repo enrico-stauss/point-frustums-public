@@ -93,6 +93,7 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time, and validation only reads it |
 | `config_arg` | `--config {file}` | the arguments of one file |
 | `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
+| `path_keys` | *(none)* | config keys whose relative local paths resolve against the repository root at creation (so trainings run in a worktree read the repository's data and locks see absolute locations) |
 | `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`. Listing, storage and resume use it |
 | `resume_args`, `resume_env` | env `EXPMGR_RESUME = "{ckpt}"` | how a resume passes the checkpoint: `{ckpt}` (absolute path) or `{step}` |
 | `stop_signal` | `INT` | `INT`, `TERM` or `HUP`: asks the training to checkpoint and exit; SIGTERM and SIGKILL follow after the grace periods |
@@ -129,9 +130,9 @@ check runs, is refused with that job's id: a second click never starts the same 
 - Locks (`src/locks.rs`). Locations are absolute paths, `s3://bucket/prefix` or `ssh://<alias>/<abs path>`; two
   overlap when one lies inside the other (local paths canonicalised, URIs by component within scheme and host). A job
   waits while its `writes` overlap what a started job reads or writes (or its `reads` what one writes), what a
-  queued or active experiment reads (locations in its resolved config and in the files of `[worktree].link`, with
-  relative paths resolved against the repository root), or while a training outside of expmgr runs. The queue head waits
-  while a started job writes what it reads (`/system` → `queue_waiting`).
+  queued or active experiment reads (every location in its resolved config and in the files of `[worktree].link`),
+  or while a training outside of expmgr runs. The queue head waits while a started job writes what it reads
+  (`/system` → `queue_waiting`).
 - Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
   (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (else it fails).
 
