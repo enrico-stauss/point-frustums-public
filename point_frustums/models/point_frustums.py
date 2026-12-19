@@ -487,13 +487,15 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :return: Per sample, an integer tensor where -1 represents background and all values >= 0 correspond to one of
             the targets.
         """
-        problems = {
-            i: self._optimal_transport_problem(
+        problems = {}
+        for i in range(len(targets)):
+            if target_labels[i].numel() == 0:
+                continue
+            problem = self._optimal_transport_problem(
                 targets[i], target_labels[i], target_corners[i], feat_labels[i], feat_centers[i], feat_corners[i]
             )
-            for i in range(len(targets))
-            if target_labels[i].numel() > 0
-        }
+            if problem is not None:
+                problems[i] = problem
         plans, _ = sinkhorn_unbalanced_ti_batch(
             [problem for problem, _, _ in problems.values()],
             reg=self.target_assignment.epsilon,
@@ -505,6 +507,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         indices = []
         for i in range(len(targets)):
             if i not in problems:
+                if self.trainer.training and target_labels[i].numel() > 0:
+                    self.missed_targets(target_labels[i].shape[0])
                 indices.append(torch.full((self.featuremap_parametrization.total_size,), -1, device=self.device))
                 continue
             _, binary_pre_mapping, k = problems[i]
@@ -521,12 +525,12 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         feat_labels: torch.Tensor,
         feat_centers: torch.Tensor,
         feat_corners: torch.Tensor,
-    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor] | None:
         """
         The unbalanced transport problem of one sample with at least one target (the derivation and references:
         point_frustums/ops/csrc/sinkhorn/ReadMe.md).
         :return: The demand [N], supply [T + 1] and cost [N, T + 1], the receptive field pre-mapping [N, T] and the
-            dynamic k of each target [T]
+            dynamic k of each target [T], or None if no feature vector pre-maps to any target.
         """
         targets_spherical_projection = get_featuremap_projection_boundaries(
             centers=targets["center"],
@@ -546,6 +550,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             upper_bound_multiplier=self.target_assignment.upper_bound_multiplier,
             lower_bound_multiplier=self.target_assignment.lower_bound_multiplier,
         )
+        if not binary_pre_mapping.any():
+            return None
 
         # Get the indices that map between feature vectors and targets
         #   Column 0: Indices of feature vectors, use to obtain a subset of predictions that can be mapped to targets
@@ -616,6 +622,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         k = supply
         # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor)
         unassigned_supply = self.featuremap_parametrization.total_size - supply.sum()
+        assert unassigned_supply > 0, (
+            f"Target supply ({supply.sum().item()}) must be smaller than "
+            f"total_size ({self.featuremap_parametrization.total_size})."
+        )
         supply = torch.cat((supply, unassigned_supply[None]))
 
         return (demand, supply, cost), binary_pre_mapping, k

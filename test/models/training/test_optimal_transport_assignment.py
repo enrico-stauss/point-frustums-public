@@ -17,6 +17,7 @@ from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, T
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
 from point_frustums.geometry.utils import get_corners_3d, get_featuremap_projection_boundaries, iou_vol_3d
+from point_frustums.metrics.detection.featuremap_level_assignments import MissedTargets, PreassignmentOutflows
 from point_frustums.models.point_frustums import PointFrustums
 from point_frustums.models.training.target_assignment import dynamic_k, match_target_projection_to_receptive_field
 
@@ -288,3 +289,35 @@ def test_render_target_assignment_without_a_3d_logger(monkeypatch):
     m.loggers = [object(), type("Spy3DLogger", (), {})()]
     assert torch.equal(assign(m, targets, predictions, torch.device("cpu")), index)
     assert len(rendered) == 1 and len(rendered[0].target_corners) == targets["class"].numel()
+
+
+def test_assignment_with_no_premapped_candidates():
+    """Ensure that a sample whose targets all fall outside the polar FOV assigns background and counts them as missed."""
+    device = torch.device("cpu")
+    m = module(device)
+    well_targets, predictions = scene(m, "well_trained")
+    # Place targets directly above the sensor (polar angle ~0 deg, far outside the 80-120 deg polar FOV)
+    outside_targets = {
+        **well_targets,
+        "center": torch.tensor([[0.0, 0.0, 50.0], [1.0, 0.0, 50.0]]),
+        "wlh": well_targets["wlh"][:2],
+        "orientation": well_targets["orientation"][:2],
+        "class": well_targets["class"][:2],
+    }
+    assert not pre_mapping(m, outside_targets).any()
+
+    m.trainer.training = True
+    m._assignment_stats = {"k": []}
+    m.missed_targets = MissedTargets()
+    m.preassignment_outflows = PreassignmentOutflows()
+
+    alone = assign(m, outside_targets, predictions, device)
+    assert (alone == -1).all()
+    assert m.missed_targets.compute().item() == 2
+    assert m.preassignment_outflows.outflow.item() == 0
+
+    # Mixed with a normal sample in the same batch: the normal sample is unaffected
+    m.trainer.training = False
+    batch = assign_batch(m, [(outside_targets, predictions), (well_targets, predictions)], device)
+    assert (batch[0] == -1).all()
+    assert torch.equal(batch[1], assign(m, well_targets, predictions, device))
