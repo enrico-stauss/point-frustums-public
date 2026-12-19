@@ -1,6 +1,5 @@
 """The submission callback writes into the first logger's version directory whatever that logger is."""
 
-import asyncio
 import json
 import os
 from datetime import timedelta
@@ -17,7 +16,6 @@ from point_frustums.callbacks.nuscenes_submission import (
     CreateNuScenesSubmission,
     first_logger_dir,
     preprocess_boxes,
-    retrieve_boxes,
 )
 from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig, Sensor
 
@@ -115,7 +113,7 @@ def _ddp_submission_worker(rank: int, base_dir: str):
         dataset = SimpleNamespace(sample_tokens=["tok_r0", "tok_r1", "tok_missing"], dataset=config)
 
         cb = CreateNuScenesSubmission()
-        cb.on_epoch_start(log_dir=first_logger_dir(trainer))
+        cb.on_epoch_start()
         token = f"tok_r{rank}"
         cb.on_batch_end(
             detections=[_sample_detection(score=0.5 + 0.25 * rank)],
@@ -128,7 +126,8 @@ def _ddp_submission_worker(rank: int, base_dir: str):
 
 
 @pytest.mark.parametrize("first", ["versioned", "tensorboard", "none"])
-def test_submission_store_lands_in_the_first_loggers_directory(tmp_path, first):
+def test_submission_lands_in_the_first_loggers_directory(tmp_path, first):
+    """Ensure that CreateNuScenesSubmission writes its JSON into the first logger's version directory."""
     loggers = {
         "versioned": [VersionedLogger(str(tmp_path)), TensorBoardLogger(str(tmp_path))],
         "tensorboard": [TensorBoardLogger(str(tmp_path)), VersionedLogger(str(tmp_path))],
@@ -137,9 +136,18 @@ def test_submission_store_lands_in_the_first_loggers_directory(tmp_path, first):
     trainer = Trainer(accelerator="cpu", logger=loggers, default_root_dir=str(tmp_path), enable_progress_bar=False)
     expected = trainer.log_dir if first != "versioned" else os.path.join(tmp_path, "lightning_logs", "version_0")
     assert first_logger_dir(trainer) == expected
-    os.makedirs(expected, exist_ok=True)
-    CreateNuScenesSubmission().on_validation_epoch_start(trainer, None)
-    assert os.path.exists(os.path.join(expected, "submission"))
+
+    config = _minimal_dataset_config()
+    dataset = SimpleNamespace(sample_tokens=["tok_0"], dataset=config)
+    cb = CreateNuScenesSubmission()
+    cb.on_validation_epoch_start(trainer, None)
+    cb.on_batch_end(
+        detections=[_sample_detection()],
+        metadata=[_sample_metadata("tok_0")],
+        annotations=config.annotations,
+    )
+    cb.on_epoch_end(trainer, dataset)
+    assert os.path.exists(os.path.join(expected, "submissions", "epoch=0-step=0.json"))
 
 
 def test_preprocess_boxes_enforces_positive_wlh():
@@ -153,25 +161,14 @@ def test_preprocess_boxes_enforces_positive_wlh():
     assert torch.allclose(processed["wlh"], expected)
 
 
-@pytest.mark.parametrize("store_kind", ["hash", "file"])
-def test_retrieve_boxes_returns_empty_list_for_missing_keys(tmp_path, store_kind):
-    """Ensure that retrieve_boxes returns an empty list for keys missing from HashStore or FileStore."""
-    if store_kind == "hash" and not hasattr(dist, "HashStore"):
-        pytest.skip("torch.distributed.HashStore is not available on this platform")
-    store = dist.HashStore() if store_kind == "hash" else dist.FileStore(str(tmp_path / "submission"))
-    store.set("present", json.dumps([{"sample_token": "present"}]))
-    result = asyncio.run(retrieve_boxes(store=store, keys=["present", "missing"], timeout=timedelta(milliseconds=50)))
-    assert result == {"present": [{"sample_token": "present"}], "missing": []}
-
-
-def test_submission_meta_respects_active_sensors(tmp_path):
-    """Ensure that submission metadata only marks modalities of active sensors as used."""
+def test_submission_single_process_active_sensors_and_missing_tokens(tmp_path):
+    """Ensure that single-process submission marks only active sensor modalities and fills missing tokens with []."""
     trainer = Trainer(accelerator="cpu", logger=False, default_root_dir=str(tmp_path), enable_progress_bar=False)
     config = _minimal_dataset_config()
-    dataset = SimpleNamespace(sample_tokens=["tok_0"], dataset=config)
+    dataset = SimpleNamespace(sample_tokens=["tok_0", "tok_missing"], dataset=config)
 
     cb = CreateNuScenesSubmission()
-    cb.on_epoch_start(log_dir=first_logger_dir(trainer))
+    cb.on_epoch_start()
     cb.on_batch_end(
         detections=[_sample_detection()],
         metadata=[_sample_metadata("tok_0")],
@@ -190,6 +187,9 @@ def test_submission_meta_respects_active_sensors(tmp_path):
         "use_map": False,
         "use_external": False,
     }
+    assert set(submission["results"].keys()) == {"tok_0", "tok_missing"}
+    assert len(submission["results"]["tok_0"]) == 1
+    assert submission["results"]["tok_missing"] == []
 
 
 def test_submission_ddp_gathers_all_ranks_and_writes_only_on_rank_zero(tmp_path):
