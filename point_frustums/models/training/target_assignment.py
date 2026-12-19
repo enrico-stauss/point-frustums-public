@@ -36,24 +36,19 @@ def match_target_projection_to_receptive_field(
     targets_sizes = targets_projections[:, [2, 3]] - targets_projections[:, [0, 1]]
     targets_centers = (targets_projections[:, [2, 3]] + targets_projections[:, [0, 1]]) / 2
 
-    # Evaluate distances between rf centers and target projection centers
-    distances_ctr_to_ctr = torch.abs(rf_centers[:, None, :] - targets_centers[None, :, :])
-
-    # Resolve ambiguities in the azimuthal 360° FOV
-    distances_ctr_to_ctr_ambiguous = distances_ctr_to_ctr.clone()
-    # Case 1: feature vector on the left side (near 0°) and target on the right side (near 360°) of the featuremap
-    #   -> Shift all calculated distances by +360° and keep only the closer direction distance
-    distances_ctr_to_ctr_ambiguous[:, :, 0] += base_featuremap_width
-    distances_ctr_to_ctr = torch.min(distances_ctr_to_ctr, torch.abs(distances_ctr_to_ctr_ambiguous))
-    # Case 2: feature vector on the right side (near 360°) and target on the left side (near 0°) of the featuremap
-    #   -> Shift all calculated distances by -360° (and undo previous shift) and keep only the closer direction distance
-    distances_ctr_to_ctr_ambiguous[:, :, 0] -= 2 * base_featuremap_width
-    distances_ctr_to_ctr = torch.min(distances_ctr_to_ctr, torch.abs(distances_ctr_to_ctr_ambiguous))
+    # Evaluate distances between rf centers and target projection centers, per axis
+    distances_azi = torch.abs(rf_centers[:, None, 0] - targets_centers[None, :, 0])
+    distances_pol = torch.abs(rf_centers[:, None, 1] - targets_centers[None, :, 1])
+    # Resolve the ambiguity of the azimuthal 360° FOV: a feature vector near 0° and a target near 360° (or the other way
+    #   round) are also |d - width| apart, the distance across the boundary; |d - width| equals min(|x + width|,
+    #   |x - width|) for x = ±d
+    distances_azi = torch.minimum(distances_azi, torch.abs(distances_azi - base_featuremap_width))
 
     # Evaluate the binary mapping by selecting RFs which are at most half the size of the targets apart; note the
     #   clamping the halved target size to a minimum of 1 so that the lowest level featuremap (stride 1) is
     #   guaranteed to match
-    binary_match = torch.all(torch.le(distances_ctr_to_ctr, torch.clamp(targets_sizes[None, :, :] / 2, min=1)), dim=2)
+    half_sizes = torch.clamp(targets_sizes / 2, min=1)
+    binary_match = (distances_azi <= half_sizes[None, :, 0]) & (distances_pol <= half_sizes[None, :, 1])
 
     # Condition the binary_mapping further on the sizes of the RFs
     # Scale the RFs by alpha and beta to use as lower/upper bounds

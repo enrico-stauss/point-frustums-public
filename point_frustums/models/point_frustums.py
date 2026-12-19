@@ -472,7 +472,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
     ) -> list[torch.Tensor]:
         """
         Assign a target to each feature vector of the concatenated featuremaps, by optimal transport, for each sample of
-        the batch. The transport problems of all samples are solved together.
+        the batch. The transport problems of all samples are built and solved together.
         :param targets: Per sample
         :param target_labels: Per sample, one-hot
         :param target_corners: Per sample
@@ -482,15 +482,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :return: Per sample, an integer tensor where -1 represents background and all values >= 0 correspond to one of
             the targets.
         """
-        problems = {}
-        for i in range(len(targets)):
-            if target_labels[i].numel() == 0:
-                continue
-            problem = self._optimal_transport_problem(
-                targets[i], target_labels[i], target_corners[i], feat_labels[i], feat_centers[i], feat_corners[i]
-            )
-            if problem is not None:
-                problems[i] = problem
+        problems = self._optimal_transport_problems(
+            targets, target_labels, target_corners, feat_labels, feat_centers, feat_corners
+        )
         plans, _ = sinkhorn_unbalanced_ti_batch(
             [problem for problem, _, _ in problems.values()],
             reg=self.target_assignment.epsilon,
@@ -512,32 +506,41 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             )
         return indices
 
-    def _optimal_transport_problem(
+    def _optimal_transport_problems(
         self,
-        targets: Targets,
-        target_labels: torch.Tensor,
-        target_corners: torch.Tensor,
+        targets: list[Targets],
+        target_labels: list[torch.Tensor],
+        target_corners: list[torch.Tensor],
         feat_labels: torch.Tensor,
         feat_centers: torch.Tensor,
         feat_corners: torch.Tensor,
-    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor] | None:
+    ) -> dict[int, tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]]:
         """
-        The unbalanced transport problem of one sample with at least one target (the derivation and references:
-        point_frustums/ops/csrc/sinkhorn/ReadMe.md).
-        :return: The demand [N], supply [T + 1] and cost [N, T + 1], the receptive field pre-mapping [N, T] and the
-            dynamic k of each target [T], or None if no feature vector pre-maps to any target.
+        The unbalanced transport problems of a batch (the derivation and references:
+        point_frustums/ops/csrc/sinkhorn/ReadMe.md). The targets of all samples are concatenated, so that each column of
+        the [N, T] matrices belongs to one target and reads the feature vectors of that target's sample; every quantity
+        is per column, which lets one pass build the problems of all samples.
+        :return: Per sample with at least one target and one pre-mapped feature vector: the demand [N], supply [T + 1]
+            and cost [N, T + 1], the receptive field pre-mapping [N, T] and the dynamic k of each target [T].
         """
-        targets_spherical_projection = get_featuremap_projection_boundaries(
-            centers=targets["center"],
-            wlh=targets["wlh"],
-            orientation=targets["orientation"],
+        n_targets = [labels.shape[0] for labels in target_labels]
+        if sum(n_targets) == 0:
+            return {}
+        sample = torch.repeat_interleave(
+            torch.arange(len(n_targets), device=self.device), torch.tensor(n_targets, device=self.device)
+        )
+        batch_targets = {key: torch.cat([t[key] for t in targets]) for key in ("center", "wlh", "orientation", "class")}
+        projections = get_featuremap_projection_boundaries(
+            centers=batch_targets["center"],
+            wlh=batch_targets["wlh"],
+            orientation=batch_targets["orientation"],
             fov_pol=self.discretization.fov_pol,
             fov_azi=self.discretization.fov_azi,
             delta_pol=self.discretization.delta_pol,
             delta_azi=self.discretization.delta_azi,
         )
         binary_pre_mapping = match_target_projection_to_receptive_field(
-            targets_projections=targets_spherical_projection,
+            targets_projections=projections,
             rf_centers=self.receptive_fields_centers,
             rf_sizes=self.receptive_fields_sizes,
             layer_sizes_flat=self.featuremap_parametrization.layer_sizes_flat,
@@ -546,84 +549,117 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             lower_bound_multiplier=self.target_assignment.lower_bound_multiplier,
         )
         if not binary_pre_mapping.any():
-            return None
-
-        # Get the indices that map between feature vectors and targets
-        #   Column 0: Indices of feature vectors, use to obtain a subset of predictions that can be mapped to targets
-        #   Column 1: Indices of targets, use to broadcast targets to the assigned subset of feature vectors
-        idx = torch.nonzero(binary_pre_mapping).unbind(-1)
-
-        # Evaluate pairwise IoU between the matched subset of predictions corresponding targets
-        iou = torch.zeros_like(binary_pre_mapping, dtype=torch.float)
-        iou[idx] = iou_vol_3d(feat_corners[idx[0], ...], target_corners[idx[1], ...])[0]
-        # Initialize the center distance to all zeros
-        center_distance = torch.zeros_like(binary_pre_mapping, dtype=torch.float)
-        # Calculate the cartesian distances between predictions and mapped targets (prev.: the distance of radius)
-        center_distance[idx] = (feat_centers[idx[0], :] - targets["center"][idx[1], :]).norm(dim=-1)
-        # Normalize the distance by a factor based on the target box size
-        center_distance[idx] = center_distance[idx].div(targets["wlh"][idx[1], :].norm(dim=-1))
-        # Squash the relative distance to the range [0, 1) by application of tanh
-        #   The division by the empirical factor kappa shifts the relevant range into dynamic range of tanh
-        center_distance[idx] = center_distance[idx].div(self.target_assignment.kappa).tanh()
-
-        # Broadcast one-hot encoded labels s.t. the first 2 dimensions match the shape of the binary mapping and
-        # evaluate the focal loss
-        shape = binary_pre_mapping.shape + (self.annotations.n_classes,)
-        cost_classification = sigmoid_focal_loss(
-            feat_labels[:, None, :].expand(shape),
-            target_labels[None, :, :].expand(shape),
-            reduction="none",
-        ).sum(dim=-1)
-
-        # Evaluate the focal loss against the all-zero labels to use as classification cost for the supplementary
-        # background class
-        background_labels = torch.zeros_like(feat_labels)
-        cost_background = sigmoid_focal_loss(feat_labels, background_labels, reduction="none").sum(dim=-1).tanh()
-        # Shift by the factors beta and gamma to ensure that the pre-assigned background will have no smaller cost than
-        # any point on the foreground ever
-        cost_background += self.target_assignment.beta + self.target_assignment.gamma
-        cost_background += 1e-1
-
-        # Combine classification/regression and background cost
-        cost_classification = cost_classification.tanh()
-        min_fg_cost = cost_classification[binary_pre_mapping].max() + 1e-2
-        cost_classification[~binary_pre_mapping] = cost_classification[~binary_pre_mapping].clamp(min=min_fg_cost)
-
-        # Initialize to the bias which ensures that the background is never assigned lower cost than the foreground
-        cost = (self.target_assignment.beta + self.target_assignment.gamma) * (~binary_pre_mapping).float() + 2e-1
-        # Add the scaled classification cost
-        cost += self.target_assignment.alpha * cost_classification
-        # Add the scaled IoU cost
-        cost += self.target_assignment.beta * (1 - iou)
-        # Add the scaled center distance cost
-        cost += self.target_assignment.gamma * center_distance
-        # Concatenate the pre-determined background class cost
-        cost = torch.cat((cost, cost_background[:, None]), dim=1)
-
-        # Set the demand to ones as each prediction requires to be assigned to exactly one class (object or background)
-        demand = torch.ones((self.featuremap_parametrization.total_size,), device=self.device).float()
+            return {}
+        cost, cost_background, iou = self._assignment_cost(
+            sample,
+            batch_targets,
+            torch.cat(target_corners),
+            binary_pre_mapping,
+            feat_labels,
+            feat_centers,
+            feat_corners,
+        )
         # Based on the IoU, evaluate how many predictions each of the targets can supply, constrain by min_k and top_k
-        supply = dynamic_k(
+        k = dynamic_k(
             iou=iou,
             n_candidates=binary_pre_mapping.sum(dim=0),
             strategy=self.target_assignment.dynamic_k,
             min_k=self.target_assignment.min_k,
             max_k=self.target_assignment.max_k,
             quality_mass=self.target_assignment.quality_mass,
-            # The predicted probability of the class of each target
-            probability=feat_labels.detach().sigmoid()[:, targets["class"]],
+            # The predicted probability of the class of each target [N, T]
+            probability=feat_labels.detach().sigmoid()[sample, :, batch_targets["class"]].T,
             quality_exponents=tuple(self.target_assignment.quality_exponents),
         )
-        k = supply
-        # Append the unassigned supply for the background class (note: tensor.sum returns a 0D tensor)
-        unassigned_supply = self.featuremap_parametrization.total_size - supply.sum()
-        assert unassigned_supply > 0, (
-            f"Target supply ({supply.sum().item()}) must be smaller than "
-            f"total_size ({self.featuremap_parametrization.total_size})."
+        # The supply left for the background class of each sample
+        total_size = self.featuremap_parametrization.total_size
+        unassigned_supply = total_size - torch.zeros(len(n_targets), device=self.device).index_add(0, sample, k)
+        # A sample without any pre-mapped feature vector has no problem: all its feature vectors are background
+        premapped = torch.zeros(len(n_targets), device=self.device).index_add(
+            0, sample, binary_pre_mapping.any(dim=0).float()
         )
-        supply = torch.cat((supply, unassigned_supply[None]))
+        solve = [i for i, any_premapped in enumerate((premapped > 0).tolist()) if any_premapped]
+        assert (unassigned_supply[solve] > 0).all(), (
+            f"Target supply ({(total_size - unassigned_supply[solve]).tolist()}) must be smaller than "
+            f"total_size ({total_size})."
+        )
 
-        return (demand, supply, cost), binary_pre_mapping, k
+        # Set the demand to ones as each prediction requires to be assigned to exactly one class (object or background)
+        demand = torch.ones((total_size,), device=self.device).float()
+        offsets = [0, *torch.tensor(n_targets).cumsum(dim=0).tolist()]
+        problems = {}
+        for i in solve:
+            columns = slice(offsets[i], offsets[i + 1])
+            supply = torch.cat((k[columns], unassigned_supply[i, None]))
+            cost_i = torch.cat((cost[:, columns], cost_background[i, :, None]), dim=1)
+            problems[i] = (demand, supply, cost_i), binary_pre_mapping[:, columns], k[columns]
+        return problems
+
+    def _assignment_cost(
+        self,
+        sample: torch.Tensor,
+        targets: Targets,
+        target_corners: torch.Tensor,
+        binary_pre_mapping: torch.Tensor,
+        feat_labels: torch.Tensor,
+        feat_centers: torch.Tensor,
+        feat_corners: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        The transport cost between the feature vectors and the concatenated targets of a batch.
+        :param sample: The sample of each target [T]
+        :param targets: The concatenated targets of all samples
+        :param target_corners: The concatenated corners of all samples' targets [T, 8, 3]
+        :param binary_pre_mapping: [N, T]
+        :return: The cost of the targets [N, T], the cost of the background class [B, N], and the IoU [N, T] (zero
+            outside the pre-mapping)
+        """
+        # The pairs of feature vectors and targets in the pre-mapping, and the sample of each pair
+        idx_feat, idx_target = torch.nonzero(binary_pre_mapping).unbind(-1)
+        idx_sample = sample[idx_target]
+
+        # Evaluate pairwise IoU between the matched subset of predictions corresponding targets
+        iou = torch.zeros_like(binary_pre_mapping, dtype=torch.float)
+        iou[idx_feat, idx_target] = iou_vol_3d(feat_corners[idx_sample, idx_feat], target_corners[idx_target])[0]
+        # The cartesian distances between predictions and mapped targets, normalized by a factor based on the target box
+        #   size, and squashed to the range [0, 1) by tanh; the empirical factor kappa shifts the relevant range into the
+        #   dynamic range of tanh
+        distance = (feat_centers[idx_sample, idx_feat] - targets["center"][idx_target]).norm(dim=-1)
+        distance = distance.div(targets["wlh"][idx_target].norm(dim=-1)).div(self.target_assignment.kappa).tanh()
+        center_distance = torch.zeros_like(binary_pre_mapping, dtype=torch.float)
+        center_distance[idx_feat, idx_target] = distance
+
+        # The focal loss summed over the classes, against the one-hot label of each target: since each class contributes
+        #   its loss against 0 or 1, it is the loss against all-zero labels plus, for the target's class, the difference
+        #   of its loss against 1 and against 0. This avoids broadcasting the loss to [N, T, n_classes]. The class is
+        #   clipped as in `_one_hot`, which builds the labels of the losses.
+        loss_negative = sigmoid_focal_loss(feat_labels, torch.zeros_like(feat_labels), reduction="none")
+        loss_positive = sigmoid_focal_loss(feat_labels, torch.ones_like(feat_labels), reduction="none")
+        loss_background = loss_negative.sum(dim=-1)
+        loss_difference = loss_positive - loss_negative
+        target_class = targets["class"].clip(min=0)
+        cost_classification = loss_background[sample].T + loss_difference[sample, :, target_class].T
+
+        # The focal loss against the all-zero labels is the classification cost of the supplementary background class;
+        #   shift by the factors beta and gamma to ensure that the pre-assigned background will have no smaller cost
+        #   than any point on the foreground ever
+        cost_background = loss_background.tanh() + self.target_assignment.beta + self.target_assignment.gamma + 1e-1
+
+        # Outside its pre-mapping, a target costs at least as much as the costliest pre-mapped pair of its sample
+        cost_classification = cost_classification.tanh()
+        column_max = cost_classification.masked_fill(~binary_pre_mapping, -torch.inf).amax(dim=0)
+        sample_max = column_max.new_full((feat_labels.shape[0],), -torch.inf)
+        min_fg_cost = sample_max.scatter_reduce(0, sample, column_max, reduce="amax") + 1e-2
+        cost_classification = torch.where(
+            binary_pre_mapping, cost_classification, cost_classification.clamp(min=min_fg_cost[sample])
+        )
+
+        # Initialize to the bias which ensures that the background is never assigned lower cost than the foreground
+        cost = (self.target_assignment.beta + self.target_assignment.gamma) * (~binary_pre_mapping).float() + 2e-1
+        cost += self.target_assignment.alpha * cost_classification
+        cost += self.target_assignment.beta * (1 - iou)
+        cost += self.target_assignment.gamma * center_distance
+        return cost, cost_background, iou
 
     def _match_transport_plan(
         self,

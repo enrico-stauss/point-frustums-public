@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torchvision.ops import sigmoid_focal_loss
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
 from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize, TargetAssignment
@@ -77,7 +78,8 @@ def module(device: torch.device, assignment: TargetAssignment = ASSIGNMENT) -> M
     m.target_assignment = assignment
     m.trainer.training = False
     m.logging.render_target_assignment = False
-    m._optimal_transport_problem = partial(PointFrustums._optimal_transport_problem, m)
+    m._optimal_transport_problems = partial(PointFrustums._optimal_transport_problems, m)
+    m._assignment_cost = partial(PointFrustums._assignment_cost, m)
     m._match_transport_plan = partial(PointFrustums._match_transport_plan, m)
     return m
 
@@ -255,11 +257,12 @@ def test_assignment_of_poorly_and_well_trained_predictions(state: str, dynamic: 
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_batch_assigns_each_sample_as_alone(device: str):
+@pytest.mark.parametrize("dynamic", ["iou_sum", "quality_mass"])
+def test_batch_assigns_each_sample_as_alone(device: str, dynamic: str):
     """Ensure that the samples of a batch, whose transport problems are solved together, are assigned as if each
-    were alone, and that a sample without targets is all background."""
+    were alone, with either dynamic k, and that a sample without targets is all background."""
     device = torch.device(device)
-    m = module(device)
+    m = module(device, ASSIGNMENTS[dynamic])
     poorly, well = scene(m, "poorly_trained", seed=1), scene(m, "well_trained", seed=2)
     empty_targets = {k: v[:0] for k, v in poorly[0].items()}
     batch = assign_batch(m, [poorly, (empty_targets, poorly[1]), well], device)
@@ -321,3 +324,45 @@ def test_assignment_with_no_premapped_candidates():
     batch = assign_batch(m, [(outside_targets, predictions), (well_targets, predictions)], device)
     assert (batch[0] == -1).all()
     assert torch.equal(batch[1], assign(m, well_targets, predictions, device))
+
+
+def dense_cost(m: Mock, targets: dict, predictions: dict) -> torch.Tensor:
+    """The cost [N, T + 1] of one sample, with the focal loss broadcast to [N, T, n_classes] (the reference)"""
+    a = m.target_assignment
+    candidates = pre_mapping(m, targets)
+    labels = torch.nn.functional.one_hot(targets["class"], N_CLASSES).float()
+    target_corners = get_corners_3d(targets["center"], targets["wlh"], targets["orientation"])
+    iou = iou_vol_3d(predictions["corners"][:, None], target_corners[None])[0] * candidates
+    distance = (predictions["centers"][:, None] - targets["center"][None]).norm(dim=-1)
+    distance = (distance / targets["wlh"].norm(dim=-1)[None] / a.kappa).tanh() * candidates
+    shape = candidates.shape + (N_CLASSES,)
+    logits = predictions["labels"]
+    classification = sigmoid_focal_loss(logits[:, None].expand(shape), labels[None].expand(shape), reduction="none")
+    classification = classification.sum(dim=-1).tanh()
+    outside = classification.clamp(min=classification[candidates].max() + 1e-2)
+    classification = torch.where(candidates, classification, outside)
+    cost = (a.beta + a.gamma) * (~candidates).float() + 0.2 + a.alpha * classification + a.beta * (1 - iou)
+    cost = cost + a.gamma * distance
+    background = sigmoid_focal_loss(logits, torch.zeros_like(logits), reduction="none").sum(dim=-1).tanh()
+    return torch.cat((cost, background[:, None] + a.beta + a.gamma + 0.1), dim=1)
+
+
+def test_batched_cost_equals_the_dense_cost_of_each_sample():
+    """Ensure that the cost matrices built for a whole batch, with the focal loss summed over the classes per feature
+    vector instead of broadcast to every target, equal the dense cost of each sample alone."""
+    m = module(torch.device("cpu"))
+    samples = [scene(m, "poorly_trained", seed=1), scene(m, "well_trained", seed=2)]
+    targets = [t for t, _ in samples]
+    problems = PointFrustums._optimal_transport_problems(
+        m,
+        targets=targets,
+        target_labels=[torch.nn.functional.one_hot(t["class"], N_CLASSES).float() for t in targets],
+        target_corners=[get_corners_3d(t["center"], t["wlh"], t["orientation"]) for t in targets],
+        feat_labels=torch.stack([p["labels"] for _, p in samples]),
+        feat_centers=torch.stack([p["centers"] for _, p in samples]),
+        feat_corners=torch.stack([p["corners"] for _, p in samples]),
+    )
+    for i, (t, p) in enumerate(samples):
+        (_, _, cost), candidates, _ = problems[i]
+        assert torch.equal(candidates, pre_mapping(m, t))
+        torch.testing.assert_close(cost, dense_cost(m, t, p), rtol=0, atol=1e-5)
