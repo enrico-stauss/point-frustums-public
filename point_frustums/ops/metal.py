@@ -15,6 +15,7 @@ import torch
 _CSRC = Path(__file__).parent / "csrc"
 # The SIMD group size of Apple GPUs (the NMS kernel assigns one SIMD group to each box)
 _SIMD_WIDTH = 32
+_NMS_WARPS_PER_GROUP = 8
 _HEADERS = ("iou_box3d/iou_utils.h", "nms/nms_utils.h")
 _VALID_HEAD_DIMS = (4, 8, 16, 32, 64)
 
@@ -76,7 +77,7 @@ kernel void nms_duplicates_kernel(
     device const float* meta [[buffer(1)]],         // (N, kBoxMetaSize)
     device const long* order [[buffer(2)]],         // (N,) by label, then ascending score
     device const long* segment_end [[buffer(3)]],   // (N,) end of the label segment
-    device bool* is_duplicate [[buffer(4)]],        // (N,)
+    device bool* remains [[buffer(4)]],             // (N,) initialized to true
     constant long& N [[buffer(5)]],
     constant float& iou_threshold [[buffer(6)]],
     constant float& distance_threshold [[buffer(7)]],
@@ -103,14 +104,13 @@ kernel void nms_duplicates_kernel(
     }
     if (simd_any(found)) {
       if (lane == 0) {
-        is_duplicate[i] = true;
+        remains[i] = false;
       }
       return;
     }
   }
 }
 """
-
 
 _LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"[^\n]*$', flags=re.M)
 
@@ -234,28 +234,28 @@ def nms(
     lib = _library()
     meta = torch.empty((n, 4), dtype=torch.float32, device=boxes.device)
     lib.nms_box_meta_kernel(boxes, meta, n, threads=n)
-    is_duplicate = torch.zeros((n,), dtype=torch.bool, device=boxes.device)
-    # One SIMD group per box: the threadgroups are one row of 32 threads (the SIMD width of Apple GPUs)
+    remains = torch.ones((n,), dtype=torch.bool, device=boxes.device)
+    # 8 SIMD groups (256 threads) per threadgroup for occupancy on Apple GPUs, one SIMD group per box
     lib.nms_duplicates_kernel(
         boxes,
         meta,
         order,
         segment_end,
-        is_duplicate,
+        remains,
         n,
         float(iou_threshold),
         float(distance_threshold),
         threads=(_SIMD_WIDTH, n),
-        group_size=(_SIMD_WIDTH, 1),
+        group_size=(_SIMD_WIDTH, _NMS_WARPS_PER_GROUP),
     )
     _retain_on_stream(meta, order, segment_end, *scratch)
-    return is_duplicate.logical_not()
+    return remains
 
 
 _SEGMENT_ATTENTION_HEADER = "segment_attention/segment_attention_utils.h"
 
-# One thread per (head, point) row, see csrc/segment_attention/segment_attention_utils.h. The rows are ordered
-# head-major, so the threads of a SIMD group mostly belong to the same segment and read the same keys.
+# One thread per (point, head) on a 2D grid (N, H): idx.x is the point index i (so threads of a SIMD group belong to
+# the same head and adjacent points of the same segment) and idx.y is the head h, avoiding 64-bit div/mod per thread.
 _SEGMENT_ATTENTION_KERNELS = """
 #line 1 "metal.py:_SEGMENT_ATTENTION_KERNELS"
 kernel void segment_attention_forward(
@@ -266,19 +266,20 @@ kernel void segment_attention_forward(
     device const long* cu_seqlens [[buffer(4)]],     // (S + 1,)
     device float* out [[buffer(5)]],                 // (N, H, D)
     device float* lse [[buffer(6)]],                 // (N, H)
-    constant long& N [[buffer(7)]],
-    constant long& H [[buffer(8)]],
+    constant uint& N [[buffer(7)]],
+    constant uint& H [[buffer(8)]],
     constant float& scale [[buffer(9)]],
     constant float& p_drop [[buffer(10)]],
-    constant long& seed [[buffer(11)]],
-    uint row [[thread_position_in_grid]]) {
-  if (row >= N * H) {
+    constant uint& seed [[buffer(11)]],
+    uint2 idx [[thread_position_in_grid]]) {
+  if (idx.x >= N || idx.y >= H) {
     return;
   }
-  const long h = row / N, i = row % N;
+  const long i = static_cast<long>(idx.x);
+  const long h = static_cast<long>(idx.y);
   const long s = segment_ids[i];
-  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, cu_seqlens[s], cu_seqlens[s + 1], H, scale, p_drop,
-                                          static_cast<uint>(seed));
+  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, cu_seqlens[s], cu_seqlens[s + 1],
+                                          static_cast<long>(H), scale, p_drop, seed);
 }
 
 kernel void segment_attention_backward_query(
@@ -286,24 +287,26 @@ kernel void segment_attention_backward_query(
     device const float* q [[buffer(1)]],
     device const float* k [[buffer(2)]],
     device const float* v [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
+    device const float* out [[buffer(4)]],
+    device const float* lse [[buffer(5)]],
     device const long* segment_ids [[buffer(6)]],
     device const long* cu_seqlens [[buffer(7)]],
-    device float* grad_q [[buffer(8)]],
-    constant long& N [[buffer(9)]],
-    constant long& H [[buffer(10)]],
-    constant float& scale [[buffer(11)]],
-    constant float& p_drop [[buffer(12)]],
-    constant long& seed [[buffer(13)]],
-    uint row [[thread_position_in_grid]]) {
-  if (row >= N * H) {
+    device float* delta [[buffer(8)]],
+    device float* grad_q [[buffer(9)]],
+    constant uint& N [[buffer(10)]],
+    constant uint& H [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant float& p_drop [[buffer(13)]],
+    constant uint& seed [[buffer(14)]],
+    uint2 idx [[thread_position_in_grid]]) {
+  if (idx.x >= N || idx.y >= H) {
     return;
   }
-  const long h = row / N, i = row % N;
+  const long i = static_cast<long>(idx.x);
+  const long h = static_cast<long>(idx.y);
   const long s = segment_ids[i];
-  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, cu_seqlens[s],
-                                                cu_seqlens[s + 1], H, scale, p_drop, static_cast<uint>(seed));
+  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, out, lse, delta, grad_q, i, h, cu_seqlens[s],
+                                                cu_seqlens[s + 1], static_cast<long>(H), scale, p_drop, seed);
 }
 
 kernel void segment_attention_backward_key_value(
@@ -317,20 +320,21 @@ kernel void segment_attention_backward_key_value(
     device const long* cu_seqlens [[buffer(7)]],
     device float* grad_k [[buffer(8)]],
     device float* grad_v [[buffer(9)]],
-    constant long& N [[buffer(10)]],
-    constant long& H [[buffer(11)]],
+    constant uint& N [[buffer(10)]],
+    constant uint& H [[buffer(11)]],
     constant float& scale [[buffer(12)]],
     constant float& p_drop [[buffer(13)]],
-    constant long& seed [[buffer(14)]],
-    uint row [[thread_position_in_grid]]) {
-  if (row >= N * H) {
+    constant uint& seed [[buffer(14)]],
+    uint2 idx [[thread_position_in_grid]]) {
+  if (idx.x >= N || idx.y >= H) {
     return;
   }
-  const long h = row / N, j = row % N;
+  const long j = static_cast<long>(idx.x);
+  const long h = static_cast<long>(idx.y);
   const long s = segment_ids[j];
   segment_attention::BackwardKeyValueRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_k, grad_v, j, h,
-                                                   cu_seqlens[s], cu_seqlens[s + 1], H, scale, p_drop,
-                                                   static_cast<uint>(seed));
+                                                   cu_seqlens[s], cu_seqlens[s + 1], static_cast<long>(H), scale,
+                                                   p_drop, seed);
 }
 """
 
@@ -400,7 +404,19 @@ def segment_attention_forward(
         segment_ids = _contiguous_tracked(segment_ids, scratch)
         cu_seqlens = _contiguous_tracked(cu_seqlens, scratch)
         _segment_attention_library(d).segment_attention_forward(
-            q, k, v, segment_ids, cu_seqlens, out, lse, n, h, float(scale), float(dropout_p), int(seed), threads=n * h
+            q,
+            k,
+            v,
+            segment_ids,
+            cu_seqlens,
+            out,
+            lse,
+            n,
+            h,
+            float(scale),
+            float(dropout_p),
+            int(seed) & 0xFFFFFFFF,
+            threads=(n, h),
         )
         if scratch:
             _retain_on_stream(*scratch)
@@ -443,11 +459,14 @@ def segment_attention_backward(  # pylint: disable=too-many-arguments
         lse = _contiguous_tracked(lse, scratch)
         segment_ids = _contiguous_tracked(segment_ids, scratch)
         cu_seqlens = _contiguous_tracked(cu_seqlens, scratch)
-        delta = (grad_out * out).sum(-1).contiguous()
+        delta = torch.empty((n, h), dtype=q.dtype, device=q.device)
         lib = _segment_attention_library(d)
-        args = (grad_out, q, k, v, lse, delta, segment_ids, cu_seqlens)
-        hyper = (n, h, float(scale), float(dropout_p), int(seed))
-        lib.segment_attention_backward_query(*args, grad_q, *hyper, threads=n * h)
-        lib.segment_attention_backward_key_value(*args, grad_k, grad_v, *hyper, threads=n * h)
+        hyper = (n, h, float(scale), float(dropout_p), int(seed) & 0xFFFFFFFF)
+        lib.segment_attention_backward_query(
+            grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, delta, grad_q, *hyper, threads=(n, h)
+        )
+        lib.segment_attention_backward_key_value(
+            grad_out, q, k, v, lse, delta, segment_ids, cu_seqlens, grad_k, grad_v, *hyper, threads=(n, h)
+        )
         _retain_on_stream(delta, *scratch)
     return grad_q, grad_k, grad_v

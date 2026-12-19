@@ -24,9 +24,9 @@
 // point inside the shape.
 
 #ifdef __CUDACC__
-#define IOU_HOST_DEVICE __host__ __device__
+#define IOU_HOST_DEVICE __host__ __device__ __forceinline__
 #else
-#define IOU_HOST_DEVICE
+#define IOU_HOST_DEVICE inline
 #endif
 
 // Metal requires explicit address spaces for pointers, references and program
@@ -53,8 +53,30 @@ IOU_CONSTANT constexpr int kMaxFaceVerts = 32;
 IOU_CONSTANT constexpr int kMaxCapEdges = 32;
 static_assert(kMaxCapEdges <= 32, "uint32_t bitmask in AddCapFace requires kMaxCapEdges <= 32");
 
+// Corner indices of each face of a box, counterclockwise when seen from outside
+// for the corner order documented in box3d_overlap.
+#ifdef __CUDACC__
+static __constant__ constexpr int kBoxFacesDevice[6][4] = {
+    {0, 3, 2, 1},
+    {4, 5, 6, 7},
+    {0, 1, 5, 4},
+    {3, 7, 6, 2},
+    {0, 4, 7, 3},
+    {1, 2, 6, 5},
+};
+#endif
+
+IOU_CONSTANT constexpr int kBoxFaces[6][4] = {
+    {0, 3, 2, 1},
+    {4, 5, 6, 7},
+    {0, 1, 5, 4},
+    {3, 7, 6, 2},
+    {0, 4, 7, 3},
+    {1, 2, 6, 5},
+};
+
 // Bit-pattern non-finite check (NaN or +-inf) that survives fast-math on Metal and CUDA.
-IOU_HOST_DEVICE inline bool IsNotFiniteFloat(const float x) {
+IOU_HOST_DEVICE bool IsNotFiniteFloat(const float x) {
 #ifdef __METAL_VERSION__
   const uint bits = as_type<uint>(x);
 #elif defined(__CUDA_ARCH__)
@@ -72,35 +94,35 @@ struct Point {
 };
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> operator+(
+IOU_HOST_DEVICE Point<T> operator+(
     const IOU_THREAD Point<T>& a,
     const IOU_THREAD Point<T>& b) {
   return {a.x + b.x, a.y + b.y, a.z + b.z};
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> operator-(
+IOU_HOST_DEVICE Point<T> operator-(
     const IOU_THREAD Point<T>& a,
     const IOU_THREAD Point<T>& b) {
   return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> operator*(const IOU_THREAD Point<T>& a, const T b) {
+IOU_HOST_DEVICE Point<T> operator*(const IOU_THREAD Point<T>& a, const T b) {
   return {a.x * b, a.y * b, a.z * b};
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline bool operator==(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
+IOU_HOST_DEVICE bool operator==(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
   return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline T Dot(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
+IOU_HOST_DEVICE T Dot(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-IOU_HOST_DEVICE inline float Fma(const float a, const float b, const float c) {
+IOU_HOST_DEVICE float Fma(const float a, const float b, const float c) {
 #ifdef __METAL_VERSION__
   return fma(a, b, c);
 #else
@@ -109,29 +131,23 @@ IOU_HOST_DEVICE inline float Fma(const float a, const float b, const float c) {
 }
 
 #ifndef __METAL_VERSION__
-IOU_HOST_DEVICE inline double
+IOU_HOST_DEVICE double
 Fma(const double a, const double b, const double c) {
   return fma(a, b, c);
 }
 #endif
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> Cross(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
+IOU_HOST_DEVICE Point<T> Cross(const IOU_THREAD Point<T>& a, const IOU_THREAD Point<T>& b) {
   return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
-// Corner indices of face f of a box, counterclockwise when seen from outside
-// for the corner order documented in box3d_overlap.
-IOU_HOST_DEVICE inline int BoxFaceCorner(const int f, const int i) {
-  const int faces[6][4] = {
-      {0, 3, 2, 1},
-      {4, 5, 6, 7},
-      {0, 1, 5, 4},
-      {3, 7, 6, 2},
-      {0, 4, 7, 3},
-      {1, 2, 6, 5},
-  };
-  return faces[f][i];
+IOU_HOST_DEVICE int BoxFaceCorner(const int f, const int i) {
+#ifdef __CUDA_ARCH__
+  return kBoxFacesDevice[f][i];
+#else
+  return kBoxFaces[f][i];
+#endif
 }
 
 // A polyhedron stored as faces, each an ordered loop of vertices.
@@ -144,7 +160,7 @@ struct Polyhedron {
 
 // Loads 8 corners into `corners` and returns true if any coordinate is NaN or +-inf.
 template <typename T>
-IOU_HOST_DEVICE inline bool LoadBox(const IOU_GLOBAL float* box, IOU_THREAD Point<T> corners[8]) {
+IOU_HOST_DEVICE bool LoadBox(const IOU_GLOBAL float* box, IOU_THREAD Point<T> corners[8]) {
   bool non_finite = false;
   for (int i = 0; i < 8; ++i) {
     const float x = box[3 * i];
@@ -157,7 +173,7 @@ IOU_HOST_DEVICE inline bool LoadBox(const IOU_GLOBAL float* box, IOU_THREAD Poin
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> BoxCenter(const IOU_THREAD Point<T> corners[8]) {
+IOU_HOST_DEVICE Point<T> BoxCenter(const IOU_THREAD Point<T> corners[8]) {
   Point<T> sum = corners[0];
   for (int i = 1; i < 8; ++i) {
     sum = sum + corners[i];
@@ -168,7 +184,7 @@ IOU_HOST_DEVICE inline Point<T> BoxCenter(const IOU_THREAD Point<T> corners[8]) 
 // Positive for boxes with the documented corner order, negative for their
 // mirror images.
 template <typename T>
-IOU_HOST_DEVICE inline T BoxSignedVolume(
+IOU_HOST_DEVICE T BoxSignedVolume(
     const IOU_THREAD Point<T> corners[8],
     const IOU_THREAD Point<T>& center) {
   T vol = 0;
@@ -183,7 +199,7 @@ IOU_HOST_DEVICE inline T BoxSignedVolume(
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline T PolyhedronSignedVolume(const IOU_THREAD Polyhedron<T>& poly) {
+IOU_HOST_DEVICE T PolyhedronSignedVolume(const IOU_THREAD Polyhedron<T>& poly) {
   T vol = 0;
   for (int f = 0; f < poly.num_faces; ++f) {
     const Point<T> v0 = poly.verts[f][0];
@@ -198,7 +214,7 @@ IOU_HOST_DEVICE inline T PolyhedronSignedVolume(const IOU_THREAD Polyhedron<T>& 
 // vertex must be classified identically, so this uses explicit fma, which
 // the compiler cannot contract differently at different call sites.
 template <typename T>
-IOU_HOST_DEVICE inline T
+IOU_HOST_DEVICE T
 PlaneDistance(const IOU_THREAD Point<T>& normal, const T offset, const IOU_THREAD Point<T>& p) {
   return Fma(normal.z, p.z, Fma(normal.y, p.y, Fma(normal.x, p.x, -offset)));
 }
@@ -207,7 +223,7 @@ PlaneDistance(const IOU_THREAD Point<T>& normal, const T offset, const IOU_THREA
 // the plane. The two faces sharing an edge call this with the same arguments,
 // so they get bitwise identical points.
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> EdgeCrossing(
+IOU_HOST_DEVICE Point<T> EdgeCrossing(
     const IOU_THREAD Point<T>& vin,
     const IOU_THREAD Point<T>& vout,
     const T s_in,
@@ -222,7 +238,7 @@ IOU_HOST_DEVICE inline Point<T> EdgeCrossing(
 // Appends p to a vertex loop unless it repeats the previous vertex, which
 // happens when a vertex lies exactly on the plane.
 template <typename T>
-IOU_HOST_DEVICE inline void
+IOU_HOST_DEVICE void
 PushVertex(IOU_THREAD Point<T>* loop, IOU_THREAD int& len, const IOU_THREAD Point<T>& p) {
   if (len == 0 || !(loop[len - 1] == p)) {
     loop[len++] = p;
@@ -232,7 +248,7 @@ PushVertex(IOU_THREAD Point<T>* loop, IOU_THREAD int& len, const IOU_THREAD Poin
 // Records the cut edge from -> to of the cap face. Returns false on buffer
 // overflow.
 template <typename T>
-IOU_HOST_DEVICE inline bool AddCapEdge(
+IOU_HOST_DEVICE bool AddCapEdge(
     const IOU_THREAD Point<T>& from,
     const IOU_THREAD Point<T>& to,
     IOU_THREAD Point<T>* cap_from,
@@ -255,7 +271,7 @@ IOU_HOST_DEVICE inline bool AddCapEdge(
 // back at E, the face gets the edge X -> E and the cap face the edge E -> X,
 // which is appended to cap_from/cap_to. Returns false on buffer overflow.
 template <typename T>
-IOU_HOST_DEVICE inline bool ClipFace(
+IOU_HOST_DEVICE bool ClipFace(
     const IOU_THREAD Point<T>* verts,
     const int num_verts,
     const IOU_THREAD Point<T>& normal,
@@ -319,7 +335,7 @@ IOU_HOST_DEVICE inline bool ClipFace(
 // edge traversed in both directions, which adds no volume and is handled
 // consistently by later clipping.
 template <typename T>
-IOU_HOST_DEVICE inline bool AddCapFace(
+IOU_HOST_DEVICE bool AddCapFace(
     IOU_THREAD Polyhedron<T>& poly,
     const IOU_THREAD Point<T>* cap_from,
     const IOU_THREAD Point<T>* cap_to,
@@ -379,7 +395,7 @@ IOU_HOST_DEVICE inline bool AddCapFace(
 
 // Clips poly to the half-space dot(normal, p) <= offset.
 template <typename T>
-IOU_HOST_DEVICE inline bool
+IOU_HOST_DEVICE bool
 ClipByPlane(IOU_THREAD Polyhedron<T>& poly, const IOU_THREAD Point<T>& normal, const T offset) {
   Point<T> cap_from[kMaxCapEdges];
   Point<T> cap_to[kMaxCapEdges];
@@ -415,21 +431,21 @@ ClipByPlane(IOU_THREAD Polyhedron<T>& poly, const IOU_THREAD Point<T>& normal, c
 // MSVC's <math.h> declares fmin and fmax for double only, so the results are
 // cast back to T: exact, since the minimum is one of the two inputs.
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> PointMin(
+IOU_HOST_DEVICE Point<T> PointMin(
     const IOU_THREAD Point<T>& a,
     const IOU_THREAD Point<T>& b) {
   return {T(fmin(a.x, b.x)), T(fmin(a.y, b.y)), T(fmin(a.z, b.z))};
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline Point<T> PointMax(
+IOU_HOST_DEVICE Point<T> PointMax(
     const IOU_THREAD Point<T>& a,
     const IOU_THREAD Point<T>& b) {
   return {T(fmax(a.x, b.x)), T(fmax(a.y, b.y)), T(fmax(a.z, b.z))};
 }
 
 template <typename T>
-IOU_HOST_DEVICE inline bool BoxesDisjoint(
+IOU_HOST_DEVICE bool BoxesDisjoint(
     const IOU_THREAD Point<T> corners1[8],
     const IOU_THREAD Point<T> corners2[8]) {
   Point<T> lo1 = corners1[0], hi1 = corners1[0];
@@ -448,7 +464,7 @@ IOU_HOST_DEVICE inline bool BoxesDisjoint(
 // corners (24 floats). Gives NaN if either box contains NaN/inf corners or if
 // a fixed-size buffer would overflow.
 template <typename T>
-IOU_HOST_DEVICE inline void
+IOU_HOST_DEVICE void
 BoxOverlap(const IOU_GLOBAL float* box1, const IOU_GLOBAL float* box2, IOU_THREAD T& vol, IOU_THREAD T& iou) {
   vol = 0;
   iou = 0;
