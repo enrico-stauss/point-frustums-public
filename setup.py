@@ -3,14 +3,48 @@
 import glob
 import os
 import platform
+import warnings
 
-import numpy as np
 import torch
-from setuptools import setup, Extension
-from torch.utils.cpp_extension import CUDA_HOME, CppExtension, CUDAExtension, ROCM_HOME
+from setuptools import Extension, setup
+from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME, CppExtension, CUDAExtension
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT = "point_frustums"
+
+
+def _macos_openmp_flags() -> tuple[list[str], list[str]]:
+    """Detect libomp headers on macOS and link only against PyTorch's bundled libomp.dylib."""
+    candidates = [
+        os.environ.get("LIBOMP_PREFIX"),
+        "/opt/homebrew/opt/libomp",
+        "/usr/local/opt/libomp",
+    ]
+    include_dir = None
+    for prefix in candidates:
+        if prefix and os.path.isfile(os.path.join(prefix, "include", "omp.h")):
+            include_dir = os.path.join(prefix, "include")
+            break
+    if include_dir is None:
+        warnings.warn(
+            "OpenMP header (omp.h) not found; building CPU ops single-threaded. "
+            "Install libomp (e.g. `brew install libomp`) or set LIBOMP_PREFIX to enable OpenMP.",
+            stacklevel=2,
+        )
+        return [], []
+
+    torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if not os.path.isfile(os.path.join(torch_lib_dir, "libomp.dylib")):
+        warnings.warn(
+            f"PyTorch's bundled libomp.dylib not found in {torch_lib_dir}; skipping OpenMP to avoid "
+            "linking a second OpenMP runtime (OMP Error #15). CPU ops will run single-threaded.",
+            stacklevel=2,
+        )
+        return [], []
+
+    cxx_flags = ["-Xpreprocessor", "-fopenmp", f"-I{include_dir}"]
+    link_flags = [f"-L{torch_lib_dir}", f"-Wl,-rpath,{torch_lib_dir}", "-lomp"]
+    return cxx_flags, link_flags
 
 
 def get_extensions() -> list[Extension]:
@@ -39,15 +73,22 @@ def get_extensions() -> list[Extension]:
     ]
     extension = CppExtension
 
-    extra_compile_args = {"cxx": []}
+    extra_compile_args: dict[str, list[str]] = {"cxx": []}
+    extra_link_args: list[str] = []
     define_macros = []
 
-    if platform.system() == "Darwin":  # macOS
-        extra_compile_args["cxx"].extend(
-            [
-                "-DTORCH_DISABLE_PARALLEL_NATIVE",
-            ]
-        )
+    system = platform.system()
+    if system == "Windows":
+        extra_compile_args["cxx"].append("/openmp")
+    else:
+        extra_compile_args["cxx"].append("-O3")
+        if system == "Darwin":
+            omp_cxx, omp_link = _macos_openmp_flags()
+            extra_compile_args["cxx"].extend(omp_cxx)
+            extra_link_args.extend(omp_link)
+        else:
+            extra_compile_args["cxx"].append("-fopenmp")
+            extra_link_args.append("-fopenmp")
 
     if (torch.cuda.is_available() and ((CUDA_HOME is not None) or is_rocm_pytorch)) or os.getenv(
         "FORCE_CUDA", "0"
@@ -66,7 +107,7 @@ def get_extensions() -> list[Extension]:
             ]
         else:
             define_macros += [("WITH_HIP", None)]
-            extra_compile_args["nvcc"] = []
+            extra_compile_args["nvcc"] = ["-O3"]
 
         nvcc_flags_env = os.getenv("NVCC_FLAGS", "")
         if nvcc_flags_env:
@@ -81,15 +122,15 @@ def get_extensions() -> list[Extension]:
             include_dirs=include_dirs,
             define_macros=define_macros,
             extra_compile_args=extra_compile_args,
+            extra_link_args=extra_link_args,
         )
     ]
 
     return ext_modules
 
 
-# Build extensions only - all metadata is now in pyproject.toml.old
+# Build extensions only - all metadata is in pyproject.toml
 setup(
     ext_modules=get_extensions(),
-    include_dirs=[np.get_include()],
     cmdclass={"build_ext": torch.utils.cpp_extension.BuildExtension},
 )
