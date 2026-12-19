@@ -2794,3 +2794,27 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
     drop(h);
     rt2.shutdown_background();
 }
+
+/// Creating an experiment refuses config_files outside the repository before creating a worktree, branch or DB row,
+/// while allowing a valid path inside the repository (path edge cases live in `repo_config_file` unit tests).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_refuses_config_files_outside_repository() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+
+    let (status, body) = h
+        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": ["/etc/hosts"]})), true)
+        .await;
+    assert!(status.is_client_error(), "expected 4xx, got {status}: {body}");
+    assert!(body.to_string().contains("outside the repository"), "unexpected error body: {body}");
+    assert!(!h.app.settings.experiment_dir("sec/bad").exists(), "experiment dir must not be created");
+    assert_eq!(sh(repo.path(), &["git", "branch", "--list", "exp/sec/bad"]), "", "branch must not be created");
+    let (get_status, _) = h.call(Method::GET, "/api/experiments/sec/bad", None, true).await;
+    assert_eq!(get_status, StatusCode::NOT_FOUND, "experiment must not be registered");
+
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "sec", "name": "ok", "config_files": ["overlay.yaml"]})).await;
+    let job = h.wait_job(r["job"].as_i64().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let cfg = h.get("/api/experiments/sec/ok/config").await;
+    assert!(cfg.as_str().unwrap().contains("max_epochs: 2"), "{cfg}");
+}
