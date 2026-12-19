@@ -140,6 +140,37 @@ class TestPointFrustumsLosses:
         assert not torch.isclose(losses["center_polar"], zero).any()
         assert not torch.isclose(losses["center_azimuthal"], zero).any()
 
+    def test_focal_loss_kwargs(self, monkeypatch):
+        """Ensure that get_losses forwards losses.label.kwargs and losses.attribute.kwargs to sigmoid_focal_loss."""
+        flat = {"class": torch.zeros(1, 2, 3), "attribute": torch.zeros(1, 2, 2), "vfl": torch.zeros(1, 2, 3)}
+        flat.update({"center": None, "wlh": None, "orientation": None})
+        mock = Mock()
+        mock.annotations.n_classes, mock.annotations.n_attributes = 3, 2
+        mock.target_assignment.strategy = "optimal_transport"
+        mock.losses.label.kwargs = {"alpha": 0.75, "gamma": 3.0}
+        mock.losses.attribute.kwargs = {"alpha": 0.1, "gamma": 0.5}
+        mock.losses.vfl.kwargs = {}
+        mock._flatten_output_channels_last.return_value = flat
+        mock._one_hot.return_value = torch.empty(0, 3)
+        mock._assign_target_index_to_features.return_value = [torch.tensor([-1, -1])]
+
+        calls: list[tuple[torch.Tensor, dict]] = []
+
+        def spy_focal_loss(inputs, _targets, **kwargs):
+            calls.append((inputs, kwargs))
+            return inputs.sum() * 0
+
+        monkeypatch.setattr("point_frustums.models.point_frustums.sph_to_cart_torch", lambda x: x)
+        monkeypatch.setattr("point_frustums.models.point_frustums.get_corners_3d", lambda *a, **kw: None)
+        monkeypatch.setattr("point_frustums.models.point_frustums.sigmoid_focal_loss", spy_focal_loss)
+        empty = torch.empty(0, dtype=torch.long)
+        targets = [{"class": empty, "attribute": empty, "center": None, "wlh": None, "orientation": None}]
+        PointFrustums.get_losses(mock, output={}, targets=targets, ego_velocities=[])
+
+        assert len(calls) == 2
+        assert calls[0][0] is flat["class"] and calls[0][1] == {"reduction": "sum", "alpha": 0.75, "gamma": 3.0}
+        assert calls[1][0] is flat["attribute"] and calls[1][1] == {"reduction": "sum", "alpha": 0.1, "gamma": 0.5}
+
 
 class TestPointsInBoxAssignment:
     """The points_in_box target assignment: from the frustums observing a target to the feature vectors."""

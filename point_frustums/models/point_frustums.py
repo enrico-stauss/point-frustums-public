@@ -965,8 +965,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
         # Evaluate the losses that are applied to the entire featuremap (class/attribute/IoU)
         losses = {
-            "class": sigmoid_focal_loss(output["class"], targets_label, reduction="sum"),
-            "attribute": sigmoid_focal_loss(output["attribute"], targets_attribute, reduction="sum"),
+            "class": sigmoid_focal_loss(output["class"], targets_label, reduction="sum", **self.losses.label.kwargs),
+            "attribute": sigmoid_focal_loss(
+                output["attribute"], targets_attribute, reduction="sum", **self.losses.attribute.kwargs
+            ),
             "vfl": vfl(output["vfl"], targets_iou, reduction="sum", **self.losses.vfl.kwargs),
         }
 
