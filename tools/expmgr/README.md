@@ -93,6 +93,7 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time, and validation only reads it |
 | `config_arg` | `--config {file}` | the arguments of one file |
 | `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
+| `path_keys` | *(none)* | config keys whose relative local paths resolve against the repository root at creation (so trainings run in a worktree read the repository's data and locks see absolute locations) |
 | `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`. Listing, storage and resume use it |
 | `resume_args`, `resume_env` | env `EXPMGR_RESUME = "{ckpt}"` | how a resume passes the checkpoint: `{ckpt}` (absolute path) or `{step}` |
 | `stop_signal` | `INT` | `INT`, `TERM` or `HUP`: asks the training to checkpoint and exit; SIGTERM and SIGKILL follow after the grace periods |

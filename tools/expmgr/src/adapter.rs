@@ -37,6 +37,10 @@ pub struct Adapter {
     pub config_arg: Vec<String>,
     /// Config keys that name output directories (`key: value` lines): pointed at the run directory at creation
     pub output_keys: Vec<String>,
+    /// Config keys whose relative local paths resolve against the repository root at creation (so trainings running in
+    /// a worktree read the repository's data and locks see absolute locations)
+    #[serde(default)]
+    pub path_keys: Vec<String>,
     pub checkpoints: Checkpoints,
     /// How a resumed training gets its checkpoint: arguments appended to `train` and variables set, with `{ckpt}`
     /// (absolute path) and `{step}`
@@ -146,6 +150,7 @@ impl Adapter {
                 resolve: Some(strings(&["{python}", "-P", "-m", "{module}", "fit", "{configs}", "--print_config"])),
                 config_arg: strings(&["--config", "{file}"]),
                 output_keys: strings(&["default_root_dir", "save_dir"]),
+                path_keys: vec![],
                 checkpoints: Checkpoints {
                     pattern: "*.ckpt".into(),
                     directory: false,
@@ -171,6 +176,7 @@ impl Adapter {
                 resolve: None,
                 config_arg: strings(&["{file}"]),
                 output_keys: vec![],
+                path_keys: vec![],
                 checkpoints: Checkpoints {
                     pattern: String::new(),
                     directory: false,
@@ -285,19 +291,27 @@ impl Adapter {
         Ok(HardwareOverlay { args, file })
     }
 
-    /// The config with its output directories pointed at the run directory
-    pub fn rewrite_output_paths(&self, config: &str, run_dir: &Path) -> String {
+    /// The config with its output directories pointed at the run directory and relative `path_keys` resolved against
+    /// `repo`
+    pub fn rewrite_paths(&self, config: &str, run_dir: &Path, repo: &Path) -> String {
         let run = run_dir.display().to_string();
         let mut out: Vec<String> = config
             .lines()
             .map(|line| {
                 let trimmed = line.trim_start();
+                let indent = &line[..line.len() - trimmed.len()];
                 for key in &self.output_keys {
-                    if let Some(rest) = trimmed.strip_prefix(key.as_str()).and_then(|r| r.strip_prefix(':')) {
+                    if let Some(rest) = yaml_key_rest(trimmed, key) {
                         let value = rest.trim();
                         if !value.is_empty() && value != "null" {
-                            let indent = &line[..line.len() - trimmed.len()];
                             return format!("{indent}{key}: {run}");
+                        }
+                    }
+                }
+                for key in &self.path_keys {
+                    if let Some(rest) = yaml_key_rest(trimmed, key) {
+                        if let Some(resolved) = resolve_relative_yaml_path(rest, repo) {
+                            return format!("{indent}{key}: {resolved}");
                         }
                     }
                 }
@@ -309,6 +323,39 @@ impl Adapter {
         }
         out.join("\n")
     }
+}
+
+/// The value portion of a `key: ...` YAML mapping line
+fn yaml_key_rest<'a>(trimmed: &'a str, key: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix(key)?.strip_prefix(':')?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// Resolve a relative local path from a YAML scalar against `base`; absolute paths, URIs and nulls stay as given
+fn resolve_relative_yaml_path(raw: &str, base: &Path) -> Option<String> {
+    let v = raw.trim();
+    let unquoted = match (v.as_bytes().first(), v.as_bytes().last()) {
+        (Some(b'\''), Some(b'\'')) if v.len() >= 2 => &v[1..v.len() - 1],
+        (Some(b'"'), Some(b'"')) if v.len() >= 2 => &v[1..v.len() - 1],
+        _ => v.split(" #").next().unwrap_or(v).trim(),
+    };
+    if unquoted.is_empty() || matches!(unquoted, "null" | "~") || unquoted.contains("://") {
+        return None;
+    }
+    let p = Path::new(unquoted);
+    if p.is_absolute() {
+        return None;
+    }
+    let joined = if let Some(rest) = unquoted.strip_prefix("~/") {
+        PathBuf::from(std::env::var_os("HOME")?).join(rest)
+    } else {
+        base.join(p)
+    };
+    if !joined.is_absolute() {
+        return None;
+    }
+    let resolved = crate::locks::canonical(&joined).display().to_string();
+    Some(if resolved.contains([' ', ':', '#']) { format!("{resolved:?}") } else { resolved })
 }
 
 /// `[adapter]` of a manifest: the defaults of its `kind` with the given keys over them (tables merged key by key)
@@ -417,14 +464,65 @@ mod tests {
     }
 
     #[test]
-    fn output_paths_are_rewritten() {
-        let config = "trainer:\n  default_root_dir: /old\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /old/x\n      sub_dir: null\n  other: null\n";
-        let out = Adapter::defaults(Kind::LightningCli).rewrite_output_paths(config, Path::new("/new/run"));
+    fn output_and_relative_paths_are_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join("litdata/real")).unwrap();
+        std::os::unix::fs::symlink(repo.join("litdata/real"), repo.join("litdata/link")).unwrap();
+
+        let config = concat!(
+            "trainer:\n",
+            "  default_root_dir: /old\n",
+            "  logger:\n",
+            "  - class_path: X\n",
+            "    init_args:\n",
+            "      save_dir: /old/x\n",
+            "      sub_dir: null\n",
+            "  monitor: Metric/NDS/val\n",
+            "data:\n",
+            "  init_args:\n",
+            "    streaming_data_root: litdata/./foo/../nuscenes-trainval-lidar\n",
+            "    symlink_root: litdata/link/part-1\n",
+            "    remote_root: s3://bucket/prefix\n",
+            "    abs_root: /abs/stream\n",
+            "    data_root: null\n",
+            "    quoted_root: 'litdata/quoted' \n",
+            "    commented_root: litdata/commented  # trailing note\n",
+            "    empty_root: ''\n",
+        );
+        let a = parse(
+            "[adapter]\npath_keys = [\"streaming_data_root\", \"symlink_root\", \"remote_root\", \
+             \"abs_root\", \"data_root\", \"quoted_root\", \"commented_root\", \"empty_root\"]\n",
+        )
+        .unwrap();
+        let out = a.rewrite_paths(config, Path::new("/new/run"), dir.path());
         assert_eq!(
             out,
-            "trainer:\n  default_root_dir: /new/run\n  logger:\n  - class_path: X\n    init_args:\n      save_dir: /new/run\n      sub_dir: null\n  other: null\n"
+            format!(
+                concat!(
+                    "trainer:\n",
+                    "  default_root_dir: /new/run\n",
+                    "  logger:\n",
+                    "  - class_path: X\n",
+                    "    init_args:\n",
+                    "      save_dir: /new/run\n",
+                    "      sub_dir: null\n",
+                    "  monitor: Metric/NDS/val\n",
+                    "data:\n",
+                    "  init_args:\n",
+                    "    streaming_data_root: {r}/litdata/nuscenes-trainval-lidar\n",
+                    "    symlink_root: {r}/litdata/real/part-1\n",
+                    "    remote_root: s3://bucket/prefix\n",
+                    "    abs_root: /abs/stream\n",
+                    "    data_root: null\n",
+                    "    quoted_root: {r}/litdata/quoted\n",
+                    "    commented_root: {r}/litdata/commented\n",
+                    "    empty_root: ''\n",
+                ),
+                r = repo.display()
+            )
         );
-        assert_eq!(Adapter::defaults(Kind::Argv).rewrite_output_paths(config, Path::new("/new/run")), config);
+        assert_eq!(Adapter::defaults(Kind::Argv).rewrite_paths(config, Path::new("/new/run"), &repo), config);
     }
 
     #[test]

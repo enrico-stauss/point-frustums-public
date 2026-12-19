@@ -74,7 +74,7 @@ impl Location {
 
 /// `..` and `.` resolved lexically, then the longest existing ancestor canonicalised: a location that does not exist yet
 /// (a job's output) compares like one that does
-fn canonical(p: &Path) -> PathBuf {
+pub(crate) fn canonical(p: &Path) -> PathBuf {
     let mut lexical = PathBuf::new();
     for c in p.components() {
         match c {
