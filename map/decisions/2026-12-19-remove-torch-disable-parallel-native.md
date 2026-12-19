@@ -29,7 +29,8 @@ Remove `-DTORCH_DISABLE_PARALLEL_NATIVE` from `setup.py` on macOS (branch `fix-k
 
 - Do not re-add `-DTORCH_DISABLE_PARALLEL_NATIVE` to `setup.py`.
 - On macOS, enabling OpenMP in local builds requires `omp.h` (e.g. `brew install libomp` or `LIBOMP_PREFIX`) and PyTorch's bundled `libomp.dylib`; otherwise `setup.py` warns and builds single-threaded.
+- On Linux, `-fopenmp` links the system `libgomp` while PyTorch wheels bundle their own `libgomp` under a hashed name; both runtimes may be loaded in the same process, in which case `torch.set_num_threads` may not control the extension's OpenMP thread pool.
 
 ## Reopen when
 
-PyTorch stops bundling `libomp.dylib` on macOS or Apple Clang ships OpenMP headers natively.
+PyTorch stops bundling `libomp.dylib` on macOS, Apple Clang ships OpenMP headers natively, or Linux CPU thread-pool control via `torch.set_num_threads` becomes important enough to link PyTorch's bundled `libgomp` directly.
