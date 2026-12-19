@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -29,6 +30,10 @@ import time
 
 RECORD = ".expmgr-launch.json"
 EXIT = ".exit"
+
+
+# macOS derives kern.boottime from wall clock minus uptime, so sleep/clock adjustments can shift it slightly
+_BOOT_TIME_TOLERANCE_S = 60.0
 
 
 def boot_id() -> str | None:
@@ -43,6 +48,39 @@ def boot_id() -> str | None:
         return out.stdout.split("}")[0].strip(" {")
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _parse_boottime(value: str) -> float | None:
+    if "sec =" in value:
+        try:
+            sec = float(value.split("sec =", 1)[1].split(",", 1)[0].split("}", 1)[0].strip())
+        except ValueError:
+            return None
+        usec = 0.0
+        if "usec =" in value:
+            try:
+                usec = float(value.split("usec =", 1)[1].split("}", 1)[0].strip())
+            except ValueError:
+                usec = 0.0
+        result = sec + usec / 1e6
+    else:
+        try:
+            result = float(value)
+        except ValueError:
+            return None
+    return result if math.isfinite(result) else None
+
+
+def same_boot(recorded: str | None, current: str | None) -> bool:
+    """Whether two boot_id values describe the same boot (exact for UUIDs, tolerant for macOS kern.boottime)."""
+    if recorded == current:
+        return True
+    if recorded is None or current is None:
+        return False
+    rec_time, cur_time = _parse_boottime(recorded), _parse_boottime(current)
+    if rec_time is not None and cur_time is not None:
+        return abs(rec_time - cur_time) <= _BOOT_TIME_TOLERANCE_S
+    return False
 
 
 def _write_json(path: str, value) -> None:
@@ -131,12 +169,12 @@ def supervise(log: str, fd: int, argv: list[str]) -> int:
 
 # --- status ---------------------------------------------------------------------------------------------------------
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
-    except PermissionError:
-        return True
     return True
 
 
@@ -150,7 +188,13 @@ def _db_meta(db: str, keys: tuple[str, ...]) -> dict:
             con.close()
     except sqlite3.Error:
         return {}
-    return {k: json.loads(v) for k, v in rows}
+    result = {}
+    for k, v in rows:
+        try:
+            result[k] = json.loads(v)
+        except (ValueError, TypeError):
+            result[k] = v
+    return result
 
 
 def _mtime(path: str) -> float | None:
@@ -170,7 +214,12 @@ def _size(path: str) -> int:
 def dir_status(directory: str, boot: str | None) -> dict:
     record = _read_json(os.path.join(directory, RECORD))
     ended = _read_json(os.path.join(directory, EXIT))
-    alive = bool(record) and ended is None and record.get("boot_id") == boot and _pid_alive(int(record["pid"]))
+    alive = (
+        bool(record)
+        and ended is None
+        and same_boot(record.get("boot_id"), boot)
+        and _pid_alive(int(record.get("pid") or 0))
+    )
     log = record.get("log") if record else None
     db = os.path.join(directory, "metrics.db")
     # A WAL database changes in its -wal file until a checkpoint
@@ -251,10 +300,19 @@ def snapshot(db: str, out: str) -> dict:
 
 
 def stop(pid: int, sig: str, group: bool) -> dict:
+    if pid <= 0:
+        return {"sent": False}
     number = int(sig) if sig.isdigit() else getattr(signal, sig if sig.startswith("SIG") else f"SIG{sig}")
     try:
         if group:
-            os.killpg(os.getpgid(pid), number)
+            try:
+                pgid = os.getpgid(pid)
+            except ProcessLookupError:
+                # The group leader may have exited and been reaped while workers remain in process group `pid`
+                pgid = pid
+            if pgid <= 1 or pgid == os.getpgid(0):
+                return {"sent": False}
+            os.killpg(pgid, number)
         else:
             os.kill(pid, number)
     except (ProcessLookupError, PermissionError):
@@ -268,7 +326,10 @@ def ckpts(directory: str) -> dict:
         for name in files:
             if name.endswith(".ckpt"):
                 path = os.path.join(root, name)
-                st = os.stat(path)
+                try:
+                    st = os.stat(path)
+                except FileNotFoundError:
+                    continue
                 found.append({"rel": os.path.relpath(path, directory), "bytes": st.st_size, "mtime": st.st_mtime})
     return {"ckpts": sorted(found, key=lambda c: c["mtime"])}
 
