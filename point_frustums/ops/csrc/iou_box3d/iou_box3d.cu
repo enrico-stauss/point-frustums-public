@@ -25,7 +25,10 @@ __global__ void IoUBox3DKernel(const float *__restrict__ boxes1, // (N, 8, 3)
   for (int64_t i = tid; i < N * M; i += stride) {
     const int64_t n = i / M;
     const int64_t m = i % M;
-    iou_box3d::BoxOverlap(boxes1 + 24 * n, boxes2 + 24 * m, vols[i], ious[i]);
+    float vol, iou;
+    iou_box3d::BoxOverlap(boxes1 + 24 * n, boxes2 + 24 * m, vol, iou);
+    vols[i] = vol;
+    ious[i] = iou;
   }
 }
 
@@ -77,7 +80,10 @@ __global__ void IoUBox3DKernelPairwise(const float *__restrict__ boxes1, // (N, 
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
   for (int64_t n = tid; n < N; n += stride) {
-    iou_box3d::BoxOverlap(boxes1 + 24 * n, boxes2 + 24 * n, vols[n], ious[n]);
+    float vol, iou;
+    iou_box3d::BoxOverlap(boxes1 + 24 * n, boxes2 + 24 * n, vol, iou);
+    vols[n] = vol;
+    ious[n] = iou;
   }
 }
 

@@ -22,17 +22,27 @@
 // reproduces the mask of the forward pass without storing it.
 
 #ifdef __CUDACC__
-#define SA_HOST_DEVICE __host__ __device__
+#define SA_HOST_DEVICE __host__ __device__ __forceinline__
 #else
-#define SA_HOST_DEVICE
+#define SA_HOST_DEVICE inline
 #endif
 
 #ifdef __METAL_VERSION__
 #define SA_GLOBAL device
+#define SA_RESTRICT
+#define SA_EXP(x) exp(x)
+#define SA_LOG(x) log(x)
 typedef long sa_long;
 typedef uint sa_uint;
 #else
 #define SA_GLOBAL
+#if defined(_MSC_VER)
+#define SA_RESTRICT __restrict
+#else
+#define SA_RESTRICT __restrict__
+#endif
+#define SA_EXP(x) expf(x)
+#define SA_LOG(x) logf(x)
 typedef int64_t sa_long;
 typedef uint32_t sa_uint;
 #endif
@@ -40,7 +50,7 @@ typedef uint32_t sa_uint;
 namespace segment_attention {
 
 // Integer hash with good avalanche properties (lowbias32 by Chris Wellons)
-SA_HOST_DEVICE inline sa_uint Hash(sa_uint x) {
+SA_HOST_DEVICE sa_uint Hash(sa_uint x) {
   x ^= x >> 16;
   x *= 0x7feb352dU;
   x ^= x >> 15;
@@ -49,57 +59,81 @@ SA_HOST_DEVICE inline sa_uint Hash(sa_uint x) {
   return x;
 }
 
-// Dropout multiplier Z_ij of the probability P_ij: 0 if dropped, else 1 / (1 - p_drop)
-SA_HOST_DEVICE inline float DropoutScale(const sa_uint seed, const sa_long h, const sa_long i, const sa_long j,
-                                         const float p_drop) {
+SA_HOST_DEVICE sa_uint HashHead(const sa_uint seed, const sa_long h) {
+  return Hash(seed ^ Hash(static_cast<sa_uint>(h) + 0x9e3779b9U));
+}
+
+SA_HOST_DEVICE sa_uint HashHeadQuery(const sa_uint h_hash, const sa_long i) {
+  return Hash(h_hash ^ static_cast<sa_uint>(i));
+}
+
+// Dropout multiplier Z_ij of the probability P_ij: 0 if dropped, else inv_keep = 1 / (1 - p_drop)
+SA_HOST_DEVICE float DropoutScaleFromQuery(const sa_uint hi_hash, const sa_long j, const float p_drop,
+                                           const float inv_keep) {
   if (p_drop <= 0.0f) {
     return 1.0f;
   }
-  sa_uint x = Hash(seed ^ Hash(static_cast<sa_uint>(h) + 0x9e3779b9U));
-  x = Hash(x ^ static_cast<sa_uint>(i));
-  x = Hash(x + static_cast<sa_uint>(j) * 0x85ebca6bU);
+  const sa_uint x = Hash(hi_hash + static_cast<sa_uint>(j) * 0x85ebca6bU);
   // Uniform in [0, 1) with 24 bits
   const float u = static_cast<float>(x >> 8) * (1.0f / 16777216.0f);
-  return u < p_drop ? 0.0f : 1.0f / (1.0f - p_drop);
+  return u < p_drop ? 0.0f : inv_keep;
+}
+
+SA_HOST_DEVICE float DropoutScale(const sa_uint seed, const sa_long h, const sa_long i, const sa_long j,
+                                  const float p_drop) {
+  if (p_drop <= 0.0f) {
+    return 1.0f;
+  }
+  const sa_uint hi_hash = HashHeadQuery(HashHead(seed, h), i);
+  return DropoutScaleFromQuery(hi_hash, j, p_drop, 1.0f / (1.0f - p_drop));
 }
 
 // Forward pass of the row (i, h): out[i, h] and lse[i, h]
 template <int D>
-SA_HOST_DEVICE inline void ForwardRow(const SA_GLOBAL float *q, const SA_GLOBAL float *k, const SA_GLOBAL float *v,
-                                      SA_GLOBAL float *out, SA_GLOBAL float *lse, const sa_long i, const sa_long h,
-                                      const sa_long start, const sa_long end, const sa_long H, const float scale,
-                                      const float p_drop, const sa_uint seed) {
+SA_HOST_DEVICE void ForwardRow(const SA_GLOBAL float *SA_RESTRICT q, const SA_GLOBAL float *SA_RESTRICT k,
+                               const SA_GLOBAL float *SA_RESTRICT v, SA_GLOBAL float *SA_RESTRICT out,
+                               SA_GLOBAL float *SA_RESTRICT lse, const sa_long i, const sa_long h, const sa_long start,
+                               const sa_long end, const sa_long H, const float scale, const float p_drop,
+                               const sa_uint seed) {
+  static_assert(D % 4 == 0, "Head dimension D must be a multiple of 4");
   float q_i[D];
   float acc[D];
+  const sa_long row_i = (i * H + h) * D;
   for (int d = 0; d < D; ++d) {
-    q_i[d] = q[(i * H + h) * D + d] * scale;
+    q_i[d] = q[row_i + d] * scale;
     acc[d] = 0.0f;
   }
+  const float inv_keep = p_drop > 0.0f ? 1.0f / (1.0f - p_drop) : 1.0f;
+  const sa_uint hi_hash = p_drop > 0.0f ? HashHeadQuery(HashHead(seed, h), i) : 0U;
   // Running maximum and normalizer of the online softmax; the maximum is initialized with the first score instead of
   // -inf as Metal compiles with fast math, where infinities are not guaranteed to be handled.
   float m = 0.0f;
   float l = 0.0f;
   for (sa_long j = start; j < end; ++j) {
-    const SA_GLOBAL float *k_j = k + (j * H + h) * D;
-    float s = 0.0f;
-    for (int d = 0; d < D; ++d) {
-      s += q_i[d] * k_j[d];
+    const SA_GLOBAL float *SA_RESTRICT k_j = k + (j * H + h) * D;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int d = 0; d < D; d += 4) {
+      s0 += q_i[d] * k_j[d];
+      s1 += q_i[d + 1] * k_j[d + 1];
+      s2 += q_i[d + 2] * k_j[d + 2];
+      s3 += q_i[d + 3] * k_j[d + 3];
     }
+    const float s = (s0 + s1) + (s2 + s3);
     if (j == start) {
       m = s;
     } else if (s > m) {
-      const float correction = exp(m - s);
+      const float correction = SA_EXP(m - s);
       l *= correction;
       for (int d = 0; d < D; ++d) {
         acc[d] *= correction;
       }
       m = s;
     }
-    const float p = exp(s - m);
+    const float p = SA_EXP(s - m);
     l += p;
-    const float w = p * DropoutScale(seed, h, i, j, p_drop);
+    const float w = p * DropoutScaleFromQuery(hi_hash, j, p_drop, inv_keep);
     if (w != 0.0f) {
-      const SA_GLOBAL float *v_j = v + (j * H + h) * D;
+      const SA_GLOBAL float *SA_RESTRICT v_j = v + (j * H + h) * D;
       for (int d = 0; d < D; ++d) {
         acc[d] += w * v_j[d];
       }
@@ -107,79 +141,136 @@ SA_HOST_DEVICE inline void ForwardRow(const SA_GLOBAL float *q, const SA_GLOBAL 
   }
   const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
   for (int d = 0; d < D; ++d) {
-    out[(i * H + h) * D + d] = acc[d] * inv_l;
+    out[row_i + d] = acc[d] * inv_l;
   }
-  lse[i * H + h] = l > 0.0f ? m + log(l) : 0.0f;
+  lse[i * H + h] = l > 0.0f ? m + SA_LOG(l) : 0.0f;
 }
 
-// Backward pass of the query row (i, h): dq[i, h]
+// Backward pass of the query row (i, h) given delta_i = dO_i . O_i
 template <int D>
-SA_HOST_DEVICE inline void BackwardQueryRow(const SA_GLOBAL float *grad_out, const SA_GLOBAL float *q,
-                                            const SA_GLOBAL float *k, const SA_GLOBAL float *v,
-                                            const SA_GLOBAL float *lse, const SA_GLOBAL float *delta,
-                                            SA_GLOBAL float *grad_q, const sa_long i, const sa_long h,
-                                            const sa_long start, const sa_long end, const sa_long H, const float scale,
-                                            const float p_drop, const sa_uint seed) {
+SA_HOST_DEVICE void BackwardQueryRowCore(const SA_GLOBAL float *SA_RESTRICT grad_out,
+                                         const SA_GLOBAL float *SA_RESTRICT q, const SA_GLOBAL float *SA_RESTRICT k,
+                                         const SA_GLOBAL float *SA_RESTRICT v, const SA_GLOBAL float *SA_RESTRICT lse,
+                                         SA_GLOBAL float *SA_RESTRICT grad_q, const float delta_i, const sa_long i,
+                                         const sa_long h, const sa_long start, const sa_long end, const sa_long H,
+                                         const float scale, const float p_drop, const sa_uint seed) {
+  static_assert(D % 4 == 0, "Head dimension D must be a multiple of 4");
   float q_i[D];
   float do_i[D];
   float dq[D];
+  const sa_long row_i = (i * H + h) * D;
   for (int d = 0; d < D; ++d) {
-    q_i[d] = q[(i * H + h) * D + d] * scale;
-    do_i[d] = grad_out[(i * H + h) * D + d];
+    q_i[d] = q[row_i + d] * scale;
+    do_i[d] = grad_out[row_i + d];
     dq[d] = 0.0f;
   }
   const float lse_i = lse[i * H + h];
-  const float delta_i = delta[i * H + h];
+  const float inv_keep = p_drop > 0.0f ? 1.0f / (1.0f - p_drop) : 1.0f;
+  const sa_uint hi_hash = p_drop > 0.0f ? HashHeadQuery(HashHead(seed, h), i) : 0U;
   for (sa_long j = start; j < end; ++j) {
-    const SA_GLOBAL float *k_j = k + (j * H + h) * D;
-    const SA_GLOBAL float *v_j = v + (j * H + h) * D;
-    float s = 0.0f;
-    float dp = 0.0f;
-    for (int d = 0; d < D; ++d) {
-      s += q_i[d] * k_j[d];
-      dp += do_i[d] * v_j[d];
+    const SA_GLOBAL float *SA_RESTRICT k_j = k + (j * H + h) * D;
+    const SA_GLOBAL float *SA_RESTRICT v_j = v + (j * H + h) * D;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+    for (int d = 0; d < D; d += 4) {
+      s0 += q_i[d] * k_j[d];
+      s1 += q_i[d + 1] * k_j[d + 1];
+      s2 += q_i[d + 2] * k_j[d + 2];
+      s3 += q_i[d + 3] * k_j[d + 3];
+      dp0 += do_i[d] * v_j[d];
+      dp1 += do_i[d + 1] * v_j[d + 1];
+      dp2 += do_i[d + 2] * v_j[d + 2];
+      dp3 += do_i[d + 3] * v_j[d + 3];
     }
-    const float p = exp(s - lse_i);
-    const float ds = p * (dp * DropoutScale(seed, h, i, j, p_drop) - delta_i);
+    const float s = (s0 + s1) + (s2 + s3);
+    const float dp = (dp0 + dp1) + (dp2 + dp3);
+    const float p = SA_EXP(s - lse_i);
+    const float ds = p * (dp * DropoutScaleFromQuery(hi_hash, j, p_drop, inv_keep) - delta_i);
     for (int d = 0; d < D; ++d) {
       dq[d] += ds * k_j[d];
     }
   }
   for (int d = 0; d < D; ++d) {
-    grad_q[(i * H + h) * D + d] = dq[d] * scale;
+    grad_q[row_i + d] = dq[d] * scale;
   }
+}
+
+// Backward pass of the query row (i, h) with precomputed delta[i, h] (used by Metal)
+template <int D>
+SA_HOST_DEVICE void BackwardQueryRow(const SA_GLOBAL float *SA_RESTRICT grad_out, const SA_GLOBAL float *SA_RESTRICT q,
+                                     const SA_GLOBAL float *SA_RESTRICT k, const SA_GLOBAL float *SA_RESTRICT v,
+                                     const SA_GLOBAL float *SA_RESTRICT lse, const SA_GLOBAL float *SA_RESTRICT delta,
+                                     SA_GLOBAL float *SA_RESTRICT grad_q, const sa_long i, const sa_long h,
+                                     const sa_long start, const sa_long end, const sa_long H, const float scale,
+                                     const float p_drop, const sa_uint seed) {
+  BackwardQueryRowCore<D>(grad_out, q, k, v, lse, grad_q, delta[i * H + h], i, h, start, end, H, scale, p_drop, seed);
+}
+
+// Backward pass of the query row (i, h) with fused delta[i, h] = dO_i . O_i (used by CUDA)
+template <int D>
+SA_HOST_DEVICE void BackwardQueryRow(const SA_GLOBAL float *SA_RESTRICT grad_out, const SA_GLOBAL float *SA_RESTRICT q,
+                                     const SA_GLOBAL float *SA_RESTRICT k, const SA_GLOBAL float *SA_RESTRICT v,
+                                     const SA_GLOBAL float *SA_RESTRICT out, const SA_GLOBAL float *SA_RESTRICT lse,
+                                     SA_GLOBAL float *SA_RESTRICT delta, SA_GLOBAL float *SA_RESTRICT grad_q,
+                                     const sa_long i, const sa_long h, const sa_long start, const sa_long end,
+                                     const sa_long H, const float scale, const float p_drop, const sa_uint seed) {
+  static_assert(D % 4 == 0, "Head dimension D must be a multiple of 4");
+  const sa_long row_i = (i * H + h) * D;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  for (int d = 0; d < D; d += 4) {
+    d0 += grad_out[row_i + d] * out[row_i + d];
+    d1 += grad_out[row_i + d + 1] * out[row_i + d + 1];
+    d2 += grad_out[row_i + d + 2] * out[row_i + d + 2];
+    d3 += grad_out[row_i + d + 3] * out[row_i + d + 3];
+  }
+  const float delta_i = (d0 + d1) + (d2 + d3);
+  delta[i * H + h] = delta_i;
+  BackwardQueryRowCore<D>(grad_out, q, k, v, lse, grad_q, delta_i, i, h, start, end, H, scale, p_drop, seed);
 }
 
 // Backward pass of the key/value row (j, h): dk[j, h] and dv[j, h]
 template <int D>
-SA_HOST_DEVICE inline void BackwardKeyValueRow(const SA_GLOBAL float *grad_out, const SA_GLOBAL float *q,
-                                               const SA_GLOBAL float *k, const SA_GLOBAL float *v,
-                                               const SA_GLOBAL float *lse, const SA_GLOBAL float *delta,
-                                               SA_GLOBAL float *grad_k, SA_GLOBAL float *grad_v, const sa_long j,
-                                               const sa_long h, const sa_long start, const sa_long end,
-                                               const sa_long H, const float scale, const float p_drop,
-                                               const sa_uint seed) {
+SA_HOST_DEVICE void BackwardKeyValueRow(const SA_GLOBAL float *SA_RESTRICT grad_out,
+                                        const SA_GLOBAL float *SA_RESTRICT q, const SA_GLOBAL float *SA_RESTRICT k,
+                                        const SA_GLOBAL float *SA_RESTRICT v, const SA_GLOBAL float *SA_RESTRICT lse,
+                                        const SA_GLOBAL float *SA_RESTRICT delta, SA_GLOBAL float *SA_RESTRICT grad_k,
+                                        SA_GLOBAL float *SA_RESTRICT grad_v, const sa_long j, const sa_long h,
+                                        const sa_long start, const sa_long end, const sa_long H, const float scale,
+                                        const float p_drop, const sa_uint seed) {
+  static_assert(D % 4 == 0, "Head dimension D must be a multiple of 4");
   float k_j[D];
   float v_j[D];
   float dk[D];
   float dv[D];
+  const sa_long row_j = (j * H + h) * D;
   for (int d = 0; d < D; ++d) {
-    k_j[d] = k[(j * H + h) * D + d] * scale;
-    v_j[d] = v[(j * H + h) * D + d];
+    k_j[d] = k[row_j + d] * scale;
+    v_j[d] = v[row_j + d];
     dk[d] = 0.0f;
     dv[d] = 0.0f;
   }
+  const float inv_keep = p_drop > 0.0f ? 1.0f / (1.0f - p_drop) : 1.0f;
+  const sa_uint h_hash = p_drop > 0.0f ? HashHead(seed, h) : 0U;
   for (sa_long i = start; i < end; ++i) {
-    const SA_GLOBAL float *q_i = q + (i * H + h) * D;
-    const SA_GLOBAL float *do_i = grad_out + (i * H + h) * D;
-    float s = 0.0f;
-    float dp = 0.0f;
-    for (int d = 0; d < D; ++d) {
-      s += q_i[d] * k_j[d];
-      dp += do_i[d] * v_j[d];
+    const SA_GLOBAL float *SA_RESTRICT q_i = q + (i * H + h) * D;
+    const SA_GLOBAL float *SA_RESTRICT do_i = grad_out + (i * H + h) * D;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+    for (int d = 0; d < D; d += 4) {
+      s0 += q_i[d] * k_j[d];
+      s1 += q_i[d + 1] * k_j[d + 1];
+      s2 += q_i[d + 2] * k_j[d + 2];
+      s3 += q_i[d + 3] * k_j[d + 3];
+      dp0 += do_i[d] * v_j[d];
+      dp1 += do_i[d + 1] * v_j[d + 1];
+      dp2 += do_i[d + 2] * v_j[d + 2];
+      dp3 += do_i[d + 3] * v_j[d + 3];
     }
-    const float p = exp(s - lse[i * H + h]);
-    const float z = DropoutScale(seed, h, i, j, p_drop);
+    const float s = (s0 + s1) + (s2 + s3);
+    const float dp = (dp0 + dp1) + (dp2 + dp3);
+    const float p = SA_EXP(s - lse[i * H + h]);
+    const sa_uint hi_hash = p_drop > 0.0f ? HashHeadQuery(h_hash, i) : 0U;
+    const float z = DropoutScaleFromQuery(hi_hash, j, p_drop, inv_keep);
     const float ds = p * (dp * z - delta[i * H + h]);
     const float pz = p * z;
     for (int d = 0; d < D; ++d) {
@@ -188,8 +279,8 @@ SA_HOST_DEVICE inline void BackwardKeyValueRow(const SA_GLOBAL float *grad_out, 
     }
   }
   for (int d = 0; d < D; ++d) {
-    grad_k[(j * H + h) * D + d] = dk[d] * scale;
-    grad_v[(j * H + h) * D + d] = dv[d];
+    grad_k[row_j + d] = dk[d] * scale;
+    grad_v[row_j + d] = dv[d];
   }
 }
 
