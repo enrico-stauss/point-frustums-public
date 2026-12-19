@@ -187,6 +187,15 @@ fn stamp(path: &Path) -> Option<(i64, i64)> {
     Some((mtime, m.len() as i64))
 }
 
+/// `(mtime_ns, size)` of a metrics store and its WAL (`(0, 0)` if absent)
+pub(crate) type MetricsStamp = ((i64, i64), (i64, i64));
+
+fn metrics_stamp(path: &str) -> Option<MetricsStamp> {
+    let db = stamp(Path::new(path))?;
+    let wal = stamp(Path::new(&format!("{path}-wal"))).filter(|(_, sz)| *sz > 0).unwrap_or((0, 0));
+    Some((db, wal))
+}
+
 /// A row as the API lists it: the summary of its last valid content (if any), where it is and why it is not read
 fn listed(row: &DatasetRow) -> Value {
     let mut v = row.descriptor.as_ref().map(summary).unwrap_or_else(|| json!({"id": row.id}));
@@ -355,23 +364,29 @@ impl App {
         v["snapshots"] = serde_json::to_value(self.db().dataset_snapshots(id)?)?;
         // Other files with the same id (a copy, an old output path)
         v["also_at"] = json!(rows.iter().filter(|r| r.id.as_deref() == Some(id) && r.path != row.path).map(|r| &r.path).collect::<Vec<_>>());
-        v["runs"] = json!(self.runs_on(id)?);
+        v["runs"] = json!(self.runs_on(id, &rows)?);
         Ok(Some(v))
+    }
+
+    /// The snapshots of already-loaded descriptors as they are now, and every snapshot seen so far
+    fn snapshot_sets_from(&self, rows: &[DatasetRow]) -> Result<(Vec<DatasetSnapshot>, Vec<DatasetSnapshot>)> {
+        let current = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(|d| snapshots(d, 0.0)).collect();
+        let mut ids: Vec<&String> = rows.iter().filter_map(|r| r.id.as_ref()).collect();
+        ids.sort();
+        ids.dedup();
+        let db = self.db();
+        let mut seen = vec![];
+        for id in ids {
+            seen.extend(db.dataset_snapshots(id)?);
+        }
+        Ok((current, seen))
     }
 
     /// The snapshots of the descriptors as they are now, and every snapshot seen so far
     fn snapshot_sets(&self) -> Result<(Vec<DatasetSnapshot>, Vec<DatasetSnapshot>)> {
         self.datasets_scan(&[])?;
         let rows = self.db().datasets()?;
-        let current = rows.iter().filter_map(|r| r.descriptor.as_ref()).flat_map(|d| snapshots(d, 0.0)).collect();
-        let mut ids: Vec<&String> = rows.iter().filter_map(|r| r.id.as_ref()).collect();
-        ids.sort();
-        ids.dedup();
-        let mut seen = vec![];
-        for id in ids {
-            seen.extend(self.db().dataset_snapshots(id)?);
-        }
-        Ok((current, seen))
+        self.snapshot_sets_from(&rows)
     }
 
     /// A run's datasets as shown (see `run_datasets`), from the meta of its store
@@ -380,13 +395,32 @@ impl App {
         Ok(run_datasets(record, &current, &seen))
     }
 
+    /// One run's `datasets` meta entry, opened read-only and cached per metrics-store stamp
+    fn run_datasets_meta(&self, e: &crate::db::Experiment) -> Option<Value> {
+        let path = e.metrics_db.as_deref()?;
+        let Some(stamp) = metrics_stamp(path) else {
+            self.run_datasets_cache.lock().unwrap().remove(path);
+            return None;
+        };
+        if let Some((cached, value)) = self.run_datasets_cache.lock().unwrap().get(path)
+            && *cached == stamp
+        {
+            return value.clone();
+        }
+        let conn = crate::metrics::open_readonly(Path::new(path)).ok()?;
+        let value = crate::metrics::meta_key(&conn, "datasets").ok()?;
+        self.run_datasets_cache.lock().unwrap().insert(path.to_string(), (stamp, value.clone()));
+        value
+    }
+
     /// The runs that trained on a dataset: name and the fingerprints of its splits per stream entry
-    fn runs_on(&self, id: &str) -> Result<Vec<Value>> {
-        let (current, seen) = self.snapshot_sets()?;
+    fn runs_on(&self, id: &str, rows: &[DatasetRow]) -> Result<Vec<Value>> {
+        let (current, seen) = self.snapshot_sets_from(rows)?;
+        let experiments = self.db().list(true)?;
         let mut out = vec![];
-        for e in self.db().list(true)? {
-            let record = crate::app::run_record(&e);
-            for entry in run_datasets(record.get("datasets"), &current, &seen).as_array().into_iter().flatten() {
+        for e in experiments {
+            let record = self.run_datasets_meta(&e);
+            for entry in run_datasets(record.as_ref(), &current, &seen).as_array().into_iter().flatten() {
                 if entry["id"] == id {
                     out.push(json!({"name": e.name, "stream": entry["stream"], "splits": entry["splits"]}));
                 }
@@ -461,5 +495,69 @@ mod tests {
         assert!(parse(bad.to_string().as_bytes()).unwrap_err().contains("uri"));
         assert!(parse(b"{\"schema\": ").unwrap_err().starts_with("not JSON"));
         assert!(parse(b"{\"schema\": \"other/1\"}").unwrap_err().contains("no dataset descriptor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_on_caches_unchanged_stores_and_invalidates_on_update() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("expmgr.toml"),
+            "[train]\nmodule = \"toy\"\nbase_config = \"configs/toy.yaml\"\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n",
+        )
+        .unwrap();
+        let stream = root.join("litdata/a");
+        std::fs::create_dir_all(&stream).unwrap();
+        let desc = json!({
+            "schema": SCHEMA, "id": "a/v1", "family": "a", "version": "v1", "title": "A v1",
+            "streams": [{"id": "lidar", "locations": [{"id": "local", "uri": stream, "status": "ok",
+                "splits": {"train": {"fingerprint": "sha1:111", "items": 10}}}]}]
+        });
+        std::fs::write(stream.join("dataset.json"), desc.to_string()).unwrap();
+
+        let make_db = |sub: &str, rec: Option<Value>| {
+            let run_dir = root.join("training_logs").join(sub);
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let db_path = run_dir.join("metrics.db");
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+            if let Some(v) = rec {
+                conn.execute("INSERT INTO meta VALUES ('datasets', ?)", [v.to_string()]).unwrap();
+            }
+            (run_dir, db_path)
+        };
+        let (run_dir, db_path) = make_db("r1", Some(json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:111"}}])));
+        let (empty_dir, empty_db) = make_db("r2", None);
+        let (_g1, _g2) = (RestoreMode(db_path.clone()), RestoreMode(empty_db.clone()));
+
+        let app = App::new(crate::settings::Settings::new(&root).unwrap()).unwrap();
+        let name = app.db().upsert_imported("r1", &run_dir.display().to_string(), &db_path.display().to_string()).unwrap();
+        app.db().upsert_imported("r2", &empty_dir.display().to_string(), &empty_db.display().to_string()).unwrap();
+        app.db().upsert_imported("missing", "/nonexistent", "/nonexistent/metrics.db").unwrap();
+
+        let d = app.dataset("a/v1").unwrap().unwrap();
+        assert_eq!(d["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:111"}}]));
+        assert_eq!(app.run_datasets_cache.lock().unwrap().len(), 2, "existing stores cached (including None); missing skipped");
+
+        // Unreadable without changing mtime or size: repeated poll must hit the cache without reopening SQLite
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&empty_db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(app.dataset("a/v1").unwrap().unwrap()["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:111"}}]));
+
+        // Updating the store invalidates the cache on the next poll
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rec = json!([{"id": "a/v1", "stream": "lidar", "splits": {"train": "sha1:222222"}}]);
+        rusqlite::Connection::open(&db_path).unwrap().execute("UPDATE meta SET value = ? WHERE key = 'datasets'", [rec.to_string()]).unwrap();
+        assert_eq!(app.dataset("a/v1").unwrap().unwrap()["runs"], json!([{"name": name, "stream": "lidar", "splits": {"train": "sha1:222222"}}]));
     }
 }
