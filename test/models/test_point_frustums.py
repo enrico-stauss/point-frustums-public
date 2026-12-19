@@ -5,9 +5,16 @@ from unittest.mock import Mock
 import torch
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNLayer
-from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize
+from point_frustums.config_dataclasses.point_frustums import (
+    ConfigDiscretize,
+    Loss,
+    Losses,
+    Predictions,
+    TargetAssignment,
+)
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch, sph_to_cart_torch
 from point_frustums.geometry.rotation_matrix import random_rotation_matrix
+from point_frustums.models import point_frustums as pf_module
 from point_frustums.models.point_frustums import PointFrustums
 
 # pylint: disable=protected-access
@@ -47,41 +54,59 @@ class TestPointFrustumsCoders:
         assert torch.allclose(wlh, wlh_decoded, atol=1e-6)
 
 
-class TestPointFrustumsLosses:
-    # Instantiate the mocking object
-    module_mock = Mock()
-    # Define the config to use for the mocked PointFrustums model
-    #   -> 2 layers with 2 blocks each and downsampling in both directions
-    #   -> Heads with 4 convolutional layers
-    #   -> Discretization azimuthal [-180, 180]: 8 splits and polar [60, 100]: 4 splits
-    #   -> A stride of 2 for the first layer and 4 for the second layer
-    layer_config_kwargs = {"n_channels": 1, "downsampling_horizontal": True, "downsampling_vertical": True}
-    module_mock.fpn_layers = {
-        "l0": ConfigFPNLayer(n_blocks=2, **layer_config_kwargs),
-        "l1": ConfigFPNLayer(n_blocks=2, **layer_config_kwargs),
+def _runtime_mock() -> Mock:
+    """Shared 2-layer PointFrustums mock (8x4 frustums, strides 2 and 4 -> 10 feature vectors)."""
+    m = Mock()
+    layer_cfg = {"n_channels": 1, "downsampling_horizontal": True, "downsampling_vertical": True}
+    m.fpn_layers = {
+        "l0": ConfigFPNLayer(n_blocks=2, **layer_cfg),
+        "l1": ConfigFPNLayer(n_blocks=2, **layer_cfg),
     }
-    module_mock.fpn_extra_layers = {}
-    module_mock.model.head.n_convolutions_classification = 4
-    module_mock.model.head.n_convolutions_regression = 4
-    module_mock.discretization = ConfigDiscretize(
-        n_splits_pol=4, n_splits_azi=8, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100)
+    m.fpn_extra_layers = {}
+    m.model.head.n_convolutions_classification = 4
+    m.model.head.n_convolutions_regression = 4
+    m.discretization = ConfigDiscretize(n_splits_pol=4, n_splits_azi=8, fov_azi_deg=(-180, 180), fov_pol_deg=(60, 100))
+    m.strides = {"l0": (2, 2), "l1": (4, 4)}
+    m._evaluate_receptive_fields = partial(PointFrustums._evaluate_receptive_fields, self=m)
+    m.register_buffer = partial(setattr, m)
+    m.featuremap_parametrization = PointFrustums._register_featuremap_parametrization(m)
+    m.feature_vectors_angular_centers = m.feat_center_pol_azi
+    m.device = torch.device("cpu")
+    m.annotations.n_classes, m.annotations.n_attributes = 3, 2
+    m.predictions = Predictions(score_vfl_factor=0.3, score_threshold=0.1, top_k=10, n_detections=5)
+    m.top_k, m.n_detections = torch.tensor(10), torch.tensor(5)
+    m.losses = Losses(
+        label=Loss(), attribute=Loss(), vfl=Loss(), center_radial=Loss(), center_polar=Loss(), center_azimuthal=Loss()
     )
-    module_mock.strides = {"l0": (2, 2), "l1": (4, 4)}
+    m.target_assignment = TargetAssignment(strategy="optimal_transport")
+    m.trainer.current_epoch, m.trainer.training = 0, False
+    for name in (
+        "_encode_center",
+        "_decode_center",
+        "_encode_orientation",
+        "_decode_orientation",
+        "_encode_velocity",
+        "_decode_velocity",
+        "_loss_center",
+        "_loss_wlh",
+        "_loss_orientation",
+        "_loss_velocity",
+    ):
+        setattr(m, name, partial(getattr(PointFrustums, name), m))
+    for name in (
+        "_flatten_output_channels_last",
+        "_subset_sample_mask",
+        "_one_hot",
+        "_broadcast_targets",
+        "_encode_wlh",
+        "_decode_wlh",
+    ):
+        setattr(m, name, getattr(PointFrustums, name))
+    return m
 
-    # Patch the properties to access the angular receptive field center coordinates
-    module_mock._evaluate_receptive_fields = partial(PointFrustums._evaluate_receptive_fields, self=module_mock)
-    module_mock.register_buffer = partial(setattr, module_mock)
-    fm_params = PointFrustums._register_featuremap_parametrization(module_mock)
-    module_mock.feature_vectors_angular_centers = module_mock.feat_center_pol_azi
 
-    layer_sizes = fm_params.layer_sizes_flat
-    angular_centers = module_mock.feature_vectors_angular_centers.split_with_sizes(layer_sizes, dim=0)
-
-    module_mock._broadcast_targets = PointFrustums._broadcast_targets
-    module_mock._encode_center = partial(PointFrustums._encode_center, module_mock)
-    module_mock.losses.center_radial.kwargs = {}
-    module_mock.losses.center_polar.kwargs = {}
-    module_mock.losses.center_azimuthal.kwargs = {}
+class TestPointFrustumsLosses:
+    module_mock = _runtime_mock()
 
     def test_center_los(self):
         """
@@ -194,3 +219,101 @@ class TestPointsInBoxAssignment:
         # The last column (7) is closest to the node column round(3.5) = 4 -> wraps to 0 on the 4 columns of l1
         index = self.assign(centers=[[20.0, 0.0, 0.0]], frustum=[7], target=[0], radial=[19.0])
         assert index[32 + 0] == 0
+
+
+class TestPointFrustumsAutograd:
+    """Autograd boundaries of PointFrustums.get_detections and get_losses."""
+
+    @staticmethod
+    def _sample_output() -> dict[str, dict[str, torch.Tensor]]:
+        # l0 is 2x4 (8 nodes), l1 is 1x2 (2 nodes); constant values per channel with grad enabled
+        specs = {
+            "class": [2.0, 2.0, 2.0],
+            "attribute": [0.5, 0.5],
+            "vfl": [1.0, 1.0, 1.0],
+            "center": [10.0, 0.0, 0.0],
+            "wlh": [0.5, 0.5, 0.5],
+            "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            "velocity": [0.25, 0.25],
+        }
+        shapes = {"l0": (1, 2, 4), "l1": (1, 1, 2)}
+        return {
+            head: {
+                layer: torch.tensor(vals).view(1, -1, 1, 1).expand(b, -1, h, w).clone().requires_grad_(True)
+                for layer, (b, h, w) in shapes.items()
+            }
+            for head, vals in specs.items()
+        }
+
+    def test_get_detections_does_not_build_autograd_graph(self):
+        """Ensure that get_detections returns detached tensors with no autograd graph when grad is enabled."""
+        m = _runtime_mock()
+        with torch.enable_grad():
+            detections = PointFrustums.get_detections(
+                m, output=self._sample_output(), ego_velocities=[torch.tensor([0.5, 0.0, 0.0])]
+            )
+
+        assert len(detections) == 1 and detections[0]["score"].numel() > 0
+        for key, tensor in detections[0].items():
+            assert not tensor.requires_grad and tensor.grad_fn is None, f"detection[{key!r}] built autograd graph"
+
+    def test_get_losses_decodes_boxes_without_autograd_and_preserves_loss_gradients(self, monkeypatch):
+        """Ensure that get_losses decodes boxes for assignment and IoU without autograd while keeping loss gradients."""
+        m = _runtime_mock()
+        output = self._sample_output()
+        targets = [
+            {
+                "class": torch.tensor([1]),
+                "attribute": torch.tensor([0]),
+                "center": torch.tensor([[10.0, 1.0, 0.5]]),
+                "wlh": torch.tensor([[2.0, 4.0, 1.5]]),
+                "orientation": torch.eye(3).unsqueeze(0),
+                "velocity": torch.tensor([[1.0, -0.5, 0.0]]),
+            }
+        ]
+        recorded: dict[str, tuple[bool, object]] = {}
+
+        def fake_assign(*, feat_centers, feat_corners, **_kwargs):
+            recorded["assign_centers"] = (feat_centers.requires_grad, feat_centers.grad_fn)
+            recorded["assign_corners"] = (feat_corners.requires_grad, feat_corners.grad_fn)
+            index = torch.full((m.featuremap_parametrization.total_size,), -1, dtype=torch.long)
+            index[0] = 0
+            return [index]
+
+        m._assign_target_index_to_features = fake_assign
+        real_iou = pf_module.iou_vol_3d
+
+        def spy_iou(boxes_1, boxes_2, *args, **kwargs):
+            recorded["iou_boxes"] = (boxes_1.requires_grad, boxes_1.grad_fn)
+            return real_iou(boxes_1, boxes_2, *args, **kwargs)
+
+        monkeypatch.setattr(pf_module, "iou_vol_3d", spy_iou)
+
+        with torch.enable_grad():
+            losses = PointFrustums.get_losses(
+                m, output=output, targets=targets, ego_velocities=[torch.tensor([0.5, 0.0, 0.0])]
+            )
+            total_loss = PointFrustums.sum_losses(m, losses)
+
+        assert recorded == {
+            "assign_centers": (False, None),
+            "assign_corners": (False, None),
+            "iou_boxes": (False, None),
+        }
+        assert set(losses) == {
+            "class",
+            "attribute",
+            "vfl",
+            "center_radial",
+            "center_polar",
+            "center_azimuthal",
+            "wlh",
+            "orientation",
+            "velocity",
+        }
+        assert all(v.requires_grad for v in losses.values())
+
+        total_loss.backward()
+        for head, layers in output.items():
+            assert layers["l0"].grad is not None and torch.isfinite(layers["l0"].grad).all()
+            assert layers["l0"].grad.abs().sum() > 0, f"head {head!r} received an all-zero gradient"
