@@ -11,6 +11,10 @@ def nms_3d(
     distance_threshold: float = 1.0,
 ) -> torch.Tensor:
     """
+    3D non-maximum suppression for oriented boxes defined by 8 corners.
+
+    ``scores`` and ``boxes`` are cast to float32 before invoking the underlying kernels (including downcasting float64
+    inputs and upcasting autocast float16/bfloat16 inputs).
 
     :param labels:
     :param scores:
@@ -21,10 +25,10 @@ def nms_3d(
         may keep duplicates.
     :return: A boolean tensor where True indicates that the prediction should be kept
     """
-    if labels.numel() == 0:
-        return torch.empty_like(labels).bool()
+    scores = scores.float()
+    boxes = boxes.float()
 
-    if labels.device.type == "mps":
+    if any(t.device.type == "mps" for t in (labels, scores, boxes)):
         # The C++ extension only provides CPU and CUDA kernels, MPS uses the equivalent Metal kernels
         return metal.nms(labels, scores, boxes, iou_threshold, distance_threshold)
 

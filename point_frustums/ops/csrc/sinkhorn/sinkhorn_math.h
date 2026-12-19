@@ -58,14 +58,14 @@ SINKHORN_FN Params make_params(float reg, float rho_1, float rho_2, float stop_t
 // K_ij = a_i b_j exp(-M_ij / eps)
 SINKHORN_FN float kernel_entry(float a, float b, float m, float reg) { return a * b * expf(-m / reg); }
 
-// u_hat_i = (a_i / (K v_bar)_i)^fi_1
-SINKHORN_FN float u_hat(float a, float kv, Params p) { return powf(a / kv, p.fi_1); }
+// u_hat_i = (a_i / (K v_bar)_i)^fi_1; a zero-demand row has K_i = 0 and contributes 0
+SINKHORN_FN float u_hat(float a, float kv, Params p) { return a == 0.0f ? 0.0f : powf(a / kv, p.fi_1); }
 
-// v_hat_j = (b_j / (K^T u_bar)_j)^fi_2
-SINKHORN_FN float v_hat(float b, float ktu, Params p) { return powf(b / ktu, p.fi_2); }
+// v_hat_j = (b_j / (K^T u_bar)_j)^fi_2; a zero-supply column has K_:,j = 0 and contributes 0
+SINKHORN_FN float v_hat(float b, float ktu, Params p) { return b == 0.0f ? 0.0f : powf(b / ktu, p.fi_2); }
 
 // One term w x^(-ratio) of the masses A = <a, u_bar^(-eps/rho_1)> and B = <b, v_bar^(-eps/rho_2)> (and of A_hat, B_hat)
-SINKHORN_FN float mass(float w, float x, float ratio) { return w * powf(x, -ratio); }
+SINKHORN_FN float mass(float w, float x, float ratio) { return w == 0.0f ? 0.0f : w * powf(x, -ratio); }
 
 // The mass of x * scale from the mass m of x: sum w (x s)^(-ratio) = s^(-ratio) sum w x^(-ratio). The kernels reduce
 // the masses of u_hat and scale them, instead of a second pass over the rows for u_bar = u_hat * norm
@@ -100,5 +100,8 @@ SINKHORN_FN bool not_finite(float x) {
 #endif
   return (bits & 0x7f800000u) == 0x7f800000u;
 }
+
+// True if x is NaN, +-inf, or <= 0 (safe under fast math because not_finite checks the exponent bits)
+SINKHORN_FN bool not_positive_finite(float x) { return not_finite(x) || x <= 0.0f; }
 
 } // namespace sinkhorn

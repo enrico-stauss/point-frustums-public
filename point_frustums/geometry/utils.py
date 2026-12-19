@@ -172,11 +172,17 @@ def iou_vol_3d(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torch.Tensor
     Calculate the 3D IoU between 2 sets of input boxes defined by 8 corner points. If the input is of shape
     boxes1.shape==boxes2.shape==[N, 8, 3] computes the pairwise IoU of shape [N], else if boxes1.shape==[N, 1, 8, 3] and
     boxes2.shape==[1, M, 8, 3] broadcasts to the binary IoU of shape [N, M].
+
+    Inputs are cast to float32 before invoking the underlying kernels (including downcasting float64 inputs and
+    upcasting autocast float16/bfloat16 inputs).
+
     :param boxes1:
     :param boxes2:
-    :return: The IoU and intersecting volume between the input boxes
+    :return: The IoU and intersecting volume between the input boxes (float32)
     """
-    if boxes1.device.type == "mps":
+    boxes1 = boxes1.float()
+    boxes2 = boxes2.float()
+    if boxes1.device.type == "mps" or boxes2.device.type == "mps":
         # The C++ extension only provides CPU and CUDA kernels, MPS uses the equivalent Metal kernels
         iou_box3d, iou_box3d_pairwise = metal.iou_box3d, metal.iou_box3d_pairwise
     else:

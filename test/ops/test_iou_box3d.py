@@ -204,3 +204,147 @@ def test_nms_compares_only_boxes_of_the_same_label(device: str):
     labels = torch.tensor([2, 0, 2, 0, 1, 2]).int()
     keep = nms_3d(labels.to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
     assert torch.equal(keep, torch.tensor([False, False, True, True, True, False]))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_empty_input(device: str):
+    """Ensure that nms_3d handles empty input (N == 0) cleanly on CPU, CUDA, and MPS."""
+    labels = torch.empty((0,), dtype=torch.int32, device=device)
+    scores = torch.empty((0,), dtype=torch.float32, device=device)
+    empty_boxes = torch.empty((0, 8, 3), dtype=torch.float32, device=device)
+    keep = nms_3d(labels, scores, empty_boxes, 0.5, 1.0)
+    assert keep.shape == (0,) and keep.dtype == torch.bool and keep.device.type == device
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_iou_clamped_to_unit_interval(device: str):
+    """Ensure that BoxOverlap clamps intersection volume to min(vol1, vol2) and IoU to [0, 1]."""
+    b1, _ = boxes(32, yaw_only=False, seed=11)
+    b1_shifted = b1 + 1e3  # far from origin to exercise floating-point rounding on identical boxes
+    for cand, atol in ((b1, 1e-4), (b1_shifted, 1e-3)):
+        cand_d = cand.to(device)
+        if device == "mps":
+            from point_frustums.ops import metal
+
+            vols, ious = metal.iou_box3d_pairwise(cand_d, cand_d)
+        else:
+            vols, ious = torch.ops.point_frustums.iou_box3d_pairwise(cand_d, cand_d)
+        assert (ious >= 0.0).all() and (ious <= 1.0).all()
+        assert (vols >= 0.0).all()
+        torch.testing.assert_close(ious.cpu(), torch.ones(len(b1)), rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_iou_nan_corners_do_not_return_zero(device: str):
+    """Ensure that boxes containing NaN or inf corners yield NaN volume and IoU instead of 0."""
+    b1, b2 = boxes(4, yaw_only=True, seed=12)
+    b1[1, 3, 2] = float("nan")
+    b2[2, 0, 0] = float("inf")
+    b1_d, b2_d = b1.to(device), b2.to(device)
+    if device == "mps":
+        from point_frustums.ops import metal
+
+        vol_p, iou_p = metal.iou_box3d_pairwise(b1_d, b2_d)
+        vol_a, iou_a = metal.iou_box3d(b1_d, b2_d)
+    else:
+        vol_p, iou_p = torch.ops.point_frustums.iou_box3d_pairwise(b1_d, b2_d)
+        vol_a, iou_a = torch.ops.point_frustums.iou_box3d(b1_d, b2_d)
+    assert torch.isnan(vol_p[1]) and torch.isnan(iou_p[1])
+    assert torch.isnan(vol_p[2]) and torch.isnan(iou_p[2])
+    assert torch.isfinite(iou_p[0]) and torch.isfinite(iou_p[3])
+    assert torch.isnan(iou_a[1]).all() and torch.isnan(vol_a[1]).all()
+    assert torch.isnan(iou_a[:, 2]).all() and torch.isnan(vol_a[:, 2]).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_nan_scores_do_not_suppress_valid_boxes(device: str):
+    """Ensure that boxes with NaN scores never suppress valid boxes, even those with -inf score."""
+    box = get_corners_3d(torch.zeros(1, 3), torch.tensor([[1.9, 4.6, 1.6]]), torch.eye(3)[None]).float()
+    candidates = box.repeat(4, 1, 1).to(device)
+    labels = torch.zeros(4, dtype=torch.int32, device=device)
+    # NaN scores at indices 1 and 3 must not suppress the valid boxes at indices 0 (-inf) and 2 (0.5)
+    scores = torch.tensor([float("-inf"), float("nan"), 0.5, float("nan")], device=device)
+    keep = nms_3d(labels, scores, candidates, 0.4).cpu()
+    # Index 2 (score 0.5) is the highest valid score and must survive; NaN boxes are suppressed by it
+    assert bool(keep[2]) is True
+    assert bool(keep[1]) is False and bool(keep[3]) is False
+
+    # When the only valid box has -inf score, NaN boxes must still not suppress it
+    candidates2 = box.repeat(3, 1, 1).to(device)
+    labels2 = torch.zeros(3, dtype=torch.int32, device=device)
+    scores2 = torch.tensor([float("-inf"), float("nan"), float("nan")], device=device)
+    keep2 = nms_3d(labels2, scores2, candidates2, 0.4).cpu()
+    assert bool(keep2[0]) is True
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nms_nan_box_corners_do_not_suppress_valid_boxes(device: str):
+    """Ensure that a higher-scoring box with NaN corners never suppresses an overlapping valid box."""
+    box = get_corners_3d(torch.zeros(1, 3), torch.tensor([[1.9, 4.6, 1.6]]), torch.eye(3)[None]).float()
+    nan_box = box.clone()
+    nan_box[0, 0, 0] = float("nan")
+    candidates = torch.cat([box, nan_box], dim=0).to(device)
+    labels = torch.zeros(2, dtype=torch.int32, device=device)
+    scores = torch.tensor([0.5, 0.9], device=device)
+    keep = nms_3d(labels, scores, candidates, 0.4).cpu()
+    assert bool(keep[0]) is True
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_iou_and_nms_autocast_dtypes(device: str, dtype: torch.dtype):
+    """Ensure that iou_vol_3d and nms_3d cast non-float32 inputs (such as autocast fp16/bf16) cleanly."""
+    if device == "mps" and dtype == torch.float64:
+        pytest.skip("MPS does not support float64")
+    b1, b2 = boxes(8, yaw_only=True, seed=13)
+    iou_ref, _ = iou_vol_3d(b1.to(device), b2.to(device))
+    iou_cast, _ = iou_vol_3d(b1.to(device=device, dtype=dtype), b2.to(device=device, dtype=dtype))
+    assert iou_cast.dtype == torch.float32
+    torch.testing.assert_close(iou_cast.cpu(), iou_ref.cpu(), rtol=0, atol=2e-2)
+
+    labels = torch.zeros(8, dtype=torch.int32, device=device)
+    scores = torch.linspace(0.1, 0.8, 8, device=device)
+    keep_ref = nms_3d(labels, scores, b1.to(device), 0.4)
+    keep_cast = nms_3d(labels, scores.to(dtype), b1.to(device=device, dtype=dtype), 0.4)
+    assert keep_cast.dtype == torch.bool
+    assert torch.equal(keep_cast.cpu(), keep_ref.cpu())
+
+
+def test_iou_and_nms_csrc_reject_invalid_device_dtype_and_dim():
+    """Ensure that the C++ extension validates device, float32 dtype, and 1D/3D shapes instead of segfaulting."""
+    meta_boxes = torch.empty((2, 8, 3), device="meta", dtype=torch.float32)
+    meta_1d = torch.empty((2,), device="meta", dtype=torch.float32)
+    meta_lbl = torch.empty((2,), device="meta", dtype=torch.int32)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.iou_box3d(meta_boxes, meta_boxes)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.iou_box3d_pairwise(meta_boxes, meta_boxes)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.nms(meta_lbl, meta_1d, meta_boxes, 0.5, 1.0)
+
+    b_f64 = torch.zeros((2, 8, 3), dtype=torch.float64)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.iou_box3d(b_f64, b_f64)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.iou_box3d_pairwise(b_f64, b_f64)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.nms(torch.zeros(2, dtype=torch.int32), torch.zeros(2), b_f64, 0.5, 1.0)
+    with pytest.raises(RuntimeError):
+        torch.ops.point_frustums.nms(torch.zeros((2, 1), dtype=torch.int32), torch.zeros(2), b_f64.float(), 0.5, 1.0)
+    if torch.backends.mps.is_available():
+        mps_boxes = torch.zeros((2, 8, 3), device="mps")
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.iou_box3d(mps_boxes, mps_boxes)
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.nms(
+                torch.zeros(2, dtype=torch.int32, device="mps"), torch.zeros(2, device="mps"), mps_boxes, 0.5, 1.0
+            )
+    if torch.cuda.is_available():
+        cpu_boxes = torch.zeros((2, 8, 3))
+        cuda_boxes = torch.zeros((2, 8, 3), device="cuda")
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.iou_box3d(cpu_boxes, cuda_boxes)
+        with pytest.raises(RuntimeError):
+            torch.ops.point_frustums.nms(
+                torch.zeros(2, dtype=torch.int32), torch.zeros(2, device="cuda"), cuda_boxes, 0.5, 1.0
+            )

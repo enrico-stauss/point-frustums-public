@@ -34,8 +34,10 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCudaPairwise(const at::Tensor &boxes1
 
 // Implementation which is exposed
 inline std::tuple<at::Tensor, at::Tensor> IoUBox3D(const at::Tensor &boxes1, const at::Tensor &boxes2) {
+  TORCH_CHECK(boxes1.scalar_type() == at::kFloat && boxes2.scalar_type() == at::kFloat,
+              "boxes1 and boxes2 must be float32 tensors");
   if (boxes1.is_cuda() || boxes2.is_cuda()) {
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(WITH_HIP)
     CHECK_CUDA(boxes1);
     CHECK_CUDA(boxes2);
     return IoUBox3DCuda(boxes1.contiguous(), boxes2.contiguous());
@@ -43,13 +45,16 @@ inline std::tuple<at::Tensor, at::Tensor> IoUBox3D(const at::Tensor &boxes1, con
     AT_ERROR("Not compiled with GPU support.");
 #endif
   }
+  TORCH_CHECK(boxes1.is_cpu() && boxes2.is_cpu(), "boxes1 and boxes2 must be CPU or CUDA tensors");
   return IoUBox3DCpu(boxes1.contiguous(), boxes2.contiguous());
 }
 
 // Additional modification that only evaluates pairs
 inline std::tuple<at::Tensor, at::Tensor> IoUBox3DPairwise(const at::Tensor &boxes1, const at::Tensor &boxes2) {
+  TORCH_CHECK(boxes1.scalar_type() == at::kFloat && boxes2.scalar_type() == at::kFloat,
+              "boxes1 and boxes2 must be float32 tensors");
   if (boxes1.is_cuda() || boxes2.is_cuda()) {
-#ifdef WITH_CUDA
+#if defined(WITH_CUDA) || defined(WITH_HIP)
     CHECK_CUDA(boxes1);
     CHECK_CUDA(boxes2);
     return IoUBox3DCudaPairwise(boxes1.contiguous(), boxes2.contiguous());
@@ -57,5 +62,6 @@ inline std::tuple<at::Tensor, at::Tensor> IoUBox3DPairwise(const at::Tensor &box
     AT_ERROR("Not compiled with GPU support.");
 #endif
   }
+  TORCH_CHECK(boxes1.is_cpu() && boxes2.is_cpu(), "boxes1 and boxes2 must be CPU or CUDA tensors");
   return IoUBox3DCpuPairwise(boxes1.contiguous(), boxes2.contiguous());
 }

@@ -20,6 +20,9 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCpu(const at::Tensor &boxes1, const a
   auto float_opts = boxes1.options().dtype(torch::kFloat32);
   torch::Tensor vols = torch::zeros({N, M}, float_opts);
   torch::Tensor ious = torch::zeros({N, M}, float_opts);
+  if (N == 0 || M == 0) {
+    return std::make_tuple(vols, ious);
+  }
 
   const float *boxes1_data = boxes1.data_ptr<float>();
   const float *boxes2_data = boxes2.data_ptr<float>();
@@ -50,6 +53,9 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCpuPairwise(const at::Tensor &boxes1,
   auto float_opts = boxes1.options().dtype(torch::kFloat32);
   torch::Tensor vols = torch::zeros({N}, float_opts);
   torch::Tensor ious = torch::zeros({N}, float_opts);
+  if (N == 0) {
+    return std::make_tuple(vols, ious);
+  }
 
   const float *boxes1_data = boxes1.data_ptr<float>();
   const float *boxes2_data = boxes2.data_ptr<float>();

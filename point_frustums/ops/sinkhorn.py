@@ -70,10 +70,16 @@ def _layout(shapes: list[tuple[int, int]]) -> tuple[torch.Tensor, torch.Tensor, 
 
 @cache
 def _library():
-    source = (_CSRC / "sinkhorn_math.h").read_text() + (_CSRC / "sinkhorn.metal").read_text()
-    return torch.mps.compile_shader("#include <metal_stdlib>\nusing namespace metal;\n" + source)
+    math_src = (_CSRC / "sinkhorn_math.h").read_text(encoding="utf-8")
+    metal_src = (_CSRC / "sinkhorn.metal").read_text(encoding="utf-8")
+    source = (
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        '#line 1 "sinkhorn/sinkhorn_math.h"\n' + math_src + '\n#line 1 "sinkhorn/sinkhorn.metal"\n' + metal_src
+    )
+    return torch.mps.compile_shader(source)
 
 
+@torch.no_grad()
 def _sinkhorn_metal(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -135,19 +141,38 @@ def _sinkhorn_torch(
     u_bar, v_bar = u, v
     done = torch.zeros((), dtype=torch.bool, device=M.device)
     n_iter = torch.zeros((), dtype=torch.int32, device=M.device)
+    a_zero = a == 0
+    b_zero = b == 0
+    zeros_a = torch.zeros_like(a)
+    zeros_b = torch.zeros_like(b)
     for i in range(max_iter):
         # The exact maximization of the translation invariant dual over u_bar, then over v_bar (ReadMe.md)
-        u_hat = (a / (K @ v_bar)) ** p["fi_1"]
-        u_bar_new = (
-            u_hat * (torch.sum(b * v_bar ** (-p["ratio_2"])) / torch.sum(a * u_hat ** (-p["ratio_1"]))) ** p["theta_2"]
-        )
+        kv = K @ v_bar
+        u_hat = torch.where(a_zero, zeros_a, (a / kv) ** p["fi_1"])
+        a_hat = torch.where(a_zero, zeros_a, a * u_hat ** (-p["ratio_1"])).sum()
+        b_mass_prev = torch.where(b_zero, zeros_b, b * v_bar ** (-p["ratio_2"])).sum()
+        u_norm = (b_mass_prev / a_hat) ** p["theta_2"]
+        u_bar_new = u_hat * u_norm
         ktu = K.T @ u_bar_new
-        sum_u = torch.sum(a * u_bar_new ** (-p["ratio_1"]))
-        v_hat = (b / ktu) ** p["fi_2"]
-        v_bar_new = v_hat * (sum_u / torch.sum(b * v_hat ** (-p["ratio_2"]))) ** p["theta_1"]
-        error = torch.any(ktu == 0) | ~torch.all(torch.isfinite(u_bar_new)) | ~torch.all(torch.isfinite(v_bar_new))
-        t = (sum_u / torch.sum(b * v_bar_new ** (-p["ratio_2"]))) ** (p["fi_12"] / reg)
+        sum_u = torch.where(a_zero, zeros_a, a * u_bar_new ** (-p["ratio_1"])).sum()
+        v_hat = torch.where(b_zero, zeros_b, (b / ktu) ** p["fi_2"])
+        b_hat = torch.where(b_zero, zeros_b, b * v_hat ** (-p["ratio_2"])).sum()
+        v_bar_new = v_hat * (sum_u / b_hat) ** p["theta_1"]
+        sum_v = torch.where(b_zero, zeros_b, b * v_bar_new ** (-p["ratio_2"])).sum()
+        t = (sum_u / sum_v) ** (p["fi_12"] / reg)
         u_new, v_new = u_bar_new * t, v_bar_new / t
+        error = (
+            torch.any((~b_zero) & (ktu == 0))
+            | ~(torch.isfinite(a_hat) & (a_hat > 0))
+            | ~(torch.isfinite(b_mass_prev) & (b_mass_prev > 0))
+            | ~(torch.isfinite(sum_u) & (sum_u > 0))
+            | ~(torch.isfinite(sum_v) & (sum_v > 0))
+            | ~(torch.isfinite(t) & (t > 0))
+            | ~torch.all(torch.isfinite(u_bar_new))
+            | ~torch.all(torch.isfinite(v_bar_new))
+            | ~torch.all(torch.isfinite(u_new))
+            | ~torch.all(torch.isfinite(v_new))
+        )
         err_u = (u_new - u).abs().max() / torch.maximum(torch.maximum(u_new.abs().max(), u.abs().max()), u.new_ones(()))
         err_v = (v_new - v).abs().max() / torch.maximum(torch.maximum(v_new.abs().max(), v.abs().max()), v.new_ones(()))
         # A numerical error keeps the previous iterate, convergence keeps the new one; both end the iteration
@@ -161,6 +186,7 @@ def _sinkhorn_torch(
     return u[:, None] * K * v[None, :], n_iter
 
 
+@torch.no_grad()
 def sinkhorn_unbalanced_ti_batch(
     problems: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     reg: float,
@@ -177,10 +203,30 @@ def sinkhorn_unbalanced_ti_batch(
     :param max_iter: The maximum number of iterations
     :return: The transport plans (N, C) in float32 and the number of iterations of each problem
     """
+    _parameters(reg, reg_m)  # refuses invalid hyperparameters
+    if max_iter < 0:
+        raise ValueError(f"Expected non-negative max_iter, got {max_iter}")
     if not problems:
         return [], []
-    _parameters(reg, reg_m)  # refuses invalid hyperparameters
-    shapes = [tuple(M.shape) for _, _, M in problems]
+    device = problems[0][2].device
+    shapes: list[tuple[int, int]] = []
+    for idx, (a_i, b_i, M_i) in enumerate(problems):
+        if a_i.dim() != 1 or b_i.dim() != 1 or M_i.dim() != 2:
+            raise ValueError(
+                f"Problem {idx}: expected a (N,), b (C,), M (N, C), got {tuple(a_i.shape)}, "
+                f"{tuple(b_i.shape)}, {tuple(M_i.shape)}"
+            )
+        if M_i.shape != (a_i.shape[0], b_i.shape[0]):
+            raise ValueError(
+                f"Problem {idx}: cost matrix shape {tuple(M_i.shape)} does not match "
+                f"marginals ({a_i.shape[0]}, {b_i.shape[0]})"
+            )
+        if not (a_i.device == b_i.device == M_i.device == device):
+            raise ValueError(
+                f"Problem {idx}: all tensors in a batch must be on {device}, got "
+                f"{a_i.device}, {b_i.device}, {M_i.device}"
+            )
+        shapes.append((int(M_i.shape[0]), int(M_i.shape[1])))
     info, blocks, n_partial_cols = _layout(shapes)
     a, b, M = (torch.cat([p[k].reshape(-1) for p in problems]).float().contiguous() for k in range(3))
     if M.device.type == "mps":

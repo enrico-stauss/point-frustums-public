@@ -10,6 +10,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 // Parallelize over N*M computations which can each be done independently
@@ -18,8 +19,8 @@ __global__ void IoUBox3DKernel(const float *__restrict__ boxes1, // (N, 8, 3)
                                const int64_t N, const int64_t M,
                                float *__restrict__ vols,   // (N, M)
                                float *__restrict__ ious) { // (N, M)
-  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int64_t stride = gridDim.x * blockDim.x;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
   for (int64_t i = tid; i < N * M; i += stride) {
     const int64_t n = i / M;
@@ -35,6 +36,7 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCuda(const at::Tensor &boxes1,   // (
   at::CheckedFrom c = "IoUBox3DCuda";
   at::checkAllSameGPU(c, {boxes1_t, boxes2_t});
   at::checkAllSameType(c, {boxes1_t, boxes2_t});
+  TORCH_CHECK(boxes1.scalar_type() == at::kFloat, "Boxes must be float32");
 
   // Set the device for the kernel launch based on the device of boxes1
   at::cuda::CUDAGuard device_guard(boxes1.device());
@@ -60,7 +62,7 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCuda(const at::Tensor &boxes1,   // (
   IoUBox3DKernel<<<blocks, threads, 0, stream>>>(boxes1.data_ptr<float>(), boxes2.data_ptr<float>(), N, M,
                                                  vols.data_ptr<float>(), ious.data_ptr<float>());
 
-  AT_CUDA_CHECK(cudaGetLastError());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return std::make_tuple(vols, ious);
 }
@@ -71,8 +73,8 @@ __global__ void IoUBox3DKernelPairwise(const float *__restrict__ boxes1, // (N, 
                                        const int64_t N,
                                        float *__restrict__ vols,   // (N,)
                                        float *__restrict__ ious) { // (N,)
-  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int64_t stride = gridDim.x * blockDim.x;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
   for (int64_t n = tid; n < N; n += stride) {
     iou_box3d::BoxOverlap(boxes1 + 24 * n, boxes2 + 24 * n, vols[n], ious[n]);
@@ -86,6 +88,7 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCudaPairwise(const at::Tensor &boxes1
   at::CheckedFrom c = "IoUBox3DCudaPairwise";
   at::checkAllSameGPU(c, {boxes1_t, boxes2_t});
   at::checkAllSameType(c, {boxes1_t, boxes2_t});
+  TORCH_CHECK(boxes1.scalar_type() == at::kFloat, "Boxes must be float32");
 
   // Set the device for the kernel launch based on the device of boxes1
   at::cuda::CUDAGuard device_guard(boxes1.device());
@@ -111,7 +114,7 @@ std::tuple<at::Tensor, at::Tensor> IoUBox3DCudaPairwise(const at::Tensor &boxes1
   IoUBox3DKernelPairwise<<<blocks, threads, 0, stream>>>(boxes1.data_ptr<float>(), boxes2.data_ptr<float>(), N,
                                                          vols.data_ptr<float>(), ious.data_ptr<float>());
 
-  AT_CUDA_CHECK(cudaGetLastError());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return std::make_tuple(vols, ious);
 }
