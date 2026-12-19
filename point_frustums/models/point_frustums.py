@@ -1171,17 +1171,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             ego_velocities=ego_velocities,
             frustum_assignments=[sample.get("frustum_assignment") for sample in batch["metadata"]],
         )
-        loss = self.sum_losses(losses)
-        losses["sum"] = loss
-        detached_output = {
-            head: {layer: tensor.detach() for layer, tensor in layers.items()}
-            for head, layers in network_output.items()
-        }
-        return {
-            "loss": loss,
-            "losses": {k: v.detach() for k, v in losses.items()},
-            "network_output": detached_output,
-        }
+        losses["sum"] = self.sum_losses(losses)
+        return {"loss": losses["sum"], "losses": losses, "network_output": network_output}
 
     def on_train_batch_end(self, outputs: TRAIN_STEP_OUTPUT, batch: Any, batch_idx: int):
         self._post_loss(step_output=outputs, batch=batch, mode="train")
