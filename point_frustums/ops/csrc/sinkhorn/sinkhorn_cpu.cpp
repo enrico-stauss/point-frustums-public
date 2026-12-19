@@ -125,7 +125,7 @@ struct Solver {
     float b_hat = 0.0f;
     for (int j = 0; j < P.c; ++j) {
       float g = 0.0f;
-      for (int k = 0; k < P.n_blocks; ++k) g += partial_cols[P.pcol + int64_t(k) * P.c + j];
+      for (int k = 0; k < P.n_blocks; ++k) g += partial_cols[P.pcol + k * P.c + j];
       const float ktu = norm * g;
       error = error || (bp[j] != 0.0f && ktu == 0.0f);
       vn[j] = sinkhorn::v_hat(bp[j], ktu, p);

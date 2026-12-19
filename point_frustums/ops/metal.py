@@ -129,21 +129,6 @@ def _read_header(name: str, known_headers: tuple[str, ...] = ()) -> str:
     return f'#line 1 "{name}"\n{body}'
 
 
-def _retain_on_stream(*tensors: torch.Tensor) -> None:
-    """Keep temporary MPS buffers alive until queued custom-shader work on the current stream finishes."""
-    stream = torch.mps.current_stream()
-    for t in tensors:
-        t.record_stream(stream)
-
-
-def _contiguous_tracked(tensor: torch.Tensor, scratch: list[torch.Tensor]) -> torch.Tensor:
-    if tensor.is_contiguous():
-        return tensor
-    copy = tensor.contiguous()
-    scratch.append(copy)
-    return copy
-
-
 @cache
 def _library():
     source = "#include <metal_stdlib>\nusing namespace metal;\n"
@@ -160,16 +145,12 @@ def _check_boxes(*boxes: torch.Tensor):
 def iou_box3d(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Intersection volume and IoU between all boxes, boxes1: (N, 8, 3), boxes2: (M, 8, 3) -> (N, M), (N, M)."""
     _check_boxes(boxes1, boxes2)
-    scratch: list[torch.Tensor] = []
-    boxes1 = _contiguous_tracked(boxes1, scratch)
-    boxes2 = _contiguous_tracked(boxes2, scratch)
+    boxes1, boxes2 = boxes1.contiguous(), boxes2.contiguous()
     n, m = boxes1.shape[0], boxes2.shape[0]
     vols = torch.empty((n, m), dtype=torch.float32, device=boxes1.device)
     ious = torch.empty_like(vols)
     if n * m > 0:
         _library().iou_box3d_kernel(boxes1, boxes2, vols, ious, n, m, threads=(m, n))
-        if scratch:
-            _retain_on_stream(*scratch)
     return vols, ious
 
 
@@ -178,16 +159,12 @@ def iou_box3d_pairwise(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tuple[torc
     _check_boxes(boxes1, boxes2)
     if boxes1.shape[0] != boxes2.shape[0]:
         raise ValueError("The pairwise IoU3D requires boxes to be of the same shape (N, 8, 3)")
-    scratch: list[torch.Tensor] = []
-    boxes1 = _contiguous_tracked(boxes1, scratch)
-    boxes2 = _contiguous_tracked(boxes2, scratch)
+    boxes1, boxes2 = boxes1.contiguous(), boxes2.contiguous()
     n = boxes1.shape[0]
     vols = torch.empty((n,), dtype=torch.float32, device=boxes1.device)
     ious = torch.empty_like(vols)
     if n > 0:
         _library().iou_box3d_pairwise_kernel(boxes1, boxes2, vols, ious, n, threads=n)
-        if scratch:
-            _retain_on_stream(*scratch)
     return vols, ious
 
 
@@ -226,8 +203,7 @@ def nms(
         raise ValueError("The number of labels, scores and boxes must be equal")
     if n == 0:
         return torch.empty((0,), dtype=torch.bool, device=boxes.device)
-    scratch: list[torch.Tensor] = []
-    boxes = _contiguous_tracked(boxes, scratch)
+    boxes = boxes.contiguous()
     labels_i32 = labels.to(torch.int32).contiguous()
     order, segment_end = _class_segments(labels_i32, scores)
 
@@ -248,7 +224,6 @@ def nms(
         threads=(_SIMD_WIDTH, n),
         group_size=(_SIMD_WIDTH, 1),
     )
-    _retain_on_stream(meta, order, segment_end, *scratch)
     return is_duplicate.logical_not()
 
 
@@ -393,17 +368,11 @@ def segment_attention_forward(
     out = torch.empty_like(q)
     lse = torch.empty((n, h), dtype=q.dtype, device=q.device)
     if n > 0 and h > 0:
-        scratch: list[torch.Tensor] = []
-        q = _contiguous_tracked(q, scratch)
-        k = _contiguous_tracked(k, scratch)
-        v = _contiguous_tracked(v, scratch)
-        segment_ids = _contiguous_tracked(segment_ids, scratch)
-        cu_seqlens = _contiguous_tracked(cu_seqlens, scratch)
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        segment_ids, cu_seqlens = segment_ids.contiguous(), cu_seqlens.contiguous()
         _segment_attention_library(d).segment_attention_forward(
             q, k, v, segment_ids, cu_seqlens, out, lse, n, h, float(scale), float(dropout_p), int(seed), threads=n * h
         )
-        if scratch:
-            _retain_on_stream(*scratch)
     return out, lse
 
 
@@ -434,20 +403,12 @@ def segment_attention_backward(  # pylint: disable=too-many-arguments
         )
     grad_q, grad_k, grad_v = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     if n > 0 and h > 0:
-        scratch: list[torch.Tensor] = []
-        grad_out = _contiguous_tracked(grad_out, scratch)
-        q = _contiguous_tracked(q, scratch)
-        k = _contiguous_tracked(k, scratch)
-        v = _contiguous_tracked(v, scratch)
-        out = _contiguous_tracked(out, scratch)
-        lse = _contiguous_tracked(lse, scratch)
-        segment_ids = _contiguous_tracked(segment_ids, scratch)
-        cu_seqlens = _contiguous_tracked(cu_seqlens, scratch)
+        grad_out, q, k, v, out, lse = (t.contiguous() for t in (grad_out, q, k, v, out, lse))
+        segment_ids, cu_seqlens = segment_ids.contiguous(), cu_seqlens.contiguous()
         delta = (grad_out * out).sum(-1).contiguous()
         lib = _segment_attention_library(d)
         args = (grad_out, q, k, v, lse, delta, segment_ids, cu_seqlens)
         hyper = (n, h, float(scale), float(dropout_p), int(seed))
         lib.segment_attention_backward_query(*args, grad_q, *hyper, threads=n * h)
         lib.segment_attention_backward_key_value(*args, grad_k, grad_v, *hyper, threads=n * h)
-        _retain_on_stream(delta, *scratch)
     return grad_q, grad_k, grad_v

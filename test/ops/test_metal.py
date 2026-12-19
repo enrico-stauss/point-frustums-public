@@ -71,8 +71,8 @@ def test_nms_matches_cpu(distance_threshold: float):
     assert keep_cpu.sum() < 400
 
 
-def test_metal_non_contiguous_inputs_and_async_scratch_safety():
-    """Ensure that non-contiguous inputs and scratch buffers remain valid when queued asynchronously on MPS."""
+def test_metal_non_contiguous_inputs():
+    """Ensure that non-contiguous inputs to Metal IoU and segment attention kernels match CPU."""
     b1 = random_boxes(32, seed=21)
     b2 = random_boxes(32, seed=22)
     # Non-contiguous slices (step 2)
