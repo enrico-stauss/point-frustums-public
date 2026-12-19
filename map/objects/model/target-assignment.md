@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: Training target assignment - receptive-field pre-mapping plus unbalanced optimal transport (or points_in_box)
-verified: 2026-12-08 @ 582357e
+verified: 2026-12-19 @ ot-cost-batched
 entity: point_frustums/models/training/target_assignment.py
 ---
 
@@ -19,10 +19,11 @@ OTA-style assignment: cost = classification + (1 - IoU) + center distance, suppl
 ## Shape
 
 - Config: `point_frustums/config_dataclasses/point_frustums.py::TargetAssignment` (alpha/beta/gamma weights, kappa, min_k/max_k, epsilon, rho, RF bound multipliers, strategy).
-- Pre-mapping: `point_frustums/models/training/target_assignment.py::match_target_projection_to_receptive_field`.
-- Solver: [sinkhorn](../ops/sinkhorn.md), one call for all samples of a batch in `point_frustums/models/point_frustums.py::_assign_target_index_to_features`; per sample `_optimal_transport_problem` builds demand, supply and cost, `_match_transport_plan` decodes the plan.
+- Pre-mapping: `point_frustums/models/training/target_assignment.py::match_target_projection_to_receptive_field`; the azimuthal distance across the 360° boundary is `min(d, |d - width|)`.
+- Problems: `point_frustums/models/point_frustums.py::_optimal_transport_problems` builds demand, supply and cost of all samples in one pass: the targets of the batch are concatenated, each column of the [N, T] matrices reads its own sample's feature vectors, and every quantity (pre-mapping, IoU, cost, dynamic k) is per column. `point_frustums/models/point_frustums.py::_assignment_cost` sums the focal loss over the classes per feature vector (loss against 0 plus, for the labelled class, loss against 1 minus loss against 0), exact for one-hot labels and without the [N, T, n_classes] tensor; [faster cost building](../../findings/2026-12-19-batched-ot-cost.md).
+- Solver: [sinkhorn](../ops/sinkhorn.md), one call for all samples of a batch in `point_frustums/models/point_frustums.py::_assign_target_index_to_features`; `_match_transport_plan` decodes each plan.
 - Leftover: the Python `sinkhorn` at `point_frustums/models/training/target_assignment.py::sinkhorn` is not called anywhere.
-- Quality-mass dynamic k (`dynamic_k`, `quality_exponents`, `limit_positives_to_k`) is on branch `ot-quality-mass-k`, not on `main`.
+- Dynamic k: `point_frustums/models/training/target_assignment.py::dynamic_k` (`iou_sum` or `quality_mass`, `quality_exponents`), optionally `limit_positives_to_k`.
 
 ## Connected to
 
