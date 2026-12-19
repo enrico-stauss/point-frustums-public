@@ -204,3 +204,19 @@ def test_nms_compares_only_boxes_of_the_same_label(device: str):
     labels = torch.tensor([2, 0, 2, 0, 1, 2]).int()
     keep = nms_3d(labels.to(device), scores.to(device), boxes_.to(device), 0.4).cpu()
     assert torch.equal(keep, torch.tensor([False, False, True, True, True, False]))
+
+
+def test_openmp_cpu_parallel_consistency():
+    """Ensure that CPU kernels give identical results across single-thread and multi-thread execution."""
+    b1, b2 = boxes(64, yaw_only=True, seed=19)
+    prev_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        vol1, iou1 = torch.ops.point_frustums.iou_box3d(b1, b2)
+        torch.set_num_threads(max(2, prev_threads))
+        voln, ioun = torch.ops.point_frustums.iou_box3d(b1, b2)
+    finally:
+        torch.set_num_threads(prev_threads)
+    torch.testing.assert_close(vol1, voln, rtol=0, atol=0)
+    torch.testing.assert_close(iou1, ioun, rtol=0, atol=0)
+    assert isinstance(point_frustums._C.has_openmp(), bool)
