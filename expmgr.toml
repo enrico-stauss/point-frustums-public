@@ -16,9 +16,11 @@ base_config = "configs/point_frustums.yaml"
 overlay_dirs = ["configs", "training_logs/configs*"]
 
 # What a training is (tools/expmgr/README.md, "The framework adapter"): point-frustums uses the defaults of
-# kind = "lightning-cli" (python -m expmgr.launch fit --config ..., *.ckpt checkpoints, resume via EXPMGR_RESUME, SIGINT)
-# [adapter]
-# kind = "lightning-cli"
+# kind = "lightning-cli" (python -m expmgr.launch fit --config ..., *.ckpt checkpoints, resume via EXPMGR_RESUME, SIGINT),
+# plus resolving relative data paths against the repository root at experiment creation so trainings running in a
+# worktree read the repository's streams and L2/L4 locks see absolute locations.
+[adapter]
+path_keys = ["streaming_data_root", "data_root", "streaming_cache_dir"]
 
 [worktree]
 # Machine specific files of the main checkout (ignored by git), symlinked into every experiment worktree

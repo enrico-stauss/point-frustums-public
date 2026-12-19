@@ -1548,6 +1548,114 @@ async fn jobs_and_trainings_lock_their_data() {
     assert!(h.get("/api/system").await["queue_waiting"].is_null());
 }
 
+/// Relative paths under `[adapter].path_keys` (such as `streaming_data_root: litdata/nuscenes-trainval-lidar`) resolve
+/// against the repository root at config creation (and `config-from`), so trainings running in `cwd = worktree` read
+/// the repository's stream and L2/L4 locks fire on the resulting absolute path with no heuristics in `locks.rs`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relative_dataset_path_in_config_locks_jobs_and_queue() {
+    let repo = job_project();
+    let extra = r#"
+[adapter]
+path_keys = ["streaming_data_root"]
+
+[[jobs]]
+kind = "toy.stream_write"
+argv = ["/bin/sh", "-c", "sleep {param.secs}; echo wrote {param.n}"]
+slot = "data"
+writes = ["{repo}/litdata/nuscenes-trainval-lidar"]
+[[jobs.params]]
+name = "n"
+type = "int"
+min = 1
+[[jobs.params]]
+name = "secs"
+type = "float"
+default = 1.5
+"#;
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{extra}")).unwrap();
+    let seen_root = repo.path().canonicalize().unwrap().join("seen_streaming_root.txt");
+    let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace(
+        "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None):\n        \"\"\":param stream: a litdata stream directory, only named (expmgr records the datasets from the config)\"\"\"\n        super().__init__()\n        self.stream = stream",
+        &format!(
+            "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None, streaming_data_root: str | None = None):\n        super().__init__()\n        self.stream = stream\n        if streaming_data_root is not None:\n            open({:?}, 'w').write(os.path.abspath(streaming_data_root))",
+            seen_root.display().to_string()
+        ),
+    );
+    std::fs::write(repo.path().join("toy.py"), toy_py).unwrap();
+    let base_cfg = std::fs::read_to_string(repo.path().join("configs/toy.yaml")).unwrap()
+        + "  init_args:\n    streaming_data_root: litdata/nuscenes-trainval-lidar\n";
+    std::fs::write(repo.path().join("configs/toy.yaml"), base_cfg).unwrap();
+    std::fs::write(
+        repo.path().join("overlays-a/other-stream.yaml"),
+        "data:\n  init_args:\n    streaming_data_root: litdata/other-stream\n",
+    )
+    .unwrap();
+    sh(repo.path(), &["git", "add", "expmgr.toml", "toy.py", "configs/toy.yaml", "overlays-a/other-stream.yaml"]);
+    sh(repo.path(), &["git", "commit", "-q", "-m", "relative streaming_data_root with path_keys"]);
+
+    let repo_canon = repo.path().canonicalize().unwrap();
+    let stream = repo_canon.join("litdata/nuscenes-trainval-lidar");
+    let h = harness(repo.path()).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "rel"})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    let cfg = h.get("/api/experiments/g/rel/config").await.as_str().unwrap().to_string();
+    assert!(cfg.contains(&format!("streaming_data_root: {}", stream.display())), "{cfg}");
+    // config-from also resolves relative path_keys against the repository root
+    let from_overlay = h.get("/api/experiments/g/rel/config-from?file=overlays-a/other-stream.yaml").await;
+    assert!(
+        from_overlay["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("streaming_data_root: {}", repo_canon.join("litdata/other-stream").display())),
+        "{from_overlay}"
+    );
+
+    // L4: a job writes {repo}/litdata/nuscenes-trainval-lidar; the training queued after it waits
+    let writer = run_job(&h, "toy.stream_write", json!({"n": 1, "secs": 4})).await;
+    wait_until("the writer runs", async || h.get(&format!("/api/jobs/{writer}")).await["progress"]["started"].is_f64()).await;
+    h.send(Method::POST, "/api/experiments/g/rel/start?validate=0", json!({})).await;
+    let mut sys = Value::Null;
+    wait_until("the queue waits on resolved streaming_data_root", async || {
+        sys = h.get("/api/system").await;
+        !sys["queue_waiting"].is_null()
+    })
+    .await;
+    assert_eq!(sys["queue_waiting"]["experiment"], "g/rel");
+    assert_eq!(
+        sys["queue_waiting"]["reason"].as_str().unwrap(),
+        format!("waiting for job {writer} (toy.stream_write) writes {}", stream.display())
+    );
+    assert_eq!(h.get("/api/experiments/g/rel").await["status"], "queued");
+
+    // L2: check and pre-start hook see that g/rel reads {repo}/litdata/nuscenes-trainval-lidar
+    let r = h.send(Method::POST, "/api/job-kinds/toy.stream_write/check", json!({"params": {"n": 2}})).await;
+    let blockers: Vec<String> = r["blocked_by"].as_array().unwrap().iter().map(|b| b["reason"].as_str().unwrap().to_string()).collect();
+    assert_eq!(
+        blockers,
+        [
+            format!("job {writer} (toy.stream_write) writes {}", stream.display()),
+            format!("experiment g/rel reads {}", stream.display()),
+        ]
+    );
+    let second = run_job(&h, "toy.stream_write", json!({"n": 2, "secs": 0})).await;
+    wait_until("the second waits for g/rel", async || {
+        h.get(&format!("/api/jobs/{second}")).await["progress"]["waiting"]
+            .as_str()
+            .is_some_and(|w| w.contains("experiment g/rel reads"))
+    })
+    .await;
+
+    assert_eq!(h.wait_job(writer).await["status"], "done");
+    let e = h.wait_status("g/rel", &["finished", "failed"], 180).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    // The training (cwd = worktree, no litdata in worktree) actually opened the repo's stream path
+    assert_eq!(std::fs::read_to_string(&seen_root).unwrap(), stream.display().to_string());
+    let job = h.wait_job(second).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert!(job["started"].as_f64().unwrap() >= e["ended"].as_f64().unwrap(), "{job}\n{e}");
+    assert!(h.get("/api/system").await["queue_waiting"].is_null());
+}
+
 /// The disk check: a job whose check needs more space than is free (with the reservations and the margin) is refused
 /// with the numbers; one that fits runs
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
