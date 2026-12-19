@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: NuScenesDetectionScore torchmetric and the devkit evaluator; optional official class-range filter (MetricRange/*)
-verified: 2026-12-10 @ pointpillars-fair-comparison
+verified: 2026-12-19 @ fix-nds-barrier-metric-groups
 entity: point_frustums/metrics/detection/nds.py
 ---
 
@@ -20,7 +20,8 @@ A torch implementation evaluates every validation epoch without writing submissi
 
 - Metric: `point_frustums/metrics/detection/nds.py:61`; functional parts `point_frustums/metrics/functional/nds.py` (AP `:208`, NDS `:338`).
 - Assignment counters: `point_frustums/metrics/detection/featuremap_level_assignments.py:5` (cumulative level counts), `:31` (MissedTargets, cumulative by design).
-- `metric_groups()` (`:320`) groups the logged tags into charts for [logging](../tooling/logging.md)'s `LogLayout`.
+- `metric_groups()` (`:330`) groups the logged tags into charts for [logging](../tooling/logging.md)'s `LogLayout`.
+- Barrier orientation error is folded modulo pi in `update()` (`:200`), matching the official devkit (`period = np.pi`); earlier runs used modulo `2*pi` ([finding](../../findings/2026-12-19-nds-barrier-orientation-mod-pi.md)).
 - Devkit evaluator: `point_frustums/evaluators/nuscenes.py:24`.
 - `Metric/*` has no range filter: targets far outside a model's grid still count.
 - `class_ranges` (e.g. `NUSCENES_CLASS_RANGES`, the official `detection_cvpr_2019` ranges: 50 m for vehicles, 40 m for pedestrians and cycles, 30 m for cones and barriers) drops targets and detections beyond the range of their class, measured in the ground plane from the origin of the boxes' frame (`filter_by_class_range`). PointFrustums and PointPillars log it as a second validation metric under the tag `MetricRange/` (`MetricRange/NDS/val`, `MetricRange/AP/<class>`): the comparable number when the models' extents differ.
