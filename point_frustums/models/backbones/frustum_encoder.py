@@ -540,9 +540,8 @@ def decorator_distance_to_mean(
     :param std: The normalization constant that scales the standard deviation to 1, determined empirically
     :return:
     """
-    mean = torch.scatter_add(pc_channel.new_zeros((n_frustums,)), dim=0, index=i_frustum, src=pc_channel)
-    mask = counts_padded != 0
-    mean[mask] = mean[mask].div(counts_padded[mask])
+    mean = pc_channel.new_zeros((n_frustums,)).index_add(0, i_frustum, pc_channel)
+    mean = mean / counts_padded.clamp(min=1).to(mean.dtype)
     # Subset to the number of non-empty frustums (i_frustum) and then map the frustum mean value to the points (i_inv)
     pc_channel = pc_channel - mean[i_unique][i_inv]
     return (pc_channel / std)[:, None]

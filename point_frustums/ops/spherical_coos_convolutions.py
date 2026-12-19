@@ -1,5 +1,4 @@
 from functools import cached_property
-from math import isclose
 
 import torch
 from torch import Tensor, nn
@@ -7,26 +6,37 @@ from torch.nn import functional as F
 
 
 class Conv2dSpherical(nn.Conv2d):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.padding != (0, 0):
+            raise ValueError(
+                f"Conv2dSpherical computes its own spherical padding; expected padding=0, got {self.padding}."
+            )
+        if self.kernel_size[0] % 2 == 0:
+            raise ValueError(
+                f"The vertical kernel size {self.kernel_size[0]} must be odd to generate symmetric padding."
+            )
+        if self.kernel_size[1] % 2 == 0:
+            raise ValueError(
+                f"The horizontal kernel size {self.kernel_size[1]} must be odd to generate symmetric padding."
+            )
+
     @cached_property
     def pad_horizontal(self) -> tuple[int, int, int, int]:
-        # The kernel size is (height, width), the horizontal padding depends on the width
-        assert not isclose(self.kernel_size[1] % 2, 0), (
-            f"The horizontal kernel size {self.kernel_size[1]} should be uneven to generate valid padding."
-        )
-        pad = (self.kernel_size[1] - 1) // 2
+        # The kernel size and dilation are (height, width), the horizontal padding depends on width
+        pad = self.dilation[1] * (self.kernel_size[1] - 1) // 2
         return pad, pad, 0, 0
 
     @cached_property
     def pad_vertical(self) -> tuple[int, int, int, int]:
-        assert not isclose(self.kernel_size[0] % 2, 0), (
-            f"The vertical kernel size {self.kernel_size[0]} should be uneven to generate valid padding."
-        )
-        pad = (self.kernel_size[0] - 1) // 2
+        pad = self.dilation[0] * (self.kernel_size[0] - 1) // 2
         return 0, 0, pad, pad
 
     def _conv_forward(self, input: Tensor, weight: Tensor, bias: Tensor | None):
-        input = F.pad(input, pad=self.pad_horizontal, mode="circular")  # pylint: disable=not-callable
-        input = F.pad(input, pad=self.pad_vertical, mode="constant", value=0.0)  # pylint: disable=not-callable
+        if self.pad_horizontal[0] > 0:
+            input = F.pad(input, pad=self.pad_horizontal, mode="circular")  # pylint: disable=not-callable
+        if self.pad_vertical[2] > 0:
+            input = F.pad(input, pad=self.pad_vertical, mode="constant", value=0.0)  # pylint: disable=not-callable
         return F.conv2d(  # pylint: disable=not-callable
             input, weight, bias, stride=self.stride, padding=0, dilation=self.dilation, groups=self.groups
         )
