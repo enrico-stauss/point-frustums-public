@@ -554,14 +554,16 @@ impl App {
                 continue;
             };
             let (app, id) = (self.clone(), j.id);
-            let go = match tokio::task::spawn_blocking(move || app.gate_and_reserve(id, &spec, false)).await {
+            let go = match tokio::task::spawn_blocking(move || app.reserve(id, &spec)).await {
                 Ok(Ok(go)) => go,
                 Ok(Err(err)) => {
+                    // DB error while checking gates: log and retry next tick rather than permanently failing the job
+                    // (real gate refusals return `Gate::Fail` and fail the job inside `apply_gate`)
                     tracing::error!("job {}: {err:#}", j.id);
                     false
                 }
                 Err(err) => {
-                    tracing::error!("job {}: gate task panicked: {err}", j.id);
+                    tracing::error!("job {}: gate task failed: {err}", j.id);
                     false
                 }
             };
@@ -606,48 +608,54 @@ impl App {
         Ok(Gate::Go)
     }
 
-    /// Gate a job under `job_gate_lock`: when `persist` is false (initial reservation in `jobs_tick`), inserts `id`
-    /// into `job_starting` on `Go`; when `persist` is true (post-check re-gate in `start_job`), persists the refreshed
-    /// `spec` first and releases `job_starting` unless `Go`
-    fn gate_and_reserve(&self, id: i64, spec: &JobSpec, persist: bool) -> Result<bool> {
-        let _guard = self.job_gate_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let release = || {
-            if persist {
-                self.job_starting.lock().unwrap().remove(&id);
-            }
-        };
-        if !persist && self.job_starting.lock().unwrap().contains(&id) {
-            return Ok(false);
-        }
-        let Some(cur) = self.db().job(id)? else {
-            release();
-            return Ok(false);
-        };
-        if cur.status != "running" || cur.cancelled_at.is_some() || (!persist && cur.executor_state.is_some()) {
-            release();
-            return Ok(false);
-        }
-        if persist {
-            self.db().job_update_spec(id, &serde_json::to_value(spec)?)?;
-        }
+    /// Apply `gate()` for `id`: returns `true` on `Go`, records `job_waiting` on `Wait`, and fails the job on `Fail`
+    fn apply_gate(&self, id: i64, spec: &JobSpec) -> Result<bool> {
         match self.gate(id, spec)? {
             Gate::Go => {
-                self.job_starting.lock().unwrap().insert(id);
                 self.job_waiting.lock().unwrap().remove(&id);
                 Ok(true)
             }
             Gate::Wait(reason) => {
                 self.job_waiting.lock().unwrap().insert(id, reason);
-                release();
                 Ok(false)
             }
             Gate::Fail(reason) => {
                 self.job_waiting.lock().unwrap().remove(&id);
                 self.db().job_finish(id, "failed", &reason, None)?;
-                release();
                 Ok(false)
             }
         }
+    }
+
+    /// Gate a pending job and insert it into `job_starting` atomically (serialized with `regate_after_check`)
+    fn reserve(&self, id: i64, spec: &JobSpec) -> Result<bool> {
+        let _guard = self.job_gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.job_starting.lock().unwrap().contains(&id) {
+            return Ok(false);
+        }
+        let Some(cur) = self.db().job(id)? else { return Ok(false) };
+        if cur.status != "running" || cur.cancelled_at.is_some() || cur.executor_state.is_some() {
+            return Ok(false);
+        }
+        if !self.apply_gate(id, spec)? {
+            return Ok(false);
+        }
+        self.job_starting.lock().unwrap().insert(id);
+        Ok(true)
+    }
+
+    /// Persist a check-refreshed spec and re-gate under `job_gate_lock`, releasing `job_starting` unless it passes
+    fn regate_after_check(&self, id: i64, spec: &JobSpec) -> Result<bool> {
+        let _guard = self.job_gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self.db().job(id)?.is_some_and(|cur| cur.status == "running" && cur.cancelled_at.is_none());
+        if active {
+            self.db().job_update_spec(id, &serde_json::to_value(spec)?)?;
+            if self.apply_gate(id, spec)? {
+                return Ok(true);
+            }
+        }
+        self.job_starting.lock().unwrap().remove(&id);
+        Ok(false)
     }
 
     /// Its slot is free and it passed the initial gate: re-run its check (if any) and re-gate, then start the process
@@ -664,7 +672,7 @@ impl App {
             apply_check(&mut spec, r);
             // Persist the refreshed locations/disk before re-gating and spawning so concurrent gates see them
             let (app, updated) = (self.clone(), spec.clone());
-            let go = tokio::task::spawn_blocking(move || app.gate_and_reserve(id, &updated, true))
+            let go = tokio::task::spawn_blocking(move || app.regate_after_check(id, &updated))
                 .await
                 .context("re-gate task panicked")??;
             if !go {
