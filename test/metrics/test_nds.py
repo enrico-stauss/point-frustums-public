@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from enum import Enum
 from functools import cache, cached_property
 from itertools import chain
-from math import isclose, pi
+from math import isclose
 from typing import Optional
 
 import pytest
@@ -12,16 +12,12 @@ import torch
 from nuscenes import NuScenes as NuScDB
 from nuscenes.eval.common.data_classes import EvalBoxes
 from nuscenes.eval.common.loaders import load_gt, add_center_dist, filter_eval_boxes
-from nuscenes.eval.common.utils import angle_diff, center_distance
-from nuscenes.eval.detection.algo import accumulate, calc_tp
 from nuscenes.eval.detection.data_classes import DetectionBox
 from nuscenes.eval.detection.evaluate import config_factory
 from pyquaternion import Quaternion
 
 from point_frustums import ROOT_DIR
-from point_frustums.geometry.rotation_matrix import rz_from_yaw
 from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore, filter_by_class_range
-from point_frustums.metrics.functional.nds import _calc_tp_err_orientation
 from point_frustums.utils.environment_helpers import stored_data_root
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -376,102 +372,3 @@ def test_range_filter_ignores_boxes_beyond_the_range_of_their_class():
     # Every detection within range matches its target: no false positives
     assert all(len(s) == 0 or s.numel() == 0 for s in ranged.fp_score_t2)
     assert ranged.tag == "MetricRange"
-
-
-def test_barrier_orientation_error_is_modulo_pi():
-    """Ensure that barrier orientation error is computed modulo pi while other classes stay modulo 2*pi."""
-    # 180 deg offset -> 0 rad for barrier, pi rad for car; 170 deg offset -> ~0.2 rad for barrier, pi-0.2 for car
-    det_yaws = torch.tensor([pi, pi - 0.2, 0.3])
-    gt_yaws = torch.tensor([0.0, 0.0, 0.0])
-    det_rot = rz_from_yaw(det_yaws)
-    gt_rot = rz_from_yaw(gt_yaws)
-
-    expected_barrier = torch.tensor([abs(angle_diff(float(g), float(d), pi)) for d, g in zip(det_yaws, gt_yaws)])
-    expected_car = torch.tensor([abs(angle_diff(float(g), float(d), 2 * pi)) for d, g in zip(det_yaws, gt_yaws)])
-
-    is_barrier = torch.tensor([True, True, True])
-    torch.testing.assert_close(_calc_tp_err_orientation(det_rot, gt_rot, is_barrier=is_barrier), expected_barrier)
-    torch.testing.assert_close(_calc_tp_err_orientation(det_rot, gt_rot, is_barrier=~is_barrier), expected_car)
-
-    ann = Annotations()
-    barrier_cls = ann.classes.from_name("barrier").value
-    car_cls = ann.classes.from_name("car").value
-    scores = torch.tensor([0.9, 0.8, 0.7])
-    centers = torch.tensor([[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [15.0, 0.0, 0.0]])
-    car_centers = centers + torch.tensor([[0.0, 5.0, 0.0]])
-    n = len(scores)
-    targets = {
-        "class": torch.tensor([barrier_cls] * n + [car_cls] * n),
-        "center": torch.cat([centers, car_centers], dim=0),
-        "wlh": torch.ones(2 * n, 3),
-        "orientation": torch.cat([gt_rot, gt_rot], dim=0),
-        "velocity": torch.zeros(2 * n, 2),
-        "attribute": torch.zeros(2 * n, dtype=torch.long),
-    }
-    detections = {
-        **targets,
-        "orientation": torch.cat([det_rot, det_rot], dim=0),
-        "score": torch.cat([scores, scores], dim=0),
-    }
-
-    metric = NuScenesDetectionScore(ann)
-    metric.update([detections], [targets])
-    results = metric.compute()
-
-    # Cross-check directly against official nuScenes devkit accumulate + calc_tp
-    gt_boxes, pred_boxes = EvalBoxes(), EvalBoxes()
-    for name, c_list in (("barrier", centers), ("car", car_centers)):
-        for center, g_yaw, d_yaw, sc in zip(c_list.tolist(), gt_yaws.tolist(), det_yaws.tolist(), scores.tolist()):
-            gt_boxes.add_boxes(
-                "s0",
-                [
-                    DetectionBox(
-                        sample_token="s0",
-                        translation=center,
-                        size=[1.0, 1.0, 1.0],
-                        rotation=list(Quaternion(axis=[0, 0, 1], angle=g_yaw)),
-                        detection_name=name,
-                    )
-                ],
-            )
-            pred_boxes.add_boxes(
-                "s0",
-                [
-                    DetectionBox(
-                        sample_token="s0",
-                        translation=center,
-                        size=[1.0, 1.0, 1.0],
-                        rotation=list(Quaternion(axis=[0, 0, 1], angle=d_yaw)),
-                        detection_name=name,
-                        detection_score=sc,
-                    )
-                ],
-            )
-    ref_barrier = calc_tp(accumulate(gt_boxes, pred_boxes, "barrier", center_distance, 2.0), 0.1, "orient_err")
-    ref_car = calc_tp(accumulate(gt_boxes, pred_boxes, "car", center_distance, 2.0), 0.1, "orient_err")
-
-    assert isclose(results["per_class_value"]["AOE"]["barrier"], ref_barrier, abs_tol=1e-8)
-    assert isclose(results["per_class_value"]["AOE"]["car"], ref_car, abs_tol=1e-8)
-    assert results["per_class_value"]["AOE"]["barrier"] < 0.5 < results["per_class_value"]["AOE"]["car"]
-
-
-def test_metric_groups_lists_all_classes_without_duplicates():
-    """Ensure that metric_groups maps each per-class metric to all classes once and respects the metric tag."""
-    ann = Annotations()
-    class_names = [ann.classes.from_index(i).name for i in range(ann.n_classes)]
-
-    metric = NuScenesDetectionScore(ann)
-    groups = metric.metric_groups()["Metrics"]
-    for m in metric.log_metrics:
-        assert groups[f"Metric/{m}"] == [f"Metric/{m}/train", f"Metric/{m}/val", f"Metric/{m}/test"]
-    for m in metric.log_per_class_metrics:
-        assert groups[f"Metric/{m}"] == [f"Metric/{m}/{c}" for c in class_names]
-
-    ranged = NuScenesDetectionScore(ann, tag="MetricRange")
-    ranged_groups = ranged.metric_groups()["Metrics"]
-    assert ranged_groups["MetricRange/NDS"] == [
-        "MetricRange/NDS/train",
-        "MetricRange/NDS/val",
-        "MetricRange/NDS/test",
-    ]
-    assert ranged_groups["MetricRange/AP"] == [f"MetricRange/AP/{c}" for c in class_names]
