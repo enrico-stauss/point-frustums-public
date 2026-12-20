@@ -28,7 +28,8 @@ SHOTS = os.environ.get("E2E_SHOTS")
 
 def _binary():
     candidates = [os.environ.get("EXPMGR_BIN", "")]
-    candidates += [os.path.join(EXPMGR, "target", build, "expmgr") for build in ("release", "debug")]
+    name = "expmgr.exe" if sys.platform == "win32" else "expmgr"
+    candidates += [os.path.join(EXPMGR, "target", build, name) for build in ("release", "debug")]
     found = [c for c in candidates if c and os.access(c, os.X_OK)]
     return max(found, key=os.path.getmtime) if found else None
 
