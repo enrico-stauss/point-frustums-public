@@ -534,6 +534,17 @@ impl Db {
                  ALTER TABLE jobs ADD COLUMN cancelled_at REAL;",
             )?;
         }
+        // Hosts (hosts.rs): the columns of later phases (slots, build_env, enabled, ...) come with their first use
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hosts (
+                alias TEXT PRIMARY KEY,     -- a Host of ~/.ssh/config (user, key and port stay there)
+                workdir TEXT NOT NULL,
+                gpus INTEGER,
+                cuda_arch TEXT,             -- of the last check, as TORCH_CUDA_ARCH_LIST
+                last_seen REAL,             -- the last successful check
+                last_status TEXT            -- JSON: what the last check found, or its error
+            );",
+        )?;
         self.migrate_groups()
     }
 
@@ -1210,7 +1221,7 @@ mod tests {
 
     /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
     /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
-    /// detached jobs (6975ded), stop escalation (59371b0)
+    /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts
     #[test]
     fn every_older_schema_migrates() {
         const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
@@ -1223,11 +1234,13 @@ mod tests {
             ALTER TABLE jobs ADD COLUMN slot TEXT; ALTER TABLE jobs ADD COLUMN started REAL;
             ALTER TABLE jobs ADD COLUMN cancelled_at REAL;";
         const STOP_AT: &str = "ALTER TABLE experiments ADD COLUMN stop_requested_at REAL;";
+        const STOP_STAGE: &str = "ALTER TABLE experiments ADD COLUMN stop_stage INTEGER NOT NULL DEFAULT 0;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
             ("before stop escalation", vec![GROUPS, EXECUTOR, JOBS]),
             ("before stop stage", vec![GROUPS, EXECUTOR, JOBS, STOP_AT]),
+            ("before hosts", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1256,6 +1269,7 @@ mod tests {
             assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");
             let jobs = db.jobs(Some("g/run"), 10).unwrap();
             assert_eq!((jobs.len(), jobs[0].status.as_str(), jobs[0].slot.as_deref()), (1, "done", None), "{stage}");
+            db.add_host("gpu1", "/w", None).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             drop(db);
             Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
         }

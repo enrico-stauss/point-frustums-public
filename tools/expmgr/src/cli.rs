@@ -4,6 +4,9 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+mod host;
+pub use host::HostCommand;
+
 #[derive(Subcommand)]
 pub enum ClientCommand {
     /// Paired devices and the CLI key (id, label, last use)
@@ -209,6 +212,11 @@ pub enum ClientCommand {
         /// Give up after this many seconds without a matching --until event (exit code 3)
         #[arg(long)]
         timeout: Option<u64>,
+    },
+    /// Remote machines, by their alias in ~/.ssh/config: add, change, list, check, remove
+    Host {
+        #[command(subcommand)]
+        command: HostCommand,
     },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
@@ -710,6 +718,7 @@ impl ClientCommand {
             ClientCommand::Watch { kinds, until, experiment, after, timeout } => {
                 watch(c, kinds.or(until.clone()).as_deref(), until.as_deref(), experiment.as_deref(), after, timeout)?
             }
+            ClientCommand::Host { command } => command.run(c)?,
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),
             ClientCommand::Groups => print(&c.get("/api/groups")?),
