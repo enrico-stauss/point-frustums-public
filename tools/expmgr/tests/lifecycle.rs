@@ -1653,21 +1653,21 @@ default = 1.5
     sh(repo.path(), &["git", "commit", "-q", "-m", "relative streaming_data_root with path_keys"]);
 
     let repo_canon = expmgr::files::canonicalize(repo.path()).unwrap();
-    let stream = repo_canon.join("litdata/nuscenes-trainval-lidar");
+    let stream = repo_canon.join("litdata").join("nuscenes-trainval-lidar");
+    // The value in the YAML (quoted where it has backslashes, as Windows paths do)
+    let data_root = |text: &str| {
+        let v: serde_yaml::Value = serde_yaml::from_str(text).unwrap();
+        v["data"]["init_args"]["streaming_data_root"].as_str().map(String::from)
+    };
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "rel"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
     let cfg = h.get("/api/experiments/g/rel/config").await.as_str().unwrap().to_string();
-    assert!(cfg.contains(&format!("streaming_data_root: {}", stream.display())), "{cfg}");
+    assert_eq!(data_root(&cfg), Some(stream.display().to_string()), "{cfg}");
     // config-from also resolves relative path_keys against the repository root
     let from_overlay = h.get("/api/experiments/g/rel/config-from?file=overlays-a/other-stream.yaml").await;
-    assert!(
-        from_overlay["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("streaming_data_root: {}", repo_canon.join("litdata/other-stream").display())),
-        "{from_overlay}"
-    );
+    let other = repo_canon.join("litdata").join("other-stream");
+    assert_eq!(data_root(from_overlay["text"].as_str().unwrap()), Some(other.display().to_string()), "{from_overlay}");
 
     // L4: a job writes {repo}/litdata/nuscenes-trainval-lidar; the training queued after it waits
     let writer = run_job(&h, "toy.stream_write", json!({"n": 1, "secs": 4})).await;
