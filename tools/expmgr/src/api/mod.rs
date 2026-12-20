@@ -30,6 +30,7 @@ mod jobs;
 mod groups;
 mod system;
 mod events;
+mod hosts;
 
 use assets::*;
 use access::*;
@@ -41,6 +42,7 @@ use jobs::*;
 use groups::*;
 use system::*;
 use events::*;
+use hosts::*;
 
 pub struct ApiError(StatusCode, String);
 
@@ -113,6 +115,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jobs/{id}/log", get(job_log))
         .route("/job-kinds", get(job_kinds))
         .route("/job-kinds/{kind}/check", post(job_check))
+        .route("/hosts", get(hosts_list).post(host_add))
+        .route("/hosts/{alias}", axum::routing::patch(host_patch).delete(host_delete))
+        .route("/hosts/{alias}/check", post(host_check))
         .route("/import", post(import))
         .route("/system", get(system))
         .route("/events", get(events_feed))

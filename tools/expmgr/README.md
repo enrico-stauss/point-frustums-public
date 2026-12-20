@@ -393,7 +393,14 @@ expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
+expmgr host add ALIAS --workdir /abs/path [--gpus N]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
+expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 ```
+
+Hosts are reached with `ssh -o BatchMode=yes` and a shared connection (ControlMaster, sockets in `~/.ssh/expmgr/`,
+since a socket path must stay under 104 bytes); `ssh ALIAS true` must work without a prompt (key in ssh-agent). The
+host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). Nothing runs on a host
+yet but `host check` (the remote executor comes next); the web UI has no hosts page yet.
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
@@ -475,6 +482,9 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?}` (only those named change) / remove it |
+| POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
@@ -491,7 +501,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)

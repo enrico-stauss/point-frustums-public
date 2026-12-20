@@ -772,6 +772,33 @@ async fn housekeeping() {
     assert!(!legacy.exists());
 }
 
+/// Hosts through the API: a PATCH changes only what it names, a missing host names the command that adds it, and a
+/// check of an unreachable host fails with the ssh fix and keeps the error as the host's status
+#[tokio::test]
+async fn hosts_api() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    // Fails at connect without DNS (a name lookup may hang for a minute; 0.0.0.0/8 is unroutable)
+    let gone = "0.0.0.1";
+    h.send(Method::POST, "/api/hosts", json!({"alias": gone, "workdir": "/nvme/expmgr", "gpus": 4})).await;
+    let (status, _) = h.call(Method::POST, "/api/hosts", Some(json!({"alias": gone, "workdir": "/x"})), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"gpus": 2})).await;
+    assert_eq!((host["workdir"].as_str(), host["gpus"].as_i64()), (Some("/nvme/expmgr"), Some(2)));
+    let (status, v) = h.call(Method::POST, "/api/hosts/other/check", None, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("expmgr host add other"), "{v}");
+
+    let (status, v) = h.call(Method::POST, &format!("/api/hosts/{gone}/check"), None, true).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("~/.ssh/config"), "{v}");
+    let hosts = h.get("/api/hosts").await;
+    assert!(hosts[0]["last_status"]["error"].is_string() && hosts[0]["last_seen"].is_null(), "{hosts}");
+
+    h.send(Method::DELETE, &format!("/api/hosts/{gone}"), json!({})).await;
+    assert_eq!(h.get("/api/hosts").await, json!([]));
+}
+
 /// The web UI's view settings of an experiment: stored whole per experiment, behind the same auth as the rest of the
 /// API, moved with an imported run to another group and deleted with the experiment
 #[tokio::test]

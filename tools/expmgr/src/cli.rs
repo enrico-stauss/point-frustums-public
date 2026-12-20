@@ -210,6 +210,11 @@ pub enum ClientCommand {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// Remote machines, by their alias in ~/.ssh/config: add, list, check, remove
+    Host {
+        #[command(subcommand)]
+        command: HostCommand,
+    },
     /// Scheduler and machine state, and the project (expmgr.toml)
     System,
     /// Read expmgr.toml again ([project] paths need a restart of the server)
@@ -264,6 +269,40 @@ pub enum ClientCommand {
         #[arg(long)]
         against: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HostCommand {
+    /// Add a host: only its alias is stored (user, key and port stay in ~/.ssh/config)
+    Add {
+        alias: String,
+        /// Absolute path on the host under which expmgr keeps its files
+        #[arg(long)]
+        workdir: String,
+        /// How many GPUs a training there uses
+        #[arg(long)]
+        gpus: Option<i64>,
+    },
+    /// The hosts with what their last check found
+    Ls,
+    /// Probe a host over ssh (GPUs, CUDA, git, uv, python3, rsync, free disk) and record the result
+    Check { alias: String },
+    /// Remove a host
+    Rm { alias: String },
+}
+
+impl HostCommand {
+    fn run(self, c: &Client) -> Result<()> {
+        match self {
+            HostCommand::Add { alias, workdir, gpus } => {
+                print(&c.send("POST", "/api/hosts", Some(json!({"alias": alias, "workdir": workdir, "gpus": gpus})))?)
+            }
+            HostCommand::Ls => print(&c.get("/api/hosts")?),
+            HostCommand::Check { alias } => print(&c.send("POST", &format!("/api/hosts/{}/check", enc(&alias)), None)?),
+            HostCommand::Rm { alias } => print(&c.send("DELETE", &format!("/api/hosts/{}", enc(&alias)), None)?),
+        }
+        Ok(())
+    }
 }
 
 #[derive(clap::Args)]
@@ -710,6 +749,7 @@ impl ClientCommand {
             ClientCommand::Watch { kinds, until, experiment, after, timeout } => {
                 watch(c, kinds.or(until.clone()).as_deref(), until.as_deref(), experiment.as_deref(), after, timeout)?
             }
+            ClientCommand::Host { command } => command.run(c)?,
             ClientCommand::System => print(&c.get("/api/system")?),
             ClientCommand::Reload => print(&c.send("POST", "/api/reload", None)?),
             ClientCommand::Groups => print(&c.get("/api/groups")?),
