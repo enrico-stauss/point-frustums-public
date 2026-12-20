@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::db::{Experiment, Job, now};
-use crate::executor::{Handle, ProcSpec, RunState};
+use crate::executor::{Handle, ProcSpec, RunState, Signal};
 use crate::manifest::{JobDef, Piece, Scope, param_text};
 use crate::procs;
 
@@ -503,7 +503,7 @@ impl App {
                 RunState::Alive => {
                     let kill_after = Self::job_spec(j).map_or(5, |s| s.kill_after_s) as f64;
                     if j.cancelled_at.is_some_and(|t| now() >= t + kill_after) {
-                        self.executor.signal(&h, libc::SIGKILL).await.map(|_| ())
+                        self.executor.signal(&h, Signal::Kill).await.map(|_| ())
                     } else {
                         Ok(())
                     }
@@ -703,7 +703,7 @@ impl App {
         tracing::info!("job {id} ({}) started (pid {})", spec.kind, handle.pid);
         // Cancelled while it was being started
         if self.db().job(id)?.is_some_and(|j| j.cancelled_at.is_some()) {
-            self.executor.signal_main(&handle, libc::SIGTERM).await?;
+            self.executor.signal_main(&handle, Signal::Term).await?;
         }
         Ok(())
     }
@@ -730,7 +730,7 @@ impl App {
                 let _ = std::fs::remove_file(format!("{}.partial", out.display()));
             }
             // Workers that outlived the job's process
-            let _ = self.executor.signal(h, libc::SIGKILL).await;
+            let _ = self.executor.signal(h, Signal::Kill).await;
         }
         let result = read_json(&spec.result);
         self.db().job_finish(j.id, status, &log, result.as_ref())?;
@@ -749,7 +749,7 @@ impl App {
         ensure!(j.spec.is_some(), "job {id} ({}) runs inside the server and cannot be cancelled", j.kind);
         self.db().job_cancel_requested(id)?;
         if let Some(h) = Self::job_handle(&j) {
-            self.executor.signal_main(&h, libc::SIGTERM).await?;
+            self.executor.signal_main(&h, Signal::Term).await?;
             return Ok("stopping".into());
         }
         if self.job_starting.lock().unwrap().contains(&id) {

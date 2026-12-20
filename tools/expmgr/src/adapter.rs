@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::executor::Ckpt;
+use crate::executor::{Ckpt, Signal};
 use crate::manifest::{glob_match, placeholders};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,11 +91,11 @@ pub enum StopSignal {
 }
 
 impl StopSignal {
-    pub fn number(self) -> i32 {
+    pub fn signal(self) -> Signal {
         match self {
-            Self::INT => libc::SIGINT,
-            Self::TERM => libc::SIGTERM,
-            Self::HUP => libc::SIGHUP,
+            Self::INT => Signal::Int,
+            Self::TERM => Signal::Term,
+            Self::HUP => Signal::Hup,
         }
     }
 }

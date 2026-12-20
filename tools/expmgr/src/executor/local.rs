@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::{BoxFuture, Ckpt, Executor, Handle, ProcSpec, RunState, exit_path};
+use super::{BoxFuture, Ckpt, Executor, Handle, ProcSpec, RunState, Signal, exit_path};
 use crate::db::now;
 use crate::procs;
 
@@ -230,7 +230,8 @@ impl Executor for LocalExecutor {
         })
     }
 
-    fn signal<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>> {
+    fn signal<'a>(&'a self, h: &'a Handle, sig: Signal) -> BoxFuture<'a, Result<bool>> {
+        let sig = sig.number();
         Box::pin(async move {
             if procs::alive(h.pid) {
                 return Ok(procs::signal_tree(h.pid, sig));
@@ -240,11 +241,11 @@ impl Executor for LocalExecutor {
         })
     }
 
-    fn signal_main<'a>(&'a self, h: &'a Handle, sig: i32) -> BoxFuture<'a, Result<bool>> {
+    fn signal_main<'a>(&'a self, h: &'a Handle, sig: Signal) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             match read_pids(Path::new(&h.log)) {
                 // SAFETY: plain kill(2) on the recorded pid, which the waiter still holds (no reuse while it waits)
-                Some((main, _)) if procs::alive(h.pid) => Ok(unsafe { libc::kill(main as libc::pid_t, sig) } == 0),
+                Some((main, _)) if procs::alive(h.pid) => Ok(unsafe { libc::kill(main as libc::pid_t, sig.number()) } == 0),
                 _ => self.signal(h, sig).await,
             }
         })
@@ -302,12 +303,12 @@ mod tests {
         let h = ex.spawn(&spec(dir.path(), "sleep 30")).await.unwrap();
         assert_eq!(ex.poll(&h).await, RunState::Alive);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(ex.signal(&h, libc::SIGTERM).await.unwrap());
-        assert_eq!(wait_gone(&ex, &h).await, Some(128 + libc::SIGTERM));
+        assert!(ex.signal(&h, Signal::Term).await.unwrap());
+        assert_eq!(wait_gone(&ex, &h).await, Some(Signal::Term.exit_code()));
 
         let h = ex.spawn(&spec(dir.path(), "sleep 30")).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        ex.signal(&h, libc::SIGKILL).await.unwrap();
+        ex.signal(&h, Signal::Kill).await.unwrap();
         assert_eq!(wait_gone(&ex, &h).await, None);
         // A process of an earlier boot is gone, whatever runs under its pid now
         let earlier = Handle { boot_id: "1".into(), pid: std::process::id() as i64, ..h };
@@ -360,14 +361,14 @@ except KeyboardInterrupt:
         }
         let log = std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default();
         assert!(ready, "python did not reach ready (SIGINT/SIGQUIT disposition broken?):\n{log}");
-        assert!(ex.signal(&h, libc::SIGINT).await.unwrap());
+        assert!(ex.signal(&h, Signal::Int).await.unwrap());
         assert_eq!(wait_gone(&ex, &h).await, Some(42), "python did not exit cleanly on KeyboardInterrupt");
 
         // A child with default SIGINT disposition also dies on SIGINT and the waiter still records 128 + SIGINT
         let h = ex.spawn(&spec(dir.path(), "sleep 30")).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(ex.signal(&h, libc::SIGINT).await.unwrap());
-        assert_eq!(wait_gone(&ex, &h).await, Some(128 + libc::SIGINT));
+        assert!(ex.signal(&h, Signal::Int).await.unwrap());
+        assert_eq!(wait_gone(&ex, &h).await, Some(Signal::Int.exit_code()));
     }
 
     #[test]

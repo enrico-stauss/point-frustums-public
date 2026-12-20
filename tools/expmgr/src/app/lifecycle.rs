@@ -30,7 +30,7 @@ fn ended_unexpectedly(e: &Experiment) -> bool {
 fn stopped_from_outside(code: Option<i64>) -> bool {
     match code {
         None => true,
-        Some(c) => [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].iter().any(|&sig| c == 128 + i64::from(sig)),
+        Some(c) => Signal::from_exit_code(c).is_some(),
     }
 }
 
@@ -257,7 +257,7 @@ impl App {
         if self.stop_sent.lock().unwrap().get(&e.name).is_some_and(|&sent| sent >= stage) {
             return;
         }
-        let signal = [self.manifest().adapter.stop_signal.number(), libc::SIGTERM, libc::SIGKILL][stage];
+        let signal = [self.manifest().adapter.stop_signal.signal(), Signal::Term, Signal::Kill][stage];
         if stage > 0 {
             tracing::warn!("{}: still running {age:.0} s after the stop, sending signal {signal}", e.name);
         }

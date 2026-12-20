@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
-use crate::executor::{Executor, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState};
+use crate::executor::{Executor, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;

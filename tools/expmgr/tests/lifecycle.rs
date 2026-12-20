@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState};
+use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState, Signal};
 use expmgr::{api, app::App, settings};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -586,7 +586,7 @@ fn crashed_training_is_resumed_before_the_queue() {
     // The crash: server and training gone at once (nothing records an end)
     drop(h);
     rt1.shutdown_background();
-    expmgr::procs::signal_tree(pid, libc::SIGKILL);
+    expmgr::procs::signal_tree(pid, Signal::Kill.number());
     for _ in 0..100 {
         if !expmgr::procs::alive(pid) {
             break;
@@ -1225,7 +1225,7 @@ fn jobs_survive_a_restart() {
         let db = expmgr::db::Db::open(&db_path).unwrap();
         serde_json::from_value(db.job(lost).unwrap().unwrap().executor_state.unwrap()).unwrap()
     };
-    expmgr::procs::signal_tree(state["pid"].as_i64().unwrap(), libc::SIGKILL);
+    expmgr::procs::signal_tree(state["pid"].as_i64().unwrap(), Signal::Kill.number());
 
     let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let h = rt2.block_on(harness(repo.path()));
@@ -1366,7 +1366,7 @@ async fn rebase_onto_main() {
 #[derive(Default)]
 struct FakeExecutor {
     spawned: std::sync::Mutex<Vec<ProcSpec>>,
-    signals: std::sync::Mutex<Vec<i32>>,
+    signals: std::sync::Mutex<Vec<Signal>>,
     ended: std::sync::Mutex<Option<i32>>,
     /// Hangs in its teardown: only SIGKILL ends it
     stubborn: std::sync::atomic::AtomicBool,
@@ -1405,14 +1405,14 @@ impl Executor for FakeExecutor {
         Box::pin(async move { state })
     }
 
-    fn signal<'a>(&'a self, _h: &'a Handle, sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+    fn signal<'a>(&'a self, _h: &'a Handle, sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
         self.signals.lock().unwrap().push(sig);
         if self.stubborn.load(std::sync::atomic::Ordering::SeqCst) {
-            if sig == libc::SIGKILL {
-                *self.ended.lock().unwrap() = Some(128 + libc::SIGKILL);
+            if sig == Signal::Kill {
+                *self.ended.lock().unwrap() = Some(Signal::Kill.exit_code());
             }
-        } else if sig == libc::SIGINT {
-            *self.ended.lock().unwrap() = Some(130);
+        } else if sig == Signal::Int {
+            *self.ended.lock().unwrap() = Some(Signal::Int.exit_code());
         }
         Box::pin(async { Ok(true) })
     }
@@ -1447,7 +1447,7 @@ async fn trainings_go_through_the_executor() {
     h.send(Method::POST, "/api/experiments/g/f/stop", json!({})).await;
     let e = h.wait_status("g/f", &["stopped", "failed", "interrupted"], 30).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
     assert_eq!(e["alive"], false);
 }
 
@@ -2107,7 +2107,7 @@ fn stop_escalation_survives_a_restart() {
         }
     });
     // The server goes away right after SIGINT, before any escalation
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
     drop(h);
     rt1.shutdown_background();
 
@@ -2115,12 +2115,12 @@ fn stop_escalation_survives_a_restart() {
     let h = rt2.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
     rt2.block_on(async {
         let e = h.wait_status("g/s", &["stopped", "failed", "interrupted"], 30).await;
-        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(i64::from(Signal::Kill.exit_code()))), "{e}");
     });
     let signals = fake.signals.lock().unwrap().clone();
-    assert_eq!(signals.last(), Some(&libc::SIGKILL), "{signals:?}");
-    assert!(signals.contains(&libc::SIGTERM), "{signals:?}");
-    assert_eq!(signals.iter().filter(|&&s| s == libc::SIGKILL).count(), 1, "{signals:?}");
+    assert_eq!(signals.last(), Some(&Signal::Kill), "{signals:?}");
+    assert!(signals.contains(&Signal::Term), "{signals:?}");
+    assert_eq!(signals.iter().filter(|&&s| s == Signal::Kill).count(), 1, "{signals:?}");
     drop(h);
     rt2.shutdown_background();
 }
@@ -2453,7 +2453,7 @@ async fn argv_adapter_runs_a_numpy_loop() {
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get("/api/experiments/n/a/events").await;
     let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
-    assert_eq!(stopped["data"]["signal"], libc::SIGTERM, "the adapter's stop signal");
+    assert_eq!(stopped["data"]["signal"], Signal::Term.number(), "the adapter's stop signal");
     let at = stopped["step"].as_i64().unwrap();
     // A newer checkpoint still being written (no marker) is not resumed from
     std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
@@ -2505,7 +2505,7 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     };
     let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
     // Machine reboot / hard crash before handle was persisted: waiter dies without writing `.exit`
-    expmgr::procs::signal_tree(spawned.pid, libc::SIGKILL);
+    expmgr::procs::signal_tree(spawned.pid, Signal::Kill.number());
     for _ in 0..100 {
         if !expmgr::procs::alive(spawned.pid) {
             break;
@@ -2723,7 +2723,7 @@ impl Executor for SpawnProbeExecutor {
         Box::pin(async { RunState::Gone { exit: Some(0) } })
     }
 
-    fn signal<'a>(&'a self, _h: &'a Handle, _sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+    fn signal<'a>(&'a self, _h: &'a Handle, _sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -2964,7 +2964,7 @@ async fn stop_during_spawn_stops_the_new_training() {
 
     let e = h.wait_status("g/a", &["stopped"], 10).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
 }
 
 /// Repeated Stop clicks on a stubborn training escalate SIGINT -> SIGTERM -> SIGKILL via explicit `stop_stage`
@@ -2990,7 +2990,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     assert_eq!(r1["result"], "stopping (SIGINT)", "{r1}");
     let s1 = h.app.get("g/s").unwrap();
     assert_eq!(s1.stop_stage, 0);
-    wait_until("SIGINT sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT]).await;
+    wait_until("SIGINT sent", async || fake.signals.lock().unwrap().as_slice() == [Signal::Int]).await;
 
     // 2nd Stop: stage 1 (SIGTERM), timestamp recorded at the transition (not shifted backwards)
     let r2 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -2998,7 +2998,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     let s2 = h.app.get("g/s").unwrap();
     assert_eq!(s2.stop_stage, 1);
     assert!(s2.stop_requested_at.unwrap() >= s1.stop_requested_at.unwrap());
-    wait_until("SIGTERM sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT, libc::SIGTERM]).await;
+    wait_until("SIGTERM sent", async || fake.signals.lock().unwrap().as_slice() == [Signal::Int, Signal::Term]).await;
 
     // 3rd Stop (immediately, no sleep needed): stage 2 (SIGKILL)
     let r3 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -3006,8 +3006,8 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     let s3 = h.app.get("g/s").unwrap();
     assert_eq!(s3.stop_stage, 2);
     let e = h.wait_status("g/s", &["stopped"], 10).await;
-    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT, libc::SIGTERM, libc::SIGKILL]);
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(i64::from(Signal::Kill.exit_code()))), "{e}");
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int, Signal::Term, Signal::Kill]);
 }
 
 /// Deleting a queued experiment is refused (so delete cannot race with tick() launching it), and a panic inside
