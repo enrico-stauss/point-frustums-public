@@ -35,6 +35,7 @@ import time
 
 from pytorch_lightning.cli import LightningCLI, SaveConfigCallback
 
+from . import interrupt_on_break
 from .lightning import ExpmgrCallback, ExpmgrLogger
 from .store import MetricsStore
 
@@ -193,6 +194,7 @@ def warn_deprecated_env() -> None:
 
 
 def main(args: list[str] | None = None) -> int:
+    interrupt_on_break()
     if not is_global_zero():
         # A DDP rank > 0: the same checkpoint and version as rank 0, nothing written into the store
         if os.environ.get("EXPMGR_RESUME"):

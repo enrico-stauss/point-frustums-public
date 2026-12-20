@@ -47,7 +47,7 @@ pub struct Settings {
 impl Settings {
     /// The defaults, overridden by the repository's manifest (the CLI overrides both)
     pub fn new(repo: &Path) -> Result<Self> {
-        let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
+        let repo = crate::files::canonicalize(repo).with_context(|| format!("repository {repo:?}"))?;
         let manifest = Manifest::load(&repo)?;
         Ok(Self::with_manifest(repo, manifest))
     }
@@ -55,7 +55,7 @@ impl Settings {
     /// For client commands, which only need the state directory (the CLI key): an invalid manifest does not stop
     /// them. Its `project.state` is used if it can still be read, else the default; the warning says why
     pub fn for_client(repo: &Path) -> Result<(Self, Option<String>)> {
-        let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
+        let repo = crate::files::canonicalize(repo).with_context(|| format!("repository {repo:?}"))?;
         match Manifest::load(&repo) {
             Ok(m) => Ok((Self::with_manifest(repo, m), None)),
             Err(e) => {
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn clients_survive_an_invalid_manifest() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
+        let repo = crate::files::canonicalize(dir.path()).unwrap();
         let file = repo.join(crate::manifest::FILE);
         // A typo elsewhere: the state key still counts
         std::fs::write(&file, "[project]\nstate = \"st\"\n[train]\nmodul = \"x\"\n").unwrap();

@@ -229,7 +229,7 @@ impl App {
         let mut paths: Vec<PathBuf> = self.manifest().datasets.descriptors.iter().flat_map(|p| expand(repo, p)).filter(|p| p.is_file()).collect();
         paths.extend(extra.iter().filter(|p| p.is_absolute() && p.is_file()).cloned());
         // One row per file, whichever way it was found
-        let mut paths: Vec<String> = paths.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()).collect();
+        let mut paths: Vec<String> = paths.iter().map(|p| crate::files::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect();
         let known = self.db().datasets()?;
         for row in &known {
             if !paths.contains(&row.path) {
@@ -510,7 +510,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::files::canonicalize(dir.path()).unwrap();
         std::fs::write(
             root.join("expmgr.toml"),
             "[train]\nmodule = \"toy\"\nbase_config = \"configs/toy.yaml\"\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n",

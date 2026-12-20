@@ -65,11 +65,14 @@ pub struct Project {
     pub experiments: PathBuf,
 }
 
+/// The interpreter of a virtual environment `.venv` (relative to its parent)
+pub const VENV_PYTHON: &str = if cfg!(windows) { ".venv/Scripts/python.exe" } else { ".venv/bin/python" };
+
 impl Default for Project {
     fn default() -> Self {
         Self {
             name: None,
-            python: ".venv/bin/python".into(),
+            python: VENV_PYTHON.into(),
             state: "training_logs/expmgr".into(),
             experiments: "training_logs/experiments".into(),
         }
@@ -578,7 +581,16 @@ pub fn param_text(v: &serde_json::Value) -> String {
 }
 
 /// What every child process keeps when `[env].pass` restricts the environment
+#[cfg(not(windows))]
 pub const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
+/// On Windows also what the system and Python need to start (SYSTEMROOT, COMSPEC, PATHEXT, the profile and temp
+/// directories); names are not case sensitive there
+#[cfg(windows)]
+pub const BASE_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SYSTEMROOT", "SYSTEMDRIVE",
+    "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+];
 
 impl Manifest {
     /// The manifest of a repository (the defaults if it has none)

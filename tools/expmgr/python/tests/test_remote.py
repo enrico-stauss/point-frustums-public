@@ -9,11 +9,16 @@ import sys
 import threading
 import time
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from expmgr import remote  # noqa: E402
 from expmgr.store import MetricsStore  # noqa: E402
+
+# The agent runs on the POSIX hosts of the remote executor (sessions, process groups, killpg)
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the remote agent runs on POSIX hosts")
 
 REMOTE = os.path.join(os.path.dirname(HERE), "expmgr", "remote.py")
 

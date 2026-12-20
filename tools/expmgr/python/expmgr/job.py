@@ -7,7 +7,7 @@ that the server reads (the environment names them; outside of expmgr both calls 
     job.result({"ledger": path})
 
 Cancel: the job's process gets SIGTERM and its process group SIGKILL `kill_after_s` later. A job that stops at a safe
-point on SIGTERM exits with CANCELLED (3).
+point on SIGTERM exits with CANCELLED (3). On Windows the SIGTERM is a console break: handle SIGBREAK there as well.
 """
 
 import json

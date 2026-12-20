@@ -17,7 +17,6 @@
 //! even alone, or with a location that is none, fails.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -88,7 +87,7 @@ pub(crate) fn canonical(p: &Path) -> PathBuf {
     let mut rest = vec![];
     let mut base = lexical.as_path();
     loop {
-        if let Ok(real) = base.canonicalize() {
+        if let Ok(real) = crate::files::canonicalize(base) {
             return rest.iter().rev().fold(real, |acc, c| acc.join(c));
         }
         match (base.parent(), base.file_name()) {
@@ -215,21 +214,21 @@ impl std::fmt::Display for DiskCheck {
 }
 
 /// The filesystem of a local path (of its longest existing ancestor) and that ancestor
-fn filesystem(path: &str) -> Option<(u64, PathBuf)> {
+fn filesystem(path: &str) -> Option<(procs::FsId, PathBuf)> {
     let Some(Location::Local(p)) = Location::parse(path) else { return None };
     let base = p.ancestors().find(|a| a.exists())?.to_path_buf();
-    Some((std::fs::metadata(&base).ok()?.dev(), base))
+    Some((procs::filesystem_id(&base)?, base))
 }
 
 /// The disk check of a job's needs (local paths; remote ones are not checked), the started jobs' needs reserved
 pub fn disk_check(needs: &[DiskNeed], reserved: &[DiskNeed], margin: u64) -> Vec<DiskCheck> {
-    let mut per_fs: BTreeMap<u64, (String, PathBuf, u64)> = BTreeMap::new();
+    let mut per_fs: BTreeMap<procs::FsId, (String, PathBuf, u64)> = BTreeMap::new();
     for n in needs {
         if let Some((dev, base)) = filesystem(&n.path) {
             per_fs.entry(dev).or_insert_with(|| (n.path.clone(), base, 0)).2 += n.bytes;
         }
     }
-    let mut held: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut held: BTreeMap<procs::FsId, u64> = BTreeMap::new();
     for r in reserved {
         if let Some((dev, _)) = filesystem(&r.path) {
             *held.entry(dev).or_default() += r.bytes;
@@ -449,11 +448,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        crate::files::link(&real, &dir.path().join("link")).unwrap();
         // Through a symlink, and below it where nothing exists yet
         let via_link = format!("{}/link/stream/part-4", dir.path().display());
         assert!(loc(&via_link).overlaps(&loc(real.to_str().unwrap())));
-        assert_eq!(loc(&via_link), Location::Local(real.canonicalize().unwrap().join("stream/part-4")));
+        assert_eq!(loc(&via_link), Location::Local(crate::files::canonicalize(&real).unwrap().join("stream/part-4")));
     }
 
     /// A resolved config of a real point-frustums training (cmp/vert32, its paths moved to /work/pf)

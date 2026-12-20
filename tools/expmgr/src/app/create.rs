@@ -20,10 +20,8 @@ pub fn check_client_options(options: &Value) -> Result<()> {
 /// Resolve a config file path against `repo` and verify it is a regular file inside the repository
 /// (canonicalizing both ends so `..` segments and symlinks cannot escape).
 pub(crate) fn repo_config_file(repo: &Path, file: &str) -> Result<PathBuf> {
-    let root = repo.canonicalize().with_context(|| format!("repository {}", repo.display()))?;
-    let path = root
-        .join(file)
-        .canonicalize()
+    let root = crate::files::canonicalize(repo).with_context(|| format!("repository {}", repo.display()))?;
+    let path = crate::files::canonicalize(&root.join(file))
         .with_context(|| format!("no such config file {file}: pass a file inside the repository {}", root.display()))?;
     ensure!(
         path.starts_with(&root),
@@ -206,7 +204,9 @@ impl App {
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::os::unix::fs::symlink(&source, &target)?;
+                if crate::files::link(&source, &target)? {
+                    log += &format!("copied {rel} (this system allows no symbolic links): later changes of it do not reach the experiment\n");
+                }
             }
         }
         // The compiled extension, if cached for this version of the sources
@@ -416,11 +416,11 @@ mod tests {
         let link_ok = repo.join("ok-link.yaml");
         let link_escape = repo.join("escape-link.yaml");
         let repo_alias = base.path().join("repo-alias");
-        std::os::unix::fs::symlink(&inside, &link_ok).unwrap();
-        std::os::unix::fs::symlink(&secret, &link_escape).unwrap();
-        std::os::unix::fs::symlink(&repo, &repo_alias).unwrap();
+        crate::files::link(&inside, &link_ok).unwrap();
+        crate::files::link(&secret, &link_escape).unwrap();
+        crate::files::link(&repo, &repo_alias).unwrap();
 
-        let inside_canon = inside.canonicalize().unwrap();
+        let inside_canon = crate::files::canonicalize(&inside).unwrap();
         assert_eq!(repo_config_file(&repo, "configs/base.yaml").unwrap(), inside_canon);
         assert_eq!(repo_config_file(&repo, "configs/../configs/base.yaml").unwrap(), inside_canon);
         assert_eq!(repo_config_file(&repo, &inside.display().to_string()).unwrap(), inside_canon);
@@ -433,7 +433,7 @@ mod tests {
             secret.display().to_string(),
             "../repo-evil/secret.yaml".to_string(),
             "escape-link.yaml".to_string(),
-            "/etc/hosts".to_string(),
+            if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" }.to_string(),
         ] {
             let err = repo_config_file(&repo, &bad).unwrap_err().to_string();
             assert!(err.contains("outside the repository"), "{bad}: {err}");

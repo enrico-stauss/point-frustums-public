@@ -16,6 +16,34 @@ use tower::ServiceExt;
 
 const TOY: &str = include_str!("../python/tests/toy.py");
 
+/// Kill a local process with its group and its waiter, as a crash of the machine would (nothing records an end)
+fn kill_hard(pid: i64, log: &Path) {
+    let h = Handle { executor: "local".into(), pid, boot_id: String::new(), started: expmgr::db::now(), run_dir: String::new(), log: log.display().to_string() };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalExecutor::new(false).signal(&h, Signal::Kill)).unwrap();
+}
+
+/// The shell of the fake commands: Git for Windows' `sh` from PATH on Windows
+const SH: &str = if cfg!(windows) { "sh" } else { "/bin/sh" };
+
+/// A path as the fake shell scripts, TOML and JSON strings of these tests take it (forward slashes: no escapes)
+fn fwd(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// On Windows the manifest and the check scripts of the repository root name `sh`, not `/bin/sh`
+fn portable_shell(repo: &Path) {
+    if cfg!(windows) {
+        for entry in std::fs::read_dir(repo).unwrap().flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "expmgr.toml") || path.extension().is_some_and(|x| x == "sh") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, text.replace("\"/bin/sh\"", "\"sh\"")).unwrap();
+            }
+        }
+    }
+}
+
 fn sh(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new(args[0]).args(&args[1..]).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -159,7 +187,8 @@ async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: i
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var("EXPMGR_TEST_PYTHON")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| settings::main_checkout(&manifest).unwrap().join(".venv/bin/python"));
+        .unwrap_or_else(|_| settings::main_checkout(&manifest).unwrap().join(expmgr::manifest::VENV_PYTHON));
+    portable_shell(repo);
     let mut s = settings::Settings::new(repo).unwrap();
     s.python = python;
     s.pylib = manifest.join("python");
@@ -197,7 +226,7 @@ async fn experiment_lifecycle() {
     let worktree = PathBuf::from(a["worktree"].as_str().unwrap());
     let run_dir = a["run_dir"].as_str().unwrap().to_string();
     // The manifest's links are in the worktree
-    assert_eq!(std::fs::read_link(worktree.join(".local.yaml")).unwrap(), repo.path().canonicalize().unwrap().join(".local.yaml"));
+    assert_eq!(std::fs::read_link(worktree.join(".local.yaml")).unwrap(), expmgr::files::canonicalize(repo.path()).unwrap().join(".local.yaml"));
     let config = h.get("/api/experiments/g/a/config").await;
     let config = config.as_str().unwrap().to_string();
     assert!(config.contains("max_epochs: 2") && config.contains("toy.ToyModel"), "{config}");
@@ -332,6 +361,7 @@ async fn experiment_lifecycle() {
     assert!(c_now["progress"]["eta"].is_number(), "{c_now}");
     let pid = c_now["pid"].as_i64().unwrap();
     // Detached: not a descendant of the server (survives it, however it is stopped)
+    #[cfg(unix)]
     assert_eq!(sh(Path::new("/"), &["ps", "-o", "ppid=", "-p", &pid.to_string()]), "1");
     h.send(Method::POST, "/api/experiments/g/c/stop", json!({})).await;
     let c = h.wait_status("g/c", &["stopped", "failed", "finished"], 120).await;
@@ -586,7 +616,7 @@ fn crashed_training_is_resumed_before_the_queue() {
     // The crash: server and training gone at once (nothing records an end)
     drop(h);
     rt1.shutdown_background();
-    expmgr::procs::signal_tree(pid, Signal::Kill.number());
+    kill_hard(pid, &run_dir.join("run.log"));
     for _ in 0..100 {
         if !expmgr::procs::alive(pid) {
             break;
@@ -1038,6 +1068,7 @@ async fn every_api_route_is_documented_and_guarded() {
 /// SIGTERM goes to the job's process alone (it stops at a safe point, exit code 3); one that ignores it is killed with
 /// its group after kill_after_s; exit code 3 alone means cancelled
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "the fake job traps POSIX signals in sh; Windows' cancel is covered by jobs_are_cancelled")]
 async fn cancel_signals_the_process_then_kills_the_group() {
     let repo = job_project();
     let h = harness(repo.path()).await;
@@ -1047,8 +1078,8 @@ async fn cancel_signals_the_process_then_kills_the_group() {
     let script = format!(
         "sh -c 'trap \"\" INT; trap \"echo worker got TERM >{w}; exit 9\" TERM; sleep 30 & wait $!' & echo $! >{w}.pid; \
          trap 'sleep 0.3; echo safe point; exit 3' TERM; touch {s}; sleep 30 & wait $!",
-        w = worker.display(),
-        s = started.display()
+        w = fwd(&worker),
+        s = fwd(&started)
     );
     let id = run_job(&h, "toy.sh", json!({"script": script})).await;
     wait_until("it runs", async || started.exists()).await;
@@ -1063,7 +1094,7 @@ async fn cancel_signals_the_process_then_kills_the_group() {
 
     // Ignores TERM: SIGKILL after kill_after_s (1 s)
     let _ = std::fs::remove_file(&started);
-    let id = run_job(&h, "toy.sh", json!({"script": format!("trap '' TERM; touch {}; sleep 30", started.display())})).await;
+    let id = run_job(&h, "toy.sh", json!({"script": format!("trap '' TERM; touch {}; sleep 30", fwd(&started))})).await;
     wait_until("it runs", async || started.exists()).await;
     let t0 = std::time::Instant::now();
     h.send(Method::POST, &format!("/api/jobs/{id}/cancel"), json!({})).await;
@@ -1096,7 +1127,7 @@ async fn manifest_jobs_report_progress_and_results() {
     assert_eq!(r["ok"], false);
     assert_eq!(r["errors"].to_string(), json!(["x: no such parameter; n: at least 1"]).to_string(), "{r}");
     let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": "2"}})).await;
-    assert_eq!((r["ok"].as_bool(), r["writes"][0].as_str()), (Some(true), Some(format!("{}/data", repo.path().canonicalize().unwrap().display()).as_str())), "{r}");
+    assert_eq!((r["ok"].as_bool(), r["writes"][0].as_str()), (Some(true), Some(format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display()).as_str())), "{r}");
     let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.progress", "params": {}})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, _) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "nope"})), true).await;
@@ -1113,7 +1144,7 @@ async fn manifest_jobs_report_progress_and_results() {
     assert_eq!((p["total"].as_i64(), p["unit"].as_str()), (Some(4), Some("frames")), "{seen}");
     assert!(p["started"].as_f64().is_some() && p["eta"].as_f64().is_some() && p["seconds_per_unit"].as_f64().is_some(), "{seen}");
     assert_eq!(seen["slot"], "data");
-    assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", repo.path().canonicalize().unwrap().display())]));
+    assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display())]));
     let job = h.wait_job(id).await;
     assert_eq!(job["status"], "done", "{job}");
     assert_eq!(job["result"], json!({"n": 7, "job": id}));
@@ -1193,7 +1224,7 @@ async fn pre_start_hook_holds_a_job() {
     }));
     let id = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0})).await;
     wait_until("it waits", async || h.get(&format!("/api/jobs/{id}")).await["progress"]["waiting"] == "data is locked").await;
-    assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", repo.path().canonicalize().unwrap().display())]);
+    assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display())]);
     open.store(true, Ordering::SeqCst);
     assert_eq!(h.wait_job(id).await["status"], "done");
 }
@@ -1225,7 +1256,7 @@ fn jobs_survive_a_restart() {
         let db = expmgr::db::Db::open(&db_path).unwrap();
         serde_json::from_value(db.job(lost).unwrap().unwrap().executor_state.unwrap()).unwrap()
     };
-    expmgr::procs::signal_tree(state["pid"].as_i64().unwrap(), Signal::Kill.number());
+    kill_hard(state["pid"].as_i64().unwrap(), Path::new(state["log"].as_str().unwrap()));
 
     let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let h = rt2.block_on(harness(repo.path()));
@@ -1473,7 +1504,7 @@ fn exit_code_is_read_after_a_restart() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     std::fs::create_dir_all(&run_dir).unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 0.5; exit 5"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 0.5; exit 5"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
@@ -1517,7 +1548,7 @@ fn exit_code_is_read_after_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jobs_and_trainings_lock_their_data() {
     let repo = job_project();
-    let data = repo.path().canonicalize().unwrap().join("data");
+    let data = expmgr::files::canonicalize(repo.path()).unwrap().join("data");
     std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}/stream\n", data.display())).unwrap();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "l"})).await;
@@ -1585,7 +1616,7 @@ type = "float"
 default = 1.5
 "#;
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{extra}")).unwrap();
-    let seen_root = repo.path().canonicalize().unwrap().join("seen_streaming_root.txt");
+    let seen_root = expmgr::files::canonicalize(repo.path()).unwrap().join("seen_streaming_root.txt");
     let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace(
         "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None):\n        \"\"\":param stream: a litdata stream directory, only named (expmgr records the datasets from the config)\"\"\"\n        super().__init__()\n        self.stream = stream",
         &format!(
@@ -1605,7 +1636,7 @@ default = 1.5
     sh(repo.path(), &["git", "add", "expmgr.toml", "toy.py", "configs/toy.yaml", "overlays-a/other-stream.yaml"]);
     sh(repo.path(), &["git", "commit", "-q", "-m", "relative streaming_data_root with path_keys"]);
 
-    let repo_canon = repo.path().canonicalize().unwrap();
+    let repo_canon = expmgr::files::canonicalize(repo.path()).unwrap();
     let stream = repo_canon.join("litdata/nuscenes-trainval-lidar");
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "rel"})).await;
@@ -1671,6 +1702,7 @@ default = 1.5
 /// The disk check: a job whose check needs more space than is free (with the reservations and the margin) is refused
 /// with the numbers; one that fits runs
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "its fake check prints {repo} into JSON unescaped: a Windows path's backslashes are no JSON")]
 async fn disk_check_refuses_a_job() {
     let repo = job_project();
     let big = r#"
@@ -1771,13 +1803,13 @@ fn with_chunks(mut d: Value, n: usize) -> Value {
 async fn datasets_are_read_from_their_descriptors() {
     let repo = project();
     let elsewhere = tempfile::tempdir().unwrap();
-    let elsewhere_path = elsewhere.path().canonicalize().unwrap();
+    let elsewhere_path = expmgr::files::canonicalize(elsewhere.path()).unwrap();
     std::fs::write(
         repo.path().join("expmgr.toml"),
-        format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\", \"{}/*.json\"]\n", elsewhere_path.display()),
+        format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\", \"{}/*.json\"]\n", fwd(&elsewhere_path)),
     )
     .unwrap();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let stream = root.join("litdata/nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     let nuscenes = stream.join("dataset.json");
@@ -1870,7 +1902,7 @@ async fn datasets_are_read_from_their_descriptors() {
 async fn runs_show_the_datasets_they_trained_on() {
     let repo = project();
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n")).unwrap();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let stream = root.join("litdata/nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     std::fs::write(stream.join("dataset.json"), nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
@@ -1914,7 +1946,7 @@ async fn runs_show_the_datasets_they_trained_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn describe_runs_on_request_and_after_a_job_wrote_a_dataset() {
     let repo = project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let manifest = r#"
 [datasets]
 describe = ["/bin/sh", "{repo}/describe.sh"]
@@ -1940,7 +1972,7 @@ writes = ["{repo}/elsewhere"]
     let out = root.join("out/nuscenes.json");
     std::fs::write(
         repo.path().join("describe.sh"),
-        format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = root.display(), o = out.display()),
+        format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = fwd(&root), o = fwd(&out)),
     )
     .unwrap();
     std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
@@ -2031,7 +2063,7 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     std::fs::create_dir_all(&run_dir).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 3; exit 7"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 3; exit 7"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
@@ -2453,7 +2485,9 @@ async fn argv_adapter_runs_a_numpy_loop() {
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get("/api/experiments/n/a/events").await;
     let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
-    assert_eq!(stopped["data"]["signal"], Signal::Term.number(), "the adapter's stop signal");
+    // The adapter's stop signal; on Windows a console break, which Python sees as SIGBREAK (21)
+    let received = if cfg!(windows) { 21 } else { Signal::Term.number() };
+    assert_eq!(stopped["data"]["signal"], received, "the adapter's stop signal");
     let at = stopped["step"].as_i64().unwrap();
     // A newer checkpoint still being written (no marker) is not resumed from
     std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
@@ -2498,14 +2532,14 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     std::fs::create_dir_all(&run_dir).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 30"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 30"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
     };
     let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
     // Machine reboot / hard crash before handle was persisted: waiter dies without writing `.exit`
-    expmgr::procs::signal_tree(spawned.pid, Signal::Kill.number());
+    kill_hard(spawned.pid, &spec.log);
     for _ in 0..100 {
         if !expmgr::procs::alive(spawned.pid) {
             break;
@@ -2535,7 +2569,7 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let shared = root.join("shared_data");
     let marker = root.join("writer_done");
     let mut s = settings::Settings::new(repo.path()).unwrap();
@@ -2548,7 +2582,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let writer_spec = expmgr::jobs::JobSpec {
         kind: "toy.writer".into(),
         slot: Some("data".into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.3; touch {}", marker.display())],
+        argv: vec![SH.into(), "-c".into(), format!("sleep 0.3; touch {}", fwd(&marker))],
         cwd: root.clone(),
         writes: vec![shared.display().to_string()],
         kill_after_s: 2,
@@ -2557,7 +2591,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let reader_spec = expmgr::jobs::JobSpec {
         kind: "toy.reader".into(),
         slot: Some("analysis".into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker.display())],
+        argv: vec![SH.into(), "-c".into(), format!("test -f {}", fwd(&marker))],
         cwd: root.clone(),
         reads: vec![shared.display().to_string()],
         kill_after_s: 2,
@@ -2615,7 +2649,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
         .submit_job(expmgr::jobs::JobSpec {
             kind: "toy.w2".into(),
             slot: None,
-            argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.2; touch {}", marker2.display())],
+            argv: vec![SH.into(), "-c".into(), format!("sleep 0.2; touch {}", fwd(&marker2))],
             cwd: root.clone(),
             writes: vec![shared.display().to_string()],
             kill_after_s: 2,
@@ -2626,7 +2660,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
         .submit_job(expmgr::jobs::JobSpec {
             kind: "toy.r2".into(),
             slot: None,
-            argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker2.display())],
+            argv: vec![SH.into(), "-c".into(), format!("test -f {}", fwd(&marker2))],
             cwd: root.clone(),
             reads: vec![shared.display().to_string()],
             kill_after_s: 2,
@@ -2644,7 +2678,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disk_reservations_serialize_pending_jobs_instead_of_failing() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}\n[locks]\ndisk_margin_gb = 0\n")).unwrap();
     let mut s = settings::Settings::new(repo.path()).unwrap();
     s.block_on_external = false;
@@ -2660,7 +2694,7 @@ async fn disk_reservations_serialize_pending_jobs_instead_of_failing() {
     let disk_job = |slot: &str, name: &str, bytes: u64, cmd: &str| expmgr::jobs::JobSpec {
         kind: format!("toy.{name}"),
         slot: Some(slot.into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), cmd.into()],
+        argv: vec![SH.into(), "-c".into(), cmd.into()],
         cwd: root.clone(),
         writes: vec![root.join(name).display().to_string()],
         disk: vec![expmgr::jobs::DiskNeed { path: root.join(name).display().to_string(), bytes }],
@@ -2737,7 +2771,7 @@ impl Executor for SpawnProbeExecutor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_start_check_spec_update_is_visible_before_spawn() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let late_write = root.join("late_write");
     let late_read = root.join("late_read");
     let counter = root.join("check_count");
@@ -2746,17 +2780,17 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
         &check_script,
         format!(
             "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{lw}\"], \"reads\": [\"{lr}\"], \"disk\": [{{\"path\": \"{lw}\", \"bytes\": 123456}}]}}'\nfi\n",
-            c = counter.display(),
-            r = root.display(),
-            lw = late_write.display(),
-            lr = late_read.display(),
+            c = fwd(&counter),
+            r = fwd(&root),
+            lw = fwd(&late_write),
+            lr = fwd(&late_read),
         ),
     )
     .unwrap();
     std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}\n", late_write.display())).unwrap();
     let manifest = format!(
         "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.dynamic\"\nargv = [\"/bin/sh\", \"-c\", \"echo ok\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
-        check_script.display()
+        fwd(&check_script)
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
 
@@ -2810,7 +2844,7 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let shared = root.join("shared_out");
     let active_lock = root.join("running.lock");
     let check_script = root.join("expand_check.sh");
@@ -2819,8 +2853,8 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
         &check_script,
         format!(
             "#!/bin/sh\ntag=\"$1\"\nif [ ! -f {r}/seen_$tag ]; then\n  touch {r}/seen_$tag\n  echo '{{\"ok\": true, \"writes\": [\"{r}/init_'\"$tag\"'\"]}}'\nelse\n  sleep 0.15\n  echo '{{\"ok\": true, \"writes\": [\"{s}\"]}}'\nfi\n",
-            r = root.display(),
-            s = shared.display(),
+            r = fwd(&root),
+            s = fwd(&shared),
         ),
     )
     .unwrap();
@@ -2828,8 +2862,8 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
         "{TOY_MANIFEST}{TOY_JOBS}\n\
          [[jobs]]\nkind = \"toy.exp1\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"one\"]\n\
          [[jobs]]\nkind = \"toy.exp2\"\nslot = \"analysis\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"two\"]\n",
-        l = active_lock.display(),
-        c = check_script.display(),
+        l = fwd(&active_lock),
+        c = fwd(&check_script),
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
     let h = harness(repo.path()).await;
@@ -2848,7 +2882,7 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
 #[test]
 fn a_job_with_refreshed_check_spec_survives_a_restart() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let refreshed_write = root.join("refreshed_target");
     let counter = root.join("restart_check_count");
     let check_script = root.join("restart_check.sh");
@@ -2856,15 +2890,15 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
         &check_script,
         format!(
             "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{rw}\"], \"argv\": [\"/bin/sh\", \"-c\", \"sleep 2; echo ok\"]}}'\nfi\n",
-            c = counter.display(),
-            r = root.display(),
-            rw = refreshed_write.display(),
+            c = fwd(&counter),
+            r = fwd(&root),
+            rw = fwd(&refreshed_write),
         ),
     )
     .unwrap();
     let manifest = format!(
         "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.rchk\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"echo init\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
-        check_script.display()
+        fwd(&check_script)
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
 
@@ -2879,7 +2913,7 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
             .submit_job(expmgr::jobs::JobSpec {
                 kind: "toy.pending_refreshed".into(),
                 slot: Some("data".into()),
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo pending_ok".into()],
+                argv: vec![SH.into(), "-c".into(), "echo pending_ok".into()],
                 cwd: root.clone(),
                 writes: vec![root.join("initial_pending").display().to_string()],
                 kill_after_s: 2,

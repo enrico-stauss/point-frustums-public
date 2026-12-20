@@ -1,110 +1,9 @@
-//! Running helper commands, and inspecting/signalling training processes.
+//! Processes on Unix (macOS, Linux): signals with kill(2), process groups, `ps`, statvfs.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-
-/// Output of a finished helper command
-pub struct Output {
-    pub ok: bool,
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-impl Output {
-    pub fn log(&self) -> String {
-        let mut log = self.stdout.clone();
-        if !self.stderr.is_empty() {
-            if !log.is_empty() {
-                log.push('\n');
-            }
-            log.push_str(&self.stderr);
-        }
-        log
-    }
-
-    pub fn check(self, what: &str) -> Result<Self> {
-        if !self.ok {
-            bail!("{what} failed ({:?}): {}", self.code, tail(&self.log(), 4000));
-        }
-        Ok(self)
-    }
-}
-
-pub fn tail(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    chars[chars.len().saturating_sub(n)..].iter().collect()
-}
-
-/// Keep only the `pass` variables of the server's environment (all of it if None); set variables before calling this
-/// would be removed, so set them after
-pub fn restrict_env(cmd: &mut tokio::process::Command, pass: Option<&[String]>) {
-    let Some(pass) = pass else { return };
-    cmd.env_clear();
-    for name in pass {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-}
-
-/// Run a command to completion (async)
-pub async fn run(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<Output> {
-    run_with(program, args, cwd, env, None).await
-}
-
-/// `run`, with `pass` restricting the inherited environment (see restrict_env)
-pub async fn run_with(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> Result<Output> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    restrict_env(&mut cmd, pass);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().await.with_context(|| format!("spawn {program} {args:?}"))?;
-    Ok(Output {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
-}
-
-/// Run a command to completion in its own process group (so it can be cancelled with its workers, see signal_group);
-/// `on_spawn` gets its pid
-pub async fn run_in_group(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, String)],
-    pass: Option<&[String]>,
-    on_spawn: impl FnOnce(i64),
-) -> Result<Output> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-    restrict_env(&mut cmd, pass);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let child = cmd.spawn().with_context(|| format!("spawn {program} {args:?}"))?;
-    if let Some(pid) = child.id() {
-        on_spawn(pid as i64);
-    }
-    let out = child.wait_with_output().await?;
-    Ok(Output {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
-}
+use super::{TrainingProcess, is_training};
 
 /// Whether a process exists (and is not a zombie)
 pub fn alive(pid: i64) -> bool {
@@ -158,16 +57,10 @@ fn parse_boottime(text: &str) -> Option<f64> {
     Some(sec + usec / 1e6)
 }
 
-/// Whether the training started at `started` (seconds since the epoch) with this pid still runs. A pid recorded
-/// before the last boot belongs to a process of that earlier boot, even if the number has been reused since.
-pub fn training_alive(pid: Option<i64>, started: Option<f64>) -> bool {
-    let Some(pid) = pid else { return false };
-    if let (Some(started), Some(boot)) = (started, boot_time()) {
-        if started < boot {
-            return false;
-        }
-    }
-    alive(pid)
+/// Whether the process with this pid was started by `t`: always assumed here (the pid a waiter holds is not reused
+/// while it waits; see the Windows side for why it is checked there)
+pub fn started_by(_pid: i64, _t: f64) -> bool {
+    true
 }
 
 /// Send a signal to the process group led by `pid` (training processes are started with setsid)
@@ -198,16 +91,7 @@ pub fn signal_tree(pid: i64, signal: i32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, signal) == 0 }
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct TrainingProcess {
-    pub pid: i64,
-    pub pgid: i64,
-    pub command: String,
-    /// Always "training" (shown in the UI)
-    pub kind: String,
-}
-
-/// All training processes on the machine: the manifest's `[external].patterns`, or the expmgr launcher
+/// All training processes on the machine (see `is_training`)
 pub fn training_processes(manifest: &crate::manifest::Manifest) -> Vec<TrainingProcess> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,command="]).output() else {
         return vec![];
@@ -222,28 +106,9 @@ pub fn parse_processes(ps: &str, manifest: &crate::manifest::Manifest) -> Vec<Tr
             let pid = parts.next()?.parse().ok()?;
             let pgid = parts.next()?.parse().ok()?;
             let command: String = parts.collect::<Vec<_>>().join(" ");
-            let python = command.contains("python") || command.contains("Python");
-            let training = python
-                && (manifest.is_external_training(&command) || command.contains("expmgr.launch"))
-                && !command.contains("--print_config");
-            training.then(|| TrainingProcess { pid, pgid, command, kind: "training".into() })
+            is_training(&command, manifest).then(|| TrainingProcess { pid, pgid, command, kind: "training".into() })
         })
         .collect()
-}
-
-/// The names of legacy runs with a live training process (`... --config .../<name>.yaml` or `.../<name>/...`)
-pub fn legacy_run_names(processes: &[TrainingProcess]) -> std::collections::BTreeSet<String> {
-    let mut names = std::collections::BTreeSet::new();
-    for p in processes {
-        for token in p.command.split_whitespace() {
-            for part in token.split('/') {
-                if let Some(stem) = part.strip_suffix(".yaml") {
-                    names.insert(stem.to_string());
-                }
-            }
-        }
-    }
-    names
 }
 
 pub fn disk_free_bytes(path: &Path) -> Option<u64> {
@@ -253,6 +118,14 @@ pub fn disk_free_bytes(path: &Path) -> Option<u64> {
         let mut s: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(c.as_ptr(), &mut s) == 0 { Some(s.f_bavail as u64 * s.f_frsize as u64) } else { None }
     }
+}
+
+/// What identifies a filesystem: its device id
+pub type FsId = u64;
+
+/// The filesystem a path lies on, to count disk needs per filesystem
+pub fn filesystem_id(path: &Path) -> Option<FsId> {
+    Some(std::fs::metadata(path).ok()?.dev())
 }
 
 #[cfg(test)]
@@ -278,11 +151,6 @@ mod tests {
     fn boot_time_is_parsed() {
         assert_eq!(parse_boottime("{ sec = 1796000000, usec = 500000 } Sun Dec  6 08:00:00 2026"), Some(1796000000.5));
         assert_eq!(parse_boottime("garbage"), None);
-        let boot = boot_time().expect("boot time");
-        assert!(boot > 1.0e9 && boot <= crate::db::now());
-        // A pid recorded before the boot is not alive, whatever runs under that number now
-        assert!(!training_alive(Some(std::process::id() as i64), Some(boot - 10.0)));
-        assert!(training_alive(Some(std::process::id() as i64), Some(crate::db::now())));
     }
 
     #[test]
@@ -300,25 +168,9 @@ mod tests {
         assert_eq!(pids, [717, 5000], "trainings of the patterns and of the launcher; no config resolution, no editor, no shell");
     }
 
-    #[test]
-    fn legacy_names_from_command_lines() {
-        let p = |c: &str| TrainingProcess { pid: 1, pgid: 1, command: c.into(), kind: "training".into() };
-        let names = legacy_run_names(&[p(
-            "Python -P -m point_frustums fit --config configs/point_frustums.yaml --config training_logs/configs-comparison/cmp-max-muon.yaml",
-        )]);
-        assert!(names.contains("cmp-max-muon") && names.contains("point_frustums"));
-    }
-
-    #[test]
-    fn own_process_is_alive_and_unknown_is_not() {
-        assert!(alive(std::process::id() as i64));
-        assert!(!alive(0));
-        assert!(!alive(999_999));
-    }
-
     #[tokio::test]
     async fn run_reports_failure() {
-        let out = run("sh", &["-c", "echo out; echo err >&2; exit 3"], Path::new("/"), &[]).await.unwrap();
+        let out = crate::procs::run("sh", &["-c", "echo out; echo err >&2; exit 3"], Path::new("/"), &[]).await.unwrap();
         assert!(!out.ok && out.code == Some(3) && out.log() == "out\n\nerr\n");
         assert!(out.check("x").is_err());
     }
@@ -327,10 +179,10 @@ mod tests {
     async fn environment_is_restricted_to_the_allowlist() {
         let set = [("EXPMGR_SET", "1".to_string())];
         let pass = ["PATH".to_string(), "EXPMGR_TEST_NOT_SET".to_string()];
-        let out = run_with("sh", &["-c", "env"], Path::new("/"), &set, Some(&pass)).await.unwrap();
+        let out = crate::procs::run_with("sh", &["-c", "env"], Path::new("/"), &set, Some(&pass)).await.unwrap();
         let names: Vec<&str> = out.stdout.lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k).collect();
         assert!(names.contains(&"PATH") && names.contains(&"EXPMGR_SET") && !names.contains(&"HOME"), "{names:?}");
-        let all = run("sh", &["-c", "env"], Path::new("/"), &[]).await.unwrap();
+        let all = crate::procs::run("sh", &["-c", "env"], Path::new("/"), &[]).await.unwrap();
         assert!(all.stdout.contains("HOME="));
     }
 }

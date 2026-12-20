@@ -43,6 +43,9 @@ def main() -> int:
     store = MetricsStore(os.path.join(run_dir, "metrics.db"), flush_secs=0)
     stop = []
     signal.signal(signal.SIGTERM, lambda signum, _frame: stop.append(signum))
+    if hasattr(signal, "SIGBREAK"):
+        # Windows: every stop signal arrives as a console break
+        signal.signal(signal.SIGBREAK, lambda signum, _frame: stop.append(signum))
 
     step, weights = 0, np.zeros(2)
     if args.resume_step is not None:

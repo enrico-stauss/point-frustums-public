@@ -192,8 +192,8 @@ impl App {
         let run_dir = e.run_path()?;
         let ckpt = match ckpt.filter(|c| !c.is_empty()) {
             Some(c) => {
-                let path = run_dir.join(c).canonicalize().with_context(|| format!("checkpoint {c}"))?;
-                if !path.starts_with(run_dir.canonicalize()?) || !c.ends_with(".ckpt") {
+                let path = crate::files::canonicalize(&run_dir.join(c)).with_context(|| format!("checkpoint {c}"))?;
+                if !path.starts_with(crate::files::canonicalize(&run_dir)?) || !c.ends_with(".ckpt") {
                     bail!("the checkpoint must be a .ckpt file inside the run directory");
                 }
                 Some(path)
