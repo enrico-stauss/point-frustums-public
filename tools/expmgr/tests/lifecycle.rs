@@ -1833,7 +1833,7 @@ async fn datasets_are_read_from_their_descriptors() {
     let invalid = by_path(&future);
     assert!(invalid["error"].as_str().unwrap().contains("unknown major version 2"), "{invalid}");
     assert!(invalid["id"].is_null());
-    let k = by_path(&root.join("litdata/kitti/dataset.json"));
+    let k = by_path(&root.join("litdata").join("kitti").join("dataset.json"));
     assert_eq!((k["id"].as_str(), k["parts"].is_null(), k["splits"].is_null()), (Some("kitti/object"), true, true), "{k}");
     assert_eq!(k["locations"][0]["splits"]["train"]["items"], 3712);
     let n = by_path(&nuscenes);
@@ -2958,8 +2958,10 @@ async fn create_refuses_config_files_outside_repository() {
     let repo = project();
     let h = harness(repo.path()).await;
 
+    // A file that exists outside the repository
+    let outside = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
     let (status, body) = h
-        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": ["/etc/hosts"]})), true)
+        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": [outside]})), true)
         .await;
     assert!(status.is_client_error(), "expected 4xx, got {status}: {body}");
     assert!(body.to_string().contains("outside the repository"), "unexpected error body: {body}");
