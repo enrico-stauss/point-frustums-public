@@ -71,9 +71,9 @@ pub struct App {
     progress_cache: Mutex<HashMap<String, CachedProgress>>,
     /// Cache of each run's `datasets` meta entry per metrics store: path -> (db+WAL stamp, datasets value)
     pub(crate) run_datasets_cache: Mutex<HashMap<String, (crate::datasets::MetricsStamp, Option<Value>)>>,
-    /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
+    /// Detached jobs (jobs/) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
-    /// Serializes the synchronous gate + reserve / post-check spec update in `jobs.rs` (never held across `.await`)
+    /// Serializes the synchronous gate + reserve / post-check spec update in `jobs/runner.rs` (never held across `.await`)
     pub(crate) job_gate_lock: Mutex<()>,
     /// Jobs whose slot is free but the pre-start hook said wait: the reason
     pub(crate) job_waiting: Mutex<HashMap<i64, String>>,

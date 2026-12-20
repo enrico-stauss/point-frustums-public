@@ -258,7 +258,7 @@ impl Summary {
 }
 
 /// A job the project offers (`[[jobs]]`): a command expmgr starts detached with validated parameters, in a slot,
-/// with progress, result and cancel through files and signals (see jobs.rs)
+/// with progress, result and cancel through files and signals (see jobs/)
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobDef {

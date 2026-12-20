@@ -343,7 +343,7 @@ pub struct Job {
     pub ended: Option<f64>,
     pub log: String,
     pub result: Option<serde_json::Value>,
-    /// Detached jobs (jobs.rs; the others run inside the server): when the process started
+    /// Detached jobs (jobs/; the others run inside the server): when the process started
     pub started: Option<f64>,
     pub slot: Option<String>,
     pub executor: String,
@@ -520,7 +520,7 @@ impl Db {
         if !self.has_column("experiments", "stop_stage")? {
             self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN stop_stage INTEGER NOT NULL DEFAULT 0;")?;
         }
-        // Detached jobs (jobs.rs): what runs, where, in which slot, and its files
+        // Detached jobs (jobs/): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {
             self.conn.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN spec TEXT;

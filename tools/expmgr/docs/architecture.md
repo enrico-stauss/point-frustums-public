@@ -25,7 +25,7 @@ flowchart TB
     subgraph server["Control plane: expmgr server (Rust)"]
         api["HTTP JSON API, the only way in<br/>src/api/"]
         app["Experiments, queue, lifecycle, rebase<br/>src/app/"]
-        jobs["Detached jobs, slots, locks, disk check<br/>src/jobs.rs, src/locks.rs"]
+        jobs["Detached jobs, slots, locks, disk check<br/>src/jobs/, src/locks.rs"]
         db[("Central DB (SQLite)<br/>src/db.rs")]
         manifest["Project manifest<br/>expmgr.toml, src/manifest.rs"]
     end
@@ -178,7 +178,7 @@ map.
 | Rebase onto a newer base | `src/app/rebase.rs` |
 | Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
 | Framework adapter | `src/adapter.rs` |
-| Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
+| Jobs, locks, datasets | `src/jobs/mod.rs` (specs, checks, submit), `src/jobs/runner.rs` (runner), `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`; writer `python/expmgr/store.py` |
