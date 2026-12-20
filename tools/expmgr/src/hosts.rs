@@ -39,10 +39,16 @@ pub fn validate_alias(alias: &str) -> Result<()> {
     Ok(())
 }
 
-/// The workdir goes into shell lines and paths on the host: absolute, and one line
+/// The workdir goes into shell lines and paths on the host: absolute, and one line. Never a root (`/`, or a drive
+/// root such as `C:/`), where expmgr's directories would mix with the system's
 pub fn validate_workdir(workdir: &str) -> Result<()> {
     if !workdir.starts_with('/') || workdir.chars().any(char::is_control) {
         bail!("workdir {workdir:?} must be an absolute path on the host without control characters, e.g. /nvme/expmgr");
+    }
+    let rest = workdir.trim_matches('/');
+    let drive = rest.len() == 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.ends_with(':');
+    if rest.is_empty() || drive {
+        bail!("workdir {workdir:?} is a root directory; give a directory of its own, e.g. /nvme/expmgr");
     }
     Ok(())
 }
@@ -272,6 +278,7 @@ mod tests {
         db.add_host("gpu1", "/nvme/expmgr", Some(4)).unwrap();
         assert!(db.add_host("gpu1", "/other", None).unwrap_err().to_string().contains("exists"));
         let refused = [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("local", "/w"), ("gpu2", "rel"), ("gpu2", "/a\nb")];
+        let refused = refused.into_iter().chain([("gpu2", "/"), ("gpu2", "//"), ("gpu2", "/c:/"), ("gpu2", "/C:")]);
         for (alias, workdir) in refused {
             assert!(db.add_host(alias, workdir, None).is_err(), "{alias} {workdir}");
         }

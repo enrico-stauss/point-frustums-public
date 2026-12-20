@@ -780,13 +780,12 @@ async fn hosts_api() {
     assert!(ssh.is_ok(), "hosts_api needs an ssh client on PATH (e.g. the openssh-client package)");
     let repo = project();
     let h = harness(repo.path()).await;
-    // ssh exits 255 at once on every OS, without DNS: refused without an sshd, and BatchMode fails the login (no
-    // known host key or no key) with one
-    let gone = "127.0.0.1";
+    // `.invalid` never resolves (RFC 6761): ssh exits 255 at once on every OS, also where `ssh localhost` works
+    let gone = "expmgr-test.invalid";
     h.send(Method::POST, "/api/hosts", json!({"alias": gone, "workdir": "/nvme/expmgr", "gpus": 4})).await;
     let (status, v) = h.call(Method::POST, "/api/hosts", Some(json!({"alias": gone, "workdir": "/x"})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(v["error"].as_str().unwrap().contains("expmgr host set 127.0.0.1"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("expmgr host set expmgr-test.invalid"), "{v}");
     let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"gpus": 2})).await;
     assert_eq!((host["workdir"].as_str(), host["gpus"].as_i64()), (Some("/nvme/expmgr"), Some(2)));
     let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"workdir": "/w"})).await;
@@ -801,7 +800,8 @@ async fn hosts_api() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v["error"].as_str().unwrap().contains("~/.ssh/config"), "{v}");
     let hosts = h.get("/api/hosts").await;
-    assert!(hosts[0]["last_status"]["error"].is_string() && hosts[0]["last_seen"].is_null(), "{hosts}");
+    let stored = hosts[0]["last_status"]["error"].as_str().unwrap_or_default();
+    assert!(stored.contains(&format!("ssh {gone} failed")) && hosts[0]["last_seen"].is_null(), "{hosts}");
 
     h.send(Method::DELETE, &format!("/api/hosts/{gone}"), json!({})).await;
     assert_eq!(h.get("/api/hosts").await, json!([]));

@@ -213,8 +213,11 @@ mod tests {
         let got: Vec<&str> = out.stdout.split('\0').collect();
         assert_eq!(got[..TRICKY.len()], TRICKY[..]);
 
-        let pwd = local.run(&["pwd".to_string()], Duration::from_secs(10)).await.unwrap();
-        assert_eq!(PathBuf::from(pwd.stdout.trim()).canonicalize().unwrap(), root.path().canonicalize().unwrap());
+        // The command runs in `root`: a file only there is found by a relative name (`pwd` would print an MSYS path
+        // such as /c/Users/... under Git Bash on Windows)
+        std::fs::write(root.path().join("expmgr-root-marker"), "").unwrap();
+        let argv = ["test", "-f", "expmgr-root-marker"].map(String::from);
+        assert!(local.run(&argv, Duration::from_secs(10)).await.unwrap().ok, "Local does not run in its root");
         let argv = ["sh", "-c", "echo no >&2; exit 3"].map(String::from);
         let failed = local.run(&argv, Duration::from_secs(10)).await.unwrap();
         assert_eq!((failed.ok, failed.code, failed.stderr.as_str()), (false, Some(3), "no\n"));
