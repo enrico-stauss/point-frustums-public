@@ -123,10 +123,8 @@ jobs:
       - name: Web UI check
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
       # The Data page end to end: Sync and Remove through the page against a test server with a local stream and a
-      # moto bucket (the data commands import point_frustums, hence the extension). Not on Windows: litdata joins
-      # remote chunk paths with os.path.join (an S3 key with a backslash). TEMPORARY: see map/temporary.md
+      # moto bucket (the data commands import point_frustums, hence the extension)
       - name: Data page end to end
-        if: runner.os != 'Windows'
         working-directory: .
         run: |
           python setup.py build_ext --inplace
