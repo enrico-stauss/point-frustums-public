@@ -156,8 +156,15 @@ async fn run() -> Result<()> {
             let client = cli::Client::new(&args.url, &client_key(&settings)?);
             let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
             let url = format!("{}/login?code={}", args.url.trim_end_matches('/'), p["code"].as_str().unwrap_or(""));
-            // The default browser (Windows: explorer hands a URL to it)
-            std::process::Command::new(if cfg!(windows) { "explorer" } else { "open" }).arg(&url).status()?;
+            // The default browser (Windows: explorer hands a URL to it; Linux: xdg-open)
+            let opener = if cfg!(windows) {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(opener).arg(&url).status()?;
             println!("opened {}", args.url);
             Ok(())
         }

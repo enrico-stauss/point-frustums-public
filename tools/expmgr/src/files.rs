@@ -30,14 +30,37 @@ pub fn mtime(meta: &Metadata) -> f64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// `path` relative to `base` (itself if outside it) with `/` between components on every system: the form ids, URLs
-/// and the UI use for files of a run or the repository (a Windows path would show and compare with `\`)
+/// `path` relative to `base` with `/` between components on every system: the form ids, URLs and the UI use for files
+/// of a run or the repository (a Windows path would show and compare with `\`). A path outside `base` is returned as
+/// it is (joining a drive and root with `/` would give `C:/\/x`)
 pub fn rel_slash(path: &Path, base: &Path) -> String {
     let rel = path.strip_prefix(base).unwrap_or(path);
-    if cfg!(windows) {
+    if cfg!(windows) && rel.is_relative() && !rel.has_root() {
         rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
     } else {
         rel.display().to_string()
+    }
+}
+
+/// Rename `from` to `to`, tried again for about 2 s while another process has `to` open (on Windows a reader of the
+/// file or a virus scanner makes the rename fail with access denied or a sharing violation); other errors at once
+pub fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_busy(|| std::fs::rename(from, to), 20, std::time::Duration::from_millis(100))
+}
+
+/// `op` until it succeeds, fails otherwise than with a busy file, or `attempts` are used up, `pause` between them
+fn retry_busy(mut op: impl FnMut() -> std::io::Result<()>, attempts: u32, pause: std::time::Duration) -> std::io::Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let busy = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION));
+    let mut left = attempts;
+    loop {
+        match op() {
+            Err(e) if left > 1 && busy(&e) => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
     }
 }
 
@@ -92,7 +115,8 @@ pub fn link(source: &Path, target: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Copy a file, or a directory with everything in it
+/// Copy a file, or a directory with everything in it. Links inside the directory are not followed (one to a directory
+/// above would copy it forever): see `copy_link`
 #[cfg_attr(unix, allow(dead_code))]
 fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
     if !source.is_dir() {
@@ -101,7 +125,22 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        let (from, to) = (entry.path(), target.join(entry.file_name()));
+        if entry.file_type()?.is_symlink() { copy_link(&from, &to)? } else { copy_tree(&from, &to)? }
+    }
+    Ok(())
+}
+
+/// A link inside a copied directory: a link to the same place where the system allows it, else left out (logged)
+#[cfg_attr(unix, allow(dead_code))]
+fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    let to = std::fs::read_link(source)?;
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&to, target);
+    #[cfg(windows)]
+    let linked = if source.is_dir() { std::os::windows::fs::symlink_dir(&to, target) } else { std::os::windows::fs::symlink_file(&to, target) };
+    if let Err(e) = linked {
+        tracing::warn!("copy of {}: left out the link {} ({e})", source.parent().unwrap_or(source).display(), source.display());
     }
     Ok(())
 }
@@ -127,6 +166,42 @@ mod tests {
     fn relative_paths_use_slashes() {
         let base = std::path::Path::new("run");
         assert_eq!(super::rel_slash(&base.join("ckpt").join("last.ckpt"), base), "ckpt/last.ckpt");
+        // Outside the base: as it is
+        assert_eq!(super::rel_slash(std::path::Path::new("/elsewhere/x.ckpt"), base), "/elsewhere/x.ckpt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_paths_outside_the_base_stay_as_they_are() {
+        let rel = super::rel_slash(std::path::Path::new(r"C:\foo\bar.ckpt"), std::path::Path::new(r"D:\run"));
+        assert_eq!(rel, r"C:\foo\bar.ckpt");
+    }
+
+    #[test]
+    fn a_busy_rename_is_tried_again_and_other_errors_are_not() {
+        use std::io::{Error, ErrorKind};
+        let pause = std::time::Duration::ZERO;
+        let mut calls = 0;
+        let fails_twice = || {
+            calls += 1;
+            if calls <= 2 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(()) }
+        };
+        assert!(super::retry_busy(fails_twice, 20, pause).is_ok());
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let always_busy = || {
+            calls += 1;
+            Err(Error::from(ErrorKind::PermissionDenied))
+        };
+        assert_eq!(super::retry_busy(always_busy, 20, pause).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(calls, 20, "bounded");
+        let mut calls = 0;
+        let missing = || {
+            calls += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        };
+        assert!(super::retry_busy(missing, 20, pause).is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -156,6 +231,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("file-link.yaml")).unwrap(), "f");
         // The fallback where links need a privilege
         super::copy_tree(&dir.path().join("src"), &dir.path().join("copy")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("copy/sub/a.yaml")).unwrap(), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_tree_keeps_links_instead_of_following_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/a.yaml"), "a").unwrap();
+        // A loop: followed, the copy would never end
+        std::os::unix::fs::symlink(&src, src.join("sub/loop")).unwrap();
+        super::copy_tree(&src, &dir.path().join("copy")).unwrap();
+        let copied = dir.path().join("copy/sub/loop");
+        assert!(std::fs::symlink_metadata(&copied).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&copied).unwrap(), src);
         assert_eq!(std::fs::read_to_string(dir.path().join("copy/sub/a.yaml")).unwrap(), "a");
     }
 }

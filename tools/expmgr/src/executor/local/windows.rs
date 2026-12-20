@@ -176,7 +176,8 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    // The server (or a virus scanner) may have the target open for a moment: the rename is tried again
+    crate::files::rename_retrying(Path::new(&tmp), path)
 }
 
 unsafe extern "system" fn ignore_event(_event: u32) -> windows_sys::core::BOOL {
@@ -249,7 +250,9 @@ fn run_child(log: &Path, argv: &[OsString]) -> i32 {
 fn break_main(args: &[OsString]) -> i32 {
     let parse = |a: Option<&OsString>| a.and_then(|a| a.to_str()?.parse::<u32>().ok());
     let (Some(console), Some(group)) = (parse(args.first()), parse(args.get(1))) else { return 2 };
-    // SAFETY: console calls on this process only; the handler NULL/TRUE makes this process ignore Ctrl+C
+    // SAFETY: console calls on this process only. SetConsoleCtrlHandler(NULL, TRUE) ignores CTRL_C only, not the
+    // break; this process survives the break because it is not in the target group (the child started a group of its
+    // own, CREATE_NEW_PROCESS_GROUP)
     unsafe {
         FreeConsole();
         if AttachConsole(console) == 0 {
