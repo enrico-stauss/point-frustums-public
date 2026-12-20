@@ -37,7 +37,7 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 | Lint | ubuntu | the pre-commit hooks on the files changed against the base (`main` does not pass them on all files yet) |
 | CPU tests | ubuntu, macos-15 (arm64), windows | build the extension in place, `pytest test -k "not mps and not metal and not accelerator"`; Windows is `continue-on-error` (unsupported, shows what breaks) |
 | CUDA build | ubuntu in `nvidia/cuda:13.2.1-devel` | `FORCE_CUDA=1` compile with the locked PyPI torch (CUDA 13.2) and an import; no GPU, no tests |
-| expmgr | ubuntu, macos-15, windows | `cargo test --locked` (`EXPMGR_TEST_PYTHON` = the CI venv) and `pytest python/tests`; the web UI check and the Data page e2e not on Windows (Chrome lookup; litdata backslash bug) |
+| expmgr | ubuntu, macos-15, windows | `cargo test --locked` (`EXPMGR_TEST_PYTHON` = the CI venv) and `pytest python/tests`; the web UI check (headless Chrome) on all three; the Data page e2e not on Windows (litdata backslash bug) |
 
 The environment (`.github/actions/python-env`): Python 3.14 via uv, `uv sync --frozen --no-install-project --group dev --group ndk` (the tests import the package from the checkout). On Linux torch and torchvision come from PyTorch's CPU index instead: `.github/scripts/torch_cpu.py` reads `uv.lock` and lists torch, torchvision and their Linux-only CUDA/triton dependencies for `--no-install-package`, then `uv pip install --no-deps` adds the CPU builds of the locked versions. `uv.lock` and `pyproject.toml` stay as they are, so a local `uv sync` is unchanged. Never `uv run` in a CI step after that: it would sync the PyPI torch back.
 

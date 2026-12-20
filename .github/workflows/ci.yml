@@ -119,10 +119,8 @@ jobs:
       - name: Python tests
         run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
       # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
-      # run; fails on JavaScript errors. Not on Windows: dev/browser.py finds Chrome on the PATH or in the macOS app,
-      # and Windows has it in neither (the pages are the same on every system). TEMPORARY: see map/temporary.md
+      # run; fails on JavaScript errors
       - name: Web UI check
-        if: runner.os != 'Windows'
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
       # The Data page end to end: Sync and Remove through the page against a test server with a local stream and a
       # moto bucket (the data commands import point_frustums, hence the extension). Not on Windows: litdata joins
