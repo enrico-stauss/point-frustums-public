@@ -4,7 +4,7 @@ use super::storage::only_empty_dirs;
 use super::*;
 
 /// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
-pub const SERVER_OPTIONS: [&str; 5] = ["resume_from", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB"];
+pub const SERVER_OPTIONS: [&str; 6] = ["resume_from", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {
@@ -14,6 +14,7 @@ pub fn check_client_options(options: &Value) -> Result<()> {
             "the option {key} is set by expmgr itself; to continue from a checkpoint use `expmgr resume <experiment>`"
         );
     }
+    super::RestartPolicy::of(options)?;
     Ok(())
 }
 

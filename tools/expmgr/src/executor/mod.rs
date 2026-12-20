@@ -5,11 +5,13 @@
 //! The methods return boxed futures (what `async fn` in a trait object would be), so that an implementation may wait
 //! on the network; the local one answers at once.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Experiment;
@@ -44,29 +46,34 @@ pub struct LaunchSpec {
     pub proc: ProcSpec,
 }
 
-/// What identifies a started process to its executor (stored as `experiments.executor_state`)
+/// A started process as its executor identifies it (stored as `experiments.executor_state` / `jobs.executor_state`).
+/// Opaque to the core: only its executor reads `id` (local: pid, boot id, run dir and log; over SSH it adds the host;
+/// Slurm: a job id). Its JSON is `{executor, started, ...id}`, the shape handles were stored in before they were
+/// opaque, so that stored handles keep working
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Handle {
     pub executor: String,
-    pub pid: i64,
-    /// The boot of the machine it was started in (a pid of an earlier boot is not the process); empty if unknown
-    #[serde(default)]
-    pub boot_id: String,
+    /// When the process started (unix seconds)
     pub started: f64,
-    #[serde(default)]
-    pub run_dir: String,
-    pub log: String,
+    #[serde(flatten)]
+    id: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Handle {
+    /// A handle of `executor` with the executor's own identification `id` (a JSON object)
+    pub fn new(executor: &str, started: f64, id: impl Serialize) -> Result<Self> {
+        let serde_json::Value::Object(id) = serde_json::to_value(id)? else { anyhow::bail!("a handle's id is a JSON object") };
+        Ok(Self { executor: executor.into(), started, id })
+    }
+
+    /// The executor's own identification; only the executor that made the handle knows `T`
+    pub fn id<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_value(serde_json::Value::Object(self.id.clone()))?)
+    }
+
     /// The handle of an experiment's training, as its executor stored it at launch
     pub fn of(e: &Experiment) -> Option<Self> {
         serde_json::from_value(e.executor_state.clone()?).ok()
-    }
-
-    /// The file the exit code is written to when the process ends
-    pub fn exit_path(&self) -> PathBuf {
-        exit_path(Path::new(&self.log))
     }
 }
 
@@ -124,13 +131,30 @@ impl std::fmt::Display for Signal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RunState {
+    /// Waiting in a queue of the executor's own (a cluster scheduler), not started yet; never treated as ended
+    Pending { reason: String },
     Alive,
     /// Ended: the exit code if it was recorded (None: lost, e.g. killed with its waiter, or the machine went down)
     Gone { exit: Option<i32> },
     /// The executor cannot tell (a host that does not answer) since this time; never treated as ended
     Unreachable { since: f64 },
+}
+
+/// What `poll` reports: the state of the run as a whole and of each member (a node of a multi-node run, in rank order;
+/// one for a single process), so that a restart policy can act on one member
+#[derive(Clone, Debug, PartialEq)]
+pub struct Poll {
+    pub state: RunState,
+    pub members: Vec<RunState>,
+}
+
+impl Poll {
+    /// A run of one process
+    pub fn single(state: RunState) -> Self {
+        Self { members: vec![state.clone()], state }
+    }
 }
 
 /// A checkpoint entry of a run, as the adapter defines it: a file or a directory (path relative to the run directory;
@@ -144,20 +168,49 @@ pub struct Ckpt {
     pub complete: bool,
 }
 
+/// The executors a server knows, by id (`experiments.executor`, `jobs.executor`). Always holds `local`
+pub struct Executors(HashMap<String, Arc<dyn Executor>>);
+
+impl Executors {
+    /// The local executor, then `extra` (one with the id of an earlier one takes its place)
+    pub fn new(local: Arc<dyn Executor>, extra: Vec<Arc<dyn Executor>>) -> Self {
+        Self(std::iter::once(local).chain(extra).map(|x| (x.id().to_string(), x)).collect())
+    }
+
+    /// The executor of a stored id. An unknown one is never taken for `local`: the run may live elsewhere
+    pub fn get(&self, id: &str) -> Result<Arc<dyn Executor>> {
+        let mut known: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        known.sort();
+        self.0.get(id).cloned().with_context(|| {
+            format!("this server has no executor {id:?} (it has: {}): the run was started by another expmgr build, or \
+                     on a remote executor this build does not have yet; serve this state with the expmgr build that \
+                     started it to watch or stop the run", known.join(", "))
+        })
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Arc<dyn Executor>> {
+        self.0.values()
+    }
+}
+
+/// Where and how a process runs. The core (scheduler, jobs, API) reaches a process and its run only through these
+/// methods and never reads a handle's id
 pub trait Executor: Send + Sync {
     /// `local` or a host alias (stored as `experiments.executor`)
     fn id(&self) -> &str;
+
+    /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging
+    /// into `log`; before `launch`. Local: nothing to do, the worktree is here and the server built the extension
+    fn prepare<'a>(&'a self, _s: &'a LaunchSpec, _log: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Start a process detached (it outlives the server)
     fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, Result<Handle>>;
 
     /// Start a training
     fn launch<'a>(&'a self, _e: &'a Experiment, s: &'a LaunchSpec) -> BoxFuture<'a, Result<Handle>> {
-        Box::pin(async move {
-            let mut h = self.spawn(&s.proc).await?;
-            h.run_dir = s.run_dir.display().to_string();
-            Ok(h)
-        })
+        self.spawn(&s.proc)
     }
 
     /// The handle of a process this executor started with `log` at `since` or later, if the caller never stored it
@@ -166,7 +219,7 @@ pub trait Executor: Send + Sync {
         Box::pin(async { None })
     }
 
-    fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, RunState>;
+    fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Poll>;
 
     /// Send a signal to the process (and its process group); whether it was delivered. Escalation (INT, TERM, KILL)
     /// is the caller's
@@ -178,8 +231,26 @@ pub trait Executor: Send + Sync {
         self.signal(h, sig)
     }
 
-    /// The checkpoint entries of a run, by the adapter's rule
+    /// Bring the run's files (its `metrics.db`, `run.log`, a job's progress, result and exit files) into `local_dir`,
+    /// the local mirror every reader of the server uses; each monitor tick and once more when the run ended
+    fn sync<'a>(&'a self, h: &'a Handle, local_dir: &'a Path) -> BoxFuture<'a, Result<()>>;
+
+    /// The checkpoint entries of a run where it runs, by the adapter's rule
     fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>>;
+
+    /// A checkpoint entry (`rel` of `checkpoints`) as a local path under `local_dir`, copied there if it is elsewhere
+    fn fetch<'a>(&'a self, h: &'a Handle, rel: &'a str, local_dir: &'a Path) -> BoxFuture<'a, Result<PathBuf>>;
+
+    /// The process for people and logs (local: `pid 4242`)
+    fn describe(&self, h: &Handle) -> String {
+        h.executor.clone()
+    }
+
+    /// Trainings on the executor's machines that no handle of `ours` names (they block the queue, see
+    /// `[external]`); only an executor that shares its machine with other work can see them
+    fn external_processes(&self, _ours: &[Handle], _m: &crate::manifest::Manifest) -> Vec<crate::procs::TrainingProcess> {
+        vec![]
+    }
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 
 use anyhow::{Context, Result};
 
-use super::{read_pids, waiter_path};
-use crate::executor::{Handle, ProcSpec, Signal};
+use super::{LocalId, read_pids, waiter_path};
+use crate::executor::{ProcSpec, Signal};
 use crate::procs;
 
 /// The waiter shell runs in its own session, already reparented to init/launchd by `detach_waiter` (never via `&` in a
@@ -128,7 +128,7 @@ pub(super) async fn spawn(p: &ProcSpec, argv: &[String]) -> Result<i64> {
 
 /// Signal the waiter's process group (the process, its workers and the waiter, which survives all but KILL); once the
 /// waiter ended, what is left of the group (e.g. workers that outlived the process)
-pub(super) async fn signal(h: &Handle, sig: Signal) -> Result<bool> {
+pub(super) async fn signal(h: &LocalId, _started: f64, sig: Signal) -> Result<bool> {
     let sig = sig.number();
     if procs::alive(h.pid) {
         return Ok(procs::signal_tree(h.pid, sig));
@@ -137,10 +137,10 @@ pub(super) async fn signal(h: &Handle, sig: Signal) -> Result<bool> {
 }
 
 /// Signal the process alone while its waiter holds its pid, else as `signal`
-pub(super) async fn signal_main(h: &Handle, sig: Signal) -> Result<bool> {
+pub(super) async fn signal_main(h: &LocalId, started: f64, sig: Signal) -> Result<bool> {
     match read_pids(std::path::Path::new(&h.log)) {
         // SAFETY: plain kill(2) on the recorded pid, which the waiter still holds (no reuse while it waits)
         Some((main, _)) if procs::alive(h.pid) => Ok(unsafe { libc::kill(main as libc::pid_t, sig.number()) } == 0),
-        _ => signal(h, sig).await,
+        _ => signal(h, started, sig).await,
     }
 }

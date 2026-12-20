@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState, Signal};
+use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, Poll, ProcSpec, RunState, Signal};
 use expmgr::{api, app::App, settings};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/e
 
 /// Kill a local process with its group and its waiter, as a crash of the machine would (nothing records an end)
 fn kill_hard(pid: i64, log: &Path) {
-    let h = Handle { executor: "local".into(), pid, boot_id: String::new(), started: expmgr::db::now(), run_dir: String::new(), log: log.display().to_string() };
+    let h = Handle::new("local", expmgr::db::now(), json!({"pid": pid, "log": log.display().to_string()})).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(LocalExecutor::new(false).signal(&h, Signal::Kill)).unwrap();
 }
@@ -208,12 +208,17 @@ async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: i
     s.reimport_every = Duration::from_secs(3600);
     tune(&mut s);
     let app = match executor {
-        Some(x) => App::with_executor(s, x).unwrap(),
+        Some(x) => App::with_executors(s, vec![x]).unwrap(),
         None => App::new(s).unwrap(),
     };
     tokio::spawn(app.clone().scheduler());
     let token = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
     Harness { router: api::router(app.clone()), app, token }
+}
+
+/// The pid in a local executor's handle (the test reads the executor's own id; the core never does)
+fn pid_of(h: &Handle) -> i64 {
+    serde_json::to_value(h).unwrap()["pid"].as_i64().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -370,7 +375,7 @@ async fn experiment_lifecycle() {
     }
     assert_eq!(c_now["progress"]["phase"], "training", "{c_now}");
     assert!(c_now["progress"]["eta"].is_number(), "{c_now}");
-    let pid = c_now["pid"].as_i64().unwrap();
+    let pid = c_now["executor_state"]["pid"].as_i64().unwrap();
     // Detached: not a descendant of the server (survives it, however it is stopped)
     #[cfg(unix)]
     assert_eq!(sh(Path::new("/"), &["ps", "-o", "ppid=", "-p", &pid.to_string()]), "1");
@@ -622,7 +627,7 @@ fn crashed_training_is_resumed_before_the_queue() {
         }
         assert!(!h.get("/api/experiments/g/r/checkpoints").await.as_array().unwrap().is_empty(), "no checkpoint");
         tokio::time::sleep(Duration::from_millis(1500)).await; // into the second epoch
-        (r["pid"].as_i64().unwrap(), PathBuf::from(r["run_dir"].as_str().unwrap()))
+        (r["executor_state"]["pid"].as_i64().unwrap(), PathBuf::from(r["run_dir"].as_str().unwrap()))
     });
     // The crash: server and training gone at once (nothing records an end)
     drop(h);
@@ -1407,7 +1412,8 @@ async fn rebase_onto_main() {
     assert!(body.to_string().contains("cannot be rebased"), "{body}");
 }
 
-/// An executor that runs nothing: it records what it is asked to start and signal, and ends the process on SIGINT
+/// An executor that runs nothing, in the local one's place: it records what it is asked to start and signal, and ends
+/// the process on SIGINT
 #[derive(Default)]
 struct FakeExecutor {
     spawned: std::sync::Mutex<Vec<ProcSpec>>,
@@ -1423,7 +1429,7 @@ struct FakeExecutor {
 
 impl Executor for FakeExecutor {
     fn id(&self) -> &str {
-        "fake"
+        "local"
     }
 
     fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
@@ -1438,16 +1444,28 @@ impl Executor for FakeExecutor {
                 let _ = entered.send(());
                 let _ = release.await;
             }
-            Ok(Handle { executor: "fake".into(), pid: 4242, boot_id: "b".into(), started: 1.0, run_dir: String::new(), log })
+            Handle::new("local", 1.0, json!({"fake": 4242, "log": log}))
         })
     }
 
-    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, RunState> {
+    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, Poll> {
         let state = match *self.ended.lock().unwrap() {
             Some(code) => RunState::Gone { exit: Some(code) },
             None => RunState::Alive,
         };
-        Box::pin(async move { state })
+        Box::pin(async move { Poll::single(state) })
+    }
+
+    fn describe(&self, h: &Handle) -> String {
+        format!("fake {}", h.id::<Value>().unwrap()["fake"])
+    }
+
+    fn sync<'a>(&'a self, _h: &'a Handle, _dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<PathBuf>> {
+        Box::pin(async move { Ok(dir.join(rel)) })
     }
 
     fn signal<'a>(&'a self, _h: &'a Handle, sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
@@ -1462,8 +1480,10 @@ impl Executor for FakeExecutor {
         Box::pin(async { Ok(true) })
     }
 
-    fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
-        Box::pin(async { Ok(vec![]) })
+    /// Its runs are in this machine's run directory, next to the log
+    fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+        let log = PathBuf::from(h.id::<Value>().unwrap()["log"].as_str().unwrap());
+        Box::pin(async move { Ok(rule.list(log.parent().unwrap())) })
     }
 }
 
@@ -1478,8 +1498,8 @@ async fn trainings_go_through_the_executor() {
     h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
     let e = h.wait_status("g/f", &["running"], 60).await;
-    assert_eq!((e["executor"].as_str(), e["pid"].as_i64(), e["alive"].as_bool()), (Some("fake"), Some(4242), Some(true)));
-    assert_eq!(e["executor_state"]["run_dir"], e["run_dir"], "{e}");
+    assert_eq!((e["executor"].as_str(), e["process"].as_str(), e["alive"].as_bool()), (Some("local"), Some("fake 4242"), Some(true)));
+    assert_eq!(e["executor_state"]["fake"], 4242, "the handle is stored as the executor made it: {e}");
     {
         let spawned = fake.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
@@ -1489,6 +1509,7 @@ async fn trainings_go_through_the_executor() {
         assert_eq!(p.cwd, PathBuf::from(e["worktree"].as_str().unwrap()));
         assert_eq!(p.log, Path::new(e["run_dir"].as_str().unwrap()).join("run.log"));
         assert!(p.keep_awake && p.env.iter().any(|(k, _)| k == "PYTHONPATH"), "{:?}", p.env);
+        assert!(p.env.contains(&("EXPMGR_EXECUTOR".into(), "local".into())), "recorded in the run meta: {:?}", p.env);
     }
     h.send(Method::POST, "/api/experiments/g/f/stop", json!({})).await;
     let e = h.wait_status("g/f", &["stopped", "failed", "interrupted"], 30).await;
@@ -1524,15 +1545,13 @@ fn exit_code_is_read_after_a_restart() {
         log: run_dir.join("run.log"),
         ..Default::default()
     };
-    let mut handle = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
-    handle.run_dir = run_dir.display().to_string();
+    let handle = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
     {
         let db = expmgr::db::Db::open(&db_path).unwrap();
         db.update(
             "g/x",
             &[
                 ("status", "running".to_string().into()),
-                ("pid", handle.pid.into()),
                 ("started", handle.started.into()),
                 ("executor_state", serde_json::to_string(&handle).unwrap().into()),
             ],
@@ -2090,10 +2109,11 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     let h = rt2.block_on(harness(repo.path()));
     rt2.block_on(async {
         let e = h.wait_status("g/w", &["running", "queued", "failed"], 30).await;
-        assert_eq!((e["status"].as_str(), e["pid"].as_i64()), (Some("running"), Some(spawned.pid)), "{e}");
+        let process = format!("pid {}", pid_of(&spawned));
+        assert_eq!((e["status"].as_str(), e["process"].as_str()), (Some("running"), Some(process.as_str())), "{e}");
         // Watched like any training: it ends with its own exit code, and nothing was launched again
         let e = h.wait_status("g/w", &["failed", "finished", "interrupted"], 30).await;
-        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64(), e["pid"].as_i64()), (Some("failed"), Some(7), Some(spawned.pid)), "{e}");
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64(), e["process"].as_str()), (Some("failed"), Some(7), Some(process.as_str())), "{e}");
     });
     drop(h);
     rt2.shutdown_background();
@@ -2556,9 +2576,9 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     };
     let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
     // Machine reboot / hard crash before handle was persisted: waiter dies without writing `.exit`
-    kill_hard(spawned.pid, &spec.log);
+    kill_hard(pid_of(&spawned), &spec.log);
     for _ in 0..100 {
-        if !expmgr::procs::alive(spawned.pid) {
+        if !expmgr::procs::alive(pid_of(&spawned)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -2766,12 +2786,20 @@ impl Executor for SpawnProbeExecutor {
         }
         let log = p.log.display().to_string();
         Box::pin(async move {
-            Ok(Handle { executor: "local".into(), pid: 4242, boot_id: "b".into(), started: 1.0, run_dir: String::new(), log })
+            Handle::new("local", 1.0, json!({"pid": 4242, "log": log}))
         })
     }
 
-    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, RunState> {
-        Box::pin(async { RunState::Gone { exit: Some(0) } })
+    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, Poll> {
+        Box::pin(async { Poll::single(RunState::Gone { exit: Some(0) }) })
+    }
+
+    fn sync<'a>(&'a self, _h: &'a Handle, _dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<PathBuf>> {
+        Box::pin(async move { Ok(dir.join(rel)) })
     }
 
     fn signal<'a>(&'a self, _h: &'a Handle, _sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
@@ -3087,4 +3115,293 @@ async fn delete_refuses_queued_experiment_and_launch_panic_releases_busy() {
     h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
     wait_until("preparing reached", async || h.get("/api/experiments/g/q").await["status"] == "preparing").await;
     wait_until("busy cleared after panic", async || !h.app.is_busy("g/q")).await;
+}
+
+/// A second executor, for a machine elsewhere: its processes, checkpoints and files exist only in what it reports, so
+/// a test passes only if the core reaches them through it (never through a local path)
+#[derive(Default)]
+struct ElsewhereExecutor {
+    calls: std::sync::Mutex<Vec<String>>,
+    /// The exit code once its runs ended (all of them)
+    ended: std::sync::Mutex<Option<i32>>,
+    /// Its host does not answer a sync
+    sync_fails: std::sync::atomic::AtomicBool,
+    /// Its listing of checkpoints takes this long
+    list_delay: std::sync::Mutex<Duration>,
+    /// Its next listing of checkpoints panics
+    list_panics: std::sync::atomic::AtomicBool,
+}
+
+impl ElsewhereExecutor {
+    fn called(&self, what: &str) -> usize {
+        self.calls.lock().unwrap().iter().filter(|c| c.starts_with(what)).count()
+    }
+}
+
+impl Executor for ElsewhereExecutor {
+    fn id(&self) -> &str {
+        "elsewhere"
+    }
+
+    fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
+        self.calls.lock().unwrap().push(format!("spawn {}", p.argv.join(" ")));
+        Box::pin(async { Handle::new("elsewhere", 1.0, json!({"slurm_job": 77})) })
+    }
+
+    fn poll<'a>(&'a self, _h: &'a Handle) -> BoxFuture<'a, Poll> {
+        self.calls.lock().unwrap().push("poll".into());
+        let state = self.ended.lock().unwrap().map_or(RunState::Alive, |code| RunState::Gone { exit: Some(code) });
+        // Two nodes
+        Box::pin(async move { Poll { members: vec![state.clone(), state.clone()], state } })
+    }
+
+    fn signal<'a>(&'a self, _h: &'a Handle, sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
+        self.calls.lock().unwrap().push(format!("signal {sig}"));
+        if sig == Signal::Int {
+            *self.ended.lock().unwrap() = Some(130);
+        }
+        Box::pin(async { Ok(true) })
+    }
+
+    fn sync<'a>(&'a self, _h: &'a Handle, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+        self.calls.lock().unwrap().push(format!("sync {}", dir.display()));
+        let fails = self.sync_fails.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { if fails { anyhow::bail!("host far does not answer") } else { Ok(()) } })
+    }
+
+    fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+        self.calls.lock().unwrap().push("checkpoints".into());
+        if self.list_panics.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected listing panic");
+        }
+        let delay = *self.list_delay.lock().unwrap();
+        // A directory entry (Orbax-like), on the other machine only
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(vec![Ckpt { rel: "remote/5".into(), bytes: 9, mtime: 2.0, step: Some(5), complete: true }])
+        })
+    }
+
+    fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<PathBuf>> {
+        self.calls.lock().unwrap().push(format!("fetch {rel}"));
+        Box::pin(async move {
+            std::fs::create_dir_all(dir.join(rel))?;
+            Ok(dir.join(rel))
+        })
+    }
+}
+
+/// The job of the toy project that runs elsewhere
+const ELSEWHERE_JOB: &str = r#"
+[[jobs]]
+kind = "toy.far"
+executor = "elsewhere"
+argv = ["/bin/sh", "-c", "echo far"]
+"#;
+
+/// Create `g/<name>` and place it on `executor`
+async fn placed(h: &Harness, name: &str, executor: &str) {
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
+    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.app.db().update(&format!("g/{name}"), &[("executor", executor.to_string().into())]).unwrap();
+}
+
+/// A training placed on a second executor is launched, polled, synced, listed, fetched from and stopped through that
+/// executor, never as a local process or a local checkpoint file; a checkpoint job takes the adapter's entry (a
+/// directory, no `.ckpt`) and refuses anything else; a run whose executor this server lacks is reported, not finalized
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_executor_is_polled_signalled_and_listed() {
+    let repo = job_project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    placed(&h, "r", "elsewhere").await;
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+    let e = h.wait_status("g/r", &["running"], 60).await;
+    assert_eq!((e["executor"].as_str(), e["process"].as_str(), e["alive"].as_bool()), (Some("elsewhere"), Some("elsewhere"), Some(true)), "{e}");
+    assert_eq!(e["executor_state"], json!({"executor": "elsewhere", "started": 1.0, "slurm_job": 77}));
+    wait_until("polled and synced", async || far.called("poll") > 0 && far.called("sync") > 0).await;
+
+    let ckpts = h.get("/api/experiments/g/r/checkpoints").await;
+    assert_eq!(ckpts, json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true}]));
+    let (status, body) = h.call(Method::POST, "/api/experiments/g/r/render", Some(json!({"ckpt": "run.log", "indices": "1"})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("not a checkpoint of g/r"), "{body}");
+    for outside in ["../g/other/run.log", "/etc/passwd"] {
+        let (status, body) = h.call(Method::POST, "/api/experiments/g/r/render", Some(json!({"ckpt": outside, "indices": "1"})), true).await;
+        assert!(status == StatusCode::BAD_REQUEST, "{outside}: {status} {body}");
+    }
+    assert_eq!(far.called("fetch"), 0, "refused before anything is fetched");
+    let id = h.send(Method::POST, "/api/experiments/g/r/render", json!({"ckpt": "remote/5", "indices": "1"})).await["job"].as_i64().unwrap();
+    assert_eq!(h.wait_job(id).await["status"], "done");
+    assert_eq!(far.called("fetch remote/5"), 1);
+
+    h.send(Method::POST, "/api/experiments/g/r/stop", json!({})).await;
+    let e = h.wait_status("g/r", &["stopped", "failed", "interrupted"], 30).await;
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
+    assert_eq!(far.called("signal"), 1);
+    assert_eq!(h.get("/api/experiments/g/r").await["resumable"], true, "by the executor's entries");
+
+    // An executor this server does not have: the run stays as it is, with the reason
+    placed(&h, "u", "nowhere").await;
+    h.app.db().update("g/u", &[("status", "running".to_string().into()), ("executor_state", json!({"executor": "nowhere", "started": 1.0}).to_string().into())]).unwrap();
+    wait_until("reported", async || h.get("/api/experiments/g/u").await["error"].as_str().is_some_and(|e| e.contains("no executor \"nowhere\""))).await;
+    let e = h.get("/api/experiments/g/u").await;
+    assert_eq!((e["status"].as_str(), &e["alive"]), (Some("running"), &Value::Null), "{e}");
+    let (status, body) = h.call(Method::GET, "/api/experiments/g/u/checkpoints", None, true).await;
+    assert!(!status.is_success() && body.to_string().contains("serve this state with the expmgr build that started it"), "{body}");
+}
+
+/// After a server restart, a training and a job on a second executor are polled again through the registry (by the
+/// executor id stored with them) and finish with what that executor reports
+#[test]
+fn runs_on_a_second_executor_are_polled_after_a_restart() {
+    let repo = job_project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{ELSEWHERE_JOB}")).unwrap();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness_with(repo.path(), Some(far.clone())));
+    let job = rt1.block_on(async {
+        placed(&h, "r", "elsewhere").await;
+        h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+        h.wait_status("g/r", &["running"], 60).await;
+        let job = run_job(&h, "toy.far", json!({})).await;
+        wait_until("the job runs", async || h.get(&format!("/api/jobs/{job}")).await["progress"]["started"].is_f64()).await;
+        job
+    });
+    drop(h);
+    rt1.shutdown_background();
+    assert_eq!(far.called("spawn"), 2, "{:?}", far.calls.lock().unwrap());
+
+    // Both end while no server runs
+    *far.ended.lock().unwrap() = Some(0);
+    far.calls.lock().unwrap().clear();
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness_with(repo.path(), Some(far.clone())));
+    rt2.block_on(async {
+        let e = h.wait_status("g/r", &["finished", "failed", "interrupted"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("finished"), Some(0)), "{e}");
+        assert_eq!(h.wait_job(job).await["status"], "done");
+    });
+    assert_eq!(far.called("spawn"), 0, "nothing started again");
+    assert!(far.called("poll") >= 2 && far.called("sync") >= 2, "{:?}", far.calls.lock().unwrap());
+    let job_dir = format!("sync {}", h.app.settings.state.join("jobs").join(job.to_string()).display());
+    assert!(far.calls.lock().unwrap().contains(&job_dir), "a job syncs into its own directory: {:?}", far.calls.lock().unwrap());
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// Reads never wait on an executor's listing of checkpoints: with a host that takes 30 s to list them, the experiment
+/// page and /system answer within the short wait, from the listing the tick made, with its age (no TTL here, so that
+/// every read asks the executor)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_checkpoint_listing_does_not_delay_reads() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_tuned(repo.path(), Some(far.clone()), |s| s.listing_ttl = Duration::ZERO).await;
+    placed(&h, "r", "elsewhere").await;
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+    h.wait_status("g/r", &["running"], 60).await;
+    wait_until("listed by the tick", async || far.called("checkpoints") > 0).await;
+    *far.ended.lock().unwrap() = Some(1);
+    h.wait_status("g/r", &["failed", "interrupted", "finished"], 30).await;
+    h.app.db().update("g/r", &[("status", "interrupted".to_string().into())]).unwrap();
+    *far.list_delay.lock().unwrap() = Duration::from_secs(30);
+
+    let t = std::time::Instant::now();
+    let (e, system) = tokio::join!(h.get("/api/experiments/g/r"), h.get("/api/system"));
+    assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+    assert_eq!(e["resumable"], true, "from the cached listing: {e}");
+    assert!(e["checkpoints_listed_at"].is_f64(), "with its age: {e}");
+    let interrupted = &system["interrupted"][0];
+    assert_eq!((interrupted["name"].as_str(), interrupted["checkpoint"].as_str()), (Some("g/r"), Some("remote/5")), "{system}");
+    let t = std::time::Instant::now();
+    assert_eq!(h.get("/api/experiments/g/r/checkpoints").await[0]["path"], "remote/5");
+    assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+}
+
+/// An ended run whose final sync fails is not finalized on its stale files: it stays running as "finishing" across a
+/// server restart (the first failure is kept, so the bound holds), finishes once a sync succeeds, and past the bound
+/// finishes with the files at hand and says so
+#[test]
+fn a_failed_final_sync_holds_the_finalize_across_a_restart() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness_with(repo.path(), Some(far.clone())));
+    let since = rt1.block_on(async {
+        placed(&h, "r", "elsewhere").await;
+        h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+        h.wait_status("g/r", &["running"], 60).await;
+        far.sync_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        *far.ended.lock().unwrap() = Some(0);
+        let finishing = async || h.get("/api/experiments/g/r").await["error"].as_str().is_some_and(|e| e.starts_with("finishing: final sync failed"));
+        wait_until("finishing", finishing).await;
+        assert_eq!(h.get("/api/experiments/g/r").await["status"], "running");
+        h.app.db().state("final_sync:g/r").unwrap().unwrap()["since"].as_f64().unwrap()
+    });
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness_with(repo.path(), Some(far.clone())));
+    rt2.block_on(async {
+        far.calls.lock().unwrap().clear();
+        wait_until("synced again", async || far.called("sync") >= 2).await;
+        let e = h.get("/api/experiments/g/r").await;
+        assert_eq!(e["status"], "running", "still not finalized after the restart: {e}");
+        assert_eq!(h.app.db().state("final_sync:g/r").unwrap().unwrap()["since"].as_f64(), Some(since), "the bound holds");
+
+        far.sync_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        let e = h.wait_status("g/r", &["finished", "failed", "interrupted"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64(), &e["error"]), (Some("finished"), Some(0), &Value::Null), "{e}");
+        assert!(h.app.db().state("final_sync:g/r").unwrap().is_none());
+
+        // Past the bound: finished with what is there, and the record says why
+        far.sync_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        placed(&h, "b", "elsewhere").await;
+        h.send(Method::POST, "/api/experiments/g/b/start?validate=0", json!({})).await;
+        wait_until("b finishing", async || h.app.db().state("final_sync:g/b").unwrap().is_some()).await;
+        let long_ago = json!({"since": expmgr::db::now() - 601.0, "error": "host far does not answer"});
+        h.app.db().set_state("final_sync:g/b", Some(&long_ago)).unwrap();
+        let e = h.wait_status("g/b", &["finished", "failed", "interrupted"], 30).await;
+        assert_eq!(e["status"], "finished", "{e}");
+        assert!(e["error"].as_str().is_some_and(|m| m.contains("final sync failed for 10 min")), "{e}");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// An ended run that is not polled (interrupted, placed elsewhere), as a restart leaves it
+async fn interrupted_elsewhere(h: &Harness, name: &str) {
+    placed(h, name, "elsewhere").await;
+    let handle = json!({"executor": "elsewhere", "started": 1.0}).to_string();
+    h.app.db().update(&format!("g/{name}"), &[("status", "interrupted".to_string().into()), ("executor_state", handle.into())]).unwrap();
+}
+
+/// An ended run's listing is cached for the TTL: repeated reads of /system ask its executor once
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_runs_listing_is_cached_within_its_ttl() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    interrupted_elsewhere(&h, "i").await;
+    for _ in 0..3 {
+        let system = h.get("/api/system").await;
+        assert_eq!(system["interrupted"][0]["checkpoint"], "remote/5", "{system}");
+    }
+    assert_eq!(h.get("/api/experiments/g/i").await["resumable"], true);
+    assert_eq!(far.called("checkpoints"), 1, "{:?}", far.calls.lock().unwrap());
+}
+
+/// A listing that panics does not stop the run from being listed again by the next read
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_listing_is_listed_again() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    interrupted_elsewhere(&h, "p").await;
+    far.list_panics.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.get("/api/experiments/g/p/checkpoints").await, json!([]), "nothing listed yet");
+    assert_eq!(h.get("/api/experiments/g/p/checkpoints").await[0]["path"], "remote/5");
+    assert_eq!(far.called("checkpoints"), 2);
 }

@@ -27,6 +27,8 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
     v["alive"] = json!(alive);
+    // The process as its executor names it (local: `pid 4242`)
+    v["process"] = json!(app.run_of(e).ok().flatten().map(|(x, h)| x.describe(&h)));
     v["busy"] = json!(app.is_busy(&e.name));
     v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
     if with_summary {
@@ -58,19 +60,26 @@ pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> Api
     Ok(Json(json!({"name": name, "job": job})))
 }
 
-/// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite)
+/// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite). Its
+/// checkpoints are the cached listing (never waited on longer than a short timeout: see `App::listing`)
 pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    Ok(Json(blocking(move || show_blocking(&app, &format!("{g}/{n}"))).await?))
+    let name = format!("{g}/{n}");
+    let app2 = app.clone();
+    let (mut v, e) = blocking(move || show_blocking(&app2, &name)).await?;
+    // Resume needs a checkpoint; without one, Restart is the way to run it again
+    let (newest, listing) = app.newest_listed(&e).await;
+    v["resumable"] = json!(newest.is_some());
+    v["checkpoints_listed_at"] = json!(listing.listed_at);
+    v["checkpoints_error"] = json!(listing.error);
+    Ok(Json(v))
 }
 
-fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
+fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experiment)> {
     let e = app.get(name)?;
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(app, &e, &legacy, true);
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
-    // Resume needs a checkpoint; without one, Restart is the way to run it again
-    v["resumable"] = json!(e.run_dir.as_deref().is_some_and(|d| app.manifest().adapter.checkpoints.newest(Path::new(d)).is_some()));
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;
@@ -78,7 +87,7 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
         meta.remove("hparams");
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
-    Ok(v)
+    Ok((v, e))
 }
 
 #[derive(Deserialize)]
@@ -212,7 +221,7 @@ pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
 
 pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    Ok(Json(json!({"checkpoint": app.resume(&name)?})))
+    Ok(Json(json!({"checkpoint": app.resume(&name).await?})))
 }
 
 pub(super) async fn restart(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
@@ -273,7 +282,7 @@ pub(super) async fn log(State(app): S, UrlPath((g, n)): UrlPath<(String, String)
     let name = format!("{g}/{n}");
     use std::io::{Read, Seek, SeekFrom};
     let e = app.get(&name)?;
-    let path = PathBuf::from(e.run_dir.as_deref().unwrap_or_default()).join("run.log");
+    let path = crate::app::run_log(Path::new(e.run_dir.as_deref().unwrap_or_default()));
     let want = q.bytes.unwrap_or(60_000).min(2_000_000);
     let Ok(mut file) = std::fs::File::open(&path) else { return Ok(Json(json!({"text": "", "size": 0}))) };
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);

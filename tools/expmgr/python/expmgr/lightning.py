@@ -247,6 +247,16 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
     return str(value)
 
 
+def _executor_record(trainer: Trainer) -> dict:
+    """Where the run trains (A11, the cost record): the executor that launched it, the accelerator and the number and
+    type of the GPUs it uses (none on a CPU)"""
+    device = trainer.strategy.root_device
+    gpus = 0 if device.type == "cpu" else trainer.num_devices * trainer.num_nodes
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
+    return {"name": os.environ.get("EXPMGR_EXECUTOR", "local"), "accelerator": device.type, "gpus": gpus,
+            "gpu_name": gpu_name}  # fmt: skip
+
+
 def _global_zero_only(hook):
     """A callback hook that runs on the global rank 0 only: the store is rank 0's (the logger's `experiment` is None on
     the other ranks, and a store given explicitly must not be written by every rank)"""
@@ -299,6 +309,7 @@ class ExpmgrCallback(Callback):
         self.store.set_meta("status", "running")
         self.store.set_meta("pid", os.getpid())
         self.store.set_meta("started", time.time())
+        self.store.set_meta("executor", _executor_record(trainer))
         self.store.add_event("fit_start", trainer.global_step, trainer.current_epoch)
 
     @_global_zero_only

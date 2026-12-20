@@ -14,7 +14,7 @@ pub(super) struct ReleaseQuery {
 }
 
 pub(super) async fn queue_release(State(app): S, Query(q): Query<ReleaseQuery>) -> ApiResult<Json<Value>> {
-    Ok(Json(app.release_queue(q.resume == Some(1))?))
+    Ok(Json(app.release_queue(q.resume == Some(1)).await?))
 }
 
 #[derive(Deserialize)]

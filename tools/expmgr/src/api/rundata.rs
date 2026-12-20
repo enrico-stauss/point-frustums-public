@@ -136,10 +136,8 @@ pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(
 pub(super) async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
-    let Some(run) = e.run_dir.as_deref() else { return Ok(Json(json!([]))) };
-    let rule = app.manifest().adapter.checkpoints.clone();
-    let run = PathBuf::from(run);
-    let entries = blocking(move || Ok(rule.list(&run))).await?;
+    // The cached listing if the executor does not answer in time (see `App::listing`)
+    let entries = app.listing(&e).await.entries()?;
     let out: Vec<Value> = entries
         .into_iter()
         .map(|c| json!({"path": c.rel, "bytes": c.bytes, "modified": c.mtime, "step": c.step, "complete": c.complete}))

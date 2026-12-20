@@ -33,6 +33,9 @@ pub struct Settings {
     pub tick: std::time::Duration,
     /// Stop: SIGINT first; SIGTERM if the training still runs after the first duration, SIGKILL after the second
     pub stop_grace: [std::time::Duration; 2],
+    /// How long a read takes an ended run's cached checkpoint listing as it is (its checkpoints rarely change; expmgr
+    /// forgets the listing where it changes them itself)
+    pub listing_ttl: std::time::Duration,
     /// Re-import running legacy (TensorBoard) runs at this interval
     pub reimport_every: std::time::Duration,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
@@ -84,6 +87,7 @@ impl Settings {
             public_url: None,
             tick: std::time::Duration::from_secs(3),
             stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
+            listing_ttl: std::time::Duration::from_secs(60),
             reimport_every: std::time::Duration::from_secs(300),
             caffeinate: cfg!(target_os = "macos"),
             read_only: false,

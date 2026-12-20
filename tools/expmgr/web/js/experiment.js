@@ -99,7 +99,7 @@ export async function overviewTab(el, e) {
           <dt>Created</dt><dd>${clock(e.created)}</dd>
           ${e.started ? `<dt>Started</dt><dd>${clock(e.started)}</dd>` : ""}
           ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)} (${dur(e.ended - e.started)})</dd>` : ""}
-          ${e.pid ? `<dt>PID</dt><dd class="mono">${e.pid}${e.alive ? "" : " (gone)"}</dd>` : ""}
+          ${e.process ? `<dt>Process</dt><dd class="mono">${esc(e.process)}${e.alive ? "" : " (gone)"}</dd>` : ""}
         </dl></div>
         <div class="card"><h3>Notes</h3>
           <textarea id="desc" rows="4" style="width:100%" placeholder="Hypothesis, changes, results…">${esc(e.description)}</textarea>

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
-use crate::executor::{Executor, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
+use crate::executor::{Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
@@ -25,10 +25,16 @@ mod extcache;
 mod legacy;
 mod analysis;
 mod storage;
+mod runs;
+mod ckpts;
 
 pub use create::{CreateRequest, check_client_options};
 pub use legacy::IGNORED_RUNS;
 pub use lifecycle::run_record;
+pub use runs::RestartPolicy;
+pub use ckpts::Listing;
+pub(crate) use runs::FinalSync;
+pub(crate) use runs::run_log;
 pub use storage::tree_size;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
@@ -47,10 +53,12 @@ pub struct App {
     manifest: RwLock<Arc<Manifest>>,
     pub db: Mutex<Db>,
     pub auth: crate::auth::Auth,
-    /// Where trainings and jobs run (this machine)
-    pub(crate) executor: Arc<dyn Executor>,
+    /// Where trainings and jobs run, by the id stored with each (`local`: this machine)
+    pub(crate) executors: Executors,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
+    /// The checkpoint listing per run (the API reads it instead of waiting on the executor)
+    ckpts: ckpts::CkptCache,
     /// `base_behind` per (base commit, base ref), with the branch refs' stamp it was counted at (see `refs_stamp`)
     behind_cache: Mutex<HashMap<(String, String), (Vec<f64>, Option<Value>)>>,
     /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
@@ -68,9 +76,9 @@ pub struct App {
     progress_cache: Mutex<HashMap<String, CachedProgress>>,
     /// Cache of each run's `datasets` meta entry per metrics store: path -> (db+WAL stamp, datasets value)
     pub(crate) run_datasets_cache: Mutex<HashMap<String, (crate::datasets::MetricsStamp, Option<Value>)>>,
-    /// Detached jobs (jobs.rs) whose start is in flight (they hold their slot)
+    /// Detached jobs (jobs/) whose start is in flight (they hold their slot)
     pub(crate) job_starting: Mutex<HashSet<i64>>,
-    /// Serializes the synchronous gate + reserve / post-check spec update in `jobs.rs` (never held across `.await`)
+    /// Serializes the synchronous gate + reserve / post-check spec update in `jobs/runner.rs` (never held across `.await`)
     pub(crate) job_gate_lock: Mutex<()>,
     /// Jobs whose slot is free but the pre-start hook said wait: the reason
     pub(crate) job_waiting: Mutex<HashMap<i64, String>>,
@@ -127,11 +135,12 @@ impl Drop for TaskBusy {
 
 impl App {
     pub fn new(settings: Settings) -> Result<Arc<Self>> {
-        let executor = Arc::new(LocalExecutor::new(settings.caffeinate));
-        Self::with_executor(settings, executor)
+        Self::with_executors(settings, vec![])
     }
 
-    pub fn with_executor(settings: Settings, executor: Arc<dyn Executor>) -> Result<Arc<Self>> {
+    /// With executors besides the local one (one named `local` replaces it)
+    pub fn with_executors(settings: Settings, extra: Vec<Arc<dyn Executor>>) -> Result<Arc<Self>> {
+        let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), extra);
         std::fs::create_dir_all(&settings.state)?;
         std::fs::create_dir_all(&settings.experiments)?;
         let db = Db::open(&settings.db_path())?;
@@ -147,8 +156,9 @@ impl App {
             settings,
             db: Mutex::new(db),
             auth,
-            executor,
+            executors,
             run_states: Mutex::new(HashMap::new()),
+            ckpts: Default::default(),
             behind_cache: Mutex::new(HashMap::new()),
             stop_sent: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),

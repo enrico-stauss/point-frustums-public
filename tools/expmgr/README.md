@@ -136,7 +136,7 @@ check runs, is refused with that job's id: a second click never starts the same 
 - `check` (an argv) runs with a JSON file of the validated parameters appended and prints `{ok, errors[],
   warnings[], argv?, reads[], writes[], disk[{path, bytes}], estimate_s?}`; with `argv` that command runs instead of
   the template. It runs at submission and again right before the start.
-- Jobs run detached like trainings (own process group, log `<state>/jobs/<id>.log`, exit code in `<log>.exit`): they
+- Jobs run detached like trainings (own process group, log `<state>/jobs/<id>/job.log`, with its params, progress and result in the same directory, exit code in `<log>.exit`): they
   survive a restart of the server, which adopts them; jobs waiting for their slot start later. A pre-start hook
   (`App::add_pre_start_hook`: locks, disk space) may hold a job whose slot is free.
 - The job reports through files named by its environment (`expmgr.job.progress(...)`, `expmgr.job.result({...})`):
@@ -491,7 +491,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
