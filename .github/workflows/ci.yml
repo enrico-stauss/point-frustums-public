@@ -122,8 +122,7 @@ jobs:
           workspaces: tools/expmgr
       # The end-to-end tests run a toy Lightning training with this Python
       - name: cargo test
-        # TEMPORARY (#157 debugging): revert before review (--no-fail-fast: the lifecycle tests run after failing lib tests)
-        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --no-fail-fast
+        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked
       - name: Python tests
         run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
       # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
