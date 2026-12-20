@@ -20,6 +20,8 @@ env:
 jobs:
   lint:
     name: Lint (pre-commit)
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -44,6 +46,8 @@ jobs:
 
   test:
     name: CPU tests (${{ matrix.os }})
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -64,6 +68,8 @@ jobs:
 
   cuda-build:
     name: CUDA extension build (compile only)
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # The CUDA version of torch's PyPI build in uv.lock (cuda-toolkit 13.2)
@@ -100,7 +106,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # TEMPORARY (#157 debugging): revert before review
+        os: [windows-latest]
     defaults:
       run:
         # bash on Windows too (Git's): `$(command -v python)`, and the `sh` that the fake jobs of the tests run
@@ -126,7 +133,8 @@ jobs:
       # moto bucket (the data commands import point_frustums, hence the extension). Not on Windows: litdata joins
       # remote chunk paths with os.path.join (an S3 key with a backslash). TEMPORARY: see map/temporary.md
       - name: Data page end to end
-        if: runner.os != 'Windows'
+        # TEMPORARY (#157 debugging): revert before review (try it on Windows once)
+        if: always()
         working-directory: .
         run: |
           python setup.py build_ext --inplace
