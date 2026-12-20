@@ -9,9 +9,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{Gate, JobSpec, apply_check, read_json, tail_of_file};
-use crate::app::App;
+use crate::app::{App, FinalSync};
 use crate::db::{Job, now};
 use crate::executor::{Handle, ProcSpec, RunState, Signal};
+
+/// The scheduler state key of a job's failed final sync
+fn job_final_sync_key(id: i64) -> String {
+    format!("final_sync:job:{id}")
+}
 
 impl App {
     pub async fn job_runner(self: Arc<Self>) {
@@ -48,21 +53,33 @@ impl App {
         Ok(())
     }
 
-    /// Poll started jobs (finish gone ones, escalate cancels) and return `(pending, finished_ids)`
-    async fn poll_running_jobs<'a>(&self, jobs: &'a [Job]) -> (Vec<&'a Job>, HashSet<i64>) {
+    /// Poll started jobs (finish gone ones, escalate cancels) and return `(pending, finished_ids)`. Their polls and
+    /// syncs run at once (a slow host delays only its own jobs); finishing and cancelling stay in order
+    async fn poll_running_jobs<'a>(self: &Arc<Self>, jobs: &'a [Job]) -> (Vec<&'a Job>, HashSet<i64>) {
         let (mut pending, mut finished) = (vec![], HashSet::new());
-        for j in jobs {
+        let mut polls = tokio::task::JoinSet::new();
+        for (i, j) in jobs.iter().enumerate() {
             let Some(h) = Self::job_handle(j) else {
                 pending.push(j);
                 continue;
             };
             let Some(x) = self.job_executor(j) else { continue };
-            let state = x.poll(&h).await.state;
-            if matches!(state, RunState::Alive | RunState::Gone { .. }) {
-                if let Err(err) = x.sync(&h, &self.jobs_dir()).await {
-                    tracing::warn!("job {}: sync: {err:#}", j.id);
-                }
+            let (app, j) = (self.clone(), j.clone());
+            polls.spawn(async move {
+                let state = app.poll_job(&j, &*x, &h).await;
+                (i, x, h, state)
+            });
+        }
+        let mut polled = vec![];
+        while let Some(p) = polls.join_next().await {
+            match p {
+                Ok(p) => polled.push(p),
+                Err(err) => tracing::error!("jobs: a poll failed: {err}"),
             }
+        }
+        polled.sort_by_key(|p| p.0);
+        for (i, x, h, state) in polled {
+            let j = &jobs[i];
             let result = match state {
                 RunState::Gone { exit } => self.finish_job(j, &*x, &h, exit).await.map(|()| {
                     finished.insert(j.id);
@@ -75,7 +92,8 @@ impl App {
                         Ok(())
                     }
                 }
-                // A host that does not answer, or a queue of the executor's own: the job keeps its slot
+                // A host that does not answer, a queue of the executor's own, or a final sync that failed: the job
+                // keeps its slot
                 RunState::Unreachable { .. } | RunState::Pending { .. } => Ok(()),
             };
             if let Err(err) = result {
@@ -83,6 +101,34 @@ impl App {
             }
         }
         (pending, finished)
+    }
+
+    /// A started job's state, its files synced into its own directory. An ended job whose final sync fails is
+    /// Unreachable until a sync succeeds or `FINAL_SYNC_BOUND` passed (as a training's)
+    async fn poll_job(&self, j: &Job, x: &dyn crate::executor::Executor, h: &Handle) -> RunState {
+        let state = x.poll(h).await.state;
+        if !matches!(state, RunState::Alive | RunState::Gone { .. }) {
+            return state;
+        }
+        let dir = Self::job_spec(j).and_then(|s| s.log.parent().map(PathBuf::from)).unwrap_or_else(|| self.job_dir(j.id));
+        let synced = x.sync(h, &dir).await;
+        let RunState::Gone { .. } = state else {
+            if let Err(err) = synced {
+                tracing::warn!("job {}: sync: {err:#}", j.id);
+            }
+            return state;
+        };
+        match self.final_sync(&job_final_sync_key(j.id), synced) {
+            Ok(FinalSync::Done) => state,
+            Ok(FinalSync::Retry { since, error }) => {
+                tracing::warn!("job {}: finishing: final sync failed: {error}", j.id);
+                RunState::Unreachable { since }
+            }
+            Err(err) => {
+                tracing::error!("job {}: final sync: {err:#}", j.id);
+                RunState::Unreachable { since: now() }
+            }
+        }
     }
 
     /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free. An error with
@@ -286,6 +332,9 @@ impl App {
             _ => "failed",
         };
         let mut log = tail_of_file(&spec.log, 20000);
+        if let Some(note) = self.take_final_sync_failure(&job_final_sync_key(j.id))? {
+            log += &format!("\n({note})");
+        }
         match (status, exit) {
             ("failed", Some(code)) => log += &format!("\n(exit code {code})"),
             ("failed", None) => log += "\n(lost: the process ended without recording its exit code: killed, or the machine went down)",

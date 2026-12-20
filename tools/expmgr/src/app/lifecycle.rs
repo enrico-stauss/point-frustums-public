@@ -313,6 +313,11 @@ impl App {
                 })
             })
         };
+        // Finished without its final files (its final sync kept failing): said in the record
+        let error = match (error, self.take_final_sync_failure(&super::runs::final_sync_key(name))?) {
+            (Some(err), Some(note)) => Some(format!("{err}; {note}")),
+            (err, note) => err.or(note),
+        };
         self.db().update(
             name,
             &[
@@ -428,6 +433,7 @@ impl App {
             ],
         )?;
         self.run_states.lock().unwrap().remove(name);
+        self.forget_checkpoints(name);
         tracing::info!("{name}: restarted (draft again; the old run is in {})", kept.as_deref().unwrap_or("-"));
         Ok(kept)
     }

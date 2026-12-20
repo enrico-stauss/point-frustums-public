@@ -179,6 +179,12 @@ impl App {
         self.settings.state.join("jobs")
     }
 
+    /// A job's own directory (its params, log, progress, result; what `sync` brings in for a job elsewhere). Jobs
+    /// registered before it have their files in `jobs_dir` itself, named by the id, as their stored spec says
+    fn job_dir(&self, id: i64) -> PathBuf {
+        self.jobs_dir().join(id.to_string())
+    }
+
     pub fn add_pre_start_hook(&self, hook: PreStartHook) {
         self.pre_start.write().unwrap_or_else(|e| e.into_inner()).push(hook);
     }
@@ -385,8 +391,8 @@ impl App {
             if let Some(o) = &out {
                 vars.insert("out".into(), o.display().to_string());
             }
-            let params_path = self.jobs_dir().join(format!("{id}.params.json"));
-            std::fs::create_dir_all(self.jobs_dir())?;
+            let params_path = self.job_dir(id).join("params.json");
+            std::fs::create_dir_all(self.job_dir(id))?;
             std::fs::write(&params_path, serde_json::to_vec(&params)?)?;
             let mut spec = JobSpec {
                 kind: def.kind.clone(),
@@ -426,12 +432,12 @@ impl App {
 
     /// Give an inserted job its files and environment and store its spec (a job whose spec failed is failed)
     fn register_job(&self, id: i64, spec: Result<JobSpec>) -> Result<i64> {
-        let dir = self.jobs_dir();
+        let dir = self.job_dir(id);
         let spec = spec.and_then(|mut spec| {
             std::fs::create_dir_all(&dir)?;
-            spec.log = dir.join(format!("{id}.log"));
-            spec.progress = dir.join(format!("{id}.progress.json"));
-            spec.result = dir.join(format!("{id}.result.json"));
+            spec.log = dir.join("job.log");
+            spec.progress = dir.join("progress.json");
+            spec.result = dir.join("result.json");
             spec.env.extend([
                 ("EXPMGR_JOB_ID".to_string(), id.to_string()),
                 ("EXPMGR_PROGRESS".to_string(), spec.progress.display().to_string()),

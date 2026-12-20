@@ -52,15 +52,28 @@ pub(super) async fn import(State(app): S, body: Option<Json<ImportBody>>) -> Api
 pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
     let external = app.external_processes();
     // Interrupted trainings (resumable) with their newest checkpoint
-    let mut interrupted = vec![];
+    // Listed at once, each from the cache if its executor does not answer in time (see `App::listing`)
     let stopped = app.db().with_status(Status::Interrupted)?;
-    for e in stopped.into_iter().filter(|e| !e.archived) {
-        let ckpt = app.newest_checkpoint(&e).await.unwrap_or_else(|err| {
-            tracing::warn!("{}: checkpoints: {err:#}", e.name);
-            None
+    let mut lists = tokio::task::JoinSet::new();
+    for (i, e) in stopped.into_iter().filter(|e| !e.archived).enumerate() {
+        let app = app.clone();
+        lists.spawn(async move {
+            let (ckpt, listing) = app.newest_listed(&e).await;
+            let entry = json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.rel.clone()),
+                   "checkpoint_time": ckpt.map(|c| c.mtime), "checkpoints_listed_at": listing.listed_at,
+                   "checkpoints_error": listing.error});
+            (i, entry)
         });
-        interrupted.push(json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.rel.clone()), "checkpoint_time": ckpt.map(|c| c.mtime)}));
     }
+    let mut listed = vec![];
+    while let Some(r) = lists.join_next().await {
+        match r {
+            Ok(entry) => listed.push(entry),
+            Err(err) => tracing::error!("system: a checkpoint listing failed: {err}"),
+        }
+    }
+    listed.sort_by_key(|(i, _)| *i);
+    let interrupted: Vec<Value> = listed.into_iter().map(|(_, v)| v).collect();
     let queue: Vec<String> = app.db().with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
     let active: Vec<String> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).map(|e| e.name).collect();
     Ok(Json(json!({

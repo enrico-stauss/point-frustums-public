@@ -3,7 +3,6 @@
 //! executor's `sync` keeps current for a run elsewhere: those reads stay plain file reads for every executor
 
 use super::*;
-use crate::executor::Ckpt;
 
 /// The run's console log in the local mirror of its run directory
 pub(crate) fn run_log(run_dir: &Path) -> PathBuf {
@@ -26,6 +25,21 @@ impl RestartPolicy {
     }
 }
 
+/// How long (seconds) the final sync of an ended run is tried again before it is finished with the files at hand
+pub(crate) const FINAL_SYNC_BOUND: f64 = 600.0;
+
+/// The scheduler state key of a training's failed final sync
+pub(crate) fn final_sync_key(name: &str) -> String {
+    format!("final_sync:{name}")
+}
+
+pub(crate) enum FinalSync {
+    /// Finish it now
+    Done,
+    /// Try the sync again on the next tick; failing since then
+    Retry { since: f64, error: String },
+}
+
 impl App {
     /// The executor of an experiment's training and its handle; None if no executor started it (not run yet,
     /// imported, or from before handles). An executor this server does not have is an error, never `local`
@@ -35,23 +49,81 @@ impl App {
     }
 
     /// The executor's state of an experiment's training (Gone without a process), remembered for `alive`. A live or
-    /// ended run is synced into its local directory first, so that finalize and every reader see its last files
+    /// ended run is synced into its local directory first, so that finalize and every reader see its last files; an
+    /// ended run whose final sync fails is Unreachable (not finalized) until a sync succeeds or `FINAL_SYNC_BOUND` passed
     pub(super) async fn poll(&self, e: &Experiment) -> RunState {
         let state = match self.run_of(e) {
             Ok(Some((x, h))) => {
                 let state = x.poll(&h).await.state;
-                if let (RunState::Alive | RunState::Gone { .. }, Some(dir)) = (&state, e.run_dir.as_deref()) {
-                    if let Err(err) = x.sync(&h, Path::new(dir)).await {
+                let synced = match (&state, e.run_dir.as_deref()) {
+                    (RunState::Alive | RunState::Gone { .. }, Some(dir)) => x.sync(&h, Path::new(dir)).await,
+                    _ => Ok(()),
+                };
+                match (state, synced) {
+                    (RunState::Gone { exit }, synced) => self.after_final_sync(e, synced, exit),
+                    (state, Err(err)) => {
                         tracing::warn!("{}: sync of the run: {err:#}", e.name);
+                        state
                     }
+                    (state, Ok(())) => state,
                 }
-                state
             }
             Ok(None) => RunState::Gone { exit: None },
             Err(err) => self.unknown_executor(e, err),
         };
         self.run_states.lock().unwrap().insert(e.name.clone(), state.clone());
         state
+    }
+
+    /// An ended training after its final sync: Gone if its files are complete or the bound passed; else Unreachable
+    /// since the first failure, with "finishing: final sync failed" as its error
+    fn after_final_sync(&self, e: &Experiment, synced: Result<()>, exit: Option<i32>) -> RunState {
+        match self.final_sync(&final_sync_key(&e.name), synced) {
+            Ok(FinalSync::Done) => RunState::Gone { exit },
+            Ok(FinalSync::Retry { since, error }) => {
+                let msg = format!("finishing: final sync failed: {error}");
+                if e.error.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!("{}: {msg}", e.name);
+                    if let Err(err) = self.db().update(&e.name, &[("error", s(msg))]) {
+                        tracing::error!("{}: {err:#}", e.name);
+                    }
+                }
+                RunState::Unreachable { since }
+            }
+            Err(err) => {
+                tracing::error!("{}: final sync: {err:#}", e.name);
+                RunState::Unreachable { since: now() }
+            }
+        }
+    }
+
+    /// Whether a run that ended can be finished after its final sync. A failed sync is tried again on the next ticks;
+    /// its first failure is stored (scheduler state `key`), so that the bound holds across a server restart
+    pub(crate) fn final_sync(&self, key: &str, synced: Result<()>) -> Result<FinalSync> {
+        let db = self.db();
+        let stored = db.state(key)?;
+        let Err(err) = synced else {
+            if stored.is_some() {
+                db.set_state(key, None)?;
+            }
+            return Ok(FinalSync::Done);
+        };
+        let error = format!("{err:#}");
+        let since = stored.as_ref().and_then(|v| v["since"].as_f64()).unwrap_or_else(now);
+        db.set_state(key, Some(&json!({"since": since, "error": error})))?;
+        if now() - since >= FINAL_SYNC_BOUND {
+            return Ok(FinalSync::Done);
+        }
+        Ok(FinalSync::Retry { since, error })
+    }
+
+    /// The note for a run finished without its final files (the bound passed), taken from the scheduler state
+    pub(crate) fn take_final_sync_failure(&self, key: &str) -> Result<Option<String>> {
+        let db = self.db();
+        let Some(v) = db.state(key)? else { return Ok(None) };
+        db.set_state(key, None)?;
+        let mins = FINAL_SYNC_BOUND / 60.0;
+        Ok(Some(format!("its final sync failed for {mins:.0} min ({}); finished with the files at hand", v["error"].as_str().unwrap_or("?"))))
     }
 
     /// A run whose executor this server lacks keeps its status (it may run on): unreachable, with the reason as its
@@ -69,38 +141,6 @@ impl App {
             _ => now(),
         };
         RunState::Unreachable { since }
-    }
-
-    /// The checkpoint entries of an experiment's run, from its executor; a run no executor started has only its local
-    /// directory
-    pub async fn checkpoints(&self, e: &Experiment) -> Result<Vec<Ckpt>> {
-        let rule = self.manifest().adapter.checkpoints.clone();
-        match self.run_of(e)? {
-            Some((x, h)) => x.checkpoints(&h, &rule).await,
-            None => {
-                let Some(run) = e.run_dir.clone() else { return Ok(vec![]) };
-                Ok(tokio::task::spawn_blocking(move || rule.list(Path::new(&run))).await?)
-            }
-        }
-    }
-
-    /// The newest complete checkpoint entry of an experiment's run
-    pub async fn newest_checkpoint(&self, e: &Experiment) -> Result<Option<Ckpt>> {
-        Ok(self.manifest().adapter.checkpoints.newest(self.checkpoints(e).await?))
-    }
-
-    /// A complete checkpoint entry of the run as a local path (fetched by its executor if it lies elsewhere)
-    pub async fn fetch_checkpoint(&self, e: &Experiment, rel: &str) -> Result<PathBuf> {
-        let run_dir = e.run_path()?;
-        let entry = self.checkpoints(e).await?.into_iter().find(|c| c.rel == rel).with_context(|| {
-            format!("{rel} is not a checkpoint of {} by the adapter's rule ([adapter.checkpoints]); pick one of \
-                     GET /api/experiments/{}/checkpoints", e.name, e.name)
-        })?;
-        ensure!(entry.complete, "the checkpoint {rel} of {} is not complete yet; wait until it is written", e.name);
-        match self.run_of(e)? {
-            Some((x, h)) => x.fetch(&h, rel, &run_dir).await,
-            None => Ok(run_dir.join(rel)),
-        }
     }
 }
 

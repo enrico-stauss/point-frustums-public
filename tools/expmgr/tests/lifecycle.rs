@@ -3124,6 +3124,10 @@ struct ElsewhereExecutor {
     calls: std::sync::Mutex<Vec<String>>,
     /// The exit code once its runs ended (all of them)
     ended: std::sync::Mutex<Option<i32>>,
+    /// Its host does not answer a sync
+    sync_fails: std::sync::atomic::AtomicBool,
+    /// Its listing of checkpoints takes this long
+    list_delay: std::sync::Mutex<Duration>,
 }
 
 impl ElsewhereExecutor {
@@ -3157,15 +3161,20 @@ impl Executor for ElsewhereExecutor {
         Box::pin(async { Ok(true) })
     }
 
-    fn sync<'a>(&'a self, _h: &'a Handle, _dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
-        self.calls.lock().unwrap().push("sync".into());
-        Box::pin(async { Ok(()) })
+    fn sync<'a>(&'a self, _h: &'a Handle, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+        self.calls.lock().unwrap().push(format!("sync {}", dir.display()));
+        let fails = self.sync_fails.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { if fails { anyhow::bail!("host far does not answer") } else { Ok(()) } })
     }
 
     fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
         self.calls.lock().unwrap().push("checkpoints".into());
+        let delay = *self.list_delay.lock().unwrap();
         // A directory entry (Orbax-like), on the other machine only
-        Box::pin(async { Ok(vec![Ckpt { rel: "remote/5".into(), bytes: 9, mtime: 2.0, step: Some(5), complete: true }]) })
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(vec![Ckpt { rel: "remote/5".into(), bytes: 9, mtime: 2.0, step: Some(5), complete: true }])
+        })
     }
 
     fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<PathBuf>> {
@@ -3212,6 +3221,11 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     assert_eq!(ckpts, json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true}]));
     let (status, body) = h.call(Method::POST, "/api/experiments/g/r/render", Some(json!({"ckpt": "run.log", "indices": "1"})), true).await;
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("not a checkpoint of g/r"), "{body}");
+    for outside in ["../g/other/run.log", "/etc/passwd"] {
+        let (status, body) = h.call(Method::POST, "/api/experiments/g/r/render", Some(json!({"ckpt": outside, "indices": "1"})), true).await;
+        assert!(status == StatusCode::BAD_REQUEST, "{outside}: {status} {body}");
+    }
+    assert_eq!(far.called("fetch"), 0, "refused before anything is fetched");
     let id = h.send(Method::POST, "/api/experiments/g/r/render", json!({"ckpt": "remote/5", "indices": "1"})).await["job"].as_i64().unwrap();
     assert_eq!(h.wait_job(id).await["status"], "done");
     assert_eq!(far.called("fetch remote/5"), 1);
@@ -3229,7 +3243,7 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     let e = h.get("/api/experiments/g/u").await;
     assert_eq!((e["status"].as_str(), &e["alive"]), (Some("running"), &Value::Null), "{e}");
     let (status, body) = h.call(Method::GET, "/api/experiments/g/u/checkpoints", None, true).await;
-    assert!(!status.is_success() && body.to_string().contains("expmgr host add nowhere"), "{body}");
+    assert!(!status.is_success() && body.to_string().contains("serve this state with the expmgr build that started it"), "{body}");
 }
 
 /// After a server restart, a training and a job on a second executor are polled again through the registry (by the
@@ -3265,6 +3279,88 @@ fn runs_on_a_second_executor_are_polled_after_a_restart() {
     });
     assert_eq!(far.called("spawn"), 0, "nothing started again");
     assert!(far.called("poll") >= 2 && far.called("sync") >= 2, "{:?}", far.calls.lock().unwrap());
+    let job_dir = format!("sync {}", h.app.settings.state.join("jobs").join(job.to_string()).display());
+    assert!(far.calls.lock().unwrap().contains(&job_dir), "a job syncs into its own directory: {:?}", far.calls.lock().unwrap());
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// Reads never wait on an executor's listing of checkpoints: with a host that takes 30 s to list them, the experiment
+/// page and /system answer within the short wait, from the listing the tick made while the run was live, with its age
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_checkpoint_listing_does_not_delay_reads() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    placed(&h, "r", "elsewhere").await;
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+    h.wait_status("g/r", &["running"], 60).await;
+    wait_until("listed by the tick", async || far.called("checkpoints") > 0).await;
+    *far.ended.lock().unwrap() = Some(1);
+    h.wait_status("g/r", &["failed", "interrupted", "finished"], 30).await;
+    h.app.db().update("g/r", &[("status", "interrupted".to_string().into())]).unwrap();
+    *far.list_delay.lock().unwrap() = Duration::from_secs(30);
+
+    let t = std::time::Instant::now();
+    let (e, system) = tokio::join!(h.get("/api/experiments/g/r"), h.get("/api/system"));
+    assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+    assert_eq!(e["resumable"], true, "from the cached listing: {e}");
+    assert!(e["checkpoints_listed_at"].is_f64(), "with its age: {e}");
+    let interrupted = &system["interrupted"][0];
+    assert_eq!((interrupted["name"].as_str(), interrupted["checkpoint"].as_str()), (Some("g/r"), Some("remote/5")), "{system}");
+    let t = std::time::Instant::now();
+    assert_eq!(h.get("/api/experiments/g/r/checkpoints").await[0]["path"], "remote/5");
+    assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+}
+
+/// An ended run whose final sync fails is not finalized on its stale files: it stays running as "finishing" across a
+/// server restart (the first failure is kept, so the bound holds), finishes once a sync succeeds, and past the bound
+/// finishes with the files at hand and says so
+#[test]
+fn a_failed_final_sync_holds_the_finalize_across_a_restart() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt1.block_on(harness_with(repo.path(), Some(far.clone())));
+    let since = rt1.block_on(async {
+        placed(&h, "r", "elsewhere").await;
+        h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
+        h.wait_status("g/r", &["running"], 60).await;
+        far.sync_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        *far.ended.lock().unwrap() = Some(0);
+        let finishing = async || h.get("/api/experiments/g/r").await["error"].as_str().is_some_and(|e| e.starts_with("finishing: final sync failed"));
+        wait_until("finishing", finishing).await;
+        assert_eq!(h.get("/api/experiments/g/r").await["status"], "running");
+        h.app.db().state("final_sync:g/r").unwrap().unwrap()["since"].as_f64().unwrap()
+    });
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let h = rt2.block_on(harness_with(repo.path(), Some(far.clone())));
+    rt2.block_on(async {
+        far.calls.lock().unwrap().clear();
+        wait_until("synced again", async || far.called("sync") >= 2).await;
+        let e = h.get("/api/experiments/g/r").await;
+        assert_eq!(e["status"], "running", "still not finalized after the restart: {e}");
+        assert_eq!(h.app.db().state("final_sync:g/r").unwrap().unwrap()["since"].as_f64(), Some(since), "the bound holds");
+
+        far.sync_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        let e = h.wait_status("g/r", &["finished", "failed", "interrupted"], 30).await;
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64(), &e["error"]), (Some("finished"), Some(0), &Value::Null), "{e}");
+        assert!(h.app.db().state("final_sync:g/r").unwrap().is_none());
+
+        // Past the bound: finished with what is there, and the record says why
+        far.sync_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        placed(&h, "b", "elsewhere").await;
+        h.send(Method::POST, "/api/experiments/g/b/start?validate=0", json!({})).await;
+        wait_until("b finishing", async || h.app.db().state("final_sync:g/b").unwrap().is_some()).await;
+        let long_ago = json!({"since": expmgr::db::now() - 601.0, "error": "host far does not answer"});
+        h.app.db().set_state("final_sync:g/b", Some(&long_ago)).unwrap();
+        let e = h.wait_status("g/b", &["finished", "failed", "interrupted"], 30).await;
+        assert_eq!(e["status"], "finished", "{e}");
+        assert!(e["error"].as_str().is_some_and(|m| m.contains("final sync failed for 10 min")), "{e}");
+    });
     drop(h);
     rt2.shutdown_background();
 }

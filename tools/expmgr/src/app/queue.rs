@@ -24,14 +24,15 @@ impl App {
         // Every started training, whether this server or an earlier one launched it: finalize when gone. One failing
         // experiment does not stop the others from being polled
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        for e in active.iter().filter(|e| e.status != Status::Preparing) {
-            match self.poll(e).await {
+        let started = active.into_iter().filter(|e| e.status != Status::Preparing).collect();
+        for (e, state) in self.poll_all(started).await {
+            match state {
                 RunState::Gone { exit } => {
                     if let Err(err) = self.finalize(&e.name, exit) {
                         tracing::error!("finalize {}: {err:#}", e.name);
                     }
                 }
-                _ if e.status == Status::Stopping => self.escalate_stop(e).await,
+                _ if e.status == Status::Stopping => self.escalate_stop(&e).await,
                 _ => {}
             }
         }
@@ -96,6 +97,33 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Poll (and sync) the started trainings at once, so that a slow host delays only its own runs, and list the
+    /// checkpoints of the live ones for the API's reads. Acting on the states (finalize, stop) stays in order, with
+    /// the caller. A run whose poll panics is left out and polled again on the next tick
+    async fn poll_all(self: &Arc<Self>, runs: Vec<Experiment>) -> Vec<(Experiment, RunState)> {
+        let mut polls = tokio::task::JoinSet::new();
+        for e in runs {
+            let app = self.clone();
+            polls.spawn(async move {
+                let state = app.poll(&e).await;
+                if state == RunState::Alive {
+                    if let Err(err) = app.checkpoints(&e).await {
+                        tracing::warn!("{}: checkpoints: {err:#}", e.name);
+                    }
+                }
+                (e, state)
+            });
+        }
+        let mut out = vec![];
+        while let Some(polled) = polls.join_next().await {
+            match polled {
+                Ok(p) => out.push(p),
+                Err(err) => tracing::error!("scheduler: a poll failed: {err}"),
+            }
+        }
+        out
     }
 
     /// The queue head and why it waits for a job, if it does

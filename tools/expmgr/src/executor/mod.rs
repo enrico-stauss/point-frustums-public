@@ -182,8 +182,9 @@ impl Executors {
         let mut known: Vec<&str> = self.0.keys().map(String::as_str).collect();
         known.sort();
         self.0.get(id).cloned().with_context(|| {
-            format!("no executor {id:?} is registered in this server (known: {}): add it (a host: `expmgr host add {id}`) \
-                     or run the expmgr that started this run", known.join(", "))
+            format!("this server has no executor {id:?} (it has: {}): the run was started by another expmgr build, or \
+                     on a remote executor this build does not have yet; serve this state with the expmgr build that \
+                     started it to watch or stop the run", known.join(", "))
         })
     }
 

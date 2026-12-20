@@ -26,11 +26,14 @@ mod legacy;
 mod analysis;
 mod storage;
 mod runs;
+mod ckpts;
 
 pub use create::{CreateRequest, check_client_options};
 pub use legacy::IGNORED_RUNS;
 pub use lifecycle::run_record;
 pub use runs::RestartPolicy;
+pub use ckpts::Listing;
+pub(crate) use runs::FinalSync;
 pub(crate) use runs::run_log;
 pub use storage::tree_size;
 
@@ -54,6 +57,8 @@ pub struct App {
     pub(crate) executors: Executors,
     /// The last state the executor reported per active experiment (the API reads it instead of asking the executor)
     run_states: Mutex<HashMap<String, RunState>>,
+    /// The checkpoint listing per run (the API reads it instead of waiting on the executor)
+    ckpts: ckpts::CkptCache,
     /// `base_behind` per (base commit, base ref), with the branch refs' stamp it was counted at (see `refs_stamp`)
     behind_cache: Mutex<HashMap<(String, String), (Vec<f64>, Option<Value>)>>,
     /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
@@ -153,6 +158,7 @@ impl App {
             auth,
             executors,
             run_states: Mutex::new(HashMap::new()),
+            ckpts: Default::default(),
             behind_cache: Mutex::new(HashMap::new()),
             stop_sent: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),

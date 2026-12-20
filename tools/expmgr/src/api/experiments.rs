@@ -60,18 +60,21 @@ pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> Api
     Ok(Json(json!({"name": name, "job": job})))
 }
 
-/// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite)
+/// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite). Its
+/// checkpoints are the cached listing (never waited on longer than a short timeout: see `App::listing`)
 pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     let app2 = app.clone();
-    let mut v = blocking(move || show_blocking(&app2, &name)).await?;
+    let (mut v, e) = blocking(move || show_blocking(&app2, &name)).await?;
     // Resume needs a checkpoint; without one, Restart is the way to run it again
-    let e = app.get(&format!("{g}/{n}"))?;
-    v["resumable"] = json!(app.newest_checkpoint(&e).await.ok().flatten().is_some());
+    let (newest, listing) = app.newest_listed(&e).await;
+    v["resumable"] = json!(newest.is_some());
+    v["checkpoints_listed_at"] = json!(listing.listed_at);
+    v["checkpoints_error"] = json!(listing.error);
     Ok(Json(v))
 }
 
-fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
+fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experiment)> {
     let e = app.get(name)?;
     let legacy = app.running_legacy_runs();
     let mut v = experiment_json(app, &e, &legacy, true);
@@ -84,7 +87,7 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<Value> {
         meta.remove("hparams");
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
-    Ok(v)
+    Ok((v, e))
 }
 
 #[derive(Deserialize)]
