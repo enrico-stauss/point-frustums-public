@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOY: &str = include_str!("../python/tests/toy.py");
+/// A file that exists outside every test repository
+const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
 
 /// Kill a local process with its group and its waiter, as a crash of the machine would (nothing records an end)
 fn kill_hard(pid: i64, log: &Path) {
@@ -317,7 +319,7 @@ async fn experiment_lifecycle() {
     let from = h.get("/api/experiments/g/b/config-from?file=overlay.yaml").await;
     assert!(from["text"].as_str().unwrap().contains("max_epochs: 2"));
     // Files outside the repository are refused (their path would reach the trainer's command line)
-    let (status, body) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=/etc/hosts", None, true).await;
+    let (status, body) = h.call(Method::GET, &format!("/api/experiments/g/b/config-from?file={}", OUTSIDE_FILE.replace('\\', "%5C")), None, true).await;
     assert!(status.is_client_error() && body.to_string().contains("outside the repository"), "{body}");
     let (status, _) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=../../../../etc/hosts", None, true).await;
     assert!(status.is_client_error());
@@ -1201,6 +1203,7 @@ async fn analysis_routes_start_the_producing_jobs() {
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("produces ledger/v1"), "{body}");
 
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    portable_shell(repo.path());
     h.send(Method::POST, "/api/reload", json!({})).await;
     let id = h.send(Method::POST, "/api/experiments/g/c/ledgers", json!({"ckpt": "ckpts/last.ckpt", "frames": 10})).await["job"].as_i64().unwrap();
     let job = h.get(&format!("/api/jobs/{id}")).await;
@@ -1585,7 +1588,7 @@ async fn jobs_and_trainings_lock_their_data() {
     let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": 2}})).await;
     let blockers: Vec<String> = r["blocked_by"].as_array().unwrap().iter().map(|b| b["reason"].as_str().unwrap().to_string()).collect();
     assert_eq!(r["ok"], true, "a lock makes it wait, it does not refuse it: {r}");
-    assert_eq!(blockers, [format!("job {writer} (toy.progress) writes {}", data.display()), format!("experiment g/l reads {}/stream", data.display())]);
+    assert_eq!(blockers, [format!("job {writer} (toy.progress) writes {}", data.display()), format!("experiment g/l reads {}", data.join("stream").display())]);
     assert_eq!(r["blocked_by"][1]["experiment"], "g/l");
     let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0})).await;
     wait_until("the second waits for the training", async || {
@@ -1629,7 +1632,8 @@ default = 1.5
 "#;
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{extra}")).unwrap();
     let seen_root = expmgr::files::canonicalize(repo.path()).unwrap().join("seen_streaming_root.txt");
-    let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace(
+    // LF: a Windows checkout may give toy.py CRLF line ends
+    let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace("\r\n", "\n").replace(
         "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None):\n        \"\"\":param stream: a litdata stream directory, only named (expmgr records the datasets from the config)\"\"\"\n        super().__init__()\n        self.stream = stream",
         &format!(
             "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None, streaming_data_root: str | None = None):\n        super().__init__()\n        self.stream = stream\n        if streaming_data_root is not None:\n            open({:?}, 'w').write(os.path.abspath(streaming_data_root))",
@@ -1968,7 +1972,7 @@ pass = ["AWS_PROFILE"]
 [[jobs]]
 kind = "toy.build"
 slot = "data"
-argv = ["/bin/sh", "-c", "touch {repo}/building; sleep 2"]
+argv = ["/bin/sh", "-c", "touch '{repo}/building'; sleep 2"]
 writes = ["{repo}/stream"]
 [[jobs]]
 kind = "toy.append"
@@ -2970,10 +2974,8 @@ async fn create_refuses_config_files_outside_repository() {
     let repo = project();
     let h = harness(repo.path()).await;
 
-    // A file that exists outside the repository
-    let outside = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
     let (status, body) = h
-        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": [outside]})), true)
+        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": [OUTSIDE_FILE]})), true)
         .await;
     assert!(status.is_client_error(), "expected 4xx, got {status}: {body}");
     assert!(body.to_string().contains("outside the repository"), "unexpected error body: {body}");
