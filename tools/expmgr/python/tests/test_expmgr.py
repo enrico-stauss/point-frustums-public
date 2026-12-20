@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sqlite3
@@ -17,7 +18,8 @@ from toy import write_config  # noqa: E402
 
 
 def rows(db: str, sql: str, *args):
-    with sqlite3.connect(db) as con:
+    # Closed, not only committed (`with` on a connection): Windows does not replace a file that is open
+    with contextlib.closing(sqlite3.connect(db)) as con:
         return con.execute(sql, args).fetchall()
 
 
