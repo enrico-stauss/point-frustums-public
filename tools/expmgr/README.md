@@ -363,6 +363,49 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
   repeated.
 
+## Trainings on a host (ssh-host)
+
+A host of `expmgr host` runs trainings: `expmgr start NAME --on ALIAS` stores the host with the experiment
+(`experiments.executor`; `--on local` moves it back), and the queue head starts where it is placed (one training at a
+time over all places, for now). Resume continues on the same host. Jobs still run on this machine.
+
+```sh
+expmgr host add gpu1 --workdir /nvme/expmgr --gpus 2 --build-env FORCE_CUDA=1   # Host gpu1 in ~/.ssh/config
+expmgr host check gpu1                    # GPUs and their architecture (TORCH_CUDA_ARCH_LIST), uv, git, rsync, python3
+expmgr start g/run --on gpu1 --wait
+```
+
+The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; this machine
+needs `rsync`. Below its workdir it holds:
+
+```
+repo.git                         the snapshot commits (refs/heads/exp/<group>/<name>), pushed with git over ssh
+experiments/<group>/<name>/code  a worktree at the launch's commit; manifest worktree.link entries -> shared/<name>
+experiments/<group>/<name>/run   the run directory (checkpoints stay here; a new run keeps the old one as run.<time>)
+venvs/<uv.lock blob>             uv sync --frozen --no-install-project (without uv.lock: the host's python3)
+ext/<build key>-sm<arch>         the [build] artifacts per source key and GPU architecture
+pylib/<key>/expmgr               this server's Python package (launcher, logger, the agent remote.py)
+shared/<name>                    what the links point to: put the host's .data-root.yaml or data streams here
+```
+
+- **Prepare** (status preparing, log in the local `run/build.log`): push, worktree, links, venv, the build (with the
+  host's `--build-env` and `TORCH_CUDA_ARCH_LIST` from its check), the config with the server's paths replaced by the
+  host's (run directory, worktree, repository → the worktree, the interpreter, the package). Every step finds what an
+  earlier attempt left, so a start after a failure continues.
+- **Launch**: `remote.py launch` starts the training detached under a supervisor that records its exit code, with the
+  same `EXPMGR_*` variables as here (paths mapped), plus the host alias, driver and CUDA for the run meta `executor`.
+  With `--gpus N` the lightning-cli adapter adds `run/launch-overrides.yaml` as a second `--config`
+  (`trainer.accelerator: gpu`, `devices: N`, `strategy: ddp` above 1); without it the config's own settings apply.
+- **Monitor**: each tick one `remote.py status` per host for all its runs; when the store changed, a consistent
+  snapshot on the host is brought into `run/.remote/metrics.db` (rsync) and renamed into `run/metrics.db`, and
+  `run.log` grows by byte offset, so the pages, finalize and resume read the local run directory as for a local run.
+  An exit code finishes the run as here; no launch record or a new boot of the host makes it interrupted. A host that
+  does not answer keeps its runs running, shown as "host unreachable since" (`unreachable_since` in the API), until it
+  answers again.
+- **Stop** sends the same escalation through `remote.py stop` to the training's process group. **Checkpoints** are
+  listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
+- A host with queued or running trainings cannot be removed.
+
 ## CLI (JSON output; for scripts and agents)
 
 ```sh
@@ -372,7 +415,7 @@ expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
-expmgr start NAME [--no-validate] [--ignore-external] [--wait]
+expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local]   # --on: run it on a host (kept)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
 expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
 expmgr resume NAME                          # interrupted/failed/stopped: continue from the newest checkpoint
@@ -393,8 +436,8 @@ expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
-expmgr host add ALIAS --workdir /abs/path [--gpus N]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
-expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus]   # change only what is given
+expmgr host add ALIAS --workdir /abs/path [--gpus N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
+expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 ```
 
@@ -404,8 +447,8 @@ host fails within ~30 s (`ConnectTimeout=30`, enough for a proxied first connect
 their sockets in `$XDG_RUNTIME_DIR/expmgr-ssh/` on Linux and else in `/tmp/expmgr-<uid>/` (mode 0700, owned by you; a
 socket path must stay under 104 bytes); Windows' OpenSSH has no connection sharing, so there every command opens its
 own connection. The host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). The
-alias `local` is taken (the executor on this machine). Nothing runs on a host yet but `host check` (the remote
-executor comes next); the web UI has no hosts page yet.
+alias `local` is taken (the executor on this machine). Trainings run there with `start --on` (see "Trainings on a
+host"); the web UI has no hosts page or host picker yet.
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
@@ -442,7 +485,7 @@ All under `/api`, JSON unless noted:
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
-| POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`) |
+| POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS` or `local`: where it runs, kept) |
 | POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
@@ -487,8 +530,8 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?}` (only those named change; `gpus: null` clears it) / remove it |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?, build_env?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, build_env?}` (only those named change; `gpus: null` clears it; `build_env` replaces the set) / remove it (refused while it has queued or running trainings) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
@@ -506,7 +549,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
@@ -525,7 +568,7 @@ are `[build]` in `expmgr.toml`.
 ## Tests
 
 ```sh
-cargo test                                               # unit tests + end-to-end lifecycle with a toy model
+cargo test                                               # unit tests + end-to-end lifecycle with a toy model + ssh_host (a host over the Local transport)
 ../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
 python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors
 cargo test --test lifecycle -- --ignored web_pages       # the same against a test server with a finished toy run (needs Chrome; CI)
