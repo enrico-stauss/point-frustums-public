@@ -163,11 +163,24 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str, val_tags
     # it, which SQLite ignores for a database in rollback mode
     store._db.execute("PRAGMA journal_mode=DELETE")  # pylint: disable=protected-access
     store.close()
-    os.replace(tmp, final)
+    _replace(tmp, final)
     for path in (tmp + "-wal", tmp + "-shm"):
         if os.path.exists(path):
             os.remove(path)
     return {"run": name, "scalars": n_scalars, "tags": len(tags), "versions": len(versions)}
+
+
+def _replace(src: str, dst: str, attempts: int = 50) -> None:
+    """os.replace; on Windows it fails while another process has `dst` open (a reader of the store, a virus scanner),
+    so it is tried again for a few seconds"""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == attempts - 1:
+                raise
+            time.sleep(0.1)
 
 
 def main(argv: list[str] | None = None) -> int:

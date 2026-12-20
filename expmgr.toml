@@ -4,7 +4,7 @@
 
 [project]
 name = "point-frustums"
-python = ".venv/bin/python"
+# python: the default, .venv/bin/python (.venv/Scripts/python.exe on Windows)
 state = "training_logs/expmgr"
 experiments = "training_logs/experiments"
 

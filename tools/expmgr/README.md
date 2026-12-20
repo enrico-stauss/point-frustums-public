@@ -55,6 +55,23 @@ On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w 
 closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
 dashboard becomes unreachable.
 
+### Platforms
+
+macOS and Linux, and Windows (CI runs the tests on all three). On Windows:
+
+- the default interpreter is `<repo>/.venv/Scripts/python.exe`; `[env].pass` keeps the variables Windows and Python need
+  to start (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `USERPROFILE`, ...) besides the usual ones;
+- each training and job runs under the expmgr binary as its waiter (`expmgr __wait`, hidden), detached from the server
+  with a console of its own and no window. A stop signal (`INT`, `TERM`, `HUP`) and a job's cancel arrive as a console
+  break, which Python sees as `SIGBREAK`: the launcher turns it into a KeyboardInterrupt (`expmgr.interrupt_on_break`),
+  a job that stops at a safe point must handle `SIGBREAK` besides `SIGTERM`. SIGKILL ends the process tree (a job
+  object), as it does the process group on Unix;
+- files of `[worktree].link` are symbolic links where Windows allows them (developer mode or an administrator), else
+  copies, which do not follow later changes of the main checkout's file (the creation log says so);
+- the disk check counts per volume (`C:\`), outside trainings are found by their command lines (no `ps`);
+- placeholders expand to Windows paths (`C:\...`): quote them inside a `sh -c` string (`'{repo}/x'`), where an
+  unquoted backslash escapes the next character, and name `sh`, not `/bin/sh`, in `argv`.
+
 ### The Python package outside the server
 
 Trainings started by the server import `expmgr` through its `PYTHONPATH`. A plain run (`python -m point_frustums
@@ -475,7 +492,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 ```
 tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs.rs (detached jobs), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
-              progress/ETA), git.rs (worktrees, snapshot), procs.rs (processes), cli.rs, main.rs
+              progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),

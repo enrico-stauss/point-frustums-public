@@ -80,7 +80,7 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
 fn project(app: &App) -> Value {
     let m = app.manifest();
     let repo = &app.settings.repo;
-    let rel = |p: &Path| p.strip_prefix(repo).unwrap_or(p).display().to_string();
+    let rel = |p: &Path| crate::files::rel_slash(p, repo);
     let name = m.project.name.clone().unwrap_or_else(|| repo.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_default());
     json!({
         "name": name,
@@ -118,7 +118,8 @@ pub(super) async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
     let yaml = |p: &Path| p.extension().is_some_and(|x| x == "yaml" || x == "yml");
     let mut files: Vec<String> = crate::files::walk(app.manifest().overlay_dirs(repo), yaml)
         .into_iter()
-        .filter_map(|(p, _)| p.strip_prefix(repo).ok().map(|rel| rel.display().to_string()))
+        .filter(|(p, _)| p.starts_with(repo))
+        .map(|(p, _)| crate::files::rel_slash(&p, repo))
         .collect();
     files.sort();
     Ok(Json(json!(files)))

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::executor::Ckpt;
+use crate::executor::{Ckpt, Signal};
 use crate::manifest::{glob_match, placeholders};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,11 +91,11 @@ pub enum StopSignal {
 }
 
 impl StopSignal {
-    pub fn number(self) -> i32 {
+    pub fn signal(self) -> Signal {
         match self {
-            Self::INT => libc::SIGINT,
-            Self::TERM => libc::SIGTERM,
-            Self::HUP => libc::SIGHUP,
+            Self::INT => Signal::Int,
+            Self::TERM => Signal::Term,
+            Self::HUP => Signal::Hup,
         }
     }
 }
@@ -343,11 +343,12 @@ fn resolve_relative_yaml_path(raw: &str, base: &Path) -> Option<String> {
         return None;
     }
     let p = Path::new(unquoted);
-    if p.is_absolute() {
+    // Rooted without a drive (`/data` on Windows) is the user's absolute path too, not one below the repository
+    if p.is_absolute() || p.has_root() {
         return None;
     }
     let joined = if let Some(rest) = unquoted.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME")?).join(rest)
+        crate::files::home_dir()?.join(rest)
     } else {
         base.join(p)
     };
@@ -415,7 +416,7 @@ impl Checkpoints {
         entries
             .into_iter()
             .map(|(path, (bytes, mtime))| {
-                let rel = path.strip_prefix(run_dir).unwrap_or(&path).display().to_string();
+                let rel = crate::files::rel_slash(&path, run_dir);
                 let complete = self.complete.as_ref().is_none_or(|marker| path.join(marker).exists());
                 Ckpt { step: self.step(&rel), rel, bytes, mtime, complete }
             })
@@ -463,10 +464,26 @@ mod tests {
         assert!(err("[adapter]\nlogs = 1\n").contains("logs"), "unknown keys are refused");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn relative_paths_become_quoted_windows_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::files::canonicalize(dir.path()).unwrap();
+        let config = "data:\n  init_args:\n    streaming_data_root: litdata/./foo/../stream\n    abs_root: /abs/stream\n";
+        let a = parse("[adapter]\npath_keys = [\"streaming_data_root\", \"abs_root\"]\n").unwrap();
+        let out = a.rewrite_paths(config, Path::new("C:/new/run"), &repo);
+        let root: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
+        let args = &root["data"]["init_args"];
+        assert_eq!(args["streaming_data_root"].as_str(), Some(repo.join("litdata").join("stream").to_str().unwrap()), "{out}");
+        assert_eq!(args["abs_root"].as_str(), Some("/abs/stream"), "rooted: left as it is");
+    }
+
+    /// Unix paths: `/abs/stream` is no absolute path on Windows (see the Windows test above)
+    #[cfg(unix)]
     #[test]
     fn output_and_relative_paths_are_rewritten() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
+        let repo = crate::files::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(repo.join("litdata/real")).unwrap();
         std::os::unix::fs::symlink(repo.join("litdata/real"), repo.join("litdata/link")).unwrap();
 
@@ -560,7 +577,7 @@ mod tests {
     fn placements_and_members_map_onto_the_framework() {
         let lightning = Adapter::defaults(Kind::LightningCli);
         let o = lightning.hardware(&Placement { accelerator: "gpu".into(), devices: 4, nodes: 1 }, Path::new("/run")).unwrap();
-        assert_eq!(o.args, ["--config", "/run/launch-overrides.yaml"]);
+        assert_eq!(o.args, ["--config".to_string(), Path::new("/run").join("launch-overrides.yaml").display().to_string()]);
         assert!(o.file.unwrap().1.contains("devices: 4\n  num_nodes: 1\n  strategy: ddp"));
         let member = Member { coordinator: "10.0.0.1".into(), port: 29500, count: 2, id: 1 };
         let env = lightning.member_env(&member);

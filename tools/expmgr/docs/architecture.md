@@ -176,7 +176,7 @@ map.
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
-| Executor seam and the local executor | `src/executor/mod.rs`, `src/executor/local.rs` |
+| Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`) |
 | Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs` |

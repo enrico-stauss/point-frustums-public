@@ -31,8 +31,18 @@ import urllib.request
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
+def windows_browsers() -> list[str]:
+    """Where Windows installs Chrome (per machine or per user), then Edge (Chromium: the same headless and DevTools
+    flags)."""
+    roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+    chrome = [os.path.join(r, "Google", "Chrome", "Application", "chrome.exe") for r in roots if r]
+    edge = [os.path.join(r, "Microsoft", "Edge", "Application", "msedge.exe") for r in roots if r]
+    return chrome + edge
+
+
 def find_chrome() -> str:
-    """$EXPMGR_CHROME, else the macOS app, else Chrome or Chromium on the PATH (Linux, CI)."""
+    """$EXPMGR_CHROME, else the macOS app, else Chrome or Chromium on the PATH (Linux, CI), else Chrome or Edge where
+    Windows installs them."""
     if os.environ.get("EXPMGR_CHROME"):
         return os.environ["EXPMGR_CHROME"]
     if os.path.exists(MAC_CHROME):
@@ -40,6 +50,10 @@ def find_chrome() -> str:
     for name in ("google-chrome", "chromium", "chromium-browser"):
         if shutil.which(name):
             return shutil.which(name)
+    if sys.platform == "win32":
+        for path in windows_browsers():
+            if os.path.exists(path):
+                return path
     return MAC_CHROME
 
 

@@ -45,7 +45,8 @@ enum Command {
         /// The expmgr Python package directory (default: the one next to the sources this binary was built from)
         #[arg(long)]
         pylib: Option<PathBuf>,
-        /// Python interpreter (default: project.python of expmgr.toml, else <repo>/.venv/bin/python)
+        /// Python interpreter (default: project.python of expmgr.toml, else <repo>/.venv/bin/python; on Windows
+        /// <repo>/.venv/Scripts/python.exe)
         #[arg(long)]
         python: Option<PathBuf>,
         /// Skip the import of the legacy TensorBoard runs at startup
@@ -78,8 +79,22 @@ enum Command {
     Client(cli::ClientCommand),
 }
 
+fn main() -> Result<()> {
+    // The waiter and the break helper of the Windows executor: plain processes, before any runtime or logging
+    #[cfg(windows)]
+    if let Some(code) = expmgr::executor::local::windows::helper_main(&std::env::args_os().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    // The commands run on this thread (`block_on`): on Windows its stack is 1 MB, which the CLI's futures overflow;
+    // give them the 8 MB of a Unix main thread
+    #[cfg(windows)]
+    return std::thread::Builder::new().stack_size(8 << 20).spawn(run)?.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+    #[cfg(not(windows))]
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "expmgr=info".into()))
         .init();
@@ -100,7 +115,7 @@ async fn main() -> Result<()> {
         Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments } => {
             if let Some(p) = state {
                 std::fs::create_dir_all(&p)?;
-                settings.state = p.canonicalize()?;
+                settings.state = expmgr::files::canonicalize(&p)?;
             } else if read_only {
                 // The preview's own state: a snapshot of the real database (its queue, experiments, jobs), the real
                 // state untouched; logins of the preview are its own
@@ -117,7 +132,7 @@ async fn main() -> Result<()> {
             }
             if let Some(p) = experiments {
                 std::fs::create_dir_all(&p)?;
-                settings.experiments = p.canonicalize()?;
+                settings.experiments = expmgr::files::canonicalize(&p)?;
             }
             settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
             settings.public_url = public_url;
@@ -130,7 +145,7 @@ async fn main() -> Result<()> {
                 settings.block_on_external = false;
             }
             if let Some(p) = pylib {
-                settings.pylib = p.canonicalize()?;
+                settings.pylib = expmgr::files::canonicalize(&p)?;
             }
             if let Some(p) = python {
                 settings.python = p;
@@ -141,7 +156,15 @@ async fn main() -> Result<()> {
             let client = cli::Client::new(&args.url, &client_key(&settings)?);
             let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
             let url = format!("{}/login?code={}", args.url.trim_end_matches('/'), p["code"].as_str().unwrap_or(""));
-            std::process::Command::new("open").arg(&url).status()?;
+            // The default browser (Windows: explorer hands a URL to it; Linux: xdg-open)
+            let opener = if cfg!(windows) {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(opener).arg(&url).status()?;
             println!("opened {}", args.url);
             Ok(())
         }

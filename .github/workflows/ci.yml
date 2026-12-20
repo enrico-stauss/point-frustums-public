@@ -94,11 +94,17 @@ jobs:
         run: python -c "import point_frustums, torch; print('CUDA', torch.version.cuda, point_frustums._C.__file__)"
 
   expmgr:
-    name: expmgr (cargo test, Python tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: expmgr (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
     defaults:
       run:
+        # bash on Windows too (Git's): `$(command -v python)`, and the `sh` that the fake jobs of the tests run
+        shell: bash
         working-directory: tools/expmgr
     steps:
       - uses: actions/checkout@v7
@@ -113,7 +119,7 @@ jobs:
       - name: Python tests
         run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
       # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
-      # run; fails on JavaScript errors. Selects no test until the branch with web_pages_have_no_errors is merged
+      # run; fails on JavaScript errors
       - name: Web UI check
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
       # The Data page end to end: Sync and Remove through the page against a test server with a local stream and a

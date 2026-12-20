@@ -8,13 +8,43 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState};
+use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, LocalExecutor, ProcSpec, RunState, Signal};
 use expmgr::{api, app::App, settings};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOY: &str = include_str!("../python/tests/toy.py");
+/// A file that exists outside every test repository
+const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
+
+/// Kill a local process with its group and its waiter, as a crash of the machine would (nothing records an end)
+fn kill_hard(pid: i64, log: &Path) {
+    let h = Handle { executor: "local".into(), pid, boot_id: String::new(), started: expmgr::db::now(), run_dir: String::new(), log: log.display().to_string() };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalExecutor::new(false).signal(&h, Signal::Kill)).unwrap();
+}
+
+/// The shell of the fake commands: Git for Windows' `sh` from PATH on Windows
+const SH: &str = if cfg!(windows) { "sh" } else { "/bin/sh" };
+
+/// A path as the fake shell scripts, TOML and JSON strings of these tests take it (forward slashes: no escapes)
+fn fwd(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// On Windows the manifest and the check scripts of the repository root name `sh`, not `/bin/sh`
+fn portable_shell(repo: &Path) {
+    if cfg!(windows) {
+        for entry in std::fs::read_dir(repo).unwrap().flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "expmgr.toml") || path.extension().is_some_and(|x| x == "sh") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, text.replace("\"/bin/sh\"", "\"sh\"")).unwrap();
+            }
+        }
+    }
+}
 
 fn sh(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new(args[0]).args(&args[1..]).current_dir(dir).output().unwrap();
@@ -78,6 +108,7 @@ fn project() -> tempfile::TempDir {
         vec!["git", "config", "user.email", "test@example.com"],
         vec!["git", "config", "user.name", "Test"],
         vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
         vec!["git", "add", "."],
         vec!["git", "commit", "-q", "-m", "init"],
     ] {
@@ -133,6 +164,13 @@ impl Harness {
         panic!("job {id} did not finish");
     }
 
+    /// Wait for a job that must succeed; its record (with the log) if it did not
+    async fn wait_done(&self, id: i64) -> Value {
+        let job = self.wait_job(id).await;
+        assert_eq!(job["status"], "done", "{job}");
+        job
+    }
+
     async fn wait_status(&self, name: &str, wanted: &[&str], secs: u64) -> Value {
         let mut last = Value::Null;
         for _ in 0..secs * 5 {
@@ -159,7 +197,8 @@ async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: i
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var("EXPMGR_TEST_PYTHON")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| settings::main_checkout(&manifest).unwrap().join(".venv/bin/python"));
+        .unwrap_or_else(|_| settings::main_checkout(&manifest).unwrap().join(expmgr::manifest::VENV_PYTHON));
+    portable_shell(repo);
     let mut s = settings::Settings::new(repo).unwrap();
     s.python = python;
     s.pylib = manifest.join("python");
@@ -197,7 +236,7 @@ async fn experiment_lifecycle() {
     let worktree = PathBuf::from(a["worktree"].as_str().unwrap());
     let run_dir = a["run_dir"].as_str().unwrap().to_string();
     // The manifest's links are in the worktree
-    assert_eq!(std::fs::read_link(worktree.join(".local.yaml")).unwrap(), repo.path().canonicalize().unwrap().join(".local.yaml"));
+    assert_eq!(std::fs::read_link(worktree.join(".local.yaml")).unwrap(), expmgr::files::canonicalize(repo.path()).unwrap().join(".local.yaml"));
     let config = h.get("/api/experiments/g/a/config").await;
     let config = config.as_str().unwrap().to_string();
     assert!(config.contains("max_epochs: 2") && config.contains("toy.ToyModel"), "{config}");
@@ -252,14 +291,15 @@ async fn experiment_lifecycle() {
 
     // Fork: code from the snapshot, the config of the parent
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let b = h.get("/api/experiments/g/b").await;
     assert_eq!(b["base_commit"].as_str(), Some(snapshot.as_str()));
     let b_config = h.get("/api/experiments/g/b/config").await;
     assert!(b_config.as_str().unwrap().contains("log_every_n_steps: 1"));
     assert!(b_config.as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
     let diff = h.get("/api/experiments/g/b/diff").await;
-    assert!(diff["config"].as_str().unwrap().contains("experiments/g/b/run"));
+    let run_rel = Path::new("experiments").join("g").join("b").join("run");
+    assert!(diff["config"].as_str().unwrap().contains(&run_rel.display().to_string()), "{diff}");
 
     // Groups and baselines; the config tree against the baseline; a config from another experiment
     let groups = h.get("/api/groups").await;
@@ -279,7 +319,7 @@ async fn experiment_lifecycle() {
     let from = h.get("/api/experiments/g/b/config-from?file=overlay.yaml").await;
     assert!(from["text"].as_str().unwrap().contains("max_epochs: 2"));
     // Files outside the repository are refused (their path would reach the trainer's command line)
-    let (status, body) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=/etc/hosts", None, true).await;
+    let (status, body) = h.call(Method::GET, &format!("/api/experiments/g/b/config-from?file={}", OUTSIDE_FILE.replace('\\', "%5C")), None, true).await;
     assert!(status.is_client_error() && body.to_string().contains("outside the repository"), "{body}");
     let (status, _) = h.call(Method::GET, "/api/experiments/g/b/config-from?file=../../../../etc/hosts", None, true).await;
     assert!(status.is_client_error());
@@ -304,7 +344,7 @@ async fn experiment_lifecycle() {
     assert!(slow.contains("sleep: 0.2"), "{slow}");
     for name in ["c", "d", "e"] {
         let r = h.send(Method::POST, "/api/experiments", json!({"name": name, "parent": "g/a"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(slow.clone())).await;
     }
     h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
@@ -332,6 +372,7 @@ async fn experiment_lifecycle() {
     assert!(c_now["progress"]["eta"].is_number(), "{c_now}");
     let pid = c_now["pid"].as_i64().unwrap();
     // Detached: not a descendant of the server (survives it, however it is stopped)
+    #[cfg(unix)]
     assert_eq!(sh(Path::new("/"), &["ps", "-o", "ppid=", "-p", &pid.to_string()]), "1");
     h.send(Method::POST, "/api/experiments/g/c/stop", json!({})).await;
     let c = h.wait_status("g/c", &["stopped", "failed", "finished"], 120).await;
@@ -348,13 +389,13 @@ async fn experiment_lifecycle() {
     let (status, _) = h.call(Method::GET, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // A leftover branch without commits of its own (e.g. from an older version) is reused
     let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::OK);
     sh(repo.path(), &["git", "branch", "exp/g/b", "main"]);
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     assert_eq!(h.get("/api/experiments/g/b").await["base_commit"].as_str(), Some(snapshot.as_str()));
 
     // Delete an experiment that ran, keeping its run: the run directory and the branch with its snapshot stay, and
@@ -373,7 +414,7 @@ async fn failed_run_is_reported() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().to_string();
     let failing = config.replace("fail_at_step: -1", "fail_at_step: 3");
     assert!(failing.contains("fail_at_step: 3"), "{failing}");
@@ -412,7 +453,7 @@ async fn events_are_fed_to_listeners() {
     };
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().replace("fail_at_step: -1", "fail_at_step: 3");
     h.send(Method::PUT, "/api/experiments/g/f/config", Value::String(config)).await;
     // From the newest event on (passed explicitly: the listener may connect after the first change)
@@ -564,7 +605,7 @@ fn crashed_training_is_resumed_before_the_queue() {
     let (pid, run_dir) = rt1.block_on(async {
         for (name, epochs, sleep) in [("r", 3, "0.3"), ("q", 1, "0.0")] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
             let config = h.get(&format!("/api/experiments/g/{name}/config")).await.as_str().unwrap().to_string();
             let config = config.replace("max_epochs: 1", &format!("max_epochs: {epochs}")).replace("sleep: 0.0", &format!("sleep: {sleep}"));
             h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(config)).await;
@@ -586,7 +627,7 @@ fn crashed_training_is_resumed_before_the_queue() {
     // The crash: server and training gone at once (nothing records an end)
     drop(h);
     rt1.shutdown_background();
-    expmgr::procs::signal_tree(pid, libc::SIGKILL);
+    kill_hard(pid, &run_dir.join("run.log"));
     for _ in 0..100 {
         if !expmgr::procs::alive(pid) {
             break;
@@ -663,10 +704,12 @@ async fn housekeeping() {
     let store = rusqlite::Connection::open(old["metrics_db"].as_str().unwrap()).unwrap();
     let n: i64 = store.query_row("SELECT COUNT(*) FROM scalars", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 3);
+    // Closed: Windows does not delete an open file (the store is deleted below)
+    drop(store);
 
     // A finished experiment with a point cloud and a ledger
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "hk", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/hk/a/start?validate=0", json!({})).await;
     let a = h.wait_status("hk/a", &["finished", "failed"], 120).await;
     assert_eq!(a["status"], "finished", "{a}");
@@ -943,7 +986,7 @@ async fn the_job_tick_goes_on_past_a_failing_job() {
     .unwrap();
     let stuck = run_job(&h, "toy.sh", json!({"script": "exit 0"})).await;
     let first = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0.2})).await;
-    assert_eq!(h.wait_job(first).await["status"], "done");
+    h.wait_done(first).await;
     // The data slot is free again: the next job starts and ends, while the broken one is retried every tick
     let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0.2})).await;
     let job = h.wait_job(second).await;
@@ -951,7 +994,7 @@ async fn the_job_tick_goes_on_past_a_failing_job() {
     assert_eq!(h.get(&format!("/api/jobs/{stuck}")).await["status"], "running");
     // Repaired, it ends on the next tick
     conn.execute_batch("DROP TRIGGER broken;").unwrap();
-    assert_eq!(h.wait_job(stuck).await["status"], "done");
+    h.wait_done(stuck).await;
 }
 
 /// The API routes of the router, as (method, path), read from its source
@@ -1002,7 +1045,7 @@ async fn every_api_route_is_documented_and_guarded() {
     let repo = job_project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let fill = |path: &str, experiment: &str| {
         path.replace("{group}/{name}", experiment)
             .replace("{id}", "1")
@@ -1038,6 +1081,7 @@ async fn every_api_route_is_documented_and_guarded() {
 /// SIGTERM goes to the job's process alone (it stops at a safe point, exit code 3); one that ignores it is killed with
 /// its group after kill_after_s; exit code 3 alone means cancelled
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "the fake job traps POSIX signals in sh; Windows' cancel is covered by jobs_are_cancelled")]
 async fn cancel_signals_the_process_then_kills_the_group() {
     let repo = job_project();
     let h = harness(repo.path()).await;
@@ -1047,8 +1091,8 @@ async fn cancel_signals_the_process_then_kills_the_group() {
     let script = format!(
         "sh -c 'trap \"\" INT; trap \"echo worker got TERM >{w}; exit 9\" TERM; sleep 30 & wait $!' & echo $! >{w}.pid; \
          trap 'sleep 0.3; echo safe point; exit 3' TERM; touch {s}; sleep 30 & wait $!",
-        w = worker.display(),
-        s = started.display()
+        w = fwd(&worker),
+        s = fwd(&started)
     );
     let id = run_job(&h, "toy.sh", json!({"script": script})).await;
     wait_until("it runs", async || started.exists()).await;
@@ -1063,7 +1107,7 @@ async fn cancel_signals_the_process_then_kills_the_group() {
 
     // Ignores TERM: SIGKILL after kill_after_s (1 s)
     let _ = std::fs::remove_file(&started);
-    let id = run_job(&h, "toy.sh", json!({"script": format!("trap '' TERM; touch {}; sleep 30", started.display())})).await;
+    let id = run_job(&h, "toy.sh", json!({"script": format!("trap '' TERM; touch {}; sleep 30", fwd(&started))})).await;
     wait_until("it runs", async || started.exists()).await;
     let t0 = std::time::Instant::now();
     h.send(Method::POST, &format!("/api/jobs/{id}/cancel"), json!({})).await;
@@ -1096,7 +1140,7 @@ async fn manifest_jobs_report_progress_and_results() {
     assert_eq!(r["ok"], false);
     assert_eq!(r["errors"].to_string(), json!(["x: no such parameter; n: at least 1"]).to_string(), "{r}");
     let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": "2"}})).await;
-    assert_eq!((r["ok"].as_bool(), r["writes"][0].as_str()), (Some(true), Some(format!("{}/data", repo.path().canonicalize().unwrap().display()).as_str())), "{r}");
+    assert_eq!((r["ok"].as_bool(), r["writes"][0].as_str()), (Some(true), Some(format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display()).as_str())), "{r}");
     let (status, body) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "toy.progress", "params": {}})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, _) = h.call(Method::POST, "/api/jobs", Some(json!({"kind": "nope"})), true).await;
@@ -1113,7 +1157,7 @@ async fn manifest_jobs_report_progress_and_results() {
     assert_eq!((p["total"].as_i64(), p["unit"].as_str()), (Some(4), Some("frames")), "{seen}");
     assert!(p["started"].as_f64().is_some() && p["eta"].as_f64().is_some() && p["seconds_per_unit"].as_f64().is_some(), "{seen}");
     assert_eq!(seen["slot"], "data");
-    assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", repo.path().canonicalize().unwrap().display())]));
+    assert_eq!(seen["spec"]["writes"], json!([format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display())]));
     let job = h.wait_job(id).await;
     assert_eq!(job["status"], "done", "{job}");
     assert_eq!(job["result"], json!({"n": 7, "job": id}));
@@ -1124,7 +1168,7 @@ async fn manifest_jobs_report_progress_and_results() {
 
     // The check runs with the parameters (and the experiment); it refuses, or replaces the command
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"experiment": "g/c", "params": {"n": 0}})).await;
     assert_eq!((r["ok"].as_bool(), r["errors"][0].as_str()), (Some(false), Some("n must not be 0")), "{r}");
     let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"params": {"n": 1}})).await;
@@ -1148,7 +1192,7 @@ async fn analysis_routes_start_the_producing_jobs() {
     let repo = job_project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let e = h.get("/api/experiments/g/c").await;
     let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
     std::fs::create_dir_all(run_dir.join("ckpts")).unwrap();
@@ -1159,19 +1203,20 @@ async fn analysis_routes_start_the_producing_jobs() {
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("produces ledger/v1"), "{body}");
 
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    portable_shell(repo.path());
     h.send(Method::POST, "/api/reload", json!({})).await;
     let id = h.send(Method::POST, "/api/experiments/g/c/ledgers", json!({"ckpt": "ckpts/last.ckpt", "frames": 10})).await["job"].as_i64().unwrap();
     let job = h.get(&format!("/api/jobs/{id}")).await;
     assert_eq!((job["kind"].as_str(), job["slot"].as_str(), job["detached"].as_bool()), (Some("toy.ledger"), Some("analysis"), Some(true)), "{job}");
     assert_eq!(job["params"], json!({"split": "val", "frames": 10, "probes": true}));
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     let ledger = run_dir.join("ledgers/last-10.db");
     assert_eq!(std::fs::read_to_string(&ledger).unwrap().trim(), "val true g/c");
     let (status, body) = h.call(Method::POST, "/api/experiments/g/c/ledgers", Some(json!({"ckpt": "ckpts/last.ckpt", "frames": 5})), true).await;
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("frames: at least 10"), "{body}");
 
     let id = h.send(Method::POST, "/api/experiments/g/c/render", json!({"ckpt": "ckpts/last.ckpt", "indices": " 3, 7 "})).await["job"].as_i64().unwrap();
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     let rendered = format!("{}.rendered", e["metrics_db"].as_str().unwrap());
     assert_eq!(std::fs::read_to_string(rendered).unwrap().trim(), "3, 7/val");
     let (status, body) = h.call(Method::POST, "/api/experiments/g/c/render", Some(json!({"ckpt": "ckpts/last.ckpt", "indices": "x"})), true).await;
@@ -1193,9 +1238,9 @@ async fn pre_start_hook_holds_a_job() {
     }));
     let id = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0})).await;
     wait_until("it waits", async || h.get(&format!("/api/jobs/{id}")).await["progress"]["waiting"] == "data is locked").await;
-    assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", repo.path().canonicalize().unwrap().display())]);
+    assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display())]);
     open.store(true, Ordering::SeqCst);
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
 }
 
 /// Jobs outlive the server: a new one on the same database adopts the running job (and finishes it) and starts the
@@ -1225,7 +1270,7 @@ fn jobs_survive_a_restart() {
         let db = expmgr::db::Db::open(&db_path).unwrap();
         serde_json::from_value(db.job(lost).unwrap().unwrap().executor_state.unwrap()).unwrap()
     };
-    expmgr::procs::signal_tree(state["pid"].as_i64().unwrap(), libc::SIGKILL);
+    kill_hard(state["pid"].as_i64().unwrap(), Path::new(state["log"].as_str().unwrap()));
 
     let rt2 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let h = rt2.block_on(harness(repo.path()));
@@ -1286,7 +1331,7 @@ async fn rebase_onto_main() {
     };
     for name in ["a", "b"] {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "rb", "name": name})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
     }
     let a = h.get("/api/experiments/rb/a").await;
     let wt_a = PathBuf::from(a["worktree"].as_str().unwrap());
@@ -1366,7 +1411,7 @@ async fn rebase_onto_main() {
 #[derive(Default)]
 struct FakeExecutor {
     spawned: std::sync::Mutex<Vec<ProcSpec>>,
-    signals: std::sync::Mutex<Vec<i32>>,
+    signals: std::sync::Mutex<Vec<Signal>>,
     ended: std::sync::Mutex<Option<i32>>,
     /// Hangs in its teardown: only SIGKILL ends it
     stubborn: std::sync::atomic::AtomicBool,
@@ -1405,14 +1450,14 @@ impl Executor for FakeExecutor {
         Box::pin(async move { state })
     }
 
-    fn signal<'a>(&'a self, _h: &'a Handle, sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+    fn signal<'a>(&'a self, _h: &'a Handle, sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
         self.signals.lock().unwrap().push(sig);
         if self.stubborn.load(std::sync::atomic::Ordering::SeqCst) {
-            if sig == libc::SIGKILL {
-                *self.ended.lock().unwrap() = Some(128 + libc::SIGKILL);
+            if sig == Signal::Kill {
+                *self.ended.lock().unwrap() = Some(Signal::Kill.exit_code());
             }
-        } else if sig == libc::SIGINT {
-            *self.ended.lock().unwrap() = Some(130);
+        } else if sig == Signal::Int {
+            *self.ended.lock().unwrap() = Some(Signal::Int.exit_code());
         }
         Box::pin(async { Ok(true) })
     }
@@ -1430,7 +1475,7 @@ async fn trainings_go_through_the_executor() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
     let e = h.wait_status("g/f", &["running"], 60).await;
     assert_eq!((e["executor"].as_str(), e["pid"].as_i64(), e["alive"].as_bool()), (Some("fake"), Some(4242), Some(true)));
@@ -1439,7 +1484,8 @@ async fn trainings_go_through_the_executor() {
         let spawned = fake.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
         let p = &spawned[0];
-        assert!(p.argv.ends_with(&["fit".into(), "--config".into(), format!("{}/experiments/g/f/config.yaml", e["worktree"].as_str().unwrap())]), "{:?}", p.argv);
+        let config = Path::new(e["worktree"].as_str().unwrap()).join("experiments/g/f/config.yaml");
+        assert!(p.argv.ends_with(&["fit".into(), "--config".into(), config.display().to_string()]), "{:?}", p.argv);
         assert_eq!(p.cwd, PathBuf::from(e["worktree"].as_str().unwrap()));
         assert_eq!(p.log, Path::new(e["run_dir"].as_str().unwrap()).join("run.log"));
         assert!(p.keep_awake && p.env.iter().any(|(k, _)| k == "PYTHONPATH"), "{:?}", p.env);
@@ -1447,7 +1493,7 @@ async fn trainings_go_through_the_executor() {
     h.send(Method::POST, "/api/experiments/g/f/stop", json!({})).await;
     let e = h.wait_status("g/f", &["stopped", "failed", "interrupted"], 30).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
     assert_eq!(e["alive"], false);
 }
 
@@ -1461,7 +1507,7 @@ fn exit_code_is_read_after_a_restart() {
     let h = rt1.block_on(harness(repo.path()));
     let (run_dir, worktree) = rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "x"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         let e = h.get("/api/experiments/g/x").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
     });
@@ -1473,7 +1519,7 @@ fn exit_code_is_read_after_a_restart() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     std::fs::create_dir_all(&run_dir).unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 0.5; exit 5"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 0.5; exit 5"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
@@ -1517,11 +1563,11 @@ fn exit_code_is_read_after_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jobs_and_trainings_lock_their_data() {
     let repo = job_project();
-    let data = repo.path().canonicalize().unwrap().join("data");
+    let data = expmgr::files::canonicalize(repo.path()).unwrap().join("data");
     std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}/stream\n", data.display())).unwrap();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "l"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
 
     // A job writes {repo}/data; the training queued after it waits at the head of the queue
     let writer = run_job(&h, "toy.progress", json!({"n": 1, "secs": 4})).await;
@@ -1542,7 +1588,7 @@ async fn jobs_and_trainings_lock_their_data() {
     let r = h.send(Method::POST, "/api/job-kinds/toy.progress/check", json!({"params": {"n": 2}})).await;
     let blockers: Vec<String> = r["blocked_by"].as_array().unwrap().iter().map(|b| b["reason"].as_str().unwrap().to_string()).collect();
     assert_eq!(r["ok"], true, "a lock makes it wait, it does not refuse it: {r}");
-    assert_eq!(blockers, [format!("job {writer} (toy.progress) writes {}", data.display()), format!("experiment g/l reads {}/stream", data.display())]);
+    assert_eq!(blockers, [format!("job {writer} (toy.progress) writes {}", data.display()), format!("experiment g/l reads {}", data.join("stream").display())]);
     assert_eq!(r["blocked_by"][1]["experiment"], "g/l");
     let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0})).await;
     wait_until("the second waits for the training", async || {
@@ -1551,7 +1597,7 @@ async fn jobs_and_trainings_lock_their_data() {
     .await;
 
     // The first ends: the training starts (the second still waits for it), ends, then the second runs
-    assert_eq!(h.wait_job(writer).await["status"], "done");
+    h.wait_done(writer).await;
     let e = h.wait_status("g/l", &["finished", "failed"], 180).await;
     assert_eq!(e["status"], "finished", "{e}");
     let job = h.wait_job(second).await;
@@ -1585,8 +1631,9 @@ type = "float"
 default = 1.5
 "#;
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{extra}")).unwrap();
-    let seen_root = repo.path().canonicalize().unwrap().join("seen_streaming_root.txt");
-    let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace(
+    let seen_root = expmgr::files::canonicalize(repo.path()).unwrap().join("seen_streaming_root.txt");
+    // LF: a Windows checkout may give toy.py CRLF line ends
+    let toy_py = std::fs::read_to_string(repo.path().join("toy.py")).unwrap().replace("\r\n", "\n").replace(
         "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None):\n        \"\"\":param stream: a litdata stream directory, only named (expmgr records the datasets from the config)\"\"\"\n        super().__init__()\n        self.stream = stream",
         &format!(
             "def __init__(self, n: int = 64, batch_size: int = 8, stream: str | None = None, streaming_data_root: str | None = None):\n        super().__init__()\n        self.stream = stream\n        if streaming_data_root is not None:\n            open({:?}, 'w').write(os.path.abspath(streaming_data_root))",
@@ -1605,22 +1652,22 @@ default = 1.5
     sh(repo.path(), &["git", "add", "expmgr.toml", "toy.py", "configs/toy.yaml", "overlays-a/other-stream.yaml"]);
     sh(repo.path(), &["git", "commit", "-q", "-m", "relative streaming_data_root with path_keys"]);
 
-    let repo_canon = repo.path().canonicalize().unwrap();
-    let stream = repo_canon.join("litdata/nuscenes-trainval-lidar");
+    let repo_canon = expmgr::files::canonicalize(repo.path()).unwrap();
+    let stream = repo_canon.join("litdata").join("nuscenes-trainval-lidar");
+    // The value in the YAML (quoted where it has backslashes, as Windows paths do)
+    let data_root = |text: &str| {
+        let v: serde_yaml::Value = serde_yaml::from_str(text).unwrap();
+        v["data"]["init_args"]["streaming_data_root"].as_str().map(String::from)
+    };
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "rel"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let cfg = h.get("/api/experiments/g/rel/config").await.as_str().unwrap().to_string();
-    assert!(cfg.contains(&format!("streaming_data_root: {}", stream.display())), "{cfg}");
+    assert_eq!(data_root(&cfg), Some(stream.display().to_string()), "{cfg}");
     // config-from also resolves relative path_keys against the repository root
     let from_overlay = h.get("/api/experiments/g/rel/config-from?file=overlays-a/other-stream.yaml").await;
-    assert!(
-        from_overlay["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("streaming_data_root: {}", repo_canon.join("litdata/other-stream").display())),
-        "{from_overlay}"
-    );
+    let other = repo_canon.join("litdata").join("other-stream");
+    assert_eq!(data_root(from_overlay["text"].as_str().unwrap()), Some(other.display().to_string()), "{from_overlay}");
 
     // L4: a job writes {repo}/litdata/nuscenes-trainval-lidar; the training queued after it waits
     let writer = run_job(&h, "toy.stream_write", json!({"n": 1, "secs": 4})).await;
@@ -1657,7 +1704,7 @@ default = 1.5
     })
     .await;
 
-    assert_eq!(h.wait_job(writer).await["status"], "done");
+    h.wait_done(writer).await;
     let e = h.wait_status("g/rel", &["finished", "failed"], 180).await;
     assert_eq!(e["status"], "finished", "{e}");
     // The training (cwd = worktree, no litdata in worktree) actually opened the repo's stream path
@@ -1671,6 +1718,7 @@ default = 1.5
 /// The disk check: a job whose check needs more space than is free (with the reservations and the margin) is refused
 /// with the numbers; one that fits runs
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "its fake check prints {repo} into JSON unescaped: a Windows path's backslashes are no JSON")]
 async fn disk_check_refuses_a_job() {
     let repo = job_project();
     let big = r#"
@@ -1702,7 +1750,7 @@ disk_margin_gb = 0
     assert!(h.get("/api/jobs").await.as_array().unwrap().iter().all(|j| j["kind"] != "toy.big"), "a refused job is not queued");
 
     let id = run_job(&h, "toy.big", json!({"gb": 1})).await;
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
 }
 
 /// A descriptor `expmgr.dataset/1` like the one point-frustums writes for nuScenes trainval: ten parts, the whole
@@ -1771,14 +1819,14 @@ fn with_chunks(mut d: Value, n: usize) -> Value {
 async fn datasets_are_read_from_their_descriptors() {
     let repo = project();
     let elsewhere = tempfile::tempdir().unwrap();
-    let elsewhere_path = elsewhere.path().canonicalize().unwrap();
+    let elsewhere_path = expmgr::files::canonicalize(elsewhere.path()).unwrap();
     std::fs::write(
         repo.path().join("expmgr.toml"),
-        format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\", \"{}/*.json\"]\n", elsewhere_path.display()),
+        format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\", \"{}/*.json\"]\n", fwd(&elsewhere_path)),
     )
     .unwrap();
-    let root = repo.path().canonicalize().unwrap();
-    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
+    let stream = root.join("litdata").join("nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     let nuscenes = stream.join("dataset.json");
     std::fs::write(&nuscenes, nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "unreachable").to_string()).unwrap();
@@ -1800,7 +1848,7 @@ async fn datasets_are_read_from_their_descriptors() {
     let invalid = by_path(&future);
     assert!(invalid["error"].as_str().unwrap().contains("unknown major version 2"), "{invalid}");
     assert!(invalid["id"].is_null());
-    let k = by_path(&root.join("litdata/kitti/dataset.json"));
+    let k = by_path(&root.join("litdata").join("kitti").join("dataset.json"));
     assert_eq!((k["id"].as_str(), k["parts"].is_null(), k["splits"].is_null()), (Some("kitti/object"), true, true), "{k}");
     assert_eq!(k["locations"][0]["splits"]["train"]["items"], 3712);
     let n = by_path(&nuscenes);
@@ -1870,8 +1918,8 @@ async fn datasets_are_read_from_their_descriptors() {
 async fn runs_show_the_datasets_they_trained_on() {
     let repo = project();
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n")).unwrap();
-    let root = repo.path().canonicalize().unwrap();
-    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
+    let stream = root.join("litdata").join("nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     std::fs::write(stream.join("dataset.json"), nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
     let fp = |n: u64| format!("sha1:{n:040x}");
@@ -1914,7 +1962,7 @@ async fn runs_show_the_datasets_they_trained_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn describe_runs_on_request_and_after_a_job_wrote_a_dataset() {
     let repo = project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let manifest = r#"
 [datasets]
 describe = ["/bin/sh", "{repo}/describe.sh"]
@@ -1924,7 +1972,7 @@ pass = ["AWS_PROFILE"]
 [[jobs]]
 kind = "toy.build"
 slot = "data"
-argv = ["/bin/sh", "-c", "touch {repo}/building; sleep 2"]
+argv = ["/bin/sh", "-c", "touch '{repo}/building'; sleep 2"]
 writes = ["{repo}/stream"]
 [[jobs]]
 kind = "toy.append"
@@ -1937,10 +1985,10 @@ argv = ["/bin/sh", "-c", "true"]
 writes = ["{repo}/elsewhere"]
 "#;
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{manifest}")).unwrap();
-    let out = root.join("out/nuscenes.json");
+    let out = root.join("out").join("nuscenes.json");
     std::fs::write(
         repo.path().join("describe.sh"),
-        format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = root.display(), o = out.display()),
+        format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = fwd(&root), o = fwd(&out)),
     )
     .unwrap();
     std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
@@ -1958,7 +2006,7 @@ writes = ["{repo}/elsewhere"]
 
     // Full: the extra arguments; the remote's profile now known
     let id = h.send(Method::POST, "/api/datasets/refresh?full=1", json!({})).await["job"].as_i64().unwrap();
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     assert_eq!(std::fs::read_to_string(root.join("args.txt")).unwrap(), "\n--full\n");
     assert!(env().contains("AWS_PROFILE=pf-r2-ro\n") && !env().contains("CARGO_MANIFEST_DIR="), "{}", env());
 
@@ -1969,7 +2017,7 @@ writes = ["{repo}/elsewhere"]
     let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
     assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
     assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
-    assert_eq!(h.wait_job(build).await["status"], "done");
+    h.wait_done(build).await;
     let mut all = vec![];
     wait_until("a describe followed the build", async || {
         all = describes().await;
@@ -1994,7 +2042,7 @@ writes = ["{repo}/elsewhere"]
     assert_eq!(describes().await.len(), 4, "one describe for both jobs");
     // A job that writes elsewhere is not followed by one
     let other = run_job(&h, "toy.other", json!({})).await;
-    assert_eq!(h.wait_job(other).await["status"], "done");
+    h.wait_done(other).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(describes().await.len(), 4);
 
@@ -2015,7 +2063,7 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     let h = rt1.block_on(harness(repo.path()));
     let (run_dir, worktree) = rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "w"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         let e = h.get("/api/experiments/g/w").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
     });
@@ -2031,7 +2079,7 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     std::fs::create_dir_all(&run_dir).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 3; exit 7"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 3; exit 7"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
@@ -2095,7 +2143,7 @@ fn stop_escalation_survives_a_restart() {
     let h = rt1.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
     rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
         h.wait_status("g/s", &["running"], 60).await;
         h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -2107,7 +2155,7 @@ fn stop_escalation_survives_a_restart() {
         }
     });
     // The server goes away right after SIGINT, before any escalation
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
     drop(h);
     rt1.shutdown_background();
 
@@ -2115,12 +2163,12 @@ fn stop_escalation_survives_a_restart() {
     let h = rt2.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
     rt2.block_on(async {
         let e = h.wait_status("g/s", &["stopped", "failed", "interrupted"], 30).await;
-        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
+        assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(i64::from(Signal::Kill.exit_code()))), "{e}");
     });
     let signals = fake.signals.lock().unwrap().clone();
-    assert_eq!(signals.last(), Some(&libc::SIGKILL), "{signals:?}");
-    assert!(signals.contains(&libc::SIGTERM), "{signals:?}");
-    assert_eq!(signals.iter().filter(|&&s| s == libc::SIGKILL).count(), 1, "{signals:?}");
+    assert_eq!(signals.last(), Some(&Signal::Kill), "{signals:?}");
+    assert!(signals.contains(&Signal::Term), "{signals:?}");
+    assert_eq!(signals.iter().filter(|&&s| s == Signal::Kill).count(), 1, "{signals:?}");
     drop(h);
     rt2.shutdown_background();
 }
@@ -2136,7 +2184,7 @@ fn a_rebase_cut_short_by_a_restart_is_finished_or_undone() {
     let (wt_x, wt_y, old) = rt1.block_on(async {
         for name in ["x", "y"] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "rr", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
         }
         let get = async |n: &str| h.get(&format!("/api/experiments/rr/{n}")).await;
         let (x, y) = (get("x").await, get("y").await);
@@ -2190,7 +2238,7 @@ async fn a_finished_run_without_checkpoint_is_restarted() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "r"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
     let e = h.wait_status("g/r", &["running"], 60).await;
     let (run_dir, branch) = (PathBuf::from(e["run_dir"].as_str().unwrap()), e["branch"].clone());
@@ -2227,7 +2275,7 @@ async fn a_resume_refuses_changed_code() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
     let e = h.wait_status("g/c", &["running"], 60).await;
     let (run_dir, worktree) = (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()));
@@ -2260,7 +2308,7 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
@@ -2281,13 +2329,13 @@ async fn web_pages_have_no_errors() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     assert_eq!(h.wait_status("g/a", &["finished", "failed"], 180).await["status"], "finished");
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
@@ -2425,6 +2473,7 @@ async fn argv_adapter_runs_a_numpy_loop() {
         vec!["git", "config", "user.email", "test@example.com"],
         vec!["git", "config", "user.name", "Test"],
         vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
         vec!["git", "add", "."],
         vec!["git", "commit", "-q", "-m", "init"],
     ] {
@@ -2432,7 +2481,7 @@ async fn argv_adapter_runs_a_numpy_loop() {
     }
     let h = harness(p).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // Stored as given (the response is the file's text, here JSON)
     assert_eq!(h.get("/api/experiments/n/a/config").await["every"], 10);
     // Without a resolver nothing combines configs
@@ -2453,7 +2502,9 @@ async fn argv_adapter_runs_a_numpy_loop() {
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get("/api/experiments/n/a/events").await;
     let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
-    assert_eq!(stopped["data"]["signal"], libc::SIGTERM, "the adapter's stop signal");
+    // The adapter's stop signal; on Windows a console break, which Python sees as SIGBREAK (21)
+    let received = if cfg!(windows) { 21 } else { Signal::Term.number() };
+    assert_eq!(stopped["data"]["signal"], received, "the adapter's stop signal");
     let at = stopped["step"].as_i64().unwrap();
     // A newer checkpoint still being written (no marker) is not resumed from
     std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
@@ -2480,7 +2531,7 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     let (run_dir, worktree) = rt1.block_on(async {
         for name in ["w", "q"] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
         }
         let e = h.get("/api/experiments/g/w").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
@@ -2498,14 +2549,14 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     std::fs::create_dir_all(&run_dir).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let spec = ProcSpec {
-        argv: ["/bin/sh", "-c", "sleep 30"].map(String::from).into(),
+        argv: [SH, "-c", "sleep 30"].map(String::from).into(),
         cwd: worktree,
         log: run_dir.join("run.log"),
         ..Default::default()
     };
     let spawned = rt.block_on(LocalExecutor::new(false).spawn(&spec)).unwrap();
     // Machine reboot / hard crash before handle was persisted: waiter dies without writing `.exit`
-    expmgr::procs::signal_tree(spawned.pid, libc::SIGKILL);
+    kill_hard(spawned.pid, &spec.log);
     for _ in 0..100 {
         if !expmgr::procs::alive(spawned.pid) {
             break;
@@ -2535,7 +2586,7 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let shared = root.join("shared_data");
     let marker = root.join("writer_done");
     let mut s = settings::Settings::new(repo.path()).unwrap();
@@ -2548,7 +2599,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let writer_spec = expmgr::jobs::JobSpec {
         kind: "toy.writer".into(),
         slot: Some("data".into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.3; touch {}", marker.display())],
+        argv: vec![SH.into(), "-c".into(), format!("sleep 0.3; touch {}", fwd(&marker))],
         cwd: root.clone(),
         writes: vec![shared.display().to_string()],
         kill_after_s: 2,
@@ -2557,7 +2608,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
     let reader_spec = expmgr::jobs::JobSpec {
         kind: "toy.reader".into(),
         slot: Some("analysis".into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker.display())],
+        argv: vec![SH.into(), "-c".into(), format!("test -f {}", fwd(&marker))],
         cwd: root.clone(),
         reads: vec![shared.display().to_string()],
         kill_after_s: 2,
@@ -2615,7 +2666,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
         .submit_job(expmgr::jobs::JobSpec {
             kind: "toy.w2".into(),
             slot: None,
-            argv: vec!["/bin/sh".into(), "-c".into(), format!("sleep 0.2; touch {}", marker2.display())],
+            argv: vec![SH.into(), "-c".into(), format!("sleep 0.2; touch {}", fwd(&marker2))],
             cwd: root.clone(),
             writes: vec![shared.display().to_string()],
             kill_after_s: 2,
@@ -2626,7 +2677,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
         .submit_job(expmgr::jobs::JobSpec {
             kind: "toy.r2".into(),
             slot: None,
-            argv: vec!["/bin/sh".into(), "-c".into(), format!("test -f {}", marker2.display())],
+            argv: vec![SH.into(), "-c".into(), format!("test -f {}", fwd(&marker2))],
             cwd: root.clone(),
             reads: vec![shared.display().to_string()],
             kill_after_s: 2,
@@ -2644,7 +2695,7 @@ async fn overlapping_jobs_across_slots_serialize_without_livelock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disk_reservations_serialize_pending_jobs_instead_of_failing() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}\n[locks]\ndisk_margin_gb = 0\n")).unwrap();
     let mut s = settings::Settings::new(repo.path()).unwrap();
     s.block_on_external = false;
@@ -2660,7 +2711,7 @@ async fn disk_reservations_serialize_pending_jobs_instead_of_failing() {
     let disk_job = |slot: &str, name: &str, bytes: u64, cmd: &str| expmgr::jobs::JobSpec {
         kind: format!("toy.{name}"),
         slot: Some(slot.into()),
-        argv: vec!["/bin/sh".into(), "-c".into(), cmd.into()],
+        argv: vec![SH.into(), "-c".into(), cmd.into()],
         cwd: root.clone(),
         writes: vec![root.join(name).display().to_string()],
         disk: vec![expmgr::jobs::DiskNeed { path: root.join(name).display().to_string(), bytes }],
@@ -2723,7 +2774,7 @@ impl Executor for SpawnProbeExecutor {
         Box::pin(async { RunState::Gone { exit: Some(0) } })
     }
 
-    fn signal<'a>(&'a self, _h: &'a Handle, _sig: i32) -> BoxFuture<'a, anyhow::Result<bool>> {
+    fn signal<'a>(&'a self, _h: &'a Handle, _sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -2737,7 +2788,7 @@ impl Executor for SpawnProbeExecutor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_start_check_spec_update_is_visible_before_spawn() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let late_write = root.join("late_write");
     let late_read = root.join("late_read");
     let counter = root.join("check_count");
@@ -2746,17 +2797,17 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
         &check_script,
         format!(
             "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{lw}\"], \"reads\": [\"{lr}\"], \"disk\": [{{\"path\": \"{lw}\", \"bytes\": 123456}}]}}'\nfi\n",
-            c = counter.display(),
-            r = root.display(),
-            lw = late_write.display(),
-            lr = late_read.display(),
+            c = fwd(&counter),
+            r = fwd(&root),
+            lw = fwd(&late_write),
+            lr = fwd(&late_read),
         ),
     )
     .unwrap();
     std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}\n", late_write.display())).unwrap();
     let manifest = format!(
         "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.dynamic\"\nargv = [\"/bin/sh\", \"-c\", \"echo ok\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
-        check_script.display()
+        fwd(&check_script)
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
 
@@ -2766,7 +2817,7 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
     // Create a draft experiment that reads `late_write` (draft so it does NOT block `toy.dynamic` from starting,
     // allowing us to inspect `queue_gate(&exp)` right at the moment `spawn()` is called)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "e"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let exp = h.app.get("g/e").unwrap();
 
     let observed = Arc::new(std::sync::Mutex::new(None));
@@ -2810,7 +2861,7 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let shared = root.join("shared_out");
     let active_lock = root.join("running.lock");
     let check_script = root.join("expand_check.sh");
@@ -2819,8 +2870,8 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
         &check_script,
         format!(
             "#!/bin/sh\ntag=\"$1\"\nif [ ! -f {r}/seen_$tag ]; then\n  touch {r}/seen_$tag\n  echo '{{\"ok\": true, \"writes\": [\"{r}/init_'\"$tag\"'\"]}}'\nelse\n  sleep 0.15\n  echo '{{\"ok\": true, \"writes\": [\"{s}\"]}}'\nfi\n",
-            r = root.display(),
-            s = shared.display(),
+            r = fwd(&root),
+            s = fwd(&shared),
         ),
     )
     .unwrap();
@@ -2828,8 +2879,8 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
         "{TOY_MANIFEST}{TOY_JOBS}\n\
          [[jobs]]\nkind = \"toy.exp1\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"one\"]\n\
          [[jobs]]\nkind = \"toy.exp2\"\nslot = \"analysis\"\nargv = [\"/bin/sh\", \"-c\", \"mkdir {l} && sleep 0.3 && rmdir {l}\"]\ncheck = [\"/bin/sh\", \"{c}\", \"two\"]\n",
-        l = active_lock.display(),
-        c = check_script.display(),
+        l = fwd(&active_lock),
+        c = fwd(&check_script),
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
     let h = harness(repo.path()).await;
@@ -2848,7 +2899,7 @@ async fn concurrent_dynamic_checks_expanding_to_overlap_serialize() {
 #[test]
 fn a_job_with_refreshed_check_spec_survives_a_restart() {
     let repo = job_project();
-    let root = repo.path().canonicalize().unwrap();
+    let root = expmgr::files::canonicalize(repo.path()).unwrap();
     let refreshed_write = root.join("refreshed_target");
     let counter = root.join("restart_check_count");
     let check_script = root.join("restart_check.sh");
@@ -2856,15 +2907,15 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
         &check_script,
         format!(
             "#!/bin/sh\nif [ ! -f {c} ]; then\n  touch {c}\n  echo '{{\"ok\": true, \"writes\": [\"{r}/initial\"]}}'\nelse\n  echo '{{\"ok\": true, \"writes\": [\"{rw}\"], \"argv\": [\"/bin/sh\", \"-c\", \"sleep 2; echo ok\"]}}'\nfi\n",
-            c = counter.display(),
-            r = root.display(),
-            rw = refreshed_write.display(),
+            c = fwd(&counter),
+            r = fwd(&root),
+            rw = fwd(&refreshed_write),
         ),
     )
     .unwrap();
     let manifest = format!(
         "{TOY_MANIFEST}{TOY_JOBS}\n[[jobs]]\nkind = \"toy.rchk\"\nslot = \"data\"\nargv = [\"/bin/sh\", \"-c\", \"echo init\"]\ncheck = [\"/bin/sh\", \"{}\"]\n",
-        check_script.display()
+        fwd(&check_script)
     );
     std::fs::write(repo.path().join("expmgr.toml"), manifest).unwrap();
 
@@ -2879,7 +2930,7 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
             .submit_job(expmgr::jobs::JobSpec {
                 kind: "toy.pending_refreshed".into(),
                 slot: Some("data".into()),
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo pending_ok".into()],
+                argv: vec![SH.into(), "-c".into(), "echo pending_ok".into()],
                 cwd: root.clone(),
                 writes: vec![root.join("initial_pending").display().to_string()],
                 kill_after_s: 2,
@@ -2906,7 +2957,8 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
     rt2.block_on(async {
         let j1 = h.wait_job(adopted_id).await;
         assert_eq!(j1["status"], "done", "{j1}");
-        assert_eq!(j1["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j1}");
+        // As the check printed it
+        assert_eq!(j1["spec"]["writes"], json!([fwd(&refreshed_write)]), "{j1}");
         let j2 = h.wait_job(pending_id).await;
         assert_eq!(j2["status"], "done", "{j2}");
         assert_eq!(j2["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j2}");
@@ -2923,7 +2975,7 @@ async fn create_refuses_config_files_outside_repository() {
     let h = harness(repo.path()).await;
 
     let (status, body) = h
-        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": ["/etc/hosts"]})), true)
+        .call(Method::POST, "/api/experiments", Some(json!({"group": "sec", "name": "bad", "config_files": [OUTSIDE_FILE]})), true)
         .await;
     assert!(status.is_client_error(), "expected 4xx, got {status}: {body}");
     assert!(body.to_string().contains("outside the repository"), "unexpected error body: {body}");
@@ -2951,7 +3003,7 @@ async fn stop_during_spawn_stops_the_new_training() {
     let h = harness_with(repo.path(), Some(fake.clone())).await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/a/start?validate=0", json!({})).await;
 
     // Wait until launch() is inside executor.spawn() (past the pre-spawn stop_requested check)
@@ -2964,7 +3016,7 @@ async fn stop_during_spawn_stops_the_new_training() {
 
     let e = h.wait_status("g/a", &["stopped"], 10).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(130)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT]);
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int]);
 }
 
 /// Repeated Stop clicks on a stubborn training escalate SIGINT -> SIGTERM -> SIGKILL via explicit `stop_stage`
@@ -2981,7 +3033,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     .await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
     h.wait_status("g/s", &["running"], 30).await;
 
@@ -2990,7 +3042,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     assert_eq!(r1["result"], "stopping (SIGINT)", "{r1}");
     let s1 = h.app.get("g/s").unwrap();
     assert_eq!(s1.stop_stage, 0);
-    wait_until("SIGINT sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT]).await;
+    wait_until("SIGINT sent", async || fake.signals.lock().unwrap().as_slice() == [Signal::Int]).await;
 
     // 2nd Stop: stage 1 (SIGTERM), timestamp recorded at the transition (not shifted backwards)
     let r2 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -2998,7 +3050,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     let s2 = h.app.get("g/s").unwrap();
     assert_eq!(s2.stop_stage, 1);
     assert!(s2.stop_requested_at.unwrap() >= s1.stop_requested_at.unwrap());
-    wait_until("SIGTERM sent", async || fake.signals.lock().unwrap().as_slice() == [libc::SIGINT, libc::SIGTERM]).await;
+    wait_until("SIGTERM sent", async || fake.signals.lock().unwrap().as_slice() == [Signal::Int, Signal::Term]).await;
 
     // 3rd Stop (immediately, no sleep needed): stage 2 (SIGKILL)
     let r3 = h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -3006,8 +3058,8 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     let s3 = h.app.get("g/s").unwrap();
     assert_eq!(s3.stop_stage, 2);
     let e = h.wait_status("g/s", &["stopped"], 10).await;
-    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(128 + libc::SIGKILL as i64)), "{e}");
-    assert_eq!(*fake.signals.lock().unwrap(), [libc::SIGINT, libc::SIGTERM, libc::SIGKILL]);
+    assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(i64::from(Signal::Kill.exit_code()))), "{e}");
+    assert_eq!(*fake.signals.lock().unwrap(), [Signal::Int, Signal::Term, Signal::Kill]);
 }
 
 /// Deleting a queued experiment is refused (so delete cannot race with tick() launching it), and a panic inside
@@ -3019,7 +3071,7 @@ async fn delete_refuses_queued_experiment_and_launch_panic_releases_busy() {
     let h = harness_with(repo.path(), Some(fake.clone())).await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");

@@ -47,7 +47,7 @@ pub struct Settings {
 impl Settings {
     /// The defaults, overridden by the repository's manifest (the CLI overrides both)
     pub fn new(repo: &Path) -> Result<Self> {
-        let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
+        let repo = crate::files::canonicalize(repo).with_context(|| format!("repository {repo:?}"))?;
         let manifest = Manifest::load(&repo)?;
         Ok(Self::with_manifest(repo, manifest))
     }
@@ -55,7 +55,7 @@ impl Settings {
     /// For client commands, which only need the state directory (the CLI key): an invalid manifest does not stop
     /// them. Its `project.state` is used if it can still be read, else the default; the warning says why
     pub fn for_client(repo: &Path) -> Result<(Self, Option<String>)> {
-        let repo = repo.canonicalize().with_context(|| format!("repository {repo:?}"))?;
+        let repo = crate::files::canonicalize(repo).with_context(|| format!("repository {repo:?}"))?;
         match Manifest::load(&repo) {
             Ok(m) => Ok((Self::with_manifest(repo, m), None)),
             Err(e) => {
@@ -72,10 +72,10 @@ impl Settings {
     fn with_manifest(repo: PathBuf, manifest: Manifest) -> Self {
         let logs = repo.join("training_logs");
         Self {
-            state: repo.join(&manifest.project.state),
-            experiments: repo.join(&manifest.project.experiments),
+            state: crate::files::native(&repo.join(&manifest.project.state)),
+            experiments: crate::files::native(&repo.join(&manifest.project.experiments)),
             legacy_logs: logs.clone(),
-            python: repo.join(&manifest.project.python),
+            python: crate::files::native(&repo.join(&manifest.project.python)),
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
@@ -119,7 +119,7 @@ impl Settings {
     }
 
     pub fn experiment_dir(&self, name: &str) -> PathBuf {
-        self.experiments.join(name)
+        crate::files::native(&self.experiments.join(name))
     }
 
     /// The CLI key, for client commands
@@ -139,8 +139,10 @@ pub fn lock_state(state: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(state).with_context(|| format!("create {state:?}"))?;
     let path = state.join("server.lock");
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+    // Windows' lock keeps other processes from reading the file too: the holder's pid goes beside it there
+    let pid_file = if cfg!(windows) { state.join("server.pid") } else { path.clone() };
     if file.try_lock().is_err() {
-        let holder = std::fs::read_to_string(&path).unwrap_or_default();
+        let holder = std::fs::read_to_string(&pid_file).unwrap_or_default();
         anyhow::bail!(
             "another expmgr server already uses the state dir {} (pid {}); stop it first, or start this one with \
              another --state",
@@ -148,8 +150,12 @@ pub fn lock_state(state: &Path) -> Result<std::fs::File> {
             holder.trim()
         );
     }
-    file.set_len(0)?;
-    write!(file, "{}", std::process::id())?;
+    if cfg!(windows) {
+        std::fs::write(&pid_file, std::process::id().to_string())?;
+    } else {
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+    }
     Ok(file)
 }
 
@@ -186,7 +192,7 @@ mod tests {
     #[test]
     fn clients_survive_an_invalid_manifest() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
+        let repo = crate::files::canonicalize(dir.path()).unwrap();
         let file = repo.join(crate::manifest::FILE);
         // A typo elsewhere: the state key still counts
         std::fs::write(&file, "[project]\nstate = \"st\"\n[train]\nmodul = \"x\"\n").unwrap();

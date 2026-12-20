@@ -152,10 +152,12 @@ pub fn run_datasets(record: Option<&Value>, current: &[DatasetSnapshot], seen: &
 /// The descriptors a describe job wrote: `descriptors` of its result, else the lines of its output that are absolute
 /// paths of JSON files
 pub fn described_paths(log: &str, result: Option<&Value>) -> Vec<PathBuf> {
+    // Native separators on Windows (a script there may print `C:/x/d.json`), as the paths found by `descriptors` have
+    let native = |p: &str| crate::files::native(Path::new(p));
     if let Some(xs) = result.and_then(|r| r["descriptors"].as_array()) {
-        return xs.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect();
+        return xs.iter().filter_map(|x| x.as_str().map(native)).collect();
     }
-    log.lines().map(str::trim).filter(|l| l.starts_with('/') && l.ends_with(".json")).map(PathBuf::from).collect()
+    log.lines().map(str::trim).filter(|l| (Path::new(l).is_absolute() || Path::new(l).has_root()) && l.ends_with(".json")).map(native).collect()
 }
 
 /// The copies (`uri`) every location of a descriptor names
@@ -229,7 +231,7 @@ impl App {
         let mut paths: Vec<PathBuf> = self.manifest().datasets.descriptors.iter().flat_map(|p| expand(repo, p)).filter(|p| p.is_file()).collect();
         paths.extend(extra.iter().filter(|p| p.is_absolute() && p.is_file()).cloned());
         // One row per file, whichever way it was found
-        let mut paths: Vec<String> = paths.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()).collect();
+        let mut paths: Vec<String> = paths.iter().map(|p| crate::files::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect();
         let known = self.db().datasets()?;
         for row in &known {
             if !paths.contains(&row.path) {
@@ -441,6 +443,14 @@ mod tests {
         assert_eq!(described_paths(log, Some(&json!({"descriptors": ["/c.json"]}))), [PathBuf::from("/c.json")]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_describe_on_windows_names_drive_paths_with_either_separator() {
+        let paths = described_paths("C:/r/litdata/a/dataset.json\nD:\\x\\b.json\n", None);
+        let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(shown, [r"C:\r\litdata\a\dataset.json", r"D:\x\b.json"]);
+    }
+
     #[test]
     fn a_run_record_is_resolved_against_the_snapshots() {
         let snap = |dataset: &str, split: &str, fp: &str| DatasetSnapshot {
@@ -510,7 +520,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::files::canonicalize(dir.path()).unwrap();
         std::fs::write(
             root.join("expmgr.toml"),
             "[train]\nmodule = \"toy\"\nbase_config = \"configs/toy.yaml\"\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n",
