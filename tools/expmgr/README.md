@@ -394,13 +394,18 @@ expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 expmgr host add ALIAS --workdir /abs/path [--gpus N]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
+expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus]   # change only what is given
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 ```
 
-Hosts are reached with `ssh -o BatchMode=yes` and a shared connection (ControlMaster, sockets in `~/.ssh/expmgr/`,
-since a socket path must stay under 104 bytes); `ssh ALIAS true` must work without a prompt (key in ssh-agent). The
-host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). Nothing runs on a host
-yet but `host check` (the remote executor comes next); the web UI has no hosts page yet.
+Hosts are reached with `ssh -o BatchMode=yes`; `ssh ALIAS true` must work without a prompt (key in ssh-agent). A dead
+host fails within ~30 s (`ConnectTimeout=30`, enough for a proxied first connect such as Colab's; `ServerAliveInterval=15`,
+`ServerAliveCountMax=4`). On Linux and macOS the connections are shared (ControlMaster, `ControlPersist=10m`), with
+their sockets in `$XDG_RUNTIME_DIR/expmgr-ssh/` on Linux and else in `/tmp/expmgr-<uid>/` (mode 0700, owned by you; a
+socket path must stay under 104 bytes); Windows' OpenSSH has no connection sharing, so there every command opens its
+own connection. The host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). The
+alias `local` is taken (the executor on this machine). Nothing runs on a host yet but `host check` (the remote
+executor comes next); the web UI has no hosts page yet.
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
@@ -483,7 +488,7 @@ All under `/api`, JSON unless noted:
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
 | GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?}` (only those named change) / remove it |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?}` (only those named change; `gpus: null` clears it) / remove it |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |

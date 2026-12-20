@@ -23,32 +23,87 @@ pub fn shell_line(argv: &[String]) -> String {
     argv.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
-/// Where the shared connections' sockets live. Not in the state directory: a socket path must stay under 104 bytes
-/// on macOS, and `<state>/ssh/%C` of the live state is 123
-fn control_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set, so there is no ~/.ssh for the ssh control sockets")?;
-    Ok(PathBuf::from(home).join(".ssh/expmgr"))
+/// Fails fast on a dead host instead of hanging until the caller's timeout; ssh then exits 255 with its reason.
+/// ConnectTimeout also bounds the banner exchange through a ProxyCommand, and a cold Colab bridge took ~22 s
+const TIMEOUTS: [&str; 3] = ["ConnectTimeout=30", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+
+/// The longest socket path macOS takes (Linux: 108), with its terminating NUL
+#[cfg(unix)]
+const SOCKET_PATH_MAX: usize = 104;
+
+/// The longest socket path ssh makes in `dir`: `%C` is 40 hex digits, and the master first binds a temporary
+/// `<path>.<16 random chars>` before it renames it
+#[cfg(unix)]
+fn socket_path_fits(dir: &std::path::Path) -> bool {
+    dir.as_os_str().len() + "/".len() + 40 + ".XXXXXXXXXXXXXXXX".len() < SOCKET_PATH_MAX
+}
+
+#[cfg(unix)]
+fn tmp_control_dir(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/expmgr-{uid}"))
+}
+
+/// Where the shared connections' sockets live: runtime files, gone with a reboot, and a short path (a socket path
+/// stays under 104 bytes on macOS, which `<state>/ssh/%C` of the live state passes). Linux: `$XDG_RUNTIME_DIR`;
+/// macOS and fallback: `/tmp/expmgr-<uid>`
+#[cfg(unix)]
+fn control_dir() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| cfg!(target_os = "linux") && !d.is_empty());
+    match runtime.map(|d| PathBuf::from(d).join("expmgr-ssh")) {
+        Some(dir) if socket_path_fits(&dir) => dir,
+        _ => tmp_control_dir(unsafe { libc::getuid() }),
+    }
+}
+
+/// The control directory, 0700 and ours: anyone who can reach a master socket runs commands on its host as us
+#[cfg(unix)]
+async fn ensure_control_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let shown = dir.display();
+    match tokio::fs::DirBuilder::new().mode(0o700).create(dir).await {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("creating the ssh control directory {shown}"));
+        }
+        _ => {}
+    }
+    let meta = tokio::fs::symlink_metadata(dir).await.with_context(|| format!("reading {shown}"))?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        bail!("the ssh control directory {shown} is not a directory of this user; remove it and check again");
+    }
+    if meta.mode() & 0o077 != 0 {
+        let private = std::fs::Permissions::from_mode(0o700);
+        tokio::fs::set_permissions(dir, private).await.with_context(|| format!("making {shown} private"))?;
+    }
+    Ok(())
 }
 
 impl Transport {
-    fn command(&self, argv: &[String]) -> Result<tokio::process::Command> {
+    fn command(&self, argv: &[String]) -> tokio::process::Command {
         let line = shell_line(argv);
         let mut cmd = match self {
             Transport::Ssh { alias } => {
+                let base = ["BatchMode=yes"].iter().chain(&TIMEOUTS);
+                let mut options: Vec<String> = base.map(|o| o.to_string()).collect();
+                // Windows' OpenSSH has no connection sharing: there every command opens its own connection
+                #[cfg(unix)]
+                options.extend([
+                    "ControlMaster=auto".to_string(),
+                    "ControlPersist=10m".to_string(),
+                    format!("ControlPath={}/%C", control_dir().display()),
+                ]);
                 let mut cmd = tokio::process::Command::new("ssh");
-                let control = format!("ControlPath={}/%C", control_dir()?.display());
-                let options = ["BatchMode=yes", "ControlMaster=auto", "ControlPersist=10m", &control];
                 cmd.args(options.iter().flat_map(|o| ["-o", o])).args([alias.as_str(), "--", &line]);
                 cmd
             }
             Transport::Local { root } => {
-                let mut cmd = tokio::process::Command::new("/bin/sh");
+                // `sh` from PATH: /bin/sh does not exist on Windows, where Git for Windows provides it
+                let mut cmd = tokio::process::Command::new("sh");
                 cmd.args(["-c", &line]).current_dir(root);
                 cmd
             }
         };
         cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-        Ok(cmd)
+        cmd
     }
 
     fn name(&self) -> String {
@@ -61,12 +116,12 @@ impl Transport {
     /// Run `argv` on the host and wait for it, at most `timeout` (then it is killed). A failed connection is an
     /// error; a command that ran and failed is an `Output` with its exit code
     pub async fn run(&self, argv: &[String], timeout: Duration) -> Result<Output> {
+        #[cfg(unix)]
         if let Transport::Ssh { .. } = self {
-            let mut dir = tokio::fs::DirBuilder::new();
-            dir.recursive(true).mode(0o700).create(control_dir()?).await?;
+            ensure_control_dir(&control_dir()).await?;
         }
         let what = argv.first().map_or("", String::as_str);
-        let output = self.command(argv)?.output();
+        let output = self.command(argv).output();
         let out = match tokio::time::timeout(timeout, output).await {
             Ok(out) => out.with_context(|| format!("starting `{what}` on {}", self.name()))?,
             Err(_) => {
@@ -106,11 +161,44 @@ mod tests {
     fn ssh_command_shares_connections_and_passes_one_quoted_line() {
         let ssh = Transport::Ssh { alias: "gpu1".into() };
         let argv: Vec<String> = ["echo", "a b", "it's"].map(String::from).to_vec();
-        let a = args(&ssh.command(&argv).unwrap());
-        let control = format!("ControlPath={}/%C", control_dir().unwrap().display());
-        let options = ["BatchMode=yes", "ControlMaster=auto", "ControlPersist=10m", control.as_str()];
-        assert_eq!(a[..8], options.iter().flat_map(|o| ["-o", o]).collect::<Vec<_>>()[..]);
-        assert_eq!(a[8..], ["gpu1", "--", r"'echo' 'a b' 'it'\''s'"]);
+        let a = args(&ssh.command(&argv));
+        let mut options = vec!["BatchMode=yes", "ConnectTimeout=30", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+        #[cfg(unix)]
+        let control = format!("ControlPath={}/%C", control_dir().display());
+        #[cfg(unix)]
+        options.extend(["ControlMaster=auto", "ControlPersist=10m", control.as_str()]);
+        let n = 2 * options.len();
+        assert_eq!(a[..n], options.iter().flat_map(|o| ["-o", o]).collect::<Vec<_>>()[..]);
+        assert_eq!(a[n..], ["gpu1", "--", r"'echo' 'a b' 'it'\''s'"]);
+    }
+
+    /// A socket path stays under the limit in the directory this machine uses and in the fallback of any user
+    #[cfg(unix)]
+    #[test]
+    fn control_socket_paths_fit() {
+        for dir in [control_dir(), tmp_control_dir(u32::MAX)] {
+            assert!(socket_path_fits(&dir), "{}", dir.display());
+        }
+        assert!(!socket_path_fits(&PathBuf::from("/").join("x".repeat(46))));
+    }
+
+    /// The control directory is made private, an existing one is tightened, and one that is not ours is refused
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ctl");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        ensure_control_dir(&dir).await.unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_control_dir(&dir).await.unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let err = ensure_control_dir(&link).await.unwrap_err().to_string();
+        assert!(err.contains("not a directory of this user"), "{err}");
     }
 
     /// The line survives a real shell: every element arrives as it was, through `Local` (which runs it like sshd)

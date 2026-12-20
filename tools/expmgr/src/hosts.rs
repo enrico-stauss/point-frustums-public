@@ -26,20 +26,32 @@ pub struct Host {
     pub last_status: Option<Value>,
 }
 
-/// An alias goes to ssh as its destination: a leading '-' would be read as an option
+/// An alias goes to ssh as its destination: a leading '-' would be read as an option. `local` is the id of the
+/// executor on this machine, which a host must not shadow
 pub fn validate_alias(alias: &str) -> Result<()> {
     let ok = alias.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     if alias.is_empty() || alias.starts_with('-') || !ok {
         bail!("host alias {alias:?}: use the name of a Host entry in ~/.ssh/config (letters, digits, '.', '_', '-')");
     }
+    if alias.eq_ignore_ascii_case("local") {
+        bail!("host alias {alias:?} is taken by this machine's executor; add a Host entry under another name");
+    }
     Ok(())
 }
 
+/// The workdir goes into shell lines and paths on the host: absolute, and one line
 pub fn validate_workdir(workdir: &str) -> Result<()> {
-    if !workdir.starts_with('/') {
-        bail!("workdir {workdir:?} must be an absolute path on the host, e.g. /nvme/expmgr");
+    if !workdir.starts_with('/') || workdir.chars().any(char::is_control) {
+        bail!("workdir {workdir:?} must be an absolute path on the host without control characters, e.g. /nvme/expmgr");
     }
     Ok(())
+}
+
+fn validate_gpus(gpus: Option<i64>) -> Result<()> {
+    match gpus {
+        Some(n) if n < 1 => bail!("gpus {n}: give at least 1, or leave it out if unknown"),
+        _ => Ok(()),
+    }
 }
 
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status";
@@ -70,23 +82,25 @@ impl Db {
     pub fn add_host(&self, alias: &str, workdir: &str, gpus: Option<i64>) -> Result<()> {
         validate_alias(alias)?;
         validate_workdir(workdir)?;
+        validate_gpus(gpus)?;
         let n = self.conn.execute(
             "INSERT INTO hosts (alias, workdir, gpus) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             params![alias, workdir, gpus],
         )?;
         if n == 0 {
-            bail!("host {alias} exists; change it with PATCH /api/hosts/{alias}, or `expmgr host rm {alias}` first");
+            bail!("host {alias} exists; change it with `expmgr host set {alias}`, or remove it with `expmgr host rm`");
         }
         Ok(())
     }
 
-    /// Change the given fields only; false if there is no such host
-    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<i64>) -> Result<bool> {
+    /// Change the given fields only (`gpus`: None keeps it, Some(None) clears it); false if there is no such host
+    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<Option<i64>>) -> Result<bool> {
         if let Some(w) = workdir {
             validate_workdir(w)?;
         }
-        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = COALESCE(?3, gpus) WHERE alias = ?1";
-        Ok(self.conn.execute(sql, params![alias, workdir, gpus])? > 0)
+        validate_gpus(gpus.flatten())?;
+        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus) WHERE alias = ?1";
+        Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten()])? > 0)
     }
 
     pub fn delete_host(&self, alias: &str) -> Result<bool> {
@@ -134,14 +148,19 @@ pub async fn probe(transport: &Transport, workdir: &str) -> Result<Value> {
     Ok(parse_probe(&out.stdout))
 }
 
-/// The first word that looks like a version ("git version 2.43.0" → 2.43.0, "release 12.4," → 12.4)
-fn version(text: &str) -> Option<String> {
-    text.split([' ', ',', '\n'])
-        .find(|w| {
-            let numeric = w.chars().all(|c| c.is_ascii_digit() || c == '.');
-            numeric && w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.')
-        })
-        .map(String::from)
+/// The first version-like word after a tool's own marker words, e.g. ["git", "version"] in "git version 2.43.0", or
+/// ["release"] in nvcc's "Cuda compilation tools, release 12.4, V12.4.131"; None without the marker. The marker
+/// keeps other numbers out (a date, openrsync's "protocol version 29")
+fn version(text: &str, marker: &[&str]) -> Option<String> {
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+    let at = words.windows(marker.len()).position(|w| w == marker)?;
+    let looks_like_version = |w: &&str| {
+        let numeric = w.chars().all(|c| c.is_ascii_digit() || c == '.');
+        numeric && w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.')
+    };
+    // "v3.4.1" (rsync built from git) is a version too
+    let mut after = words[at + marker.len()..].iter().map(|w| w.strip_prefix('v').unwrap_or(w));
+    after.find(looks_like_version).map(String::from)
 }
 
 /// The probe's output as the host's status: GPUs (name, compute capability, memory), the driver, `cuda_arch` for
@@ -167,11 +186,11 @@ pub fn parse_probe(stdout: &str) -> Value {
         "gpus": gpus,
         "driver": rows.iter().find(|f| f.len() == 4).map(|f| f[2]),
         "cuda_arch": if archs.is_empty() { None } else { Some(archs.join(";")) },
-        "nvcc": version(section("nvcc")),
-        "git": version(section("git")),
-        "uv": version(section("uv")),
-        "python3": version(section("python3")),
-        "rsync": version(section("rsync")),
+        "nvcc": version(section("nvcc"), &["release"]),
+        "git": version(section("git"), &["git", "version"]),
+        "uv": version(section("uv"), &["uv"]),
+        "python3": version(section("python3"), &["Python"]),
+        "rsync": version(section("rsync"), &["rsync", "version"]),
         "disk_free_gb": free_kib.map(|k| (k / 1024.0 / 1024.0 * 10.0).round() / 10.0),
     })
 }
@@ -217,6 +236,21 @@ mod tests {
                               "python3": "3.11.13", "rsync": "3.2.3", "disk_free_gb": 185.7});
         assert_eq!(without_gpus(colab), expected);
         assert_eq!(parse_probe("")["gpus"], json!([]));
+
+        // CRLF line endings (a Windows-side relay) parse the same
+        assert_eq!(parse_probe(&GPU_VM.replace('\n', "\r\n")), parse_probe(GPU_VM));
+    }
+
+    /// A date or another number before the version does not pass for it
+    #[test]
+    fn versions_come_after_each_tools_marker() {
+        let probe = "@@ nvcc\r\nBuilt on 2024.03.28\r\nCuda compilation tools, release 12.4, V12.4.131\r\n\
+            @@ git\r\nwarning: 2024.06.01\tconfig is deprecated\r\ngit version 2.45.0\r\n\
+            @@ uv\nuv 0.9.2 (Homebrew 2025.10.10)\n@@ python3\nPython 3.12.1\n\
+            @@ rsync\nrsync  version v3.4.1  protocol version 32\n";
+        let v = parse_probe(probe);
+        let got = ["nvcc", "git", "uv", "python3", "rsync"].map(|k| v[k].clone());
+        assert_eq!(got, [json!("12.4"), json!("2.45.0"), json!("0.9.2"), json!("3.12.1"), json!("3.4.1")]);
     }
 
     /// The script runs in a real shell (here: this machine, through `Local`) and its output parses
@@ -237,11 +271,18 @@ mod tests {
         let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
         db.add_host("gpu1", "/nvme/expmgr", Some(4)).unwrap();
         assert!(db.add_host("gpu1", "/other", None).unwrap_err().to_string().contains("exists"));
-        for (alias, workdir) in [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("gpu2", "relative")] {
+        let refused = [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("local", "/w"), ("gpu2", "rel"), ("gpu2", "/a\nb")];
+        for (alias, workdir) in refused {
             assert!(db.add_host(alias, workdir, None).is_err(), "{alias} {workdir}");
         }
-        assert!(db.update_host("gpu1", None, Some(2)).unwrap());
-        assert!(!db.update_host("nope", None, Some(2)).unwrap());
+        assert!(db.add_host("gpu2", "/w", Some(0)).unwrap_err().to_string().contains("at least 1"));
+        assert!(db.update_host("gpu1", None, Some(Some(-1))).is_err());
+        assert!(db.update_host("gpu1", Some("/w\0"), None).is_err());
+        assert!(db.update_host("gpu1", None, Some(None)).unwrap());
+        assert_eq!(db.host("gpu1").unwrap().unwrap().gpus, None);
+        assert!(db.update_host("gpu1", None, Some(Some(2))).unwrap());
+        assert!(db.update_host("gpu1", None, None).unwrap());
+        assert!(!db.update_host("nope", None, Some(Some(2))).unwrap());
         db.host_checked("gpu1", &Ok(parse_probe(COLAB_T4))).unwrap();
         db.host_checked("gpu1", &Err(anyhow::anyhow!("unreachable"))).unwrap();
         let h = db.host("gpu1").unwrap().unwrap();

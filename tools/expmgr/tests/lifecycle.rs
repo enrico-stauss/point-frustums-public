@@ -772,19 +772,27 @@ async fn housekeeping() {
     assert!(!legacy.exists());
 }
 
-/// Hosts through the API: a PATCH changes only what it names, a missing host names the command that adds it, and a
-/// check of an unreachable host fails with the ssh fix and keeps the error as the host's status
+/// Hosts through the API: a PATCH changes only what it names (null clears), a missing host names the command that
+/// adds it, and a check of an unreachable host fails with the ssh fix and keeps the error as the host's status
 #[tokio::test]
 async fn hosts_api() {
+    let ssh = std::process::Command::new("ssh").arg("-V").output();
+    assert!(ssh.is_ok(), "hosts_api needs an ssh client on PATH (e.g. the openssh-client package)");
     let repo = project();
     let h = harness(repo.path()).await;
-    // Fails at connect without DNS (a name lookup may hang for a minute; 0.0.0.0/8 is unroutable)
-    let gone = "0.0.0.1";
+    // ssh exits 255 at once on every OS, without DNS: refused without an sshd, and BatchMode fails the login (no
+    // known host key or no key) with one
+    let gone = "127.0.0.1";
     h.send(Method::POST, "/api/hosts", json!({"alias": gone, "workdir": "/nvme/expmgr", "gpus": 4})).await;
-    let (status, _) = h.call(Method::POST, "/api/hosts", Some(json!({"alias": gone, "workdir": "/x"})), true).await;
+    let (status, v) = h.call(Method::POST, "/api/hosts", Some(json!({"alias": gone, "workdir": "/x"})), true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("expmgr host set 127.0.0.1"), "{v}");
     let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"gpus": 2})).await;
     assert_eq!((host["workdir"].as_str(), host["gpus"].as_i64()), (Some("/nvme/expmgr"), Some(2)));
+    let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"workdir": "/w"})).await;
+    assert_eq!((host["workdir"].as_str(), host["gpus"].as_i64()), (Some("/w"), Some(2)));
+    let host = h.send(Method::PATCH, &format!("/api/hosts/{gone}"), json!({"gpus": null})).await;
+    assert!(host["gpus"].is_null(), "{host}");
     let (status, v) = h.call(Method::POST, "/api/hosts/other/check", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
     assert!(v["error"].as_str().unwrap().contains("expmgr host add other"), "{v}");

@@ -32,7 +32,14 @@ pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResul
 #[derive(Deserialize)]
 pub(super) struct HostPatch {
     workdir: Option<String>,
-    gpus: Option<i64>,
+    /// Omitted: keep; null: clear; a number: set
+    #[serde(default, deserialize_with = "present")]
+    gpus: Option<Option<i64>>,
+}
+
+/// A key that is present, also as null, is Some (serde's `default` makes an omitted one None)
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
 }
 
 /// Changes only the fields it names; the check's fields (cuda_arch, last_seen, last_status) are the server's
