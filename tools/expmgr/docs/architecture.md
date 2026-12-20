@@ -55,7 +55,7 @@ What sits where:
 |---|---|---|
 | Clients | display, input | hold state the server lacks (the UI is a client like the CLI) |
 | Control plane | experiments, queue, jobs, locks, the central DB, recovery | import project code, touch weights or gradients |
-| Executor | starting, polling, signalling and adopting processes | decide what to run or when |
+| Executor | starting, polling (run and member states, `Pending` for a queue of its own), signalling and adopting processes; preparing a place to run, syncing a run's files into its local directory, listing and fetching checkpoints. Picked per run by the id stored with it; its handles are opaque to the core | decide what to run or when |
 | Adapter | the training's command line, config resolution, checkpoint entries, resume argument, stop signal | scheduling |
 | Data plane | training, writing its own `metrics.db` (one writer: global rank 0) | talk to the server (the server reads the file) |
 
@@ -176,7 +176,7 @@ map.
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
-| Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`) |
+| Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
 | Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs.rs`, `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs` |

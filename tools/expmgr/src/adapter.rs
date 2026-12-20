@@ -423,11 +423,11 @@ impl Checkpoints {
             .collect()
     }
 
-    /// The newest complete entry of a run directory
-    pub fn newest(&self, run_dir: &Path) -> Option<Ckpt> {
+    /// The newest complete one of a run's entries
+    pub fn newest(&self, entries: Vec<Ckpt>) -> Option<Ckpt> {
         let preferred = |c: &Ckpt| self.prefer.as_deref().is_some_and(|p| Path::new(&c.rel).file_name().is_some_and(|n| n == p));
         let mut best: Option<Ckpt> = None;
-        for c in self.list(run_dir).into_iter().filter(|c| c.complete) {
+        for c in entries.into_iter().filter(|c| c.complete) {
             let better = best.as_ref().is_none_or(|b| match self.newest {
                 Newest::Step => (c.step, c.mtime) > (b.step, b.mtime),
                 Newest::Mtime => c.mtime > b.mtime + 1.0 || ((c.mtime - b.mtime).abs() <= 1.0 && preferred(&c) && !preferred(b)),
@@ -555,7 +555,7 @@ mod tests {
         let lightning = Adapter::defaults(Kind::LightningCli).checkpoints;
         let found = lightning.list(run);
         assert_eq!(found.iter().map(|c| c.step).collect::<Vec<_>>(), [Some(8), None]);
-        assert!(lightning.newest(run).unwrap().rel.ends_with("last.ckpt"), "same time: last.ckpt");
+        assert!(lightning.newest(lightning.list(run)).unwrap().rel.ends_with("last.ckpt"), "same time: last.ckpt");
 
         write("ckpt/step_10/state.npy");
         write("ckpt/step_10/COMMITTED");
@@ -570,7 +570,7 @@ mod tests {
         };
         let found = dirs.list(run);
         assert_eq!(found.iter().map(|c| (c.rel.as_str(), c.bytes, c.complete)).collect::<Vec<_>>(), [("ckpt/step_10", 6, true), ("ckpt/step_20", 3, false)]);
-        assert_eq!(dirs.newest(run).unwrap().step, Some(10));
+        assert_eq!(dirs.newest(dirs.list(run)).unwrap().step, Some(10));
     }
 
     #[test]

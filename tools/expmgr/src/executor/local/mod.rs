@@ -2,12 +2,13 @@
 //! its exit code in `<log>.exit`; the handle is the waiter's pid. On Unix the waiter is a shell in its own session
 //! (`unix`), on Windows the expmgr binary itself (`expmgr __wait`, see `windows`). Adoption and polling are common.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
-use super::{BoxFuture, Ckpt, Executor, Handle, ProcSpec, RunState, Signal, exit_path};
-use crate::db::now;
+use super::{BoxFuture, Ckpt, Executor, Handle, LaunchSpec, Poll, ProcSpec, RunState, Signal, exit_path};
+use crate::db::{Experiment, now};
 use crate::procs;
 
 #[cfg(unix)]
@@ -18,6 +19,20 @@ use unix as sys;
 pub mod windows;
 #[cfg(windows)]
 use windows as sys;
+
+/// What identifies a local process (the id of its `Handle`; the field names are those of stored handles): the waiter's
+/// pid, and where its records are
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LocalId {
+    pid: i64,
+    /// The boot of the machine it was started in (a pid of an earlier boot is not the process); empty if unknown
+    #[serde(default)]
+    boot_id: String,
+    /// A training's run directory (empty for a job)
+    #[serde(default)]
+    run_dir: String,
+    log: String,
+}
 
 pub struct LocalExecutor {
     /// Wrap processes that keep the machine awake in `caffeinate -i -s` (macOS)
@@ -89,14 +104,15 @@ impl Executor for LocalExecutor {
             }
             argv.extend(p.argv.iter().cloned());
             let pid = sys::spawn(p, &argv).await?;
-            Ok(Handle {
-                executor: self.id().into(),
-                pid,
-                boot_id: boot_id(),
-                started: now(),
-                run_dir: String::new(),
-                log: p.log.display().to_string(),
-            })
+            Handle::new(self.id(), now(), LocalId { pid, boot_id: boot_id(), run_dir: String::new(), log: p.log.display().to_string() })
+        })
+    }
+
+    fn launch<'a>(&'a self, _e: &'a Experiment, s: &'a LaunchSpec) -> BoxFuture<'a, Result<Handle>> {
+        Box::pin(async move {
+            let h = self.spawn(&s.proc).await?;
+            let id = LocalId { run_dir: s.run_dir.display().to_string(), ..h.id()? };
+            Handle::new(self.id(), h.started, id)
         })
     }
 
@@ -113,31 +129,57 @@ impl Executor for LocalExecutor {
             }
             let pid = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
             let run_dir = log.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            Some(Handle { executor: self.id().into(), pid, boot_id: boot_id(), started, run_dir, log: log.display().to_string() })
+            Handle::new(self.id(), started, LocalId { pid, boot_id: boot_id(), run_dir, log: log.display().to_string() }).ok()
         })
     }
 
-    fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, RunState> {
+    fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Poll> {
         Box::pin(async move {
-            let same_boot = same_boot(&h.boot_id, procs::boot_time());
-            if same_boot && procs::training_alive(Some(h.pid), Some(h.started)) {
+            let Ok(id) = h.id::<LocalId>() else { return Poll::single(RunState::Gone { exit: None }) };
+            let same_boot = same_boot(&id.boot_id, procs::boot_time());
+            Poll::single(if same_boot && procs::training_alive(Some(id.pid), Some(h.started)) {
                 RunState::Alive
             } else {
-                RunState::Gone { exit: read_exit(Path::new(&h.log)) }
-            }
+                RunState::Gone { exit: read_exit(Path::new(&id.log)) }
+            })
         })
     }
 
     fn signal<'a>(&'a self, h: &'a Handle, sig: Signal) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(sys::signal(h, sig))
+        Box::pin(async move { sys::signal(&h.id()?, h.started, sig).await })
     }
 
     fn signal_main<'a>(&'a self, h: &'a Handle, sig: Signal) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(sys::signal_main(h, sig))
+        Box::pin(async move { sys::signal_main(&h.id()?, h.started, sig).await })
+    }
+
+    /// The run writes into its local directory already
+    fn sync<'a>(&'a self, _h: &'a Handle, _local_dir: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
-        Box::pin(async move { Ok(rule.list(Path::new(&h.run_dir))) })
+        Box::pin(async move {
+            let (run_dir, rule) = (PathBuf::from(h.id::<LocalId>()?.run_dir), rule.clone());
+            // A directory walk: off the async threads
+            Ok(tokio::task::spawn_blocking(move || rule.list(&run_dir)).await?)
+        })
+    }
+
+    /// The entry is in the run directory already, which is `local_dir`
+    fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, local_dir: &'a Path) -> BoxFuture<'a, Result<PathBuf>> {
+        Box::pin(async move { Ok(local_dir.join(rel)) })
+    }
+
+    fn describe(&self, h: &Handle) -> String {
+        h.id::<LocalId>().map_or_else(|_| "unknown process".into(), |id| format!("pid {}", id.pid))
+    }
+
+    /// Recognised by their process group (on Windows: the waiter they run under), led by the handle's pid
+    fn external_processes(&self, ours: &[Handle], m: &crate::manifest::Manifest) -> Vec<procs::TrainingProcess> {
+        let ours: std::collections::HashSet<i64> =
+            ours.iter().filter_map(|h| h.id::<LocalId>().ok()).map(|id| procs::pgid_of(id.pid)).collect();
+        procs::training_processes(m).into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
     }
 }
 
@@ -147,7 +189,7 @@ mod tests {
 
     pub(super) async fn wait_gone(ex: &LocalExecutor, h: &Handle) -> Option<i32> {
         for _ in 0..200 {
-            if let RunState::Gone { exit } = ex.poll(h).await {
+            if let RunState::Gone { exit } = ex.poll(h).await.state {
                 return exit;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -158,11 +200,12 @@ mod tests {
     /// Until the process wrote `ready` into its log (false if it ended first)
     #[cfg_attr(unix, allow(dead_code))]
     pub(super) async fn wait_ready(ex: &LocalExecutor, h: &Handle) -> bool {
+        let log = h.id::<LocalId>().unwrap().log;
         for _ in 0..200 {
-            if std::fs::read_to_string(&h.log).unwrap_or_default().contains("ready") {
+            if std::fs::read_to_string(&log).unwrap_or_default().contains("ready") {
                 return true;
             }
-            if matches!(ex.poll(h).await, RunState::Gone { .. }) {
+            if matches!(ex.poll(h).await.state, RunState::Gone { .. }) {
                 return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -193,7 +236,7 @@ mod tests {
             let h = LocalExecutor::new(false).spawn(&spec(dir.path(), "sleep 0.3; echo \"out $TOY\"; exit 7")).await.unwrap();
             assert!(!dir.path().join("run.log.exit").exists(), "the record of an earlier run is removed");
             // Detached: re-parented (not a child of this process)
-            let ppid = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &h.pid.to_string()]).output().unwrap();
+            let ppid = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &h.id::<LocalId>().unwrap().pid.to_string()]).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&ppid.stdout).trim(), "1");
             // As after a restart of the server: another executor, the stored handle
             let stored: Handle = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
@@ -206,7 +249,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ex = LocalExecutor::new(false);
             let h = ex.spawn(&spec(dir.path(), "sleep 30")).await.unwrap();
-            assert_eq!(ex.poll(&h).await, RunState::Alive);
+            assert_eq!(ex.poll(&h).await, Poll::single(RunState::Alive), "one member, alive");
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(ex.signal(&h, Signal::Term).await.unwrap());
             assert_eq!(wait_gone(&ex, &h).await, Some(Signal::Term.exit_code()));
@@ -216,8 +259,9 @@ mod tests {
             ex.signal(&h, Signal::Kill).await.unwrap();
             assert_eq!(wait_gone(&ex, &h).await, None);
             // A process of an earlier boot is gone, whatever runs under its pid now
-            let earlier = Handle { boot_id: "1".into(), pid: std::process::id() as i64, ..h };
-            assert!(matches!(ex.poll(&earlier).await, RunState::Gone { .. }));
+            let id = LocalId { boot_id: "1".into(), pid: std::process::id() as i64, ..h.id().unwrap() };
+            let earlier = Handle::new("local", h.started, id).unwrap();
+            assert!(matches!(ex.poll(&earlier).await.state, RunState::Gone { .. }));
         }
 
         #[tokio::test]
@@ -249,7 +293,7 @@ mod tests {
                     ready = true;
                     break;
                 }
-                if matches!(ex.poll(&h).await, RunState::Gone { .. }) {
+                if matches!(ex.poll(&h).await.state, RunState::Gone { .. }) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -282,18 +326,30 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("lightning_logs/version_0/checkpoints")).unwrap();
         std::fs::write(dir.path().join("lightning_logs/version_0/checkpoints/last.ckpt"), "abc").unwrap();
         std::fs::write(dir.path().join("run.log"), "").unwrap();
-        let h = Handle {
-            executor: "local".into(),
-            pid: 0,
-            boot_id: String::new(),
-            started: 0.0,
-            run_dir: dir.path().display().to_string(),
-            log: String::new(),
-        };
+        let h = Handle::new("local", 0.0, LocalId { run_dir: dir.path().display().to_string(), ..Default::default() }).unwrap();
         let rule = crate::adapter::Adapter::defaults(crate::adapter::Kind::LightningCli).checkpoints;
         let c = LocalExecutor::new(false).checkpoints(&h, &rule).await.unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].rel.as_str(), c[0].bytes), ("lightning_logs/version_0/checkpoints/last.ckpt", 3));
+    }
+
+    /// A handle as servers stored it before handles were opaque (`experiments.executor_state` of a live DB)
+    #[tokio::test]
+    async fn handles_stored_before_they_were_opaque_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        std::fs::write(exit_path(&log), "7\n").unwrap();
+        let stored = serde_json::json!({"executor": "local", "pid": 2147483000_i64, "boot_id": "1795809442",
+            "started": 1797000000.5, "run_dir": dir.path().display().to_string(), "log": log.display().to_string()});
+        let h: Handle = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!((h.executor.as_str(), h.started), ("local", 1797000000.5));
+        let ex = LocalExecutor::new(false);
+        assert_eq!(ex.describe(&h), "pid 2147483000");
+        assert_eq!(ex.poll(&h).await.state, RunState::Gone { exit: Some(7) }, "its exit file is read by the stored log");
+        assert_eq!(serde_json::to_value(&h).unwrap(), stored, "stored again in the same shape");
+        // Rows of the first handles had no boot id or run dir
+        let h: Handle = serde_json::from_str(r#"{"executor":"local","pid":1,"started":1.0,"log":"/x/run.log"}"#).unwrap();
+        assert_eq!(h.id::<LocalId>().unwrap().run_dir, "");
     }
 
     #[tokio::test]
@@ -312,7 +368,7 @@ mod tests {
         let ex = LocalExecutor::new(false);
         // Coarse filesystem / kernel mtime tick slightly behind `since`: still adopted
         let adopted = ex.adopt(&log, mtime + 0.5).await;
-        assert_eq!(adopted.as_ref().map(|h| h.pid), Some(12345), "coarse mtime should be adopted");
+        assert_eq!(adopted.map(|h| h.id::<LocalId>().unwrap().pid), Some(12345), "coarse mtime should be adopted");
         // Truly stale pre-launch waiter file: rejected
         assert!(ex.adopt(&log, mtime + 5.0).await.is_none(), "stale waiter file must be rejected");
         assert!(ex.adopt(&log, f64::INFINITY).await.is_none(), "unknown since must not adopt");

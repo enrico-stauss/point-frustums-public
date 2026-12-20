@@ -119,6 +119,7 @@ def test_launch_end_to_end(tmp_path):
     assert meta["status"] == "finished" and meta["exit_code"] == 0
     assert meta["schedule"]["max_epochs"] == 2 and meta["schedule"]["num_training_batches"] == 8
     assert "toy.ToyModel" in meta["config"]
+    assert meta["executor"] == {"name": "local", "accelerator": "cpu", "gpus": 0, "gpu_name": None}
     kinds = [k for (k,) in rows(db, "SELECT kind FROM events ORDER BY rowid")]
     assert kinds[0] == "fit_start" and kinds[-1] == "fit_end" and kinds.count("val_end") == 2
     tags = {t for (t,) in rows(db, "SELECT name FROM tags")}

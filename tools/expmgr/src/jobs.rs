@@ -192,10 +192,8 @@ impl App {
         let run_dir = e.run_path()?;
         let ckpt = match ckpt.filter(|c| !c.is_empty()) {
             Some(c) => {
-                let path = crate::files::canonicalize(&run_dir.join(c)).with_context(|| format!("checkpoint {c}"))?;
-                if !path.starts_with(crate::files::canonicalize(&run_dir)?) || !c.ends_with(".ckpt") {
-                    bail!("the checkpoint must be a .ckpt file inside the run directory");
-                }
+                let path = crate::files::canonicalize(&self.fetch_checkpoint(&e, c).await?).with_context(|| format!("checkpoint {c}"))?;
+                ensure!(path.starts_with(crate::files::canonicalize(&run_dir)?), "the checkpoint {c} resolves outside the run directory of {name}");
                 Some(path)
             }
             None => None,
@@ -233,7 +231,7 @@ impl App {
     /// the placeholders known before the job exists
     async fn prepare_job(&self, req: &JobRequest) -> Result<(JobDef, Target, Value, Vars)> {
         let def = self.manifest().job(&req.kind).cloned().with_context(|| format!("no job kind {:?} in {}", req.kind, crate::manifest::FILE))?;
-        ensure!(def.executor == self.executor.id(), "job {}: executor {:?} is not available", def.kind, def.executor);
+        self.executors.get(&def.executor).with_context(|| format!("job {}", def.kind))?;
         match def.scope {
             Scope::Global => ensure!(req.experiment.is_none() && req.ckpt.is_none(), "job {} takes no experiment", def.kind),
             Scope::Experiment => ensure!(req.experiment.is_some() && req.ckpt.is_none(), "job {} needs an experiment (and no checkpoint)", def.kind),
@@ -417,7 +415,9 @@ impl App {
     // --- built-in and common -------------------------------------------------------------------------------------------
     /// Queue a job whose spec its caller built (`datasets.describe`): the runner fills in its files and environment
     pub fn submit_job(&self, mut spec: JobSpec) -> Result<i64> {
-        spec.executor = self.executor.id().to_string();
+        if spec.executor.is_empty() {
+            spec.executor = "local".into();
+        }
         let id = self.db().job_insert(spec.experiment.as_deref(), &spec.kind, spec.slot.as_deref(), &spec.executor, &json!({}))?;
         self.register_job(id, Ok(spec))
     }
@@ -454,6 +454,11 @@ impl App {
         serde_json::from_value(j.executor_state.clone()?).ok()
     }
 
+    /// The executor of a started job; one this server lacks is logged, and the job keeps its slot (it may run on)
+    fn job_executor(&self, j: &Job) -> Option<Arc<dyn crate::executor::Executor>> {
+        self.executors.get(&j.executor).inspect_err(|err| tracing::error!("job {}: {err:#}", j.id)).ok()
+    }
+
     // --- runner --------------------------------------------------------------------------------------------------------
     pub async fn job_runner(self: Arc<Self>) {
         if let Err(e) = self.recover_jobs().await {
@@ -474,13 +479,14 @@ impl App {
     /// by its log if the executor finds one started since; only if not, the job failed. Before, such a job was failed
     /// while its process could run on, and its locks were released for a second writer of the same data
     async fn recover_jobs(&self) -> Result<()> {
-        let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
+        let jobs = self.db().detached_jobs()?;
         for j in jobs.iter().filter(|j| j.executor_state.is_none()) {
             let (Some(started), Some(spec)) = (j.started, Self::job_spec(j)) else { continue };
-            match self.executor.adopt(&spec.log, started).await {
+            let Some(x) = self.job_executor(j) else { continue };
+            match x.adopt(&spec.log, started).await {
                 Some(h) => {
                     self.db().job_started(j.id, &serde_json::to_value(&spec)?, &serde_json::to_value(&h)?, h.started)?;
-                    tracing::warn!("job {} ({}): adopted its process (pid {}), started before the server went down", j.id, spec.kind, h.pid);
+                    tracing::warn!("job {} ({}): adopted its process ({}), started before the server went down", j.id, spec.kind, x.describe(&h));
                 }
                 None => self.db().job_finish(j.id, "failed", "(server restarted while starting it; no process was found)", None)?,
             }
@@ -496,20 +502,27 @@ impl App {
                 pending.push(j);
                 continue;
             };
-            let result = match self.executor.poll(&h).await {
-                RunState::Gone { exit } => self.finish_job(j, &h, exit).await.map(|()| {
+            let Some(x) = self.job_executor(j) else { continue };
+            let state = x.poll(&h).await.state;
+            if matches!(state, RunState::Alive | RunState::Gone { .. }) {
+                if let Err(err) = x.sync(&h, &self.jobs_dir()).await {
+                    tracing::warn!("job {}: sync: {err:#}", j.id);
+                }
+            }
+            let result = match state {
+                RunState::Gone { exit } => self.finish_job(j, &*x, &h, exit).await.map(|()| {
                     finished.insert(j.id);
                 }),
                 RunState::Alive => {
                     let kill_after = Self::job_spec(j).map_or(5, |s| s.kill_after_s) as f64;
                     if j.cancelled_at.is_some_and(|t| now() >= t + kill_after) {
-                        self.executor.signal(&h, Signal::Kill).await.map(|_| ())
+                        x.signal(&h, Signal::Kill).await.map(|_| ())
                     } else {
                         Ok(())
                     }
                 }
-                // A host that does not answer keeps its slot; its job is not lost
-                RunState::Unreachable { .. } => Ok(()),
+                // A host that does not answer, or a queue of the executor's own: the job keeps its slot
+                RunState::Unreachable { .. } | RunState::Pending { .. } => Ok(()),
             };
             if let Err(err) = result {
                 tracing::error!("job {}: {err:#}", j.id);
@@ -521,7 +534,7 @@ impl App {
     /// Finish the jobs whose process ended, escalate cancels, and start waiting jobs whose slot is free. An error with
     /// one job is logged and the others go on (it would otherwise stop every later job from finishing or starting)
     pub async fn jobs_tick(self: &Arc<Self>) -> Result<()> {
-        let jobs: Vec<Job> = self.db().detached_jobs()?.into_iter().filter(|j| j.executor == self.executor.id()).collect();
+        let jobs: Vec<Job> = self.db().detached_jobs()?;
         let (pending, finished) = self.poll_running_jobs(&jobs).await;
         let slots = self.manifest().slots();
         let mut used: HashMap<String, u32> = HashMap::new();
@@ -698,18 +711,19 @@ impl App {
             log: spec.log.clone(),
             keep_awake: false,
         };
-        let handle = self.executor.spawn(&proc).await?;
+        let x = self.executors.get(&j.executor)?;
+        let handle = x.spawn(&proc).await?;
         self.db().job_started(id, &serde_json::to_value(&spec)?, &serde_json::to_value(&handle)?, handle.started)?;
-        tracing::info!("job {id} ({}) started (pid {})", spec.kind, handle.pid);
+        tracing::info!("job {id} ({}) started ({})", spec.kind, x.describe(&handle));
         // Cancelled while it was being started
         if self.db().job(id)?.is_some_and(|j| j.cancelled_at.is_some()) {
-            self.executor.signal_main(&handle, Signal::Term).await?;
+            x.signal_main(&handle, Signal::Term).await?;
         }
         Ok(())
     }
 
     /// The process ended: the status from its exit code and a cancel request, its log and result
-    async fn finish_job(&self, j: &Job, h: &Handle, exit: Option<i32>) -> Result<()> {
+    async fn finish_job(&self, j: &Job, x: &dyn crate::executor::Executor, h: &Handle, exit: Option<i32>) -> Result<()> {
         let spec = Self::job_spec(j).unwrap_or_default();
         let cancelled = j.cancelled_at.is_some() || exit == Some(3);
         let status = match exit {
@@ -730,7 +744,7 @@ impl App {
                 let _ = std::fs::remove_file(format!("{}.partial", out.display()));
             }
             // Workers that outlived the job's process
-            let _ = self.executor.signal(h, Signal::Kill).await;
+            let _ = x.signal(h, Signal::Kill).await;
         }
         let result = read_json(&spec.result);
         self.db().job_finish(j.id, status, &log, result.as_ref())?;
@@ -749,7 +763,7 @@ impl App {
         ensure!(j.spec.is_some(), "job {id} ({}) runs inside the server and cannot be cancelled", j.kind);
         self.db().job_cancel_requested(id)?;
         if let Some(h) = Self::job_handle(&j) {
-            self.executor.signal_main(&h, Signal::Term).await?;
+            self.executors.get(&j.executor)?.signal_main(&h, Signal::Term).await?;
             return Ok("stopping".into());
         }
         if self.job_starting.lock().unwrap().contains(&id) {
@@ -764,7 +778,8 @@ impl App {
         Ok("cancelled".into())
     }
 
-    /// The progress of a running detached job: {started: null, waiting?} until it runs, then {started} with what the
+    /// The progress of a running detached job (its files are in the local jobs directory for every executor: `sync`
+    /// brings a remote job's there): {started: null, waiting?} until it runs, then {started} with what the
     /// job reports (done, total, unit, phase, message, safe_to_cancel) and the rate and time left derived from it
     pub fn job_progress(&self, j: &Job) -> Option<Value> {
         let spec = Self::job_spec(j)?;

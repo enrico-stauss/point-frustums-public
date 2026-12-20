@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetCurrentProcess, PROCESS_TERMINATE, TerminateProcess,
 };
 
-use super::{pid_path, read_pids, waiter_path};
-use crate::executor::{Handle, ProcSpec, Signal, exit_path};
+use super::{LocalId, pid_path, read_pids, waiter_path};
+use crate::executor::{ProcSpec, Signal, exit_path};
 use crate::procs::{self, windows::Owned, windows::wide};
 
 /// The hidden subcommand that waits for a process
@@ -139,9 +139,9 @@ async fn send_break(console: i64, group: i64) -> Result<bool> {
 
 /// Kill: the job (else the process alone); the others: a console break to the process's group, through the waiter's
 /// console (else, once the waiter ended, the process's own)
-pub(super) async fn signal(h: &Handle, sig: Signal) -> Result<bool> {
+pub(super) async fn signal(h: &LocalId, started: f64, sig: Signal) -> Result<bool> {
     let log = Path::new(&h.log);
-    let waiter = procs::training_alive(Some(h.pid), Some(h.started));
+    let waiter = procs::training_alive(Some(h.pid), Some(started));
     let child = live_child(log);
     if sig == Signal::Kill {
         return Ok((waiter && terminate_job(h.pid)) || child.is_some_and(terminate));
@@ -155,10 +155,10 @@ pub(super) async fn signal(h: &Handle, sig: Signal) -> Result<bool> {
 }
 
 /// A break always reaches the whole group (the process's workers too); only Kill can take the process alone
-pub(super) async fn signal_main(h: &Handle, sig: Signal) -> Result<bool> {
+pub(super) async fn signal_main(h: &LocalId, started: f64, sig: Signal) -> Result<bool> {
     match live_child(Path::new(&h.log)) {
         Some(child) if sig == Signal::Kill => Ok(terminate(child)),
-        _ => signal(h, sig).await,
+        _ => signal(h, started, sig).await,
     }
 }
 
@@ -268,7 +268,7 @@ fn break_main(args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::Executor;
+    use crate::executor::{Executor, Handle};
     use crate::executor::RunState;
     use crate::executor::local::LocalExecutor;
     use crate::executor::local::tests::{wait_gone, wait_ready};
@@ -299,7 +299,7 @@ mod tests {
         let h = LocalExecutor::new(false).spawn(&py(dir.path(), script)).await.unwrap();
         assert!(!dir.path().join("run.log.exit").exists(), "the record of an earlier run is removed");
         let waiter = std::fs::read_to_string(dir.path().join("run.log.waiter")).unwrap();
-        assert_eq!(waiter.trim(), h.pid.to_string());
+        assert_eq!(waiter.trim(), h.id::<LocalId>().unwrap().pid.to_string());
         // As after a restart of the server: another executor, the stored handle
         let stored: Handle = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
         assert_eq!(wait_gone(&LocalExecutor::new(false), &stored).await, Some(7));
@@ -313,9 +313,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ex = LocalExecutor::new(false);
         let h = ex.spawn(&py(dir.path(), SLEEPER)).await.unwrap();
-        assert!(wait_ready(&ex, &h).await, "{}", std::fs::read_to_string(&h.log).unwrap_or_default());
+        assert!(wait_ready(&ex, &h).await, "{}", std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default());
         assert!(ex.signal(&h, Signal::Int).await.unwrap());
-        assert_eq!(wait_gone(&ex, &h).await, Some(42), "KeyboardInterrupt: {}", std::fs::read_to_string(&h.log).unwrap_or_default());
+        assert_eq!(wait_gone(&ex, &h).await, Some(42), "KeyboardInterrupt: {}", std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default());
 
         // Without the handler Python dies of the break: STATUS_CONTROL_C_EXIT, read as an interrupt
         let script = "import signal, time\nsignal.signal(signal.SIGBREAK, signal.SIG_DFL)\nprint('ready', flush=True)\ntime.sleep(60)\n";
@@ -335,7 +335,7 @@ mod tests {
                       print('worker', w.pid, flush=True)\nprint('ready', flush=True)\ntime.sleep(60)\n";
         let h = ex.spawn(&py(dir.path(), script)).await.unwrap();
         assert!(wait_ready(&ex, &h).await);
-        let log = std::fs::read_to_string(&h.log).unwrap();
+        let log = std::fs::read_to_string(dir.path().join("run.log")).unwrap();
         let worker: i64 = log.lines().find_map(|l| l.strip_prefix("worker ")).unwrap().trim().parse().unwrap();
         assert!(procs::alive(worker));
         assert!(ex.signal(&h, Signal::Kill).await.unwrap());
@@ -348,8 +348,9 @@ mod tests {
         }
         assert!(!procs::alive(worker), "the worker went with the job");
         // A process of an earlier boot is gone, whatever runs under its pid now
-        let earlier = Handle { boot_id: "1".into(), pid: i64::from(std::process::id()), ..h };
-        assert!(matches!(ex.poll(&earlier).await, RunState::Gone { .. }));
+        let id = LocalId { boot_id: "1".into(), pid: i64::from(std::process::id()), ..h.id().unwrap() };
+        let earlier = Handle::new("local", h.started, id).unwrap();
+        assert!(matches!(ex.poll(&earlier).await.state, RunState::Gone { .. }));
     }
 
     #[tokio::test]
@@ -369,7 +370,7 @@ mod tests {
         let spec = ProcSpec { argv: vec!["expmgr-no-such-program".into()], ..py(dir.path(), "") };
         let h = ex.spawn(&spec).await.unwrap();
         assert_eq!(wait_gone(&ex, &h).await, Some(127));
-        assert!(std::fs::read_to_string(&h.log).unwrap().contains("cannot start expmgr-no-such-program"));
+        assert!(std::fs::read_to_string(dir.path().join("run.log")).unwrap().contains("cannot start expmgr-no-such-program"));
     }
 
     #[test]

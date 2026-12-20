@@ -51,6 +51,16 @@ pub(super) async fn import(State(app): S, body: Option<Json<ImportBody>>) -> Api
 
 pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
     let external = app.external_processes();
+    // Interrupted trainings (resumable) with their newest checkpoint
+    let mut interrupted = vec![];
+    let stopped = app.db().with_status(Status::Interrupted)?;
+    for e in stopped.into_iter().filter(|e| !e.archived) {
+        let ckpt = app.newest_checkpoint(&e).await.unwrap_or_else(|err| {
+            tracing::warn!("{}: checkpoints: {err:#}", e.name);
+            None
+        });
+        interrupted.push(json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.rel.clone()), "checkpoint_time": ckpt.map(|c| c.mtime)}));
+    }
     let queue: Vec<String> = app.db().with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
     let active: Vec<String> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).map(|e| e.name).collect();
     Ok(Json(json!({
@@ -63,11 +73,7 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "queue_hold": app.queue_hold()?,
         // The queue head waits for a job that writes what it reads (locks)
         "queue_waiting": app.queue_waiting().map(|(name, reason)| json!({"experiment": name, "reason": reason})),
-        // Interrupted trainings (resumable) with their newest checkpoint
-        "interrupted": app.db().with_status(Status::Interrupted)?.into_iter().filter(|e| !e.archived).map(|e| {
-            let ckpt = e.run_dir.as_deref().and_then(|d| app.manifest().adapter.checkpoints.newest(Path::new(d)));
-            json!({"name": e.name, "ended": e.ended, "checkpoint": ckpt.as_ref().map(|c| c.rel.clone()), "checkpoint_time": ckpt.map(|c| c.mtime)})
-        }).collect::<Vec<_>>(),
+        "interrupted": interrupted,
         "disk_free": procs::disk_free_bytes(&app.settings.experiments),
         "repo": app.settings.repo,
         "version": env!("CARGO_PKG_VERSION"),

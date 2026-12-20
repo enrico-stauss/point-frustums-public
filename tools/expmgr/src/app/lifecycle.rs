@@ -88,8 +88,15 @@ impl App {
     /// ran on, and could be launched a second time into the same run directory
     async fn adopt_launch(&self, e: &Experiment) -> Result<bool> {
         let Some(run_dir) = e.run_dir.as_deref() else { return Ok(false) };
-        let log = Path::new(run_dir).join("run.log");
-        let Some(handle) = self.executor.adopt(&log, e.queued_at.unwrap_or(f64::INFINITY)).await else { return Ok(false) };
+        // Unknown: the launch fails again with the reason, after the experiment went back to the queue
+        let x = match self.executors.get(&e.executor) {
+            Ok(x) => x,
+            Err(err) => {
+                tracing::error!("{}: {err:#}", e.name);
+                return Ok(false);
+            }
+        };
+        let Some(handle) = x.adopt(&run_log(Path::new(run_dir)), e.queued_at.unwrap_or(f64::INFINITY)).await else { return Ok(false) };
         // A resume's checkpoint was used by this launch (launch removes it after the spawn)
         let mut options = e.options.clone();
         if let Some(o) = options.as_object_mut() {
@@ -101,7 +108,7 @@ impl App {
             &e.name,
             &[
                 ("status", s(status)),
-                ("pid", handle.pid.into()),
+                ("pid", null()),
                 ("started", f(handle.started)),
                 ("ended", null()),
                 ("exit_code", null()),
@@ -112,23 +119,14 @@ impl App {
                 ("options", options.to_string().into()),
             ],
         )?;
-        tracing::warn!("{}: adopted its training (pid {}), started before the server went down", e.name, handle.pid);
+        tracing::warn!("{}: adopted its training ({}), started before the server went down", e.name, x.describe(&handle));
         Ok(true)
-    }
-
-    /// The executor's state of an experiment's training (Gone without a process), remembered for `alive`
-    pub(super) async fn poll(&self, e: &Experiment) -> RunState {
-        let state = match Handle::of(e) {
-            Some(h) => self.executor.poll(&h).await,
-            None => RunState::Gone { exit: None },
-        };
-        self.run_states.lock().unwrap().insert(e.name.clone(), state);
-        state
     }
 
     /// Snapshot, extension, spawn (caller holds the busy mark)
     pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
         let e = self.get(name)?;
+        let x = self.executors.get(&e.executor).with_context(|| format!("{name}: its placement"))?;
         let worktree = e.worktree_dir()?;
         let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
@@ -176,7 +174,7 @@ impl App {
 
         // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
         // adopted by the next one
-        let log = run_dir.join("run.log");
+        let log = run_log(&run_dir);
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
         let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
         let adapter = &self.manifest().adapter;
@@ -187,6 +185,8 @@ impl App {
         let (argv, resume_env) = adapter.train_argv(&vars, resume.as_deref().map(|c| (c, step)))?;
         let mut env: Vec<(String, String)> = self.python_env(&worktree, Some(&run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         env.extend(resume_env);
+        // Recorded in the run meta (A11: where it ran)
+        env.push(("EXPMGR_EXECUTOR".into(), x.id().to_string()));
         if let Some(options) = e.options.as_object() {
             for (k, v) in options {
                 // The server's own variables (resume, paths) are never overridden by an option
@@ -197,8 +197,9 @@ impl App {
         }
         let proc = ProcSpec { argv, cwd: worktree.clone(), env, pass: self.env_pass(), log, keep_awake: true };
         let spec = LaunchSpec { commit: commit.clone(), run_dir: run_dir.clone(), proc };
-        let handle = self.executor.launch(&e, &spec).await?;
-        let pid = handle.pid;
+        x.prepare(&spec, &run_dir.join("build.log")).await?;
+        let handle = x.launch(&e, &spec).await?;
+        let process = x.describe(&handle);
         let handle_json = serde_json::to_string(&handle)?;
         // Check `stop_requested` under the same DB lock that persists the handle: a Stop arriving while spawn was in
         // flight must transition straight to `stopping` instead of being cleared
@@ -208,7 +209,7 @@ impl App {
             let stopping = current.stop_requested;
             let mut fields: Vec<(&str, rusqlite::types::Value)> = vec![
                 ("status", s(if stopping { "stopping" } else { "running" })),
-                ("pid", pid.into()),
+                ("pid", null()),
                 ("started", f(handle.started)),
                 ("ended", null()),
                 ("exit_code", null()),
@@ -234,7 +235,7 @@ impl App {
             self.wake.notify_one();
         }
         tracing::info!(
-            "started {name} (pid {pid}, commit {commit}{}{})",
+            "started {name} ({process}, commit {commit}{}{})",
             resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default(),
             if stopping { ", stop already requested" } else { "" },
         );
@@ -245,7 +246,11 @@ impl App {
     /// A stopping training that still runs: send the signal its stop request has reached by now (the adapter's at once,
     /// SIGTERM after the first grace period, SIGKILL after the second), each once per server process
     pub(super) async fn escalate_stop(&self, e: &Experiment) {
-        let Some(handle) = Handle::of(e) else { return };
+        let (x, handle) = match self.run_of(e) {
+            Ok(Some(run)) => run,
+            Ok(None) => return,
+            Err(err) => return tracing::error!("{}: stop: {err:#}", e.name),
+        };
         // Stopping before this field existed: count from now
         let Some(at) = e.stop_requested_at.or_else(|| self.db().update(&e.name, &[("stop_requested_at", f(now()))]).ok().map(|_| now()))
         else {
@@ -261,7 +266,7 @@ impl App {
         if stage > 0 {
             tracing::warn!("{}: still running {age:.0} s after the stop, sending signal {signal}", e.name);
         }
-        match self.executor.signal(&handle, signal).await {
+        match x.signal(&handle, signal).await {
             Ok(_) => {
                 self.stop_sent.lock().unwrap().insert(e.name.clone(), stage);
             }
@@ -282,7 +287,10 @@ impl App {
         } else if (run_status == "finished" && code.unwrap_or(0) == 0) || (run_status.is_empty() && code == Some(0)) {
             Status::Finished
         } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
-            Status::Interrupted
+            // Lost: the restart policy decides (`none`: interrupted, resumed by hand)
+            match RestartPolicy::of(&e.options).unwrap_or_default() {
+                RestartPolicy::None => Status::Interrupted,
+            }
         } else {
             Status::Failed
         };
@@ -298,7 +306,7 @@ impl App {
                 .and_then(|x| x.data.and_then(|d| d.get("message").and_then(Value::as_str).map(String::from)))
                 .unwrap_or_else(|| {
                     // No exception recorded (e.g. the config was rejected before training): the end of the log
-                    let log = e.run_dir.as_deref().and_then(|d| std::fs::read_to_string(Path::new(d).join("run.log")).ok());
+                    let log = e.run_dir.as_deref().and_then(|d| std::fs::read_to_string(run_log(Path::new(d))).ok());
                     let last: Vec<&str> = log.as_deref().unwrap_or("").lines().filter(|l| !l.trim().is_empty()).collect();
                     let last = last[last.len().saturating_sub(3)..].join("\n");
                     format!("exit code {code:?}: {}", procs::tail(&last, 600))
@@ -427,17 +435,16 @@ impl App {
     /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
     /// gets it as the adapter says (lightning-cli: EXPMGR_RESUME, continued in the same log directory by expmgr.launch).
     /// Returns the checkpoint.
-    pub fn resume(&self, name: &str) -> Result<String> {
+    pub async fn resume(&self, name: &str) -> Result<String> {
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
-        let run_dir = e.run_path()?;
         let adapter = &self.manifest().adapter;
-        let ckpt = adapter
-            .checkpoints
-            .newest(&run_dir)
+        let ckpt = self
+            .newest_checkpoint(&e)
+            .await?
             .with_context(|| format!("{name} has no complete checkpoint to resume from; restart it to train from the beginning"))?;
         ensure!(
             ckpt.step.is_some() || !adapter.resume_needs_step(),
@@ -468,8 +475,8 @@ impl App {
             _ => match self.run_states.lock().unwrap().get(&e.name) {
                 Some(RunState::Alive) => Some(true),
                 Some(RunState::Gone { .. }) => Some(false),
-                Some(RunState::Unreachable { .. }) => None,
-                None => Some(e.status != Status::Preparing && e.pid.is_some()),
+                Some(RunState::Unreachable { .. } | RunState::Pending { .. }) => None,
+                None => Some(e.status != Status::Preparing && e.executor_state.is_some()),
             },
         }
     }
@@ -478,6 +485,7 @@ impl App {
         self.progress_at(e, alive, now())
     }
 
+    /// From the run's `metrics.db` in its local mirror (synced by its executor), for every executor
     pub(super) fn progress_at(&self, e: &Experiment, alive: Option<bool>, at: f64) -> Option<metrics::Progress> {
         let path = e.metrics_db.as_deref()?;
         let mtime = |p: &str| {

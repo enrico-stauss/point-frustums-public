@@ -103,18 +103,17 @@ impl App {
         self.queue_waiting.lock().unwrap().clone()
     }
 
-    /// Training processes that this server did not start
+    /// Training processes that this server did not start, as each executor sees them on its machines
     pub fn external_processes(&self) -> Vec<procs::TrainingProcess> {
-        let ours: HashSet<i64> = self
-            .db()
-            .list(true)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| e.status.active())
-            .filter_map(|e| e.pid)
-            .map(procs::pgid_of)
-            .collect();
-        procs::training_processes(&self.manifest()).into_iter().filter(|p| !ours.contains(&p.pgid)).collect()
+        let active: Vec<Experiment> = self.db().list(true).unwrap_or_default().into_iter().filter(|e| e.status.active()).collect();
+        let m = self.manifest();
+        self.executors
+            .all()
+            .flat_map(|x| {
+                let ours: Vec<Handle> = active.iter().filter(|e| e.executor == x.id()).filter_map(Handle::of).collect();
+                x.external_processes(&ours, &m)
+            })
+            .collect()
     }
 
     /// The queue hold: set after a restart that found interrupted trainings (or by the user); nothing starts while it
@@ -128,7 +127,7 @@ impl App {
     }
 
     /// Lift the hold; with `resume` the interrupted trainings of the hold are resumed first (in their order)
-    pub fn release_queue(&self, resume: bool) -> Result<Value> {
+    pub async fn release_queue(&self, resume: bool) -> Result<Value> {
         let hold = self.queue_hold()?;
         let names: Vec<String> = hold
             .as_ref()
@@ -141,7 +140,7 @@ impl App {
             // Each resume goes to the head of the queue: in reverse, so that the first ends up first
             for name in names.iter().rev() {
                 match self.get(name) {
-                    Ok(e) if e.status == Status::Interrupted => match self.resume(name) {
+                    Ok(e) if e.status == Status::Interrupted => match self.resume(name).await {
                         Ok(ckpt) => resumed.push(json!({"name": name, "checkpoint": ckpt})),
                         Err(err) => errors.push(json!({"name": name, "error": format!("{err:#}")})),
                     },

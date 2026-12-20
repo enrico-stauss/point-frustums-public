@@ -22,6 +22,7 @@ impl App {
             let run = e.run_dir.as_deref().map(PathBuf::from);
             let size = |f: &dyn Fn(&Path) -> bool| run.as_ref().map_or((0, 0), |r| tree_size(r, f));
             let (run_bytes, _) = size(&|_| true);
+            // Disk use of this machine: the local run directory, also the mirror of a run elsewhere (not its executor)
             let entries = run.as_ref().map(|r| self.manifest().adapter.checkpoints.list(r)).unwrap_or_default();
             let (ckpt_bytes, ckpts) = (entries.iter().map(|c| c.bytes).sum::<u64>(), entries.len());
             let (ledger_bytes, ledgers) = size(&|p| p.extension().is_some_and(|x| x == "db") && p.parent().is_some_and(|d| d.ends_with("ledgers")));
