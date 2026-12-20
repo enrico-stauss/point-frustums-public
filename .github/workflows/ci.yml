@@ -20,6 +20,8 @@ env:
 jobs:
   lint:
     name: Lint (pre-commit)
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -44,6 +46,8 @@ jobs:
 
   test:
     name: CPU tests (${{ matrix.os }})
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -64,6 +68,8 @@ jobs:
 
   cuda-build:
     name: CUDA extension build (compile only)
+    # TEMPORARY (#157 debugging): revert before review
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # The CUDA version of torch's PyPI build in uv.lock (cuda-toolkit 13.2)
@@ -100,7 +106,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # TEMPORARY (#157 debugging): revert before review
+        os: [windows-latest]
     defaults:
       run:
         # bash on Windows too (Git's): `$(command -v python)`, and the `sh` that the fake jobs of the tests run
