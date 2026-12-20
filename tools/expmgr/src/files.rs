@@ -46,6 +46,12 @@ pub fn home_dir() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from)
 }
 
+/// A path with the platform's separators: on Windows `/` in a path joined from a slash-separated name (`g/b`,
+/// `training_logs/expmgr`) becomes `\`; unchanged elsewhere
+pub fn native(path: &Path) -> PathBuf {
+    if cfg!(windows) { path.components().collect() } else { path.to_path_buf() }
+}
+
 /// `std::fs::canonicalize`, but on Windows without the verbatim prefix (`\\?\C:\...` becomes `C:\...`) where the
 /// path does not need it: git, Python and shells handle verbatim paths badly, and paths compare with the ones users give
 pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
@@ -121,6 +127,13 @@ mod tests {
     fn relative_paths_use_slashes() {
         let base = std::path::Path::new("run");
         assert_eq!(super::rel_slash(&base.join("ckpt").join("last.ckpt"), base), "ckpt/last.ckpt");
+    }
+
+    #[test]
+    fn native_paths_use_the_platform_separator() {
+        let joined = std::path::Path::new("repo").join("experiments/g/b");
+        let expected = if cfg!(windows) { r"repo\experiments\g\b" } else { "repo/experiments/g/b" };
+        assert_eq!(super::native(&joined).display().to_string(), expected);
     }
 
     #[test]

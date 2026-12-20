@@ -72,10 +72,10 @@ impl Settings {
     fn with_manifest(repo: PathBuf, manifest: Manifest) -> Self {
         let logs = repo.join("training_logs");
         Self {
-            state: repo.join(&manifest.project.state),
-            experiments: repo.join(&manifest.project.experiments),
+            state: crate::files::native(&repo.join(&manifest.project.state)),
+            experiments: crate::files::native(&repo.join(&manifest.project.experiments)),
             legacy_logs: logs.clone(),
-            python: repo.join(&manifest.project.python),
+            python: crate::files::native(&repo.join(&manifest.project.python)),
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
@@ -119,7 +119,7 @@ impl Settings {
     }
 
     pub fn experiment_dir(&self, name: &str) -> PathBuf {
-        self.experiments.join(name)
+        crate::files::native(&self.experiments.join(name))
     }
 
     /// The CLI key, for client commands

@@ -152,10 +152,12 @@ pub fn run_datasets(record: Option<&Value>, current: &[DatasetSnapshot], seen: &
 /// The descriptors a describe job wrote: `descriptors` of its result, else the lines of its output that are absolute
 /// paths of JSON files
 pub fn described_paths(log: &str, result: Option<&Value>) -> Vec<PathBuf> {
+    // Native separators on Windows (a script there may print `C:/x/d.json`), as the paths found by `descriptors` have
+    let native = |p: &str| crate::files::native(Path::new(p));
     if let Some(xs) = result.and_then(|r| r["descriptors"].as_array()) {
-        return xs.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect();
+        return xs.iter().filter_map(|x| x.as_str().map(native)).collect();
     }
-    log.lines().map(str::trim).filter(|l| l.starts_with('/') && l.ends_with(".json")).map(PathBuf::from).collect()
+    log.lines().map(str::trim).filter(|l| (Path::new(l).is_absolute() || Path::new(l).has_root()) && l.ends_with(".json")).map(native).collect()
 }
 
 /// The copies (`uri`) every location of a descriptor names
@@ -439,6 +441,14 @@ mod tests {
         let log = "cwd: /r\n$ python -m describe\nloading\n/r/litdata/a/dataset.json\n  /x/b.json \nrelative.json\n";
         assert_eq!(described_paths(log, None), [PathBuf::from("/r/litdata/a/dataset.json"), PathBuf::from("/x/b.json")]);
         assert_eq!(described_paths(log, Some(&json!({"descriptors": ["/c.json"]}))), [PathBuf::from("/c.json")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_describe_on_windows_names_drive_paths_with_either_separator() {
+        let paths = described_paths("C:/r/litdata/a/dataset.json\nD:\\x\\b.json\n", None);
+        let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(shown, [r"C:\r\litdata\a\dataset.json", r"D:\x\b.json"]);
     }
 
     #[test]

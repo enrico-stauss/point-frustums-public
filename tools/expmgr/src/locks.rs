@@ -170,12 +170,22 @@ pub fn blockers(reads: &[String], writes: &[String], others: &[Holding]) -> Vec<
         for (theirs, access, mine) in [(&o.writes, "writes", reads.iter().chain(&writes).collect::<Vec<_>>()), (&o.reads, "reads", writes.iter().collect())] {
             for t in theirs {
                 if Location::parse(t).is_some_and(|l| mine.iter().any(|m| m.overlaps(&l))) {
-                    out.push(Blocker { holder: o.holder.clone(), location: t.clone(), access });
+                    out.push(Blocker { holder: o.holder.clone(), location: native(t), access });
                 }
             }
         }
     }
     out
+}
+
+/// A location as messages show it: on Windows a local path with native separators (`{repo}/data` expands to
+/// `C:\repo/data`); unchanged elsewhere
+fn native(location: &str) -> String {
+    if cfg!(windows) && matches!(Location::parse(location), Some(Location::Local(_))) {
+        location.replace('/', "\\")
+    } else {
+        location.to_string()
+    }
 }
 
 /// The locations of a job that are none
