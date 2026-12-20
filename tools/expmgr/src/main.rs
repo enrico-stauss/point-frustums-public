@@ -85,6 +85,11 @@ fn main() -> Result<()> {
     if let Some(code) = expmgr::executor::local::windows::helper_main(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    // The commands run on this thread (`block_on`): on Windows its stack is 1 MB, which the CLI's futures overflow;
+    // give them the 8 MB of a Unix main thread
+    #[cfg(windows)]
+    return std::thread::Builder::new().stack_size(8 << 20).spawn(run)?.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+    #[cfg(not(windows))]
     run()
 }
 
