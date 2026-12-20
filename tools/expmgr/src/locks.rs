@@ -178,10 +178,10 @@ pub fn blockers(reads: &[String], writes: &[String], others: &[Holding]) -> Vec<
     out
 }
 
-/// A location as messages show it: on Windows a local path with native separators (`{repo}/data` expands to
-/// `C:\repo/data`); unchanged elsewhere
+/// A location as messages show it: on Windows a drive path with native separators (`{repo}/data` expands to
+/// `C:\repo/data`); a rooted path without a drive (`/data`) as written, and unchanged elsewhere
 fn native(location: &str) -> String {
-    if cfg!(windows) && matches!(Location::parse(location), Some(Location::Local(_))) {
+    if cfg!(windows) && Path::new(location).is_absolute() && matches!(Location::parse(location), Some(Location::Local(_))) {
         location.replace('/', "\\")
     } else {
         location.to_string()
@@ -489,6 +489,13 @@ mod tests {
         assert!(blockers(&[], &["/work/pf/litdata/nuscenes-trainval-v2".into()], &exp).is_empty());
         // Reading what a training reads is fine
         assert!(blockers(&["/work/pf/litdata/nuscenes-trainval-lidar".into()], &[], &exp).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_paths_in_lock_messages_use_backslashes() {
+        let writer = [Holding { holder: Holder::Job(3, "w".into()), reads: vec![], writes: vec![r"C:\repo/data".into()] }];
+        assert_eq!(blockers(&[r"C:\repo\data\x".into()], &[], &writer)[0].to_string(), r"job 3 (w) writes C:\repo\data");
     }
 
     #[test]
