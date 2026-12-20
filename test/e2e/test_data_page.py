@@ -124,12 +124,30 @@ def _js(code: str) -> dict:
     return {"eval": code, "settle": 0.3}
 
 
+def _when(selector: str, action: str, timeout: float = 30) -> dict:
+    """A step that waits until `selector` matches (the page renders the card once its data arrived, which a fixed
+    settle after the page load does not always cover), then evaluates `action` with the element as `el`. Without it
+    the result says what the page showed instead."""
+    return {
+        "eval": f"""new Promise((ok) => {{ const t0 = Date.now(); const tick = () => {{
+          const el = document.querySelector({json.dumps(selector)});
+          if (el) ok((() => {{ {action} }})());
+          else if (Date.now() - t0 > {timeout * 1000}) ok('absent: ' + location.hash + ' ' + document.body.innerText.slice(0, 300));
+          else setTimeout(tick, 200); }}; tick(); }})""",
+        "settle": 0.5,
+    }
+
+
 # The chunk boxes are in the group's overlay: open the (only) group first
-OPEN_GROUP = {"eval": "document.querySelector('.ck-card [data-gopen]').click(); 1", "settle": 0.5}
+OPEN_GROUP = _when(".ck-card [data-gopen]", "el.click(); return 1;")
 
 
 def _box(loc: int) -> str:
     return f"""document.querySelector('.ck-card [data-l="{loc}"][data-c="{CHUNK}"]')"""
+
+
+def _box_selector(loc: int) -> str:
+    return f'.ck-card [data-l="{loc}"][data-c="{CHUNK}"]'
 
 
 def _shot(name: str) -> list[dict]:
@@ -141,7 +159,8 @@ def _wait_for(name: str, steps: int = 40) -> list[dict]:
     out = []
     for i in range(steps):
         out += [
-            {"eval": f"'r2 box: ' + {_box(1)}.className", "settle": 1.5},
+            # Null-safe: a poll reports a box that is not (yet) drawn instead of throwing
+            {"eval": f"'r2 box: ' + ({_box(1)}?.className ?? 'absent')", "settle": 1.5},
             *(_shot(f"{name}-{i:02d}") if i % 4 == 0 else []),
         ]
     return out
@@ -169,8 +188,9 @@ def test_sync_and_remove_from_the_data_page(server):
         server,
         [
             OPEN_GROUP,
-            _js(
-                f"{_box(0)}.dispatchEvent(new MouseEvent('click', {{bubbles: true}})); document.querySelector('.ck-sheet').innerText"
+            _when(
+                _box_selector(0),
+                "el.dispatchEvent(new MouseEvent('click', {bubbles: true})); return document.querySelector('.ck-sheet').innerText;",
             ),
             *_shot("1-pane"),
             _js(clicked),
@@ -193,11 +213,11 @@ def test_sync_and_remove_from_the_data_page(server):
         server,
         [
             OPEN_GROUP,
-            _js(f"{_box(0)}.dispatchEvent(new MouseEvent('click', {{bubbles: true}})); 1"),
-            {"eval": "document.querySelector('.ck-dd[data-dd=\"remove\"] > summary').click(); 1", "settle": 0.5},
+            _when(_box_selector(0), "el.dispatchEvent(new MouseEvent('click', {bubbles: true})); return 1;"),
+            _when('.ck-dd[data-dd="remove"] > summary', "el.click(); return 1;"),
             {"eval": remove, "settle": 0.5},
             # The first confirmation (the local copy keeps the chunk, so no second one)
-            {"eval": "document.querySelector('dialog [data-i=\"1\"]').click(); 1", "settle": 0.5},
+            _when('dialog [data-i="1"]', "el.click(); return 1;"),
             *_wait_for("4-remove"),
         ],
     )
