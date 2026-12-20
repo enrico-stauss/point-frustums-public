@@ -15,7 +15,7 @@
 //!   and the waiter, which then records no exit code, as a SIGKILL of the group on Unix.
 
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
@@ -218,7 +218,12 @@ fn own_job() -> Option<Owned> {
 
 /// Run the process with its output appended to the log; its exit code (127 if it could not start, as a shell)
 fn run_child(log: &Path, argv: &[OsString]) -> i32 {
-    let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(log) else { return 126 };
+    // Write access, not append-only: an append-only handle (FILE_APPEND_DATA without FILE_WRITE_DATA) makes the
+    // writes of MSYS/Cygwin programs (Git's sh) fail. The waiter alone opens the log while the child runs.
+    let Ok(mut out) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(log) else { return 126 };
+    if out.seek(std::io::SeekFrom::End(0)).is_err() {
+        return 126;
+    }
     let (Ok(stdout), Ok(stderr)) = (out.try_clone(), out.try_clone()) else { return 126 };
     let spawned = std::process::Command::new(&argv[0])
         .args(&argv[1..])

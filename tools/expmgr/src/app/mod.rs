@@ -80,6 +80,13 @@ pub struct App {
     queue_waiting: Mutex<Option<(String, String)>>,
 }
 
+/// A list of paths in the platform's PATH form (`:`-separated on Unix, `;` on Windows)
+fn path_list(paths: &[&Path]) -> String {
+    std::env::join_paths(paths).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|_| {
+        paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(if cfg!(windows) { ";" } else { ":" })
+    })
+}
+
 fn s(v: impl Into<String>) -> rusqlite::types::Value {
     rusqlite::types::Value::Text(v.into())
 }
@@ -210,7 +217,7 @@ impl App {
 
     pub(crate) fn python_env(&self, worktree: &Path, run_dir: Option<&Path>) -> Vec<(&'static str, String)> {
         let mut env = vec![
-            ("PYTHONPATH", format!("{}:{}", worktree.display(), self.settings.pylib.display())),
+            ("PYTHONPATH", path_list(&[worktree, &self.settings.pylib])),
             ("PYTHONUNBUFFERED", "1".to_string()),
             // The main checkout (its .data-root.yaml locates the nuScenes data, e.g. the camera images)
             ("EXPMGR_REPO", self.settings.repo.display().to_string()),
