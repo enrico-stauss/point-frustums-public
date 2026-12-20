@@ -162,6 +162,13 @@ impl Harness {
         panic!("job {id} did not finish");
     }
 
+    /// Wait for a job that must succeed; its record (with the log) if it did not
+    async fn wait_done(&self, id: i64) -> Value {
+        let job = self.wait_job(id).await;
+        assert_eq!(job["status"], "done", "{job}");
+        job
+    }
+
     async fn wait_status(&self, name: &str, wanted: &[&str], secs: u64) -> Value {
         let mut last = Value::Null;
         for _ in 0..secs * 5 {
@@ -282,14 +289,15 @@ async fn experiment_lifecycle() {
 
     // Fork: code from the snapshot, the config of the parent
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let b = h.get("/api/experiments/g/b").await;
     assert_eq!(b["base_commit"].as_str(), Some(snapshot.as_str()));
     let b_config = h.get("/api/experiments/g/b/config").await;
     assert!(b_config.as_str().unwrap().contains("log_every_n_steps: 1"));
     assert!(b_config.as_str().unwrap().contains(b["run_dir"].as_str().unwrap()));
     let diff = h.get("/api/experiments/g/b/diff").await;
-    assert!(diff["config"].as_str().unwrap().contains("experiments/g/b/run"));
+    let run_rel = Path::new("experiments").join("g").join("b").join("run");
+    assert!(diff["config"].as_str().unwrap().contains(&run_rel.display().to_string()), "{diff}");
 
     // Groups and baselines; the config tree against the baseline; a config from another experiment
     let groups = h.get("/api/groups").await;
@@ -334,7 +342,7 @@ async fn experiment_lifecycle() {
     assert!(slow.contains("sleep: 0.2"), "{slow}");
     for name in ["c", "d", "e"] {
         let r = h.send(Method::POST, "/api/experiments", json!({"name": name, "parent": "g/a"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(slow.clone())).await;
     }
     h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
@@ -379,13 +387,13 @@ async fn experiment_lifecycle() {
     let (status, _) = h.call(Method::GET, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // A leftover branch without commits of its own (e.g. from an older version) is reused
     let (status, _) = h.call(Method::DELETE, "/api/experiments/g/b", None, true).await;
     assert_eq!(status, StatusCode::OK);
     sh(repo.path(), &["git", "branch", "exp/g/b", "main"]);
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "parent": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     assert_eq!(h.get("/api/experiments/g/b").await["base_commit"].as_str(), Some(snapshot.as_str()));
 
     // Delete an experiment that ran, keeping its run: the run directory and the branch with its snapshot stay, and
@@ -404,7 +412,7 @@ async fn failed_run_is_reported() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().to_string();
     let failing = config.replace("fail_at_step: -1", "fail_at_step: 3");
     assert!(failing.contains("fail_at_step: 3"), "{failing}");
@@ -443,7 +451,7 @@ async fn events_are_fed_to_listeners() {
     };
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let config = h.get("/api/experiments/g/f/config").await.as_str().unwrap().replace("fail_at_step: -1", "fail_at_step: 3");
     h.send(Method::PUT, "/api/experiments/g/f/config", Value::String(config)).await;
     // From the newest event on (passed explicitly: the listener may connect after the first change)
@@ -595,7 +603,7 @@ fn crashed_training_is_resumed_before_the_queue() {
     let (pid, run_dir) = rt1.block_on(async {
         for (name, epochs, sleep) in [("r", 3, "0.3"), ("q", 1, "0.0")] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
             let config = h.get(&format!("/api/experiments/g/{name}/config")).await.as_str().unwrap().to_string();
             let config = config.replace("max_epochs: 1", &format!("max_epochs: {epochs}")).replace("sleep: 0.0", &format!("sleep: {sleep}"));
             h.send(Method::PUT, &format!("/api/experiments/g/{name}/config"), Value::String(config)).await;
@@ -694,10 +702,12 @@ async fn housekeeping() {
     let store = rusqlite::Connection::open(old["metrics_db"].as_str().unwrap()).unwrap();
     let n: i64 = store.query_row("SELECT COUNT(*) FROM scalars", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 3);
+    // Closed: Windows does not delete an open file (the store is deleted below)
+    drop(store);
 
     // A finished experiment with a point cloud and a ledger
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "hk", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/hk/a/start?validate=0", json!({})).await;
     let a = h.wait_status("hk/a", &["finished", "failed"], 120).await;
     assert_eq!(a["status"], "finished", "{a}");
@@ -974,7 +984,7 @@ async fn the_job_tick_goes_on_past_a_failing_job() {
     .unwrap();
     let stuck = run_job(&h, "toy.sh", json!({"script": "exit 0"})).await;
     let first = run_job(&h, "toy.progress", json!({"n": 1, "secs": 0.2})).await;
-    assert_eq!(h.wait_job(first).await["status"], "done");
+    h.wait_done(first).await;
     // The data slot is free again: the next job starts and ends, while the broken one is retried every tick
     let second = run_job(&h, "toy.progress", json!({"n": 2, "secs": 0.2})).await;
     let job = h.wait_job(second).await;
@@ -982,7 +992,7 @@ async fn the_job_tick_goes_on_past_a_failing_job() {
     assert_eq!(h.get(&format!("/api/jobs/{stuck}")).await["status"], "running");
     // Repaired, it ends on the next tick
     conn.execute_batch("DROP TRIGGER broken;").unwrap();
-    assert_eq!(h.wait_job(stuck).await["status"], "done");
+    h.wait_done(stuck).await;
 }
 
 /// The API routes of the router, as (method, path), read from its source
@@ -1033,7 +1043,7 @@ async fn every_api_route_is_documented_and_guarded() {
     let repo = job_project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let fill = |path: &str, experiment: &str| {
         path.replace("{group}/{name}", experiment)
             .replace("{id}", "1")
@@ -1156,7 +1166,7 @@ async fn manifest_jobs_report_progress_and_results() {
 
     // The check runs with the parameters (and the experiment); it refuses, or replaces the command
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"experiment": "g/c", "params": {"n": 0}})).await;
     assert_eq!((r["ok"].as_bool(), r["errors"][0].as_str()), (Some(false), Some("n must not be 0")), "{r}");
     let r = h.send(Method::POST, "/api/job-kinds/toy.checked/check", json!({"params": {"n": 1}})).await;
@@ -1180,7 +1190,7 @@ async fn analysis_routes_start_the_producing_jobs() {
     let repo = job_project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let e = h.get("/api/experiments/g/c").await;
     let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
     std::fs::create_dir_all(run_dir.join("ckpts")).unwrap();
@@ -1196,14 +1206,14 @@ async fn analysis_routes_start_the_producing_jobs() {
     let job = h.get(&format!("/api/jobs/{id}")).await;
     assert_eq!((job["kind"].as_str(), job["slot"].as_str(), job["detached"].as_bool()), (Some("toy.ledger"), Some("analysis"), Some(true)), "{job}");
     assert_eq!(job["params"], json!({"split": "val", "frames": 10, "probes": true}));
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     let ledger = run_dir.join("ledgers/last-10.db");
     assert_eq!(std::fs::read_to_string(&ledger).unwrap().trim(), "val true g/c");
     let (status, body) = h.call(Method::POST, "/api/experiments/g/c/ledgers", Some(json!({"ckpt": "ckpts/last.ckpt", "frames": 5})), true).await;
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("frames: at least 10"), "{body}");
 
     let id = h.send(Method::POST, "/api/experiments/g/c/render", json!({"ckpt": "ckpts/last.ckpt", "indices": " 3, 7 "})).await["job"].as_i64().unwrap();
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     let rendered = format!("{}.rendered", e["metrics_db"].as_str().unwrap());
     assert_eq!(std::fs::read_to_string(rendered).unwrap().trim(), "3, 7/val");
     let (status, body) = h.call(Method::POST, "/api/experiments/g/c/render", Some(json!({"ckpt": "ckpts/last.ckpt", "indices": "x"})), true).await;
@@ -1227,7 +1237,7 @@ async fn pre_start_hook_holds_a_job() {
     wait_until("it waits", async || h.get(&format!("/api/jobs/{id}")).await["progress"]["waiting"] == "data is locked").await;
     assert_eq!(seen.lock().unwrap()[0], [format!("{}/data", expmgr::files::canonicalize(repo.path()).unwrap().display())]);
     open.store(true, Ordering::SeqCst);
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
 }
 
 /// Jobs outlive the server: a new one on the same database adopts the running job (and finishes it) and starts the
@@ -1318,7 +1328,7 @@ async fn rebase_onto_main() {
     };
     for name in ["a", "b"] {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "rb", "name": name})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
     }
     let a = h.get("/api/experiments/rb/a").await;
     let wt_a = PathBuf::from(a["worktree"].as_str().unwrap());
@@ -1462,7 +1472,7 @@ async fn trainings_go_through_the_executor() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "f"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/f/start?validate=0", json!({})).await;
     let e = h.wait_status("g/f", &["running"], 60).await;
     assert_eq!((e["executor"].as_str(), e["pid"].as_i64(), e["alive"].as_bool()), (Some("fake"), Some(4242), Some(true)));
@@ -1471,7 +1481,8 @@ async fn trainings_go_through_the_executor() {
         let spawned = fake.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
         let p = &spawned[0];
-        assert!(p.argv.ends_with(&["fit".into(), "--config".into(), format!("{}/experiments/g/f/config.yaml", e["worktree"].as_str().unwrap())]), "{:?}", p.argv);
+        let config = Path::new(e["worktree"].as_str().unwrap()).join("experiments/g/f/config.yaml");
+        assert!(p.argv.ends_with(&["fit".into(), "--config".into(), config.display().to_string()]), "{:?}", p.argv);
         assert_eq!(p.cwd, PathBuf::from(e["worktree"].as_str().unwrap()));
         assert_eq!(p.log, Path::new(e["run_dir"].as_str().unwrap()).join("run.log"));
         assert!(p.keep_awake && p.env.iter().any(|(k, _)| k == "PYTHONPATH"), "{:?}", p.env);
@@ -1493,7 +1504,7 @@ fn exit_code_is_read_after_a_restart() {
     let h = rt1.block_on(harness(repo.path()));
     let (run_dir, worktree) = rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "x"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         let e = h.get("/api/experiments/g/x").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
     });
@@ -1553,7 +1564,7 @@ async fn jobs_and_trainings_lock_their_data() {
     std::fs::write(repo.path().join(".local.yaml"), format!("data_root: {}/stream\n", data.display())).unwrap();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "l"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
 
     // A job writes {repo}/data; the training queued after it waits at the head of the queue
     let writer = run_job(&h, "toy.progress", json!({"n": 1, "secs": 4})).await;
@@ -1583,7 +1594,7 @@ async fn jobs_and_trainings_lock_their_data() {
     .await;
 
     // The first ends: the training starts (the second still waits for it), ends, then the second runs
-    assert_eq!(h.wait_job(writer).await["status"], "done");
+    h.wait_done(writer).await;
     let e = h.wait_status("g/l", &["finished", "failed"], 180).await;
     assert_eq!(e["status"], "finished", "{e}");
     let job = h.wait_job(second).await;
@@ -1641,7 +1652,7 @@ default = 1.5
     let stream = repo_canon.join("litdata/nuscenes-trainval-lidar");
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "rel"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let cfg = h.get("/api/experiments/g/rel/config").await.as_str().unwrap().to_string();
     assert!(cfg.contains(&format!("streaming_data_root: {}", stream.display())), "{cfg}");
     // config-from also resolves relative path_keys against the repository root
@@ -1689,7 +1700,7 @@ default = 1.5
     })
     .await;
 
-    assert_eq!(h.wait_job(writer).await["status"], "done");
+    h.wait_done(writer).await;
     let e = h.wait_status("g/rel", &["finished", "failed"], 180).await;
     assert_eq!(e["status"], "finished", "{e}");
     // The training (cwd = worktree, no litdata in worktree) actually opened the repo's stream path
@@ -1735,7 +1746,7 @@ disk_margin_gb = 0
     assert!(h.get("/api/jobs").await.as_array().unwrap().iter().all(|j| j["kind"] != "toy.big"), "a refused job is not queued");
 
     let id = run_job(&h, "toy.big", json!({"gb": 1})).await;
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
 }
 
 /// A descriptor `expmgr.dataset/1` like the one point-frustums writes for nuScenes trainval: ten parts, the whole
@@ -1811,7 +1822,7 @@ async fn datasets_are_read_from_their_descriptors() {
     )
     .unwrap();
     let root = expmgr::files::canonicalize(repo.path()).unwrap();
-    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    let stream = root.join("litdata").join("nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     let nuscenes = stream.join("dataset.json");
     std::fs::write(&nuscenes, nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "unreachable").to_string()).unwrap();
@@ -1904,7 +1915,7 @@ async fn runs_show_the_datasets_they_trained_on() {
     let repo = project();
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}\n[datasets]\ndescriptors = [\"litdata/*/dataset.json\"]\n")).unwrap();
     let root = expmgr::files::canonicalize(repo.path()).unwrap();
-    let stream = root.join("litdata/nuscenes-trainval-lidar");
+    let stream = root.join("litdata").join("nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
     std::fs::write(stream.join("dataset.json"), nuscenes_descriptor(&stream, &["1", "2", "3"], 8617, "ok").to_string()).unwrap();
     let fp = |n: u64| format!("sha1:{n:040x}");
@@ -1970,7 +1981,7 @@ argv = ["/bin/sh", "-c", "true"]
 writes = ["{repo}/elsewhere"]
 "#;
     std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{manifest}")).unwrap();
-    let out = root.join("out/nuscenes.json");
+    let out = root.join("out").join("nuscenes.json");
     std::fs::write(
         repo.path().join("describe.sh"),
         format!("echo \"$@\" >> {r}/args.txt\nenv > {r}/env.txt\nmkdir -p {r}/out\ncp {r}/next.json {o}\necho describing\necho {o}\n", r = fwd(&root), o = fwd(&out)),
@@ -1991,7 +2002,7 @@ writes = ["{repo}/elsewhere"]
 
     // Full: the extra arguments; the remote's profile now known
     let id = h.send(Method::POST, "/api/datasets/refresh?full=1", json!({})).await["job"].as_i64().unwrap();
-    assert_eq!(h.wait_job(id).await["status"], "done");
+    h.wait_done(id).await;
     assert_eq!(std::fs::read_to_string(root.join("args.txt")).unwrap(), "\n--full\n");
     assert!(env().contains("AWS_PROFILE=pf-r2-ro\n") && !env().contains("CARGO_MANIFEST_DIR="), "{}", env());
 
@@ -2002,7 +2013,7 @@ writes = ["{repo}/elsewhere"]
     let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
     assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
     assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
-    assert_eq!(h.wait_job(build).await["status"], "done");
+    h.wait_done(build).await;
     let mut all = vec![];
     wait_until("a describe followed the build", async || {
         all = describes().await;
@@ -2027,7 +2038,7 @@ writes = ["{repo}/elsewhere"]
     assert_eq!(describes().await.len(), 4, "one describe for both jobs");
     // A job that writes elsewhere is not followed by one
     let other = run_job(&h, "toy.other", json!({})).await;
-    assert_eq!(h.wait_job(other).await["status"], "done");
+    h.wait_done(other).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(describes().await.len(), 4);
 
@@ -2048,7 +2059,7 @@ fn a_launch_cut_short_by_a_restart_is_adopted() {
     let h = rt1.block_on(harness(repo.path()));
     let (run_dir, worktree) = rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "w"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         let e = h.get("/api/experiments/g/w").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
     });
@@ -2128,7 +2139,7 @@ fn stop_escalation_survives_a_restart() {
     let h = rt1.block_on(harness_tuned(repo.path(), Some(fake.clone()), grace));
     rt1.block_on(async {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
-        assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+        h.wait_done(r["job"].as_i64().unwrap()).await;
         h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
         h.wait_status("g/s", &["running"], 60).await;
         h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
@@ -2169,7 +2180,7 @@ fn a_rebase_cut_short_by_a_restart_is_finished_or_undone() {
     let (wt_x, wt_y, old) = rt1.block_on(async {
         for name in ["x", "y"] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "rr", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
         }
         let get = async |n: &str| h.get(&format!("/api/experiments/rr/{n}")).await;
         let (x, y) = (get("x").await, get("y").await);
@@ -2223,7 +2234,7 @@ async fn a_finished_run_without_checkpoint_is_restarted() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "r"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
     let e = h.wait_status("g/r", &["running"], 60).await;
     let (run_dir, branch) = (PathBuf::from(e["run_dir"].as_str().unwrap()), e["branch"].clone());
@@ -2260,7 +2271,7 @@ async fn a_resume_refuses_changed_code() {
     let fake = Arc::new(FakeExecutor::default());
     let h = harness_with(repo.path(), Some(fake.clone())).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "c"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/c/start?validate=0", json!({})).await;
     let e = h.wait_status("g/c", &["running"], 60).await;
     let (run_dir, worktree) = (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()));
@@ -2293,7 +2304,7 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
@@ -2314,13 +2325,13 @@ async fn web_pages_have_no_errors() {
     let repo = project();
     let h = harness(repo.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     assert_eq!(h.wait_status("g/a", &["finished", "failed"], 180).await["status"], "finished");
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
@@ -2466,7 +2477,7 @@ async fn argv_adapter_runs_a_numpy_loop() {
     }
     let h = harness(p).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     // Stored as given (the response is the file's text, here JSON)
     assert_eq!(h.get("/api/experiments/n/a/config").await["every"], 10);
     // Without a resolver nothing combines configs
@@ -2516,7 +2527,7 @@ fn a_launch_cut_short_by_a_reboot_holds_the_queue() {
     let (run_dir, worktree) = rt1.block_on(async {
         for name in ["w", "q"] {
             let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name})).await;
-            assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+            h.wait_done(r["job"].as_i64().unwrap()).await;
         }
         let e = h.get("/api/experiments/g/w").await;
         (PathBuf::from(e["run_dir"].as_str().unwrap()), PathBuf::from(e["worktree"].as_str().unwrap()))
@@ -2802,7 +2813,7 @@ async fn pre_start_check_spec_update_is_visible_before_spawn() {
     // Create a draft experiment that reads `late_write` (draft so it does NOT block `toy.dynamic` from starting,
     // allowing us to inspect `queue_gate(&exp)` right at the moment `spawn()` is called)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "e"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     let exp = h.app.get("g/e").unwrap();
 
     let observed = Arc::new(std::sync::Mutex::new(None));
@@ -2942,7 +2953,8 @@ fn a_job_with_refreshed_check_spec_survives_a_restart() {
     rt2.block_on(async {
         let j1 = h.wait_job(adopted_id).await;
         assert_eq!(j1["status"], "done", "{j1}");
-        assert_eq!(j1["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j1}");
+        // As the check printed it
+        assert_eq!(j1["spec"]["writes"], json!([fwd(&refreshed_write)]), "{j1}");
         let j2 = h.wait_job(pending_id).await;
         assert_eq!(j2["status"], "done", "{j2}");
         assert_eq!(j2["spec"]["writes"], json!([refreshed_write.display().to_string()]), "{j2}");
@@ -2989,7 +3001,7 @@ async fn stop_during_spawn_stops_the_new_training() {
     let h = harness_with(repo.path(), Some(fake.clone())).await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/a/start?validate=0", json!({})).await;
 
     // Wait until launch() is inside executor.spawn() (past the pre-spawn stop_requested check)
@@ -3019,7 +3031,7 @@ async fn repeated_stop_escalates_sigint_sigterm_sigkill() {
     .await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "s"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/experiments/g/s/start?validate=0", json!({})).await;
     h.wait_status("g/s", &["running"], 30).await;
 
@@ -3057,7 +3069,7 @@ async fn delete_refuses_queued_experiment_and_launch_panic_releases_busy() {
     let h = harness_with(repo.path(), Some(fake.clone())).await;
 
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "q"})).await;
-    assert_eq!(h.wait_job(r["job"].as_i64().unwrap()).await["status"], "done");
+    h.wait_done(r["job"].as_i64().unwrap()).await;
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
