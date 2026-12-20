@@ -68,7 +68,9 @@ macOS and Linux, and Windows (CI runs the tests on all three). On Windows:
   object), as it does the process group on Unix;
 - files of `[worktree].link` are symbolic links where Windows allows them (developer mode or an administrator), else
   copies, which do not follow later changes of the main checkout's file (the creation log says so);
-- the disk check counts per volume (`C:\`), outside trainings are found by their command lines (no `ps`).
+- the disk check counts per volume (`C:\`), outside trainings are found by their command lines (no `ps`);
+- placeholders expand to Windows paths (`C:\...`): quote them inside a `sh -c` string (`'{repo}/x'`), where an
+  unquoted backslash escapes the next character, and name `sh`, not `/bin/sh`, in `argv`.
 
 ### The Python package outside the server
 
