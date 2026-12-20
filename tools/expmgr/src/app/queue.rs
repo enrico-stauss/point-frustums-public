@@ -100,7 +100,7 @@ impl App {
     }
 
     /// Poll (and sync) the started trainings at once, so that a slow host delays only its own runs, and list the
-    /// checkpoints of the live ones for the API's reads. Acting on the states (finalize, stop) stays in order, with
+    /// checkpoints of the live ones and of those that just ended (their last files are synced) for the API's reads. Acting on the states (finalize, stop) stays in order, with
     /// the caller. A run whose poll panics is left out and polled again on the next tick
     async fn poll_all(self: &Arc<Self>, runs: Vec<Experiment>) -> Vec<(Experiment, RunState)> {
         let mut polls = tokio::task::JoinSet::new();
@@ -108,7 +108,7 @@ impl App {
             let app = self.clone();
             polls.spawn(async move {
                 let state = app.poll(&e).await;
-                if state == RunState::Alive {
+                if matches!(state, RunState::Alive | RunState::Gone { .. }) {
                     if let Err(err) = app.checkpoints(&e).await {
                         tracing::warn!("{}: checkpoints: {err:#}", e.name);
                     }

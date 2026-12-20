@@ -50,6 +50,7 @@ impl App {
     pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
+        self.forget_checkpoints(name);
         if e.kind == "imported" {
             return self.delete_imported(&e, delete_run).await;
         }

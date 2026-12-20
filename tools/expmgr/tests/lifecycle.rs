@@ -3128,6 +3128,8 @@ struct ElsewhereExecutor {
     sync_fails: std::sync::atomic::AtomicBool,
     /// Its listing of checkpoints takes this long
     list_delay: std::sync::Mutex<Duration>,
+    /// Its next listing of checkpoints panics
+    list_panics: std::sync::atomic::AtomicBool,
 }
 
 impl ElsewhereExecutor {
@@ -3169,6 +3171,9 @@ impl Executor for ElsewhereExecutor {
 
     fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
         self.calls.lock().unwrap().push("checkpoints".into());
+        if self.list_panics.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected listing panic");
+        }
         let delay = *self.list_delay.lock().unwrap();
         // A directory entry (Orbax-like), on the other machine only
         Box::pin(async move {
@@ -3286,12 +3291,13 @@ fn runs_on_a_second_executor_are_polled_after_a_restart() {
 }
 
 /// Reads never wait on an executor's listing of checkpoints: with a host that takes 30 s to list them, the experiment
-/// page and /system answer within the short wait, from the listing the tick made while the run was live, with its age
+/// page and /system answer within the short wait, from the listing the tick made, with its age (no TTL here, so that
+/// every read asks the executor)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_checkpoint_listing_does_not_delay_reads() {
     let repo = job_project();
     let far = Arc::new(ElsewhereExecutor::default());
-    let h = harness_with(repo.path(), Some(far.clone())).await;
+    let h = harness_tuned(repo.path(), Some(far.clone()), |s| s.listing_ttl = Duration::ZERO).await;
     placed(&h, "r", "elsewhere").await;
     h.send(Method::POST, "/api/experiments/g/r/start?validate=0", json!({})).await;
     h.wait_status("g/r", &["running"], 60).await;
@@ -3363,4 +3369,39 @@ fn a_failed_final_sync_holds_the_finalize_across_a_restart() {
     });
     drop(h);
     rt2.shutdown_background();
+}
+
+/// An ended run that is not polled (interrupted, placed elsewhere), as a restart leaves it
+async fn interrupted_elsewhere(h: &Harness, name: &str) {
+    placed(h, name, "elsewhere").await;
+    let handle = json!({"executor": "elsewhere", "started": 1.0}).to_string();
+    h.app.db().update(&format!("g/{name}"), &[("status", "interrupted".to_string().into()), ("executor_state", handle.into())]).unwrap();
+}
+
+/// An ended run's listing is cached for the TTL: repeated reads of /system ask its executor once
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_runs_listing_is_cached_within_its_ttl() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    interrupted_elsewhere(&h, "i").await;
+    for _ in 0..3 {
+        let system = h.get("/api/system").await;
+        assert_eq!(system["interrupted"][0]["checkpoint"], "remote/5", "{system}");
+    }
+    assert_eq!(h.get("/api/experiments/g/i").await["resumable"], true);
+    assert_eq!(far.called("checkpoints"), 1, "{:?}", far.calls.lock().unwrap());
+}
+
+/// A listing that panics does not stop the run from being listed again by the next read
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_listing_is_listed_again() {
+    let repo = job_project();
+    let far = Arc::new(ElsewhereExecutor::default());
+    let h = harness_with(repo.path(), Some(far.clone())).await;
+    interrupted_elsewhere(&h, "p").await;
+    far.list_panics.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.get("/api/experiments/g/p/checkpoints").await, json!([]), "nothing listed yet");
+    assert_eq!(h.get("/api/experiments/g/p/checkpoints").await[0]["path"], "remote/5");
+    assert_eq!(far.called("checkpoints"), 2);
 }

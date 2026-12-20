@@ -462,6 +462,7 @@ impl App {
         options["resume_from"] = json!(ckpt);
         self.db().update(name, &[("options", options.to_string().into())])?;
         self.db().enqueue_front(name)?;
+        self.forget_checkpoints(name);
         self.wake.notify_one();
         tracing::info!("{name}: resume from {ckpt} (queued first)");
         Ok(ckpt)

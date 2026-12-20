@@ -1,7 +1,9 @@
 //! The checkpoint entries of runs, listed by their executors and cached per run, so that a read of the API never waits
-//! on an executor: a host may be slow or gone. The monitor tick lists active runs after their sync; a read lists on
-//! demand (one listing per run at a time), waits for it at most `LISTING_WAIT` and else answers with the cached entries
-//! and their age. Actions (resume, a checkpoint job) list afresh and wait, since they act on what they find
+//! on an executor: a host may be slow or gone. The monitor tick lists active runs after their sync (and once more when
+//! they ended); a read takes a fresh listing as it is (an active run's: two ticks; an ended run's: `listing_ttl`), else
+//! lists on demand (one listing per run at a time), waits for it at most `LISTING_WAIT` and else answers with the
+//! cached entries and their age. Actions (resume, a checkpoint job) list afresh and wait, since they act on what they
+//! find; where expmgr changes a run's checkpoints itself (resume, restart, delete) it forgets the listing
 
 use std::time::Duration;
 
@@ -79,18 +81,18 @@ impl App {
         self.ckpts.listings.lock().unwrap().get(name).cloned().unwrap_or_default()
     }
 
-    /// Forget a run's listing (its run directory was moved aside)
+    /// Forget a run's listing: expmgr changed its checkpoints (resume, restart, delete; a pull once there is one)
     pub(super) fn forget_checkpoints(&self, name: &str) {
         self.ckpts.listings.lock().unwrap().remove(name);
     }
 
-    /// The checkpoint entries for a read: an active run's as the tick listed them in the last two ticks, else listed
-    /// on demand, waited for at most `LISTING_WAIT`; past that, the cached entries with their age (the listing goes
-    /// on and fills the cache for the next read)
+    /// The checkpoint entries for a read: the cached ones while fresh (an active run's: listed by the tick in the last
+    /// two ticks; an ended run's: within `listing_ttl`), else listed on demand, waited for at most `LISTING_WAIT`;
+    /// past that, the cached entries with their age (the listing goes on and fills the cache for the next read)
     pub async fn listing(self: &Arc<Self>, e: &Experiment) -> Listing {
         let cached = self.cached_listing(&e.name);
-        let recent = cached.listed_at.is_some_and(|t| now() - t < 2.0 * self.settings.tick.as_secs_f64());
-        if e.status.active() && recent && cached.error.is_none() {
+        let ttl = if e.status.active() { 2.0 * self.settings.tick.as_secs_f64() } else { self.settings.listing_ttl.as_secs_f64() };
+        if cached.listed_at.is_some_and(|t| now() - t < ttl) && cached.error.is_none() {
             return cached;
         }
         let mut done = self.list_in_background(e);
@@ -114,8 +116,9 @@ impl App {
         inflight.insert(e.name.clone(), rx.clone());
         let (app, e) = (self.clone(), e.clone());
         tokio::spawn(async move {
+            // Cleared also if the listing panics, so that the run is listed again by the next read
+            let _inflight = Inflight { app: app.clone(), name: e.name.clone() };
             let _ = app.checkpoints(&e).await;
-            app.ckpts.inflight.lock().unwrap().remove(&e.name);
             let _ = tx.send(true);
         });
         rx
@@ -140,6 +143,18 @@ impl App {
             Some((x, h)) => x.fetch(&h, rel, &run_dir).await,
             None => Ok(run_dir.join(rel)),
         }
+    }
+}
+
+/// A listing in flight: its entry goes when the listing ends, also if it panics
+struct Inflight {
+    app: Arc<App>,
+    name: String,
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.app.ckpts.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
     }
 }
 
