@@ -416,7 +416,7 @@ impl Checkpoints {
         entries
             .into_iter()
             .map(|(path, (bytes, mtime))| {
-                let rel = path.strip_prefix(run_dir).unwrap_or(&path).display().to_string();
+                let rel = crate::files::rel_slash(&path, run_dir);
                 let complete = self.complete.as_ref().is_none_or(|marker| path.join(marker).exists());
                 Ckpt { step: self.step(&rel), rel, bytes, mtime, complete }
             })
@@ -577,7 +577,7 @@ mod tests {
     fn placements_and_members_map_onto_the_framework() {
         let lightning = Adapter::defaults(Kind::LightningCli);
         let o = lightning.hardware(&Placement { accelerator: "gpu".into(), devices: 4, nodes: 1 }, Path::new("/run")).unwrap();
-        assert_eq!(o.args, ["--config", "/run/launch-overrides.yaml"]);
+        assert_eq!(o.args, ["--config".to_string(), Path::new("/run").join("launch-overrides.yaml").display().to_string()]);
         assert!(o.file.unwrap().1.contains("devices: 4\n  num_nodes: 1\n  strategy: ddp"));
         let member = Member { coordinator: "10.0.0.1".into(), port: 29500, count: 2, id: 1 };
         let env = lightning.member_env(&member);

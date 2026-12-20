@@ -51,7 +51,8 @@ impl Location {
             }
         }
         let p = Path::new(s);
-        p.is_absolute().then(|| Location::Local(canonical(p)))
+        // Rooted without a drive (`/data` on Windows: on the current drive) is absolute to the user as well
+        (p.is_absolute() || p.has_root()).then(|| Location::Local(canonical(p)))
     }
 
     /// One lies inside the other, or they are the same

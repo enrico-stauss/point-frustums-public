@@ -139,8 +139,10 @@ pub fn lock_state(state: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(state).with_context(|| format!("create {state:?}"))?;
     let path = state.join("server.lock");
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+    // Windows' lock keeps other processes from reading the file too: the holder's pid goes beside it there
+    let pid_file = if cfg!(windows) { state.join("server.pid") } else { path.clone() };
     if file.try_lock().is_err() {
-        let holder = std::fs::read_to_string(&path).unwrap_or_default();
+        let holder = std::fs::read_to_string(&pid_file).unwrap_or_default();
         anyhow::bail!(
             "another expmgr server already uses the state dir {} (pid {}); stop it first, or start this one with \
              another --state",
@@ -148,8 +150,12 @@ pub fn lock_state(state: &Path) -> Result<std::fs::File> {
             holder.trim()
         );
     }
-    file.set_len(0)?;
-    write!(file, "{}", std::process::id())?;
+    if cfg!(windows) {
+        std::fs::write(&pid_file, std::process::id().to_string())?;
+    } else {
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+    }
     Ok(file)
 }
 

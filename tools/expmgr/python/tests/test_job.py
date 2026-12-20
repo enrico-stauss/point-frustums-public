@@ -42,8 +42,9 @@ def test_a_console_break_raises_keyboard_interrupt(tmp_path):
     assert signal.getsignal(signal.SIGBREAK) is signal.default_int_handler
     script = (
         "import sys, time; from expmgr import interrupt_on_break; interrupt_on_break(); print('ready', flush=True)\n"
-        "try:\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    sys.exit(42)\n"
+        "try:\n    for _ in range(300):\n        time.sleep(0.1)\nexcept KeyboardInterrupt:\n    sys.exit(42)\n"
     )
+    # Short sleeps: on Windows only SIGINT wakes a sleeping time.sleep, a SIGBREAK handler runs at the next step
     env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(expmgr.__file__))}
     proc = subprocess.Popen(
         [sys.executable, "-c", script],

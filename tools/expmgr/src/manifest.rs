@@ -959,7 +959,7 @@ mod tests {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         std::fs::write(root.join("training_logs/configs-file"), "").unwrap();
-        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(root).unwrap().display().to_string()).collect::<Vec<_>>();
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| crate::files::rel_slash(p, root)).collect::<Vec<_>>();
         let m = parse("[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\noverlay_dirs = [\"configs\", \"training_logs/configs*\"]\n[build]\nkey_paths = [\"src\"]\nartifacts = [\"point_frustums/_C*.so\"]\ncommand = [\"{python}\", \"setup.py\"]\n").unwrap();
         assert_eq!(rel(m.overlay_dirs(root)), ["configs", "training_logs/configs-a", "training_logs/configs-b"]);
         assert!(expand(root, "missing/*").is_empty());

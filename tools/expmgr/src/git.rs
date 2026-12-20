@@ -280,6 +280,8 @@ pub mod tests {
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
+            // Files as written (Git for Windows converts to CRLF by default)
+            vec!["config", "core.autocrlf", "false"],
         ] {
             git_ok(p, &args).await.unwrap();
         }

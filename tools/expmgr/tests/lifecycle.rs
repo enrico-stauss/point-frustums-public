@@ -106,6 +106,7 @@ fn project() -> tempfile::TempDir {
         vec!["git", "config", "user.email", "test@example.com"],
         vec!["git", "config", "user.name", "Test"],
         vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
         vec!["git", "add", "."],
         vec!["git", "commit", "-q", "-m", "init"],
     ] {
@@ -2457,6 +2458,7 @@ async fn argv_adapter_runs_a_numpy_loop() {
         vec!["git", "config", "user.email", "test@example.com"],
         vec!["git", "config", "user.name", "Test"],
         vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
         vec!["git", "add", "."],
         vec!["git", "commit", "-q", "-m", "init"],
     ] {

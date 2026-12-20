@@ -279,7 +279,9 @@ mod tests {
         }
     }
 
-    const SLEEPER: &str = "import time\nprint('ready', flush=True)\ntry:\n    time.sleep(60)\nexcept KeyboardInterrupt:\n    sys.exit(42)\n";
+    /// Sleeps in short steps: on Windows only SIGINT wakes a sleeping `time.sleep`, the handler of SIGBREAK runs at the
+    /// next step (a training's loop gets there at once)
+    const SLEEPER: &str = "import time\nprint('ready', flush=True)\ntry:\n    for _ in range(600):\n        time.sleep(0.1)\nexcept KeyboardInterrupt:\n    sys.exit(42)\n";
 
     #[tokio::test]
     async fn exit_code_is_recorded_and_read_by_a_new_executor() {

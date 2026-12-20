@@ -30,6 +30,17 @@ pub fn mtime(meta: &Metadata) -> f64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// `path` relative to `base` (itself if outside it) with `/` between components on every system: the form ids, URLs
+/// and the UI use for files of a run or the repository (a Windows path would show and compare with `\`)
+pub fn rel_slash(path: &Path, base: &Path) -> String {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    if cfg!(windows) {
+        rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+    } else {
+        rel.display().to_string()
+    }
+}
+
 /// The user's home directory: `HOME`, else (Windows) `USERPROFILE`
 pub fn home_dir() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from)
@@ -104,6 +115,12 @@ mod tests {
         assert_eq!(ckpts[0].1.len(), 1);
         let listed = if cfg!(unix) { 3 } else { 2 };
         assert_eq!(super::walk([dir.path().to_path_buf()], |_| true).len(), listed, "the link is listed, not followed");
+    }
+
+    #[test]
+    fn relative_paths_use_slashes() {
+        let base = std::path::Path::new("run");
+        assert_eq!(super::rel_slash(&base.join("ckpt").join("last.ckpt"), base), "ckpt/last.ckpt");
     }
 
     #[test]
