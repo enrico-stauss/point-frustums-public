@@ -130,6 +130,21 @@ def test_launch_end_to_end(tmp_path):
     assert not os.path.exists("/nonexistent")
 
 
+def test_launch_records_the_host(tmp_path):
+    """Ensure that a run launched on a host records its alias, driver and CUDA toolkit in the run meta `executor`."""
+    host = {
+        "EXPMGR_EXECUTOR": "gpu1",
+        "EXPMGR_HOST_ALIAS": "gpu1",
+        "EXPMGR_GPU_DRIVER": "550.54",
+        "EXPMGR_CUDA": "12.4",
+    }
+    proc, _, db = launch(tmp_path, env=host, max_epochs=1)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    meta = {k: json.loads(v) for k, v in rows(db, "SELECT key, value FROM meta")}
+    assert meta["executor"] == {"name": "gpu1", "accelerator": "cpu", "gpus": 0, "gpu_name": None, "host_alias": "gpu1",
+                                "driver": "550.54", "cuda": "12.4"}  # fmt: skip
+
+
 def test_launch_failure_is_recorded(tmp_path):
     proc, _, db = launch(tmp_path, max_epochs=1, fail_at_step=3)
     assert proc.returncode != 0

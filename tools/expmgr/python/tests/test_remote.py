@@ -165,6 +165,21 @@ def test_ckpts(tmp_path):
                                                        (os.path.join(rel, "last.ckpt"), 3)]  # fmt: skip
 
 
+def test_ckpts_by_pattern_and_directories(tmp_path):
+    """Ensure that ckpts selects the files of the adapter's entries: matching names, or every file below a matching
+    directory."""
+    (tmp_path / "ckpt" / "step_10").mkdir(parents=True)
+    (tmp_path / "ckpt" / "step_10" / "weights.npy").write_bytes(b"w" * 4)
+    (tmp_path / "ckpt" / "step_10" / "COMMITTED").write_text("")
+    (tmp_path / "ckpt" / "other").mkdir()
+    (tmp_path / "ckpt" / "other" / "x.npy").write_text("x")
+    (tmp_path / "a.pt").write_text("pt")
+    found = agent("ckpts", "--dir", str(tmp_path), "--pattern", "step_*", "--directories")["ckpts"]
+    step = os.path.join("ckpt", "step_10")
+    assert sorted(c["rel"] for c in found) == [os.path.join(step, "COMMITTED"), os.path.join(step, "weights.npy")]
+    assert [c["rel"] for c in agent("ckpts", "--dir", str(tmp_path), "--pattern", "*.pt")["ckpts"]] == ["a.pt"]
+
+
 def test_macos_boottime_drift_stays_alive(tmp_path):
     """Ensure that a small macOS kern.boottime drift still counts as the same boot while a reboot does not."""
     run = tmp_path / "run"

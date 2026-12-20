@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
-use crate::executor::{Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
+use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
@@ -27,6 +27,7 @@ mod analysis;
 mod storage;
 mod runs;
 mod ckpts;
+mod hosts;
 
 pub use create::{CreateRequest, check_client_options};
 pub use legacy::IGNORED_RUNS;
@@ -140,10 +141,12 @@ impl App {
 
     /// With executors besides the local one (one named `local` replaces it)
     pub fn with_executors(settings: Settings, extra: Vec<Arc<dyn Executor>>) -> Result<Arc<Self>> {
-        let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), extra);
         std::fs::create_dir_all(&settings.state)?;
         std::fs::create_dir_all(&settings.experiments)?;
         let db = Db::open(&settings.db_path())?;
+        // One executor per host, then the given ones (a test's executor may stand in for a host)
+        let hosts = db.hosts()?.iter().map(|h| crate::executor::ssh_host::for_host(h, &settings)).collect::<Vec<_>>();
+        let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), hosts.into_iter().chain(extra).collect());
         db.fail_orphaned_jobs()?;
         // Creations/validations of a previous server process will not finish (preparations: see recover)
         for e in db.with_status(Status::Creating)? {

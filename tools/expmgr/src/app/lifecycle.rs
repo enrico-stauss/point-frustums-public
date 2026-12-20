@@ -144,17 +144,7 @@ impl App {
         let commit = git::snapshot(&worktree, &format!("{SNAPSHOT_MESSAGE} {name}")).await?;
         self.db().update(name, &[("snapshot_commit", s(commit.clone()))])?;
 
-        // The extension: from the cache, else built in the worktree (and cached)
-        let key = self.ext_key(&worktree, &commit).await;
-        if !key.is_empty() && self.ext_from_cache(&worktree, &commit).await?.is_none() {
-            let argv = self.manifest().build_argv(&self.settings.python.to_string_lossy());
-            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-            let env = self.python_env(&worktree, None);
-            let out = procs::run_with(&argv[0], &args, &worktree, &env, self.env_pass().as_deref()).await?;
-            std::fs::write(run_dir.join("build.log"), out.log())?;
-            out.check("building the extension (see run/build.log)")?;
-            self.ext_to_cache(&worktree, &key)?;
-        }
+        let build = self.extension(x.as_ref(), &worktree, &commit, &run_dir).await?;
         {
             let db = self.db();
             if db.must_get(name)?.stop_requested {
@@ -172,31 +162,9 @@ impl App {
             }
         }
 
-        // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
-        // adopted by the next one
-        let log = run_log(&run_dir);
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
         let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
-        let adapter = &self.manifest().adapter;
-        let mut vars = self.adapter_vars(&worktree);
-        vars.insert("config".into(), self.config_path(&e)?.display().to_string());
-        vars.insert("run_dir".into(), run_dir.display().to_string());
-        let step = resume.as_deref().and_then(|c| adapter.checkpoints.step(&c.to_string_lossy()));
-        let (argv, resume_env) = adapter.train_argv(&vars, resume.as_deref().map(|c| (c, step)))?;
-        let mut env: Vec<(String, String)> = self.python_env(&worktree, Some(&run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        env.extend(resume_env);
-        // Recorded in the run meta (A11: where it ran)
-        env.push(("EXPMGR_EXECUTOR".into(), x.id().to_string()));
-        if let Some(options) = e.options.as_object() {
-            for (k, v) in options {
-                // The server's own variables (resume, paths) are never overridden by an option
-                if k.starts_with("EXPMGR_") && !env.iter().any(|(n, _)| n == k) {
-                    env.push((k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
-                }
-            }
-        }
-        let proc = ProcSpec { argv, cwd: worktree.clone(), env, pass: self.env_pass(), log, keep_awake: true };
-        let spec = LaunchSpec { commit: commit.clone(), run_dir: run_dir.clone(), proc };
+        let spec = self.launch_spec(x.as_ref(), &e, &worktree, &run_dir, &commit, resume.as_deref(), build)?;
         x.prepare(&spec, &run_dir.join("build.log")).await?;
         let handle = x.launch(&e, &spec).await?;
         let process = x.describe(&handle);
@@ -241,6 +209,82 @@ impl App {
         );
         // From here on the scheduler's tick polls it, like every running training (also after a server restart)
         Ok(())
+    }
+
+    /// The extension: from the cache, else built in the worktree (and cached); elsewhere by its executor, which gets
+    /// what to build
+    async fn extension(&self, x: &dyn Executor, worktree: &Path, commit: &str, run_dir: &Path) -> Result<Option<BuildSpec>> {
+        let key = self.ext_key(worktree, commit).await;
+        let build_argv = self.manifest().build_argv(&self.settings.python.to_string_lossy());
+        let build = (!x.runs_here() && !key.is_empty()).then(|| BuildSpec {
+            argv: build_argv.clone(),
+            key: key.clone(),
+            artifacts: self.manifest().artifacts().map(|(dir, pattern)| (dir.to_string(), pattern.to_string())).collect(),
+        });
+        if x.runs_here() && !key.is_empty() && self.ext_from_cache(worktree, commit).await?.is_none() {
+            let argv = build_argv;
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let env = self.python_env(worktree, None);
+            let out = procs::run_with(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await?;
+            std::fs::write(run_dir.join("build.log"), out.log())?;
+            out.check("building the extension (see run/build.log)")?;
+            self.ext_to_cache(worktree, &key)?;
+        }
+        Ok(build)
+    }
+
+    /// What the executor prepares and launches: argv, env, the hardware overlay, the files around it
+    #[allow(clippy::too_many_arguments)]
+    fn launch_spec(
+        &self,
+        x: &dyn Executor,
+        e: &Experiment,
+        worktree: &Path,
+        run_dir: &Path,
+        commit: &str,
+        resume: Option<&Path>,
+        build: Option<BuildSpec>,
+    ) -> Result<LaunchSpec> {
+        // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
+        // adopted by the next one
+        let log = run_log(run_dir);
+        let adapter = &self.manifest().adapter;
+        let mut vars = self.adapter_vars(worktree);
+        vars.insert("config".into(), self.config_path(e)?.display().to_string());
+        vars.insert("run_dir".into(), run_dir.display().to_string());
+        let step = resume.and_then(|c| adapter.checkpoints.step(&c.to_string_lossy()));
+        let (mut argv, resume_env) = adapter.train_argv(&vars, resume.map(|c| (c, step)))?;
+        // The executor's hardware (a host's GPUs) as the framework takes it, e.g. a second `--config`
+        let mut files = vec![];
+        if let Some(p) = x.placement() {
+            let overlay = adapter.hardware(&p, run_dir)?;
+            argv.extend(overlay.args);
+            files.extend(overlay.file);
+        }
+        let mut env: Vec<(String, String)> = self.python_env(worktree, Some(run_dir)).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        env.extend(resume_env);
+        // Recorded in the run meta (A11: where it ran)
+        env.push(("EXPMGR_EXECUTOR".into(), x.id().to_string()));
+        if let Some(options) = e.options.as_object() {
+            for (k, v) in options {
+                // The server's own variables (resume, paths) are never overridden by an option
+                if k.starts_with("EXPMGR_") && !env.iter().any(|(n, _)| n == k) {
+                    env.push((k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
+                }
+            }
+        }
+        let proc = ProcSpec { argv, cwd: worktree.to_path_buf(), env, pass: self.env_pass(), log, keep_awake: true };
+        Ok(LaunchSpec {
+            experiment: e.name.clone(),
+            commit: commit.to_string(),
+            run_dir: run_dir.to_path_buf(),
+            proc,
+            fresh: resume.is_none(),
+            configs: vec![self.config_path(e)?],
+            files,
+            links: self.manifest().worktree.link.clone(),
+            build,
+        })
     }
 
     /// A stopping training that still runs: send the signal its stop request has reached by now (the adapter's at once,
@@ -485,6 +529,14 @@ impl App {
                 Some(RunState::Unreachable { .. } | RunState::Pending { .. }) => None,
                 None => Some(e.status != Status::Preparing && e.executor_state.is_some()),
             },
+        }
+    }
+
+    /// Since when the executor of an active training cannot tell its state (a host that does not answer)
+    pub fn unreachable_since(&self, name: &str) -> Option<f64> {
+        match self.run_states.lock().unwrap().get(name) {
+            Some(RunState::Unreachable { since }) => Some(*since),
+            _ => None,
         }
     }
 

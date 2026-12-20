@@ -7,7 +7,7 @@ object on stdout.
     python3 remote.py status [--disk W] --dir D...                {boot_id, disk_free, gpus[], dirs{D: {...}}}
     python3 remote.py snapshot --db SRC --out DST                  {bytes}
     python3 remote.py stop --pid P --signal TERM [--group]         {sent}
-    python3 remote.py ckpts --dir D                                {ckpts[{rel, bytes, mtime}]}
+    python3 remote.py ckpts --dir D [--pattern P] [--directories]  {ckpts[{rel, bytes, mtime}]}
 
 A launch is detached (a new session, so it survives the SSH connection) and runs under a small supervisor that waits
 for it and writes its exit code to `D/.exit`, D being the directory of the log; `D/.expmgr-launch.json` records the
@@ -18,6 +18,7 @@ killed with SIGKILL, or the host rebooted, which the boot id shows).
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import math
 import os
@@ -320,11 +321,15 @@ def stop(pid: int, sig: str, group: bool) -> dict:
     return {"sent": True}
 
 
-def ckpts(directory: str) -> dict:
+def ckpts(directory: str, pattern: str = "*.ckpt", directories: bool = False) -> dict:
+    """The files of the checkpoint entries below `directory` by the adapter's rule (the server makes the entries): the
+    files whose name matches `pattern`, or with `directories` every file below a directory whose name matches it"""
     found = []
     for root, _, files in os.walk(directory):
+        below = os.path.relpath(root, directory).split(os.sep)
+        in_entry = directories and any(fnmatch.fnmatchcase(part, pattern) for part in below if part != ".")
         for name in files:
-            if name.endswith(".ckpt"):
+            if in_entry or (not directories and fnmatch.fnmatchcase(name, pattern)):
                 path = os.path.join(root, name)
                 try:
                     st = os.stat(path)
@@ -357,6 +362,8 @@ def main(args: list[str] | None = None) -> int:
     p.add_argument("--group", action="store_true", help="signal the process group of pid")
     p = sub.add_parser("ckpts")
     p.add_argument("--dir", required=True)
+    p.add_argument("--pattern", default="*.ckpt", help="the name of an entry (`*` and `?`)")
+    p.add_argument("--directories", action="store_true", help="entries are directories: list the files in them")
     ns = parser.parse_args(args)
 
     argv = getattr(ns, "argv", [])
@@ -375,7 +382,7 @@ def main(args: list[str] | None = None) -> int:
     elif ns.command == "stop":
         result = stop(ns.pid, ns.signal, ns.group)
     else:
-        result = ckpts(ns.dir)
+        result = ckpts(ns.dir, ns.pattern, ns.directories)
     print(json.dumps(result))
     return 0
 

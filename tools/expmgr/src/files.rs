@@ -117,8 +117,7 @@ pub fn link(source: &Path, target: &Path) -> std::io::Result<bool> {
 
 /// Copy a file, or a directory with everything in it. Links inside the directory are not followed (one to a directory
 /// above would copy it forever): see `copy_link`
-#[cfg_attr(unix, allow(dead_code))]
-fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+pub fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
     if !source.is_dir() {
         return std::fs::copy(source, target).map(|_| ());
     }
@@ -132,7 +131,6 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// A link inside a copied directory: a link to the same place where the system allows it, else left out (logged)
-#[cfg_attr(unix, allow(dead_code))]
 fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
     let to = std::fs::read_link(source)?;
     #[cfg(unix)]

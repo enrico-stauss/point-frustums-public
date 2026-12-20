@@ -66,6 +66,9 @@ pub enum ClientCommand {
         /// Start even while a training outside of expmgr is running (e.g. a small CPU debug run)
         #[arg(long)]
         ignore_external: bool,
+        /// Run it on this host (an alias of `expmgr host ls`), or `local`; kept for later starts and resumes
+        #[arg(long)]
+        on: Option<String>,
     },
     /// Move the base of a draft or queued experiment (or of all in --group) onto a newer commit, keeping its uncommitted
     /// changes and its config; reports conflicts, the default config values that changed and the validation
@@ -573,13 +576,16 @@ impl ClientCommand {
                     bail!("invalid config");
                 }
             }
-            ClientCommand::Start { name, no_validate, wait, ignore_external } => {
-                let mut q: Vec<&str> = vec![];
+            ClientCommand::Start { name, no_validate, wait, ignore_external, on } => {
+                let mut q: Vec<String> = vec![];
                 if no_validate {
-                    q.push("validate=0");
+                    q.push("validate=0".into());
                 }
                 if ignore_external {
-                    q.push("ignore_external=1");
+                    q.push("ignore_external=1".into());
+                }
+                if let Some(on) = on {
+                    q.push(format!("on={}", enc(&on)));
                 }
                 let q = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
                 let r = c.send("POST", &format!("/api/experiments/{}/start{q}", id_path(&name)), None)?;

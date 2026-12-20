@@ -3166,7 +3166,7 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     let e = h.get("/api/experiments/g/u").await;
     assert_eq!((e["status"].as_str(), &e["alive"]), (Some("running"), &Value::Null), "{e}");
     let (status, body) = h.call(Method::GET, "/api/experiments/g/u/checkpoints", None, true).await;
-    assert!(!status.is_success() && body.to_string().contains("serve this state with the expmgr build that started it"), "{body}");
+    assert!(!status.is_success() && body.to_string().contains("expmgr host add nowhere"), "{body}");
 }
 
 /// After a server restart, a training and a job on a second executor are polled again through the registry (by the

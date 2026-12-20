@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::db::Experiment;
 
 pub mod local;
+pub mod ssh_host;
 
 pub use local::LocalExecutor;
+pub use ssh_host::SshHost;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -37,13 +39,36 @@ pub struct ProcSpec {
     pub keep_awake: bool,
 }
 
-/// A training to start: its process and the run it writes
-#[derive(Clone, Debug)]
+/// A training to start: its process and the run it writes. Every path is the server's own (the worktree is
+/// `proc.cwd`); an executor that runs it elsewhere maps them to its own directories
+#[derive(Clone, Debug, Default)]
 pub struct LaunchSpec {
+    /// The experiment (`group/name`)
+    pub experiment: String,
     /// The snapshot commit of the experiment's worktree
     pub commit: String,
     pub run_dir: PathBuf,
     pub proc: ProcSpec,
+    /// A new run, not a resume: what an earlier launch left in the run directory is not continued
+    pub fresh: bool,
+    /// Files of the worktree whose text names the server's paths (the experiment's config)
+    pub configs: Vec<PathBuf>,
+    /// Files to write into the run directory before the start (name, text): the hardware overlay
+    pub files: Vec<(String, String)>,
+    /// The manifest's `worktree.link` entries (local: linked at creation)
+    pub links: Vec<String>,
+    /// The extension to build where the training runs (None: none, or the server built it in the worktree)
+    pub build: Option<BuildSpec>,
+}
+
+/// The project's compiled extension (`[build]` of the manifest) at the launch's commit
+#[derive(Clone, Debug)]
+pub struct BuildSpec {
+    pub argv: Vec<String>,
+    /// The cache key of its sources
+    pub key: String,
+    /// What it produces: (directory relative to the worktree, file name pattern)
+    pub artifacts: Vec<(String, String)>,
 }
 
 /// A started process as its executor identifies it (stored as `experiments.executor_state` / `jobs.executor_state`).
@@ -168,28 +193,47 @@ pub struct Ckpt {
     pub complete: bool,
 }
 
-/// The executors a server knows, by id (`experiments.executor`, `jobs.executor`). Always holds `local`
-pub struct Executors(HashMap<String, Arc<dyn Executor>>);
+/// The executors a server knows, by id (`experiments.executor`, `jobs.executor`): `local` and one per host, which
+/// come and go with the hosts table
+pub struct Executors(RwLock<HashMap<String, Arc<dyn Executor>>>);
 
 impl Executors {
     /// The local executor, then `extra` (one with the id of an earlier one takes its place)
     pub fn new(local: Arc<dyn Executor>, extra: Vec<Arc<dyn Executor>>) -> Self {
-        Self(std::iter::once(local).chain(extra).map(|x| (x.id().to_string(), x)).collect())
+        Self(RwLock::new(std::iter::once(local).chain(extra).map(|x| (x.id().to_string(), x)).collect()))
+    }
+
+    fn map(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<dyn Executor>>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The executor of a stored id. An unknown one is never taken for `local`: the run may live elsewhere
     pub fn get(&self, id: &str) -> Result<Arc<dyn Executor>> {
-        let mut known: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        let map = self.map();
+        let mut known: Vec<&str> = map.keys().map(String::as_str).collect();
         known.sort();
-        self.0.get(id).cloned().with_context(|| {
-            format!("this server has no executor {id:?} (it has: {}): the run was started by another expmgr build, or \
-                     on a remote executor this build does not have yet; serve this state with the expmgr build that \
-                     started it to watch or stop the run", known.join(", "))
+        map.get(id).cloned().with_context(|| {
+            format!("this server has no executor {id:?} (it has: {}): add the host again with `expmgr host add {id} \
+                     --workdir <its workdir>`, or serve this state with the expmgr build that started the run to watch \
+                     or stop it", known.join(", "))
         })
     }
 
-    pub fn all(&self) -> impl Iterator<Item = &Arc<dyn Executor>> {
-        self.0.values()
+    pub fn contains(&self, id: &str) -> bool {
+        self.map().contains_key(id)
+    }
+
+    pub fn all(&self) -> Vec<Arc<dyn Executor>> {
+        self.map().values().cloned().collect()
+    }
+
+    /// Add an executor, or replace the one with its id
+    pub fn set(&self, x: Arc<dyn Executor>) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(x.id().to_string(), x);
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 }
 
@@ -198,6 +242,17 @@ impl Executors {
 pub trait Executor: Send + Sync {
     /// `local` or a host alias (stored as `experiments.executor`)
     fn id(&self) -> &str;
+
+    /// Whether its runs live in the server's own worktree and run directory: the server then builds the extension in
+    /// the worktree before `prepare`. An executor that runs elsewhere builds it there (`LaunchSpec::build`)
+    fn runs_here(&self) -> bool {
+        true
+    }
+
+    /// The hardware its trainings get, which the adapter passes on (`Adapter::hardware`); None: the config's own
+    fn placement(&self) -> Option<crate::adapter::Placement> {
+        None
+    }
 
     /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging
     /// into `log`; before `launch`. Local: nothing to do, the worktree is here and the server built the extension

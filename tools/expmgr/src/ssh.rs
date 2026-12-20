@@ -90,15 +90,39 @@ fn sharing_options() -> Vec<String> {
     Vec::new()
 }
 
+/// The options of every ssh connection: no prompt, the timeouts, the shared connection
+fn ssh_options() -> Vec<String> {
+    let base = ["BatchMode=yes"].iter().chain(&TIMEOUTS).map(|o| o.to_string());
+    base.chain(sharing_options()).collect()
+}
+
+/// ssh with expmgr's options as one command line, for the tools that start ssh themselves (rsync's `-e`, git's
+/// GIT_SSH_COMMAND). Both split it at spaces: the options hold none (the control directory has no spaces)
+fn ssh_command_line() -> String {
+    std::iter::once("ssh".to_string()).chain(ssh_options().into_iter().flat_map(|o| ["-o".to_string(), o])).collect::<Vec<_>>().join(" ")
+}
+
+/// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
+/// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
+fn plain_remote_path(path: &str) -> Result<&str> {
+    let plain = path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b));
+    if !plain || !path.starts_with('/') {
+        bail!("the path {path:?} on the host is not plain (letters, digits and /._-+@=, only): choose a workdir and \
+               experiment names of these characters (`expmgr host set <alias> --workdir ...`)");
+    }
+    Ok(path)
+}
+
+/// How long a file transfer may take (a checkpoint of a few GB over a slow link)
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
 impl Transport {
     fn command(&self, argv: &[String]) -> tokio::process::Command {
         let line = shell_line(argv);
         let mut cmd = match self {
             Transport::Ssh { alias } => {
-                let base = ["BatchMode=yes"].iter().chain(&TIMEOUTS).map(|o| o.to_string());
-                let options: Vec<String> = base.chain(sharing_options()).collect();
                 let mut cmd = tokio::process::Command::new("ssh");
-                cmd.args(options.iter().flat_map(|o| ["-o", o])).args([alias.as_str(), "--", &line]);
+                cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args([alias.as_str(), "--", &line]);
                 cmd
             }
             Transport::Local { root } => {
@@ -122,6 +146,13 @@ impl Transport {
     /// Run `argv` on the host and wait for it, at most `timeout` (then it is killed). A failed connection is an
     /// error; a command that ran and failed is an `Output` with its exit code
     pub async fn run(&self, argv: &[String], timeout: Duration) -> Result<Output> {
+        let (mut out, stdout) = self.run_raw(argv, timeout).await?;
+        out.stdout = String::from_utf8_lossy(&stdout).into_owned();
+        Ok(out)
+    }
+
+    /// `run`, with stdout as the bytes it was (`Output::stdout` stays empty): a part of a file cut at any byte
+    pub async fn run_raw(&self, argv: &[String], timeout: Duration) -> Result<(Output, Vec<u8>)> {
         #[cfg(unix)]
         if let Transport::Ssh { .. } = self {
             ensure_control_dir(&control_dir()).await?;
@@ -135,22 +166,83 @@ impl Transport {
                 bail!("`{what}` on {} did not end within {secs} s; check that the host is up", self.name())
             }
         };
-        let out = Output {
+        let result = Output {
             ok: out.status.success(),
             code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stdout: String::new(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         };
         // ssh exits 255 when it could not connect or log in (a remote command's own 255 is rare enough to read so)
-        if let (Transport::Ssh { alias }, Some(255)) = (self, out.code) {
+        if let (Transport::Ssh { alias }, Some(255)) = (self, result.code) {
             bail!(
                 "ssh {alias} failed ({}): make `ssh {alias} true` work without a prompt (the Host entry in ~/.ssh/config, \
                  its key in ssh-agent; BatchMode allows no password or passphrase)",
-                tail(out.stderr.trim(), 500)
+                tail(result.stderr.trim(), 500)
             );
         }
-        Ok(out)
+        Ok((result, out.stdout))
     }
+
+    /// Copy the local directory `src` to `dst` on the host (made, and made equal to it); without the files `skip`
+    /// names. Over ssh with rsync, `Local` copies
+    pub async fn push_dir(&self, src: &std::path::Path, dst: &str, exclude: &[&str]) -> Result<()> {
+        match self {
+            Transport::Ssh { alias } => {
+                let dst = plain_remote_path(dst)?;
+                self.run(&["mkdir".into(), "-p".into(), dst.into()], Duration::from_secs(60)).await?.check("mkdir on the host")?;
+                let mut args = vec!["-a".to_string(), "--delete".into(), "-e".into(), ssh_command_line()];
+                args.extend(exclude.iter().map(|x| format!("--exclude={x}")));
+                args.extend([format!("{}/", src.display()), format!("{alias}:{dst}/")]);
+                rsync(&args).await
+            }
+            Transport::Local { .. } => {
+                // All of it: what rsync leaves out (caches) does no harm in a copy
+                let (src, dst) = (src.to_path_buf(), std::path::PathBuf::from(dst));
+                tokio::task::spawn_blocking(move || crate::files::copy_tree(&src, &dst)).await?.context("copying to the host")
+            }
+        }
+    }
+
+    /// Copy the file or directory `src` on the host to the local `dst` (a directory's files into `dst`). Over ssh with
+    /// rsync, which sends only what changed against a `dst` already there
+    pub async fn pull(&self, src: &str, dst: &std::path::Path) -> Result<()> {
+        match self {
+            Transport::Ssh { alias } => {
+                let src = plain_remote_path(src)?;
+                let parent = dst.parent().context("the local copy has no directory")?;
+                tokio::fs::create_dir_all(parent).await?;
+                // A directory's files into `dst` itself (the trailing slash), a file as `dst`
+                let probe = ["test".to_string(), "-d".into(), src.into()];
+                let dir = self.run(&probe, Duration::from_secs(60)).await?.ok;
+                let (src, dst) = if dir { (format!("{src}/"), format!("{}/", dst.display())) } else { (src.to_string(), dst.display().to_string()) };
+                rsync(&["-az".into(), "-e".into(), ssh_command_line(), format!("{alias}:{src}"), dst]).await
+            }
+            Transport::Local { .. } => {
+                let (src, dst) = (std::path::PathBuf::from(src), dst.to_path_buf());
+                if let Some(parent) = dst.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::task::spawn_blocking(move || crate::files::copy_tree(&src, &dst)).await?.context("copying from the host")
+            }
+        }
+    }
+
+    /// Where `git push` reaches a directory on the host, and the variables that make git's ssh use expmgr's options
+    pub fn git_remote(&self, path: &str) -> Result<(String, Vec<(&'static str, String)>)> {
+        match self {
+            Transport::Ssh { alias } => Ok((format!("{alias}:{}", plain_remote_path(path)?), vec![("GIT_SSH_COMMAND", ssh_command_line())])),
+            Transport::Local { .. } => Ok((path.to_string(), vec![])),
+        }
+    }
+}
+
+async fn rsync(args: &[String]) -> Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let cwd = std::env::temp_dir();
+    let run = crate::procs::run("rsync", &args, &cwd, &[]);
+    let out = tokio::time::timeout(TRANSFER_TIMEOUT, run).await.context("rsync did not end within 6 h")??;
+    out.check("rsync (it must be installed here and on the host)")?;
+    Ok(())
 }
 
 #[cfg(test)]

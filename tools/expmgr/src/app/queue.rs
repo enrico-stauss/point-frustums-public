@@ -137,6 +137,7 @@ impl App {
         let m = self.manifest();
         self.executors
             .all()
+            .into_iter()
             .flat_map(|x| {
                 let ours: Vec<Handle> = active.iter().filter(|e| e.executor == x.id()).filter_map(Handle::of).collect();
                 x.external_processes(&ours, &m)

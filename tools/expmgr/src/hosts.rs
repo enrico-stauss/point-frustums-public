@@ -1,6 +1,7 @@
 //! Hosts: machines reached over a transport (ssh.rs) by their ~/.ssh/config alias, and `check`, which probes what
 //! a host offers (GPUs, CUDA, tools, disk) in one round trip.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -24,6 +25,8 @@ pub struct Host {
     pub last_seen: Option<f64>,
     /// What the last check found (see `parse_probe`), or `{"error": ...}`
     pub last_status: Option<Value>,
+    /// Set for the build of the extension there (besides TORCH_CUDA_ARCH_LIST from `cuda_arch`), e.g. FORCE_CUDA=1
+    pub build_env: BTreeMap<String, String>,
 }
 
 /// An alias goes to ssh as its destination: a leading '-' would be read as an option. `local` is the id of the
@@ -53,6 +56,17 @@ pub fn validate_workdir(workdir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Variables go into the host's environment by name: a shell name, a value of one line
+fn validate_env(env: &BTreeMap<String, String>) -> Result<()> {
+    for (k, v) in env {
+        let name = !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !name || v.chars().any(char::is_control) {
+            bail!("build env {k}={v:?}: give NAME=value, the name of letters, digits and '_', the value on one line");
+        }
+    }
+    Ok(())
+}
+
 fn validate_gpus(gpus: Option<i64>) -> Result<()> {
     match gpus {
         Some(n) if n < 1 => bail!("gpus {n}: give at least 1, or leave it out if unknown"),
@@ -60,7 +74,7 @@ fn validate_gpus(gpus: Option<i64>) -> Result<()> {
     }
 }
 
-const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status";
+const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -71,6 +85,7 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         cuda_arch: r.get(3)?,
         last_seen: r.get(4)?,
         last_status: status.and_then(|s| serde_json::from_str(&s).ok()),
+        build_env: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -85,13 +100,14 @@ impl Db {
         Ok(self.conn.query_row(&sql, [alias], host_from_row).optional()?)
     }
 
-    pub fn add_host(&self, alias: &str, workdir: &str, gpus: Option<i64>) -> Result<()> {
+    pub fn add_host(&self, alias: &str, workdir: &str, gpus: Option<i64>, build_env: &BTreeMap<String, String>) -> Result<()> {
         validate_alias(alias)?;
         validate_workdir(workdir)?;
         validate_gpus(gpus)?;
+        validate_env(build_env)?;
         let n = self.conn.execute(
-            "INSERT INTO hosts (alias, workdir, gpus) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            params![alias, workdir, gpus],
+            "INSERT INTO hosts (alias, workdir, gpus, build_env) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            params![alias, workdir, gpus, serde_json::to_string(build_env)?],
         )?;
         if n == 0 {
             bail!("host {alias} exists; change it with `expmgr host set {alias}`, or remove it with `expmgr host rm`");
@@ -99,14 +115,18 @@ impl Db {
         Ok(())
     }
 
-    /// Change the given fields only (`gpus`: None keeps it, Some(None) clears it); false if there is no such host
-    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<Option<i64>>) -> Result<bool> {
+    /// Change the given fields only (`gpus`: None keeps it, Some(None) clears it; `build_env` replaces the whole set);
+    /// false if there is no such host
+    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<Option<i64>>, build_env: Option<&BTreeMap<String, String>>) -> Result<bool> {
         if let Some(w) = workdir {
             validate_workdir(w)?;
         }
         validate_gpus(gpus.flatten())?;
-        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus) WHERE alias = ?1";
-        Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten()])? > 0)
+        build_env.map(validate_env).transpose()?;
+        let env = build_env.map(serde_json::to_string).transpose()?;
+        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env) \
+                   WHERE alias = ?1";
+        Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten(), env])? > 0)
     }
 
     pub fn delete_host(&self, alias: &str) -> Result<bool> {
@@ -276,21 +296,21 @@ mod tests {
     fn hosts_roundtrip_and_patch_merges() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
-        db.add_host("gpu1", "/nvme/expmgr", Some(4)).unwrap();
-        assert!(db.add_host("gpu1", "/other", None).unwrap_err().to_string().contains("exists"));
+        db.add_host("gpu1", "/nvme/expmgr", Some(4), &BTreeMap::new()).unwrap();
+        assert!(db.add_host("gpu1", "/other", None, &BTreeMap::new()).unwrap_err().to_string().contains("exists"));
         let refused = [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("local", "/w"), ("gpu2", "rel"), ("gpu2", "/a\nb")];
         let refused = refused.into_iter().chain([("gpu2", "/"), ("gpu2", "//"), ("gpu2", "/c:/"), ("gpu2", "/C:")]);
         for (alias, workdir) in refused {
-            assert!(db.add_host(alias, workdir, None).is_err(), "{alias} {workdir}");
+            assert!(db.add_host(alias, workdir, None, &BTreeMap::new()).is_err(), "{alias} {workdir}");
         }
-        assert!(db.add_host("gpu2", "/w", Some(0)).unwrap_err().to_string().contains("at least 1"));
-        assert!(db.update_host("gpu1", None, Some(Some(-1))).is_err());
-        assert!(db.update_host("gpu1", Some("/w\0"), None).is_err());
-        assert!(db.update_host("gpu1", None, Some(None)).unwrap());
+        assert!(db.add_host("gpu2", "/w", Some(0), &BTreeMap::new()).unwrap_err().to_string().contains("at least 1"));
+        assert!(db.update_host("gpu1", None, Some(Some(-1)), None).is_err());
+        assert!(db.update_host("gpu1", Some("/w\0"), None, None).is_err());
+        assert!(db.update_host("gpu1", None, Some(None), None).unwrap());
         assert_eq!(db.host("gpu1").unwrap().unwrap().gpus, None);
-        assert!(db.update_host("gpu1", None, Some(Some(2))).unwrap());
-        assert!(db.update_host("gpu1", None, None).unwrap());
-        assert!(!db.update_host("nope", None, Some(Some(2))).unwrap());
+        assert!(db.update_host("gpu1", None, Some(Some(2)), None).unwrap());
+        assert!(db.update_host("gpu1", None, None, None).unwrap());
+        assert!(!db.update_host("nope", None, Some(Some(2)), None).unwrap());
         db.host_checked("gpu1", &Ok(parse_probe(COLAB_T4))).unwrap();
         db.host_checked("gpu1", &Err(anyhow::anyhow!("unreachable"))).unwrap();
         let h = db.host("gpu1").unwrap().unwrap();
