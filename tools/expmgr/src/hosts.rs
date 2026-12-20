@@ -160,13 +160,14 @@ pub async fn probe(transport: &Transport, workdir: &str) -> Result<Value> {
 fn version(text: &str, marker: &[&str]) -> Option<String> {
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
     let at = words.windows(marker.len()).position(|w| w == marker)?;
-    let looks_like_version = |w: &&str| {
-        let numeric = w.chars().all(|c| c.is_ascii_digit() || c == '.');
-        numeric && w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.')
+    // The numeric head of a word: "v3.4.1" (rsync built from git) is 3.4.1, Git for Windows' "2.47.1.windows.1" 2.47.1
+    let head = |w: &&str| {
+        let w = w.strip_prefix('v').unwrap_or(w);
+        let end = w.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(w.len());
+        let head = w[..end].trim_end_matches('.');
+        (head.starts_with(|c: char| c.is_ascii_digit()) && head.contains('.')).then(|| head.to_string())
     };
-    // "v3.4.1" (rsync built from git) is a version too
-    let mut after = words[at + marker.len()..].iter().map(|w| w.strip_prefix('v').unwrap_or(w));
-    after.find(looks_like_version).map(String::from)
+    words[at + marker.len()..].iter().find_map(head)
 }
 
 /// The probe's output as the host's status: GPUs (name, compute capability, memory), the driver, `cuda_arch` for
@@ -251,7 +252,7 @@ mod tests {
     #[test]
     fn versions_come_after_each_tools_marker() {
         let probe = "@@ nvcc\r\nBuilt on 2024.03.28\r\nCuda compilation tools, release 12.4, V12.4.131\r\n\
-            @@ git\r\nwarning: 2024.06.01\tconfig is deprecated\r\ngit version 2.45.0\r\n\
+            @@ git\r\nwarning: 2024.06.01\tconfig is deprecated\r\ngit version 2.45.0.windows.1\r\n\
             @@ uv\nuv 0.9.2 (Homebrew 2025.10.10)\n@@ python3\nPython 3.12.1\n\
             @@ rsync\nrsync  version v3.4.1  protocol version 32\n";
         let v = parse_probe(probe);

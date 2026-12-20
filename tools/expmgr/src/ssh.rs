@@ -77,20 +77,26 @@ async fn ensure_control_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// One master connection per host that later commands reuse (~0.8 s instead of a new login)
+#[cfg(unix)]
+fn sharing_options() -> Vec<String> {
+    let path = format!("ControlPath={}/%C", control_dir().display());
+    vec!["ControlMaster=auto".to_string(), "ControlPersist=10m".to_string(), path]
+}
+
+/// Windows' OpenSSH has no connection sharing: there every command opens its own connection
+#[cfg(windows)]
+fn sharing_options() -> Vec<String> {
+    Vec::new()
+}
+
 impl Transport {
     fn command(&self, argv: &[String]) -> tokio::process::Command {
         let line = shell_line(argv);
         let mut cmd = match self {
             Transport::Ssh { alias } => {
-                let base = ["BatchMode=yes"].iter().chain(&TIMEOUTS);
-                let mut options: Vec<String> = base.map(|o| o.to_string()).collect();
-                // Windows' OpenSSH has no connection sharing: there every command opens its own connection
-                #[cfg(unix)]
-                options.extend([
-                    "ControlMaster=auto".to_string(),
-                    "ControlPersist=10m".to_string(),
-                    format!("ControlPath={}/%C", control_dir().display()),
-                ]);
+                let base = ["BatchMode=yes"].iter().chain(&TIMEOUTS).map(|o| o.to_string());
+                let options: Vec<String> = base.chain(sharing_options()).collect();
                 let mut cmd = tokio::process::Command::new("ssh");
                 cmd.args(options.iter().flat_map(|o| ["-o", o])).args([alias.as_str(), "--", &line]);
                 cmd
@@ -162,11 +168,11 @@ mod tests {
         let ssh = Transport::Ssh { alias: "gpu1".into() };
         let argv: Vec<String> = ["echo", "a b", "it's"].map(String::from).to_vec();
         let a = args(&ssh.command(&argv));
-        let mut options = vec!["BatchMode=yes", "ConnectTimeout=30", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+        let options = ["BatchMode=yes", "ConnectTimeout=30", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+        let mut options: Vec<String> = options.map(String::from).to_vec();
+        options.extend(sharing_options());
         #[cfg(unix)]
-        let control = format!("ControlPath={}/%C", control_dir().display());
-        #[cfg(unix)]
-        options.extend(["ControlMaster=auto", "ControlPersist=10m", control.as_str()]);
+        assert!(options.contains(&format!("ControlPath={}/%C", control_dir().display())), "{options:?}");
         let n = 2 * options.len();
         assert_eq!(a[..n], options.iter().flat_map(|o| ["-o", o]).collect::<Vec<_>>()[..]);
         assert_eq!(a[n..], ["gpu1", "--", r"'echo' 'a b' 'it'\''s'"]);
