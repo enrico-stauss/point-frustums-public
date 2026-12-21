@@ -403,13 +403,15 @@ def test_the_watchdog_runs_the_hosts_command_when_idle(tmp_path):
 
 
 def test_the_watchdog_is_installed_in_cron_once_and_turned_off(tmp_path, monkeypatch):
-    """Ensure that installing twice leaves one crontab line (the user's own lines kept) and that turning the watchdog
-    off removes its config"""
+    """Ensure that installing twice leaves one crontab line (the user's own lines kept), that turning the watchdog off
+    removes its config and its line, and that a crontab without the line is not written when it is off"""
     table = ["0 3 * * * backup"]
+    writes = []
 
     def fake_run(argv, **kwargs):
         if argv == ["crontab", "-l"]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(table) + "\n", "")
+        writes.append(kwargs["input"])
         table[:] = kwargs["input"].splitlines()
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -422,3 +424,39 @@ def test_the_watchdog_is_installed_in_cron_once_and_turned_off(tmp_path, monkeyp
     assert config == {"idle_min": 30, "poll_hours": 2, "command": ["colab", "stop"]}
     assert remote.watchdog_install(str(tmp_path), None, 2, []) == {"installed": None}
     assert not (tmp_path / remote.WATCHDOG).exists()
+    assert table == ["0 3 * * * backup"], "its line removed, the user's kept"
+    written = len(writes)
+    assert remote.watchdog_install(str(tmp_path), None, 2, []) == {"installed": None}
+    assert len(writes) == written, "off already: the crontab is not written"
+
+
+def test_the_watchdog_loop_runs_once_and_stops_when_turned_off(tmp_path, monkeypatch):
+    """Ensure that without crontab one detached loop runs per workdir, that a pid the system reused for another
+    process is not taken for the loop, and that turning the watchdog off stops the loop"""
+    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
+    workdir = str(tmp_path)
+    # Idle for a day and polled just now (the install): the loop never runs the command here
+    assert remote.watchdog_install(workdir, 24 * 60, 2, ["true"]) == {"installed": "loop"}
+    pid = json.loads((tmp_path / remote.WATCHDOG_PID).read_text(encoding="utf-8"))
+    try:
+        assert remote._watchdog_loop(workdir) == pid
+        assert remote.watchdog_install(workdir, 24 * 60, 2, ["true"]) == {"installed": "loop"}
+        assert json.loads((tmp_path / remote.WATCHDOG_PID).read_text(encoding="utf-8")) == pid, "no second loop"
+        (tmp_path / remote.WATCHDOG_PID).write_text(str(os.getpid()), encoding="utf-8")
+        assert remote._watchdog_loop(workdir) is None, "a live process that is not the loop"
+        (tmp_path / remote.WATCHDOG_PID).write_text(str(pid), encoding="utf-8")
+
+        assert remote.watchdog_install(workdir, None, 2, []) == {"installed": None}
+        deadline = time.time() + 10
+        while remote._pid_alive(pid) and time.time() < deadline:
+            # Reaped by this process, its parent
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            time.sleep(0.05)
+        assert not remote._pid_alive(pid)
+        assert not (tmp_path / remote.WATCHDOG_PID).exists() and not (tmp_path / remote.WATCHDOG).exists()
+    finally:
+        if remote._pid_alive(pid):
+            os.kill(pid, 9)

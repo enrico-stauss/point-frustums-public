@@ -363,6 +363,7 @@ WATCHDOG = "watchdog.json"
 POLLED = ".expmgr-polled"
 BUSY = ".expmgr-busy"
 CRON_MARK = "# expmgr-watchdog"
+WATCHDOG_PID = ".expmgr-watchdog.pid"
 
 
 def _touch(path: str) -> None:
@@ -410,30 +411,71 @@ def watchdog(workdir: str) -> dict:
     return {"shutdown": True, "configured": True}
 
 
+def _command_line(pid: int) -> str:
+    """The command line of a running process ("" if it is gone): /proc on Linux, else ps"""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fp:
+            return fp.read().replace(b"\0", b" ").decode(errors="replace")
+    except FileNotFoundError:
+        if os.path.isdir("/proc/self"):
+            return ""
+    except OSError:
+        pass
+    ps = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return ps.stdout.strip()
+
+
+def _watchdog_loop(workdir: str) -> int | None:
+    """The pid of this workdir's watchdog loop if it runs: the pid file's process, if its command line is that loop's
+    (a pid the system reused for another process is not)"""
+    pid = _read_json(os.path.join(workdir, WATCHDOG_PID))
+    if not (isinstance(pid, int) and _pid_alive(pid)):
+        return None
+    line = _command_line(pid)
+    return pid if "watchdog" in line and "--loop" in line and workdir in line else None
+
+
+def _crontab_set(mark: str, line: str | None) -> None:
+    """Replace the crontab line ending in `mark` by `line` (None: remove it); the other lines are kept, and a crontab
+    without such a line is not written when there is nothing to add"""
+    listed = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
+    current = listed.stdout.splitlines() if listed.returncode == 0 else []
+    kept = [entry for entry in current if not entry.endswith(mark)]
+    if line is None and len(kept) == len(current):
+        return
+    subprocess.run(["crontab", "-"], input="\n".join([*kept, *([line] if line else [])]) + "\n", text=True, check=True)
+
+
 def watchdog_install(workdir: str, idle_min: float | None, poll_hours: float, command: list[str]) -> dict:
-    """Write the watchdog's config (None: remove it, which turns it off) and make it run every minute: a crontab line,
-    or a detached loop where there is no crontab (e.g. in a container)"""
+    """Write the watchdog's config and make it run every minute: a crontab line, or a detached loop where there is no
+    crontab (e.g. in a container). None turns it off: the config, the crontab line and the loop go"""
     path = os.path.join(workdir, WATCHDOG)
+    mark = f"{CRON_MARK} {workdir}"
+    has_cron = shutil.which("crontab") is not None
     if idle_min is None:
         if os.path.exists(path):
             os.remove(path)
+        if has_cron:
+            _crontab_set(mark, None)
+        loop = _watchdog_loop(workdir)
+        if loop is not None:
+            os.kill(loop, signal.SIGTERM)
+        if os.path.exists(os.path.join(workdir, WATCHDOG_PID)):
+            os.remove(os.path.join(workdir, WATCHDOG_PID))
         return {"installed": None}
     os.makedirs(workdir, exist_ok=True)
     _write_json(path, {"idle_min": idle_min, "poll_hours": poll_hours, "command": command})
-    mark = f"{CRON_MARK} {workdir}"
-    if shutil.which("crontab"):
-        line = f"* * * * * {sys.executable} {os.path.abspath(__file__)} watchdog --workdir {workdir} >/dev/null 2>&1 {mark}"
-        current = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False).stdout
-        kept = [entry for entry in current.splitlines() if not entry.endswith(mark)]
-        subprocess.run(["crontab", "-"], input="\n".join([*kept, line]) + "\n", text=True, check=True)
+    if has_cron:
+        _crontab_set(
+            mark,
+            f"* * * * * {sys.executable} {os.path.abspath(__file__)} watchdog --workdir {workdir} >/dev/null 2>&1 {mark}",
+        )
         return {"installed": "cron"}
-    pid_file = os.path.join(workdir, ".expmgr-watchdog.pid")
-    pid = _read_json(pid_file)
-    if not (isinstance(pid, int) and _pid_alive(pid)):
+    if _watchdog_loop(workdir) is None:
         loop = subprocess.Popen([sys.executable, os.path.abspath(__file__), "watchdog", "--workdir", workdir, "--loop"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)  # fmt: skip
-        _write_json(pid_file, loop.pid)
+        _write_json(os.path.join(workdir, WATCHDOG_PID), loop.pid)
     return {"installed": "loop"}
 
 
