@@ -27,7 +27,7 @@ pub(super) struct HostBody {
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
     Ok(Json(blocking(move || {
         app.db().add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
-        app.refresh_host(&b.alias)?;
+        app.refresh_host(&b.alias, false)?;
         app.db().host(&b.alias)
     })
     .await?))
@@ -59,7 +59,7 @@ pub(super) async fn host_patch(
         if !app.db().update_host(&a, b.workdir.as_deref(), b.gpus, b.build_env.as_ref())? {
             return Ok(None);
         }
-        app.refresh_host(&a)?;
+        app.refresh_host(&a, false)?;
         app.db().host(&a)
     })
     .await?;
@@ -83,8 +83,11 @@ pub(super) async fn host_check(State(app): S, UrlPath(alias): UrlPath<String>) -
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     let host = blocking(move || {
         app2.db().host_checked(&a, &result)?;
-        // The executor takes what the check found (GPU architecture and names, driver)
-        app2.refresh_host(&a)?;
+        // The executor takes what a successful check found (GPU architecture and names, driver), and the host is asked
+        // at once again; a failed check leaves the executor and its wait as they are
+        if result.is_ok() {
+            app2.refresh_host(&a, true)?;
+        }
         app2.db().host(&a)
     })
     .await?

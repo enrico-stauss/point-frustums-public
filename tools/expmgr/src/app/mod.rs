@@ -67,6 +67,8 @@ pub struct App {
     stop_sent: Mutex<HashMap<String, usize>>,
     /// Experiments with a creation, validation or preparation in flight
     busy: Mutex<HashSet<String>>,
+    /// Per host alias, what its executors share (its runs' watch, the backoff while it does not answer)
+    host_states: Mutex<HashMap<String, Arc<crate::executor::ssh_host::HostState>>>,
     wake: tokio::sync::Notify,
     last_reimport: Mutex<f64>,
     /// Legacy runs that were training at the last re-import (imported once more when they end)
@@ -145,7 +147,13 @@ impl App {
         std::fs::create_dir_all(&settings.experiments)?;
         let db = Db::open(&settings.db_path())?;
         // One executor per host, then the given ones (a test's executor may stand in for a host)
-        let hosts = db.hosts()?.iter().map(|h| crate::executor::ssh_host::for_host(h, &settings)).collect::<Vec<_>>();
+        let mut host_states = HashMap::new();
+        let mut hosts = vec![];
+        for h in db.hosts()? {
+            let state: Arc<crate::executor::ssh_host::HostState> = Arc::default();
+            host_states.insert(h.alias.clone(), state.clone());
+            hosts.push(crate::executor::ssh_host::for_host(&h, &settings, state));
+        }
         let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), hosts.into_iter().chain(extra).collect());
         db.fail_orphaned_jobs()?;
         // Creations/validations of a previous server process will not finish (preparations: see recover)
@@ -165,6 +173,7 @@ impl App {
             behind_cache: Mutex::new(HashMap::new()),
             stop_sent: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
+            host_states: Mutex::new(host_states),
             wake: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
             last_running: Mutex::new(HashSet::new()),

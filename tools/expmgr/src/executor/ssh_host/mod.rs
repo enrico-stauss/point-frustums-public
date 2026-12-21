@@ -62,6 +62,18 @@ struct HostId {
     run_dir: String,
 }
 
+/// What the server knows of a host between its executors: the row's executor is made again when the row changes or a
+/// check succeeds, and its runs' watch and the backoff of an unreachable host go on in the new one
+#[derive(Default)]
+pub struct HostState(Mutex<Watch>);
+
+impl HostState {
+    /// The host answered (a check): ask it at once again
+    pub fn answered(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.succeeded();
+    }
+}
+
 #[derive(Default)]
 struct Watch {
     /// The run directories polled lately, with when
@@ -88,7 +100,7 @@ pub struct SshHost {
     local: LocalPaths,
     /// The content key of the server's Python package (`pylib/<key>` on the host)
     pylib_key: String,
-    watch: Mutex<Watch>,
+    watch: std::sync::Arc<HostState>,
     /// One status at a time: concurrent polls of the host's runs share it
     status_lock: tokio::sync::Mutex<()>,
     /// Whether the server's Python package is on the host (checked once per executor)
@@ -100,13 +112,13 @@ pub struct SshHost {
 }
 
 /// The executor of a host: over ssh, or over `Local` where the settings say so (tests, rehearsals)
-pub fn for_host(h: &Host, s: &crate::settings::Settings) -> std::sync::Arc<dyn Executor> {
+pub fn for_host(h: &Host, s: &crate::settings::Settings, state: std::sync::Arc<HostState>) -> std::sync::Arc<dyn Executor> {
     let transport = match &s.hosts_local_root {
         Some(root) => Transport::Local { root: root.clone() },
         None => Transport::Ssh { alias: h.alias.clone() },
     };
     let local = LocalPaths { repo: s.repo.clone(), python: s.python.clone(), pylib: s.pylib.clone(), experiments: s.experiments.clone() };
-    std::sync::Arc::new(SshHost::new(h, transport, local))
+    std::sync::Arc::new(SshHost::new(h, transport, local, state))
 }
 
 /// A training's variables on the host: what `[env].pass` lets through from here, then the launch's own and the run
@@ -143,7 +155,7 @@ fn same_boot(a: &str, b: &str) -> bool {
 }
 
 impl SshHost {
-    pub fn new(h: &Host, transport: Transport, local: LocalPaths) -> Self {
+    pub fn new(h: &Host, transport: Transport, local: LocalPaths, state: std::sync::Arc<HostState>) -> Self {
         Self {
             alias: h.alias.clone(),
             transport,
@@ -154,7 +166,7 @@ impl SshHost {
             checked: h.last_status.clone().filter(|s| s.get("error").is_none()).unwrap_or(Value::Null),
             pylib_key: pylib_key(&local.pylib),
             local,
-            watch: Mutex::default(),
+            watch: state,
             status_lock: tokio::sync::Mutex::new(()),
             agent_ready: tokio::sync::Mutex::new(false),
             python_version: tokio::sync::OnceCell::new(),
@@ -185,7 +197,7 @@ impl SshHost {
     }
 
     fn watch(&self) -> std::sync::MutexGuard<'_, Watch> {
-        self.watch.lock().unwrap_or_else(|e| e.into_inner())
+        self.watch.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn pylib_dir(&self) -> String {
@@ -520,7 +532,7 @@ mod tests {
         };
         let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
         let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
-        let mut x = SshHost::new(&host, Transport::Local { root: missing }, local);
+        let mut x = SshHost::new(&host, Transport::Local { root: missing }, local, Default::default());
         let t = std::sync::Arc::new(Mutex::new(0.0));
         let clock = t.clone();
         x.clock = std::sync::Arc::new(move || *clock.lock().unwrap());
@@ -550,7 +562,7 @@ mod tests {
         };
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
-        SshHost::new(&host, Transport::Local { root: p }, local)
+        SshHost::new(&host, Transport::Local { root: p }, local, Default::default())
     }
 
     /// The launch's own variables and the run meta's win over one of the same name that `[env].pass` lets through
