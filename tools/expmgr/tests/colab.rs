@@ -328,6 +328,9 @@ async fn a_missing_session_is_never_connected_to() {
     let (status, v) = h.call(Method::POST, "/api/hosts/cb/check", None, true).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v["error"].as_str().unwrap().contains("colab session s1 is not running"), "{v}");
+    // Off, not unreachable: the Hosts page says "runtime off", and the queue keeps placing trainings there to wait
+    wait_until("the session asked", async || h.get("/api/hosts").await[0]["colab"]["session_running"] == false).await;
+    assert!(h.get("/api/hosts").await[0]["unreachable_since"].is_null(), "{}", h.get("/api/hosts").await);
     assert!(!s.root.join(expmgr::ssh::LOCAL_COMMANDS).exists(), "no command ran on the host");
     assert!(!s.calls("colab").contains("new"), "no runtime started: {}", s.calls("colab"));
     h.send(Method::POST, "/api/experiments/g/w/stop", json!({})).await;
