@@ -57,6 +57,13 @@ The line count of expmgr grew fast with its features, and the quality review of 
 13. **Untrusted input stays contained.** A path from a request resolves inside the repo or the state dir, or is refused; every field the UI shows from a run, a config or a dataset is escaped (`esc`, `textContent`), and a link is checked before it becomes an `href` (#134, #151).
 14. **Web:** no function over ~80 lines; a redraw never discards what the user typed (`morph` in `web/js/core.js`, B14); a page change is checked with `dev/ui_check.py` against a rehearsal server, with no JavaScript errors.
 
+## Reviewing a PR
+
+Asked for feedback on a PR, post it on the PR itself: one review (`gh pr review <n> --comment --body-file ...`), with
+inline comments where a finding has a line. The chat gets one or two lines: how many findings, the most severe one,
+and the link. The findings are not repeated in the chat. The PR then holds the review next to the code it concerns,
+and the author (agent or user) works through it there ([decision](../decisions/2026-12-21-feedback-goes-on-the-pr.md)).
+
 ## If you change this
 
 - **Hits:** every PR's checklist, and the code review instructions that cite these rules.
@@ -66,11 +73,12 @@ The line count of expmgr grew fast with its features, and the quality review of 
 
 | Surface | Role |
 |---|---|
-| agents | check a change before committing; name unmet rules in the PR |
+| agents | check a change before committing; name unmet rules in the PR; post reviews on the PR |
 | the user | decides on exceptions in review |
 
 ## See
 
 - Process: [start-a-change](start-a-change.md), [test-and-build](test-and-build.md)
+- Decision: [feedback goes on the PR](../decisions/2026-12-21-feedback-goes-on-the-pr.md)
 - Objects: [expmgr](../objects/tooling/expmgr.md)
 - Source: `training_logs/code-expmgr-quality/REVIEW.md` (findings by id), `training_logs/plans-2026-12/ARCHITECTURE.md`
