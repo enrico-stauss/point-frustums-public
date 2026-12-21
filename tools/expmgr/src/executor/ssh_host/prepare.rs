@@ -16,6 +16,15 @@ const PATH_PRELUDE: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr
 /// How long one step may take (a cold `uv sync` with CUDA wheels, a CUDA build)
 const STEP_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 
+/// The run directory (`$1`) of a launch, empty for a new run (`$2` = 1): an earlier run's is kept next to it as
+/// `run.<time>`, or `run.<time>.<n>` when one of that second exists (`mv` would move it into that one)
+const RUN_DIR: &str = r#"if [ "$2" = 1 ] && [ -e "$1/.expmgr-launch.json" ]; then
+  old="$1.$(date +%s)"; n=0; base="$old"
+  while [ -e "$old" ]; do n=$((n + 1)); old="$base.$n"; done
+  mv "$1" "$old"; echo "kept the earlier run as $old"
+fi
+mkdir -p "$1""#;
+
 /// Where an experiment's training lives on the host
 pub(super) struct Layout {
     pub code: String,
@@ -238,9 +247,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             self.write_file(log, &target, &map.apply(&text)).await?;
         }
         // A new run starts in an empty run directory: an earlier one's is kept next to it
-        let run = r#"if [ "$2" = 1 ] && [ -e "$1/.expmgr-launch.json" ]; then old="$1.$(date +%s)"; mv "$1" "$old"; echo "kept the earlier run as $old"; fi
-mkdir -p "$1""#;
-        self.step(log, "run directory", run, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
+        self.step(log, "run directory", RUN_DIR, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
         for (name, text) in &s.files {
             self.write_file(log, &format!("{}/{name}", l.run), &map.apply(text)).await?;
         }
@@ -345,6 +352,32 @@ mod tests {
         // `Local` runs in its root: the file by its path there
         x.write_file(&mut log, "configs/big.yaml", &text).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("configs/big.yaml")).unwrap(), text);
+    }
+
+    /// Fresh runs in the same second each keep the earlier one beside the run directory, never inside another
+    #[test]
+    fn earlier_runs_of_one_second_are_kept_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // A `date` of a fixed second, first in PATH (Git for Windows' sh runs a script by its #! line)
+        std::fs::write(bin.join("date"), "#!/bin/sh\necho 1000\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("date"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = dir.path().join("run");
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+        for launch in 0..3 {
+            std::fs::create_dir_all(&run).unwrap();
+            std::fs::write(run.join(".expmgr-launch.json"), launch.to_string()).unwrap();
+            let out = std::process::Command::new("sh").args(["-c", RUN_DIR, "sh"]).arg(&run).arg("1").env("PATH", &path).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let kept = |name: &str| std::fs::read_to_string(dir.path().join(name).join(".expmgr-launch.json")).unwrap();
+        assert_eq!((kept("run.1000"), kept("run.1000.1"), kept("run.1000.2")), ("0".into(), "1".into(), "2".into()));
+        assert!(std::fs::read_dir(&run).unwrap().next().is_none(), "the new run starts empty");
     }
 
     /// Another build env (added, changed or removed) is another cached extension; without one the name stays as before
