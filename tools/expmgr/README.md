@@ -381,7 +381,8 @@ expmgr start g/run --on gpu1 --wait
 ```
 
 The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; this machine
-needs `rsync`. Below its workdir it holds:
+needs `rsync`. The workdir is an absolute path of letters, digits and `/._-+@=,` (rsync and git take it unquoted;
+`host add` refuses others). Below it the host holds:
 
 ```
 repo.git                         the snapshot commits (refs/heads/exp/<group>/<name>), pushed with git over ssh
@@ -390,6 +391,7 @@ experiments/<group>/<name>/run   the run directory (checkpoints stay here; a new
 venvs/<lock>-py<X.Y>-<groups>    uv sync --frozen --no-install-project --python X.Y --group ...: X.Y of the server's
                                  interpreter, the groups of [train] uv_groups (without uv.lock: the host's python3)
 ext/<build key>-sm<arch>-<env>   the [build] artifacts per source key, GPU architecture, lock and Python version
+                                 (and a hash of the host's build env, when it has one)
 pylib/<key>/expmgr               this server's Python package (launcher, logger, the agent remote.py)
 shared/<name>                    what the links point to: put the host's .data-root.yaml or data streams here
 ```
@@ -400,6 +402,9 @@ shared/<name>                    what the links point to: put the host's .data-r
   earlier attempt left, so a start after a failure continues.
 - **Launch**: `remote.py launch` starts the training detached under a supervisor that records its exit code, with the
   same `EXPMGR_*` variables as here (paths mapped), plus the host alias, driver and CUDA for the run meta `executor`.
+  The variables go on stdin, never on the host's command line (`ps`); the launch record names them without values.
+  A variable of `[env].pass` never overrides one the server sets. A fresh run keeps the host's earlier run directory
+  as `run.<time>` (`run.<time>.<n>` within one second).
   With `--gpus N` the lightning-cli adapter adds `run/launch-overrides.yaml` as a second `--config`
   (`trainer.accelerator: gpu`, `devices: N`, `strategy: ddp` above 1); without it the config's own settings apply.
 - **Monitor**: each tick one `remote.py status` per host for all its runs; when the store changed, a consistent
@@ -412,7 +417,8 @@ shared/<name>                    what the links point to: put the host's .data-r
   listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
 - A host with queued or running trainings cannot be removed. A host that does not answer is asked again after 15 s,
   then at doubling waits up to 5 min (every attempt may run your ProxyCommand), and from the start after an answer; it
-  is logged once when it stops answering and once when it answers again.
+  is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
+  the host; a failed check (or `host set`) keeps it.
 
 **Colab as a host** (findings of the T4 test; P9 builds the session handling in):
 
