@@ -1,8 +1,8 @@
-//! Colab hosts end to end over the `Local` transport, with fakes of the Colab CLI (its sessions in a file), rclone
-//! (a "Drive" folder of this machine, "mounted" as a symlink), macOS' `security` and Cloudflare's API: no connection to
-//! a session that is not running, start and stop of a runtime, the stream's minted credentials and their renewal, the
-//! checkpoints kept on Drive, a lost runtime recovered from Drive under the restart policy (and not without it), and
-//! that no secret reaches a command line, a log, the server's state or the launch record.
+//! Colab hosts end to end over the `Local` transport, with fakes of the Colab CLI (its sessions in a file), macOS'
+//! `security` and Cloudflare's API: no connection to a session that is not running, start and stop of a runtime, the
+//! stream's minted credentials and their renewal, a lost runtime recovered from the checkpoint pulled here under the
+//! restart policy (and not without it), and that no secret reaches a command line, a log, the server's state or the
+//! launch record.
 //!
 //! Unix only, like the agent (see tests/ssh_host.rs).
 #![cfg(unix)]
@@ -64,49 +64,6 @@ elif cmd == "usage":
     print(f"Current balance: 194.5 compute units\nUsage rate: {1.18 * len(names):.2f}/hr\nActive assignments: {len(names)}")
 "#;
 
-/// rclone of both sides: `config show` prints a remote whose `root` is the "Drive" folder `gdrive/` here
-const FAKE_RCLONE: &str = r#"#!/usr/bin/env python3
-import os, shutil, sys
-here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "rclone.argv"), "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\n")
-args = sys.argv[1:]
-cmd = args.pop(0)
-if cmd == "config":
-    print(f"[{args[1]}]\ntype = drive\nscope = drive.file\ntoken = {{\"access_token\":\"DRIVE-TOKEN-SECRET\"}}\nroot = {os.path.join(here, 'gdrive')}")
-    sys.exit(0)
-valued = {"--config", "--exclude", "--vfs-cache-mode", "--vfs-cache-max-size", "--cache-dir", "--dir-cache-time"}
-opts, pos, i = {}, [], 0
-while i < len(args):
-    if args[i] in valued:
-        opts[args[i]] = args[i + 1]
-        i += 2
-    elif args[i].startswith("--"):
-        i += 1
-    else:
-        pos.append(args[i])
-        i += 1
-def resolve(p):
-    if p.startswith("/"):
-        return p
-    root = [l.split("=", 1)[1].strip() for l in open(opts["--config"]) if l.startswith("root")][0]
-    return os.path.join(root, p.split(":", 1)[1].lstrip("/"))
-paths = [resolve(p) for p in pos]
-if cmd == "touch":
-    os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
-    open(paths[0], "a").close()
-elif cmd == "mount":
-    if os.path.isdir(pos[1]) and not os.path.islink(pos[1]):
-        os.rmdir(pos[1])
-    os.symlink(paths[0], pos[1])
-elif cmd == "copyto":
-    os.makedirs(os.path.dirname(paths[1]), exist_ok=True)
-    shutil.copy2(paths[0], paths[1])
-elif cmd == "copy":
-    skip = (opts.get("--exclude") or "").lstrip("/")
-    shutil.copytree(paths[0], paths[1], dirs_exist_ok=True, ignore=lambda d, names: [n for n in names if n == skip])
-"#;
-
 const FAKE_SECURITY: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/security.argv"
 case "$*" in
@@ -116,7 +73,7 @@ esac
 "#;
 
 /// Every secret of the fakes: none may leave the secrets directory on the host
-const SECRETS: [&str; 6] = ["CF-API-TOKEN-SECRET", "DRIVE-TOKEN-SECRET", "TMP-SECRET-1", "TMP-SESSION-1", "TMP-SECRET-2", "TMP-SESSION-2"];
+const SECRETS: [&str; 5] = ["CF-API-TOKEN-SECRET", "TMP-SECRET-1", "TMP-SESSION-1", "TMP-SECRET-2", "TMP-SESSION-2"];
 
 struct Setup {
     _dir: tempfile::TempDir,
@@ -124,17 +81,11 @@ struct Setup {
     workdir: PathBuf,
     root: PathBuf,
     fakes: PathBuf,
-    drive: PathBuf,
 }
 
 impl Setup {
     fn secrets(&self) -> PathBuf {
         self.workdir.join(".expmgr-secrets")
-    }
-
-    /// The run's folder in the "Drive" folder of the host's remote (`gd:expmgr`)
-    fn on_drive(&self, name: &str) -> PathBuf {
-        self.fakes.join(format!("gdrive/expmgr/experiments/{name}/run"))
     }
 
     fn calls(&self, tool: &str) -> String {
@@ -174,11 +125,10 @@ fn setup(steps: u32, every: u32) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let base = expmgr::files::canonicalize(dir.path()).unwrap();
     let (repo, workdir, root, fakes) = (base.join("repo"), base.join("content"), base.join("root"), base.join("fakes"));
-    for d in [&repo, &workdir.join("shared"), &root, &fakes.join("gdrive/expmgr")] {
+    for d in [&repo, &workdir.join("shared"), &root, &fakes] {
         std::fs::create_dir_all(d).unwrap();
     }
     script(&fakes.join("colab"), FAKE_COLAB);
-    script(&fakes.join("rclone"), FAKE_RCLONE);
     script(&fakes.join("security"), FAKE_SECURITY);
     std::fs::write(repo.join(".gitignore"), "training_logs/\n__pycache__/\ndata-root.txt\n").unwrap();
     std::fs::write(repo.join("expmgr.toml"), MANIFEST).unwrap();
@@ -200,7 +150,7 @@ fn setup(steps: u32, every: u32) -> Setup {
     ] {
         sh(&repo, &args);
     }
-    Setup { _dir: dir, repo, workdir, root, fakes, drive: base.join("content-drive") }
+    Setup { _dir: dir, repo, workdir, root, fakes }
 }
 
 /// What the fake Cloudflare API was asked: (path, Authorization header, body)
@@ -231,22 +181,19 @@ async fn cloudflare() -> (String, Mints) {
     (format!("http://{addr}/client/v4"), mints)
 }
 
-/// A server whose hosts are reached through `Local`, with the colab host `cb` (session s1, T4, Drive `gd:expmgr`)
+/// A server whose hosts are reached through `Local`, with the colab host `cb` (session s1, T4)
 async fn server(s: &Setup, api: &str) -> Harness {
-    let (root, fakes, drive, api) = (s.root.clone(), s.fakes.clone(), s.drive.display().to_string(), api.to_string());
+    let (root, fakes, api) = (s.root.clone(), s.fakes.clone(), api.to_string());
     let h = harness_tuned(&s.repo, None, move |st| {
         st.hosts_local_root = Some(root);
         st.stop_grace = [Duration::from_secs(1), Duration::from_secs(1)];
         st.colab_cli = fakes.join("colab");
-        st.rclone = fakes.join("rclone");
-        st.colab_rclone = fakes.join("rclone").display().to_string();
-        st.colab_drive = drive;
         st.r2_minter = expmgr::r2::Minter { security: fakes.join("security"), api };
     })
     .await;
     if h.get("/api/hosts").await.as_array().unwrap().is_empty() {
         let host = json!({"alias": "cb", "workdir": s.workdir.display().to_string(), "kind": "colab", "colab_session": "s1",
-                          "colab_gpu": "T4", "drive_remote": "gd:expmgr"});
+                          "colab_gpu": "T4"});
         h.send(Method::POST, "/api/hosts", host).await;
     }
     h
@@ -266,7 +213,8 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// The runtime is gone: its processes, its disk (/content: the run directory, the secrets, the mount) and the session
+/// The runtime is gone: its processes, its disk (/content: the run directory, the secrets, the stream cache) and the
+/// session
 fn lose_runtime(s: &Setup, name: &str) {
     let record: Value = serde_json::from_str(&std::fs::read_to_string(s.run_on_host(name).join(".expmgr-launch.json")).unwrap()).unwrap();
     let pid = record["pid"].as_i64().unwrap().to_string();
@@ -280,7 +228,7 @@ fn lose_runtime(s: &Setup, name: &str) {
         }
     }
     let _ = std::fs::remove_dir_all(s.secrets());
-    std::fs::remove_file(&s.drive).unwrap();
+    let _ = std::fs::remove_dir_all(s.workdir.join("cache"));
     std::fs::write(s.fakes.join("sessions"), "").unwrap();
     expmgr::executor::ssh_host::colab::forget_sessions();
 }
@@ -297,14 +245,12 @@ fn no_secret_in(dir: &Path) {
 }
 
 /// A colab host whose session does not run is never connected to (the ProxyCommand would create a billed runtime): a
-/// training waits with the reason (also on a host without Drive), no runtime is started for it, a check is refused
+/// training waits with the reason, no runtime is started for it, a check is refused
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_session_is_never_connected_to() {
     let s = setup(10, 5);
     let (api, _) = cloudflare().await;
     let h = server(&s, &api).await;
-    // Without Drive too: the session is what it waits for (found on Colab: such a launch failed at once)
-    h.send(Method::PATCH, "/api/hosts/cb", json!({"drive_remote": null})).await;
     create(&h, "g/w", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/w/start?validate=0&on=cb", json!({})).await;
     let waiting = async || h.get("/api/experiments/g/w").await["error"].as_str().unwrap_or_default().contains("waiting for the colab session s1");
@@ -324,23 +270,20 @@ async fn a_missing_session_is_never_connected_to() {
 }
 
 /// Start, a training that streams with minted credentials (renewed when half their life is gone) into a stream cache on
-/// Drive, its checkpoints kept on Drive, stop; the secrets stay in the 0700 directory on the host and are deleted at
-/// the stop
+/// the runtime's disk, stop; the secrets stay in the 0700 directory on the host and are deleted at the stop
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_training_on_a_colab_host() {
     let s = setup(60, 20);
     let (api, mints) = cloudflare().await;
     let h = server(&s, &api).await;
     let started = h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
-    assert_eq!((&started["started"], &started["drive"]), (&json!(true), &json!("mounted")), "{started}");
+    assert_eq!(started["started"], true, "{started}");
     assert!(s.calls("colab").contains("new -s s1 --gpu T4"), "{}", s.calls("colab"));
-    assert!(s.drive.join(".expmgr-drive").exists(), "the marker through the mount");
-    assert_eq!((mode(&s.secrets()), mode(&s.secrets().join("rclone.conf"))), (0o700, 0o600));
     let shown = async || {
         let host = &h.get("/api/hosts").await[0]["colab"];
-        host["session_running"] == true && host["usage"]["balance"] == 194.5 && host["drive"]["state"] == "mounted"
+        host["session_running"] == true && host["usage"]["balance"] == 194.5
     };
-    wait_until("the session, the units and Drive on the Hosts page", shown).await;
+    wait_until("the session and the units on the Hosts page", shown).await;
 
     create(&h, "g/a", json!({"ckpt_pull": "none"})).await;
     h.send(Method::POST, "/api/experiments/g/a/start?validate=0&on=cb", json!({})).await;
@@ -355,7 +298,7 @@ async fn a_training_on_a_colab_host() {
     assert_eq!(e["status"], "finished", "{e}");
 
     let log = log_of(&h, "g/a").await;
-    assert!(log.contains(&format!("stream cache {}/cache size 100TB", s.drive.display())), "{log}");
+    assert!(log.contains(&format!("stream cache {}/cache size 100TB", s.workdir.display())), "{log}");
     let endpoint = "https://acc123.r2.cloudflarestorage.com";
     assert!(log.contains(&format!("session True at {endpoint}")), "the profile's credential_process:\n{log}");
     let (account, auth, body) = mints.lock().unwrap()[0].clone();
@@ -364,13 +307,8 @@ async fn a_training_on_a_colab_host() {
                        "ttlSeconds": expmgr::r2::TTL_SECONDS, "prefixes": ["stream/prefix/"]});
     assert_eq!(body, asked);
     let creds = std::fs::read_dir(s.secrets()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
-    assert_eq!(mode(&creds), 0o600);
+    assert_eq!((mode(&s.secrets()), mode(&creds)), (0o700, 0o600));
     assert!(std::fs::read_to_string(&creds).unwrap().contains("TMP-SECRET-2"), "the renewed ones");
-    for step in [20, 40, 60] {
-        let kept = s.on_drive("g/a").join(format!("ckpt/step={step}.ckpt"));
-        wait_until("kept on Drive", async || kept.exists()).await;
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), step.to_string());
-    }
 
     // Nothing secret outside the secrets directory: command lines on the host and of the fakes, the server's state,
     // the run (logs, store), the launch record on the host
@@ -378,7 +316,7 @@ async fn a_training_on_a_colab_host() {
     for dir in [&h.app.settings.state, &run, &s.run_on_host("g/a"), &s.root] {
         no_secret_in(dir);
     }
-    for tool in ["colab", "rclone", "security"] {
+    for tool in ["colab", "security"] {
         let calls = s.calls(tool);
         assert!(SECRETS.iter().all(|x| !calls.contains(x)), "{tool}: {calls}");
     }
@@ -388,11 +326,10 @@ async fn a_training_on_a_colab_host() {
 }
 
 /// Under restart policy `restart-from-checkpoint` a lost runtime is recovered: queued again (across a server restart),
-/// a new runtime started, Drive mounted again, the newest checkpoint kept on Drive copied into the empty run directory
-/// and resumed. The history stays whole: the store here is uploaded before the resume, and the log goes on after a
+/// a new runtime started, the newest checkpoint pulled here uploaded into its empty run directory and resumed. The history stays whole: the store here is uploaded before the resume, and the log goes on after a
 /// marker from the new runtime's first byte
 #[test]
-fn a_lost_runtime_recovers_from_drive_under_the_policy() {
+fn a_lost_runtime_recovers_under_the_policy() {
     let s = setup(80, 10);
     let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
     let stub = runtime();
@@ -401,11 +338,11 @@ fn a_lost_runtime_recovers_from_drive_under_the_policy() {
     let h = rt.block_on(server(&s, &api));
     let (db_path, kept) = rt.block_on(async {
         h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
-        create(&h, "g/r", json!({"ckpt_pull": "none", "restart_policy": "restart-from-checkpoint"})).await;
+        create(&h, "g/r", json!({"ckpt_pull": "new", "restart_policy": "restart-from-checkpoint"})).await;
         h.send(Method::POST, "/api/experiments/g/r/start?validate=0&on=cb", json!({})).await;
-        h.wait_status("g/r", &["running"], 120).await;
-        let kept = s.on_drive("g/r").join("ckpt/step=30.ckpt");
-        wait_until("a checkpoint kept on Drive", async || kept.exists()).await;
+        let e = h.wait_status("g/r", &["running"], 120).await;
+        let kept = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/step=30.ckpt");
+        wait_until("a checkpoint pulled here", async || kept.exists()).await;
         let synced = async || h.get("/api/experiments/g/r/scalars?tags=loss").await["loss"].as_array().is_some_and(|a| a.len() >= 35);
         wait_until("the history synced", synced).await;
         // Held, so the recovery waits through a server restart
@@ -429,7 +366,7 @@ fn a_lost_runtime_recovers_from_drive_under_the_policy() {
         assert_eq!(s.calls("colab").matches("new -s s1").count(), 2, "a new runtime for the recovery: {}", s.calls("colab"));
         let run = PathBuf::from(e["run_dir"].as_str().unwrap());
         let build = std::fs::read_to_string(run.join("build.log")).unwrap();
-        assert!(build.contains("the checkpoint ckpt/step=") && build.contains("from Drive"), "{build}");
+        assert!(build.contains("upload the checkpoint ckpt/step=") && build.contains("upload the run's store"), "{build}");
         let log = log_of(&h, "g/r").await;
         let resumed = log.find(&format!("resumed from {}/ckpt/step=", s.run_on_host("g/r").display())).expect(&log);
         let marker = log.find("the run goes on in a new log on cb").expect(&log);
