@@ -550,7 +550,8 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .host-actions { margin-top: auto; padding-top: 4px; }
 .small > .tag.host:first-child, .faint > .tag.host { margin-left: 2px; }
 @media (max-width: 760px) {
-  header.top nav { overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+  /* Every tab stays visible: the nav wraps instead of scrolling out of sight */
+  header.top nav { flex-wrap: wrap; row-gap: 2px; max-width: 100%; }
   header.top nav a { padding: 6px 8px; white-space: nowrap; }
   /* The placement picker and Unqueue on a second line of the queue item */
   .queue li:has(.qbreak) { flex-wrap: wrap; row-gap: 6px; }
@@ -558,4 +559,9 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
   .queue li .placement { order: 10; flex: 1; padding-left: 40px; }
   .queue li .placement select { max-width: 200px; }
   .queue li:has(.qbreak) [data-act=unqueue] { order: 11; }
+}
+@media (max-width: 480px) {
+  /* Phones: the six tabs as a 3 x 2 grid across the full width */
+  header.top nav { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; gap: 2px; }
+  header.top nav a { text-align: center; }
 }
