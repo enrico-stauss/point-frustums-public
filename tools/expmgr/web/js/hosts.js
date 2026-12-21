@@ -1,4 +1,5 @@
-/* expmgr web UI: The Hosts page (machines reached over ssh by their ~/.ssh/config alias: add, check, change, remove),
+/* expmgr web UI: The Hosts page (machines reached over ssh by their ~/.ssh/config alias: add, check, change, remove; a
+   colab host's runtime started and stopped),
    and what other pages show of hosts: the host badge, the unreachable state and the placement picker */
 import { $, ago, api, badge, clock, dur, esc, every, morph, now, toast } from "./core.js";
 import { showError } from "./experiments.js";
@@ -52,6 +53,7 @@ export function bindPlacement(root, after) {
 /* What the host is now: disabled, unreachable, busy, idle, or not checked yet */
 function hostState(h) {
   const off = h.enabled ? "" : badge("disabled");
+  if (h.colab && h.colab.session_running === false) return `${off}<span class="badge draft" title="Its Colab session is not running: start it to train there">runtime off</span>`;
   if (h.unreachable_since) return `${off}<span class="badge stalled" title="Since ${esc(clock(h.unreachable_since))}">unreachable</span>`;
   if (off) return off;
   if (h.running.length) return `<span class="badge running">busy ${h.running.length}/${h.slots}</span>`;
@@ -87,8 +89,27 @@ function idleLine(h) {
 function limits(h) {
   const parts = [];
   if (h.bwlimit_kbps) parts.push(`pulls at most ${esc(h.bwlimit_kbps)} KiB/s`);
-  if (h.idle_shutdown_min) parts.push(`shuts down after ${esc(h.idle_shutdown_min)} min idle and ${esc(h.idle_poll_hours ?? 2)} h without a poll`);
+  if (h.idle_shutdown_min && h.kind === "colab") parts.push(`runtime stopped after ${esc(h.idle_shutdown_min)} min idle`);
+  else if (h.idle_shutdown_min) parts.push(`shuts down after ${esc(h.idle_shutdown_min)} min idle and ${esc(h.idle_poll_hours ?? 2)} h without a poll`);
   return parts.length ? `<dt>Limits</dt><dd>${parts.join(" · ")}</dd>` : "";
+}
+
+/* A colab host: its session, Drive, and the account's compute units, as the Colab CLI said last */
+function colabLines(h) {
+  const c = h.colab;
+  if (!c) return "";
+  const session = c.session_running === null || c.session_running === undefined ? `<span class="faint">not asked yet</span>`
+    : c.session_running ? `running${c.running_since ? ` for ${dur(now() - c.running_since)}` : ""}${h.colab_gpu ? ` · ${esc(h.colab_gpu)}` : ""}` : `<span class="faint">not running</span>`;
+  const d = c.drive || {};
+  const drive = !h.drive_remote ? `<span class="faint">none (stream cache on the runtime's disk)</span>`
+    : d.state === "mounted" ? `<span class="mono small">${esc(h.drive_remote)}</span> mounted ${ago(d.at)}`
+    : d.state === "failed" ? `<span class="err-ink">mount failed ${ago(d.at)}</span><div class="mono small faint" style="overflow-wrap:anywhere">${esc(String(d.error).slice(0, 300))}</div>`
+    : `<span class="mono small">${esc(h.drive_remote)}</span> <span class="faint">mounted at start</span>`;
+  const u = c.usage || {};
+  const units = Number.isFinite(u.balance) ? `${esc(u.balance)} units left${Number.isFinite(u.rate_per_hour) ? ` · <b>${esc(u.rate_per_hour)}/h</b> now` : ""}` : `<span class="faint">${c.error ? esc(c.error.slice(0, 200)) : "not asked yet"}</span>`;
+  return `<dt>Colab</dt><dd>session <span class="mono">${esc(h.colab_session)}</span> ${session}</dd>
+      <dt>Drive</dt><dd>${drive}</dd>
+      <dt>Units</dt><dd>${units}</dd>`;
 }
 
 function hostCard(h) {
@@ -98,6 +119,7 @@ function hostCard(h) {
     <div class="title row"><b class="mono">${a}</b>${hostState(h)}</div>
     ${h.unreachable_since ? `<div class="msg warn small">Not answering since ${clock(h.unreachable_since)} (${dur(now() - h.unreachable_since)}): no new training starts here; running ones are asked again, less and less often. Check it once it is back.</div>` : ""}
     <dl class="kv">
+      ${colabLines(h)}
       <dt>Trainings</dt><dd>${idleLine(h)}${h.queued ? ` · ${h.queued} queued for it` : ""}</dd>
       <dt>GPUs</dt><dd>${gpuLine(h)}</dd>
       <dt>Slots</dt><dd>${esc(h.slots)} <span class="faint small">(trainings at once)</span> · GPUs per training ${h.gpus ? esc(h.gpus) : `<span class="faint">config's own</span>`}</dd>
@@ -106,6 +128,9 @@ function hostCard(h) {
       ${limits(h)}
       <dt>Last check</dt><dd>${lastCheck(h)}</dd></dl>
     <div class="row host-actions">
+      ${h.colab ? (h.colab.session_running
+        ? `<button class="icon" data-host-act="stop" data-alias="${a}" title="Stop the runtime (ends its billing); Drive is unmounted and its token deleted there first">Stop runtime</button>`
+        : `<button class="icon" data-host-act="start" data-alias="${a}" title="Start a runtime (colab new: billed per hour) and mount its Drive folder">Start runtime</button>`) : ""}
       <button class="icon" data-host-act="check" data-alias="${a}" title="Probe the host over ssh: GPUs, CUDA, tools, free disk">Check</button>
       <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables, pull limit, idle shutdown">Edit</button>
       <button class="icon" data-host-act="${h.enabled ? "disable" : "enable"}" data-alias="${a}" title="${h.enabled ? "Take no new trainings (the running ones go on)" : "Take new trainings again"}">${h.enabled ? "Disable" : "Enable"}</button>
@@ -169,7 +194,16 @@ async function hostAction(act, alias, hosts, after) {
   const h = hosts.find((x) => x.alias === alias);
   try {
     if (act === "edit") return hostDialog(h, after);
-    if (act === "check") {
+    if (act === "start") {
+      if (!confirm(`Start a Colab runtime for ${alias}${h.colab_gpu ? ` (${h.colab_gpu})` : ""}? It spends compute units until it is stopped.`)) return;
+      toast(`Starting ${alias}…`);
+      const r = await api(`/hosts/${encodeURIComponent(alias)}/start`, { method: "POST" });
+      toast(`${alias}: runtime ${r.started ? "started" : "already running"} · Drive ${r.drive}`);
+    } else if (act === "stop") {
+      if (!confirm(`Stop the Colab runtime of ${alias}? Its disk is gone after it; Drive keeps the cache and checkpoints.`)) return;
+      await api(`/hosts/${encodeURIComponent(alias)}/stop`, { method: "POST" });
+      toast(`${alias}: runtime stopped`);
+    } else if (act === "check") {
       toast(`Checking ${alias}…`);
       try { await api(`/hosts/${encodeURIComponent(alias)}/check`, { method: "POST" }); toast(`${alias} answers`); }
       catch (err) { showError(`${alias} does not answer`, err.message); }
