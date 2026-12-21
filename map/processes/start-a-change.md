@@ -42,7 +42,9 @@ carved out as a patch).
    [test-and-build](test-and-build.md).
 6. Work, test and commit only in that worktree. Run Python from it with `PYTHONPATH=$PWD`, so the worktree's package
    is imported and not the main checkout's. Before each commit, check the change against
-   [code-quality](code-quality.md). Commit only when asked; open a PR only after the user's go.
+   [code-quality](code-quality.md). A feature: once you judge it complete (tests and checks pass, code-quality met),
+   commit, push and open its PR without asking, then report it. Anything else: commit only when asked, open a PR only
+   after the user's go. Never merge.
 7. Tell the user the worktree path and branch in the first reply that touches it. Remove the worktree and branch
    only after the user's go, once the PR is merged or dropped.
 
@@ -56,10 +58,11 @@ carved out as a patch).
 | Surface | Role |
 |---|---|
 | agents | create and work in the worktree |
-| the user | approves commits, PRs and removal |
+| the user | merges; approves removal, and commits and PRs that are not a finished feature |
 
 ## See
 
 - Process: [code-quality](code-quality.md) (the checks before a commit)
 - Objects: [training_logs and worktrees](../objects/tooling/training-logs.md)
 - Decision: [a worktree per larger change](../decisions/2026-12-10-worktree-per-larger-change.md)
+- Decision: [a finished feature opens its PR](../decisions/2026-12-21-finished-feature-opens-its-pr.md)
