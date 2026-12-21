@@ -109,6 +109,19 @@ pub fn for_host(h: &Host, s: &crate::settings::Settings) -> std::sync::Arc<dyn E
     std::sync::Arc::new(SshHost::new(h, transport, local))
 }
 
+/// A training's variables on the host: what `[env].pass` lets through from here, then the launch's own and the run
+/// meta's, each later one winning (a passed variable never overrides the server's)
+fn launch_env(passed: Vec<(String, String)>, explicit: Vec<(String, String)>, meta: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vec![];
+    for (k, v) in passed.into_iter().chain(explicit).chain(meta) {
+        match env.iter_mut().find(|(name, _)| *name == k) {
+            Some(slot) => slot.1 = v,
+            None => env.push((k, v)),
+        }
+    }
+    env
+}
+
 /// The content key of the Python package `pylib/expmgr` (its .py files)
 fn pylib_key(pylib: &Path) -> String {
     use sha2::Digest;
@@ -358,15 +371,12 @@ impl Executor for SshHost {
         Box::pin(async move {
             let layout = self.layout(s).await?;
             let map = self.mapper(&layout, s);
-            let mut env: Vec<(String, String)> = s.proc.env.iter().map(|(k, v)| (k.clone(), map.apply(v))).collect();
-            env.extend(self.meta_env());
             // Only what the manifest lets pass ([env].pass) goes along from here; the host's own login environment
             // (PATH, HOME, ...) is the base there
-            for name in s.proc.pass.iter().flatten().filter(|n| !crate::manifest::BASE_ENV.contains(&n.as_str())) {
-                if let Ok(v) = std::env::var(name) {
-                    env.push((name.clone(), v));
-                }
-            }
+            let passed = s.proc.pass.iter().flatten().filter(|n| !crate::manifest::BASE_ENV.contains(&n.as_str()));
+            let passed = passed.filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v))).collect();
+            let explicit = s.proc.env.iter().map(|(k, v)| (k.clone(), map.apply(v))).collect();
+            let env = launch_env(passed, explicit, self.meta_env());
             let run = &layout.run;
             let mut args = vec!["launch".to_string(), "--cwd".into(), layout.code.clone(), "--log".into(), format!("{run}/run.log"), "--".into(), "env".into()];
             args.extend(env.into_iter().map(|(k, v)| format!("{k}={v}")));
@@ -541,6 +551,20 @@ mod tests {
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
         SshHost::new(&host, Transport::Local { root: p }, local)
+    }
+
+    /// The launch's own variables and the run meta's win over one of the same name that `[env].pass` lets through
+    #[test]
+    fn explicit_variables_win_over_passed_ones() {
+        let pairs = |p: &[(&str, &str)]| p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let env = launch_env(
+            pairs(&[("EXPMGR_RUN_DIR", "/ambient"), ("HF_TOKEN", "t"), ("EXPMGR_HOST_ALIAS", "ambient")]),
+            pairs(&[("EXPMGR_RUN_DIR", "/w/run"), ("PYTHONPATH", "/w/code")]),
+            pairs(&[("EXPMGR_HOST_ALIAS", "gpu1")]),
+        );
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!((get("EXPMGR_RUN_DIR"), get("HF_TOKEN"), get("EXPMGR_HOST_ALIAS")), (Some("/w/run"), Some("t"), Some("gpu1")));
+        assert_eq!(env.len(), 4, "one entry per name: {env:?}");
     }
 
     /// A log that grew by more than one chunk since the last sync comes whole, its end included
