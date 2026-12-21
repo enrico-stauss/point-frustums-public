@@ -352,16 +352,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_file_is_written_on_the_host() {
         let dir = tempfile::tempdir().unwrap();
-        let host = crate::hosts::Host {
-            alias: "h".into(),
-            workdir: "/w".into(),
-            gpus: None,
-            cuda_arch: None,
-            last_seen: None,
-            last_status: None,
-            build_env: Default::default(),
-            costs: Default::default(),
-        };
+        let host = crate::hosts::Host::bare("h", "/w");
         let p = dir.path().to_path_buf();
         let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
         let x = SshHost::new(&host, crate::ssh::Transport::Local { root: p }, local, Default::default());

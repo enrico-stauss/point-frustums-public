@@ -541,16 +541,7 @@ mod tests {
     /// often the scheduler polls; the polls in between answer Unreachable since the first failure without asking
     #[tokio::test]
     async fn an_unreachable_host_is_asked_less_and_less_often() {
-        let host = Host {
-            alias: "gone".into(),
-            workdir: "/w".into(),
-            gpus: None,
-            cuda_arch: None,
-            last_seen: None,
-            last_status: None,
-            build_env: BTreeMap::new(),
-            costs: Default::default(),
-        };
+        let host = Host::bare("gone", "/w");
         let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
         let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
         let mut x = SshHost::new(&host, Transport::Local { root: missing }, local, Default::default());
@@ -572,16 +563,7 @@ mod tests {
     }
 
     fn local_host(root: &Path) -> SshHost {
-        let host = Host {
-            alias: "h".into(),
-            workdir: "/w".into(),
-            gpus: None,
-            cuda_arch: None,
-            last_seen: None,
-            last_status: None,
-            build_env: BTreeMap::new(),
-            costs: Default::default(),
-        };
+        let host = Host::bare("h", "/w");
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
         SshHost::new(&host, Transport::Local { root: p }, local, Default::default())

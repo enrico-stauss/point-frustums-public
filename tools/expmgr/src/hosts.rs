@@ -29,6 +29,29 @@ pub struct Host {
     pub build_env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub costs: Costs,
+    /// How many trainings it runs at once (one N-GPU DDP run takes one slot)
+    pub slots: i64,
+    /// Whether it takes new trainings (a hold of this host only; its running ones go on)
+    pub enabled: bool,
+}
+
+impl Host {
+    /// A host as `add` makes it, never checked
+    #[cfg(test)]
+    pub(crate) fn bare(alias: &str, workdir: &str) -> Self {
+        Self {
+            alias: alias.into(),
+            workdir: workdir.into(),
+            gpus: None,
+            cuda_arch: None,
+            last_seen: None,
+            last_status: None,
+            build_env: BTreeMap::new(),
+            slots: 1,
+            enabled: true,
+            costs: Costs::default(),
+        }
+    }
 }
 
 /// What bounds a host's cost: the bandwidth of a pull, and the idle watchdog (off without `idle_shutdown_min`)
@@ -111,7 +134,7 @@ fn validate_gpus(gpus: Option<i64>) -> Result<()> {
 }
 
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
-                       idle_poll_hours, shutdown_cmd";
+                       idle_poll_hours, shutdown_cmd, slots, enabled";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -129,6 +152,8 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
             idle_poll_hours: r.get(9)?,
             shutdown_cmd: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()),
         },
+        slots: r.get(11)?,
+        enabled: r.get(12)?,
     })
 }
 
