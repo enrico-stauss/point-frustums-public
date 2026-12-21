@@ -111,8 +111,8 @@ impl App {
         let (app, name) = (self.clone(), name.to_string());
         tokio::spawn(async move {
             // Released also if a transfer panics, so that the next request starts a worker again
-            let _working = Working { app: app.clone(), name: name.clone() };
-            while let Some(rel) = app.next_pull(&name) {
+            let mut working = Working { app: app.clone(), name: Some(name.clone()) };
+            while let Some(rel) = app.next_or_leave(&name, &mut working) {
                 let fetched = async {
                     let e = app.get(&name)?;
                     let (x, h) = app.run_of(&e)?.context("the run has no executor any more")?;
@@ -125,6 +125,20 @@ impl App {
                 }
             }
         });
+    }
+
+    /// The worker's next entry, or None and its mark gone, in one step under the mark's lock: an entry queued before
+    /// is seen here, and one queued after finds no worker and starts one (`queue_pull` writes before it looks)
+    fn next_or_leave(&self, name: &str, working: &mut Working) -> Option<String> {
+        let mut marks = self.pulls.working.lock().unwrap_or_else(|e| e.into_inner());
+        let next = self.next_pull(name);
+        if next.is_none() {
+            #[cfg(test)]
+            tests::pause_while_leaving();
+            marks.remove(name);
+            working.name = None;
+        }
+        next
     }
 
     /// The first entry of the run's intent; None when it is done (the intent goes unless it holds a failure to show)
@@ -267,21 +281,26 @@ impl App {
     }
 }
 
-/// A run's worker: its mark goes when the worker ends, also if it panics
+/// A run's worker: its mark goes when the worker ends, also if it panics (None: removed by `next_or_leave` already,
+/// and maybe set again by the next worker)
 struct Working {
     app: Arc<App>,
-    name: String,
+    name: Option<String>,
 }
 
 impl Drop for Working {
     fn drop(&mut self) {
-        self.app.pulls.working.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
+        if let Some(name) = &self.name {
+            self.app.pulls.working.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn ckpt(rel: &str, step: u64) -> Ckpt {
         Ckpt { rel: rel.into(), bytes: 1, mtime: step as f64 * 10.0, step: Some(step), complete: true }
@@ -298,6 +317,49 @@ mod tests {
         assert_eq!(select(&rule, &entries, "v/rolling.ckpt").unwrap(), ["v/rolling.ckpt"], "asked for by its path");
         assert!(select(&rule, &entries, "v/nope.ckpt").is_err());
         assert!(select(&rule, &[], "last").is_err() && select(&rule, &[], "best").unwrap().is_empty());
+    }
+
+    /// Where a worker that found nothing more leaves (once, for the test below): it says so and waits to go on
+    static LEAVING: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+
+    pub(super) fn pause_while_leaving() {
+        let hook = LEAVING.lock().unwrap().take();
+        if let Some((leaving, go_on)) = hook {
+            leaving.send(()).unwrap();
+            go_on.recv().unwrap();
+        }
+    }
+
+    /// An entry queued while the run's worker leaves is not stranded: the leaving worker or a new one takes it. The
+    /// worker is held at the point where it found nothing more, the entry queued then. Its transfers fail at once (the
+    /// run never ran), which ends an entry as well
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pull_queued_while_its_worker_leaves_is_worked_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("expmgr.toml"), "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n").unwrap();
+        let mut s = crate::settings::Settings::new(dir.path()).unwrap();
+        s.caffeinate = false;
+        let app = App::new(s).unwrap();
+        app.db().insert_managed("g/a", "c.yaml", "", None, "main", "exp/a", "/w", "/r", &json!({})).unwrap();
+        let ((leaving, at_leave), (go_on, wait)) = (mpsc::channel(), mpsc::channel());
+        *LEAVING.lock().unwrap() = Some((leaving, wait));
+        app.queue_pull("g/a", &["ckpt/first".into()]).unwrap();
+        tokio::task::spawn_blocking(move || at_leave.recv_timeout(Duration::from_secs(10))).await.unwrap().unwrap();
+        // The second request may wait for the worker's mark: from a thread of its own
+        let second = std::thread::spawn({
+            let (app, rt) = (app.clone(), tokio::runtime::Handle::current());
+            move || rt.block_on(async { app.queue_pull("g/a", &["ckpt/second".into()]).unwrap() })
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        go_on.send(()).unwrap();
+        tokio::task::spawn_blocking(move || second.join().unwrap()).await.unwrap();
+        let drained = async {
+            while app.pull_state("g/a").is_some_and(|i| !i["items"].as_array().unwrap().is_empty()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let stranded = tokio::time::timeout(Duration::from_secs(5), drained).await.is_err();
+        assert!(!stranded, "stranded: {:?}", app.pull_state("g/a"));
     }
 
     #[test]
