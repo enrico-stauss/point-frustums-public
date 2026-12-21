@@ -267,6 +267,10 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         if let Some((dir, keys)) = &cache {
             log.note(&format!("stream cache: {dir} ({} and {} of the config), keeping every chunk", keys.cache_dir, keys.cache_size));
         }
+        if cache.is_some() && self.drive_remote().is_some() {
+            log.note("== stream cache from Drive (rclone copy)");
+            log.note(&self.restore_cache().await?);
+        }
         for config in &s.configs {
             let rel = config.strip_prefix(&s.proc.cwd).context("the config is not in the worktree")?;
             let text = map.apply(&std::fs::read_to_string(config).with_context(|| format!("{}", config.display()))?);
@@ -312,7 +316,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         if has(format!("{run}/{rel}")).await? {
             return Ok(());
         }
-        if self.restore_from_drive(&s.run_dir, &rel, run).await? {
+        if self.restore_from_drive(&s.run_dir, &rel, run, &s.checkpoints).await? {
             log.note(&format!("== the checkpoint {rel} from Drive"));
             return Ok(());
         }

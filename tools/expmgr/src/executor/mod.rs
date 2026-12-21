@@ -65,6 +65,8 @@ pub struct LaunchSpec {
     pub resume: Option<PathBuf>,
     /// The config keys of the data stream (the adapter's): its root, for credentials scoped to it, and its cache
     pub stream: Option<crate::adapter::StreamKeys>,
+    /// What a checkpoint is (the adapter's rule): a resume's entry copied from where it was kept is one
+    pub checkpoints: crate::adapter::Checkpoints,
 }
 
 /// A sync that kept the local store: the host's lacks steps of the run's history (a new machine's store). The run goes
@@ -286,7 +288,7 @@ pub trait Executor: Send + Sync {
         None
     }
 
-    /// Why a training cannot be prepared there now, if it cannot (a colab host whose Drive is not mounted): the core
+    /// Why a training cannot be prepared there now, if it cannot (a colab host whose session does not run): the core
     /// waits, shows the reason and asks again, instead of failing the training
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async { None })
@@ -299,13 +301,14 @@ pub trait Executor: Send + Sync {
     }
 
     /// Keep complete checkpoint entries (`rels`, of the run directory `local_dir` mirrors) where they outlive the
-    /// machine (a colab runtime's Drive), once each; the caller runs it beside the poll. Elsewhere nothing
+    /// machine (a colab runtime's Drive), once each, and what else is kept there now and then (its stream cache); the
+    /// caller runs it beside the poll. Elsewhere nothing
     fn keep<'a>(&'a self, _local_dir: &'a Path, _rels: Vec<String>, _rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    /// Remove what the server put on the machine for its trainings' access (a colab runtime's Drive mount and
-    /// secrets), before the machine stops
+    /// Before the machine stops: keep what outlives it (a colab runtime's stream cache, to Drive), then remove what
+    /// the server put there for its trainings' access (the secrets)
     fn release(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }

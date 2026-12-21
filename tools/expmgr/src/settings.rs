@@ -49,8 +49,8 @@ pub struct Settings {
     /// The Colab CLI that starts, stops and checks colab hosts' runtimes (default: ~/.local/bin/colab, where `uv tool
     /// install` puts it, else `colab` on PATH; tests: a fake)
     pub colab_cli: PathBuf,
-    /// Where Drive is mounted on a Colab runtime (tests: a directory of this machine)
-    pub colab_drive: String,
+    /// How often a colab host's stream cache is copied to its Drive folder while trainings run there (tests: shorter)
+    pub colab_cache_every: std::time::Duration,
     /// rclone of this machine, whose remote of a colab host's Drive folder goes to the runtime (tests: a fake)
     pub rclone: PathBuf,
     /// rclone on a Colab runtime: installed there if missing (tests: a fake)
@@ -107,7 +107,7 @@ impl Settings {
             read_only: false,
             hosts_local_root: None,
             colab_cli: crate::files::home_dir().map(|h| h.join(".local/bin/colab")).filter(|p| p.exists()).unwrap_or_else(|| "colab".into()),
-            colab_drive: "/content/drive".into(),
+            colab_cache_every: std::time::Duration::from_secs(600),
             rclone: ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"].map(PathBuf::from).into_iter().find(|p| p.exists()).unwrap_or_else(|| "rclone".into()),
             colab_rclone: "/usr/local/bin/rclone".into(),
             r2_minter: crate::r2::Minter::default(),

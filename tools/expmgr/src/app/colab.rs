@@ -1,5 +1,5 @@
-//! Colab hosts from the server's side: `host start` and `host stop` of a host's runtime (with its Drive mount and
-//! secrets), what the Colab CLI says of the sessions and the account's compute units (the Hosts page), and the idle
+//! Colab hosts from the server's side: `host start` and `host stop` of a host's runtime (with its access to Drive
+//! and the secrets), what the Colab CLI says of the sessions and the account's compute units (the Hosts page), and the idle
 //! stop of a runtime: P8's watchdog, run here, since a runtime cannot end its own billing
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ struct Seen {
 }
 
 impl App {
-    /// Start a colab host's runtime (`colab new`, billed) and mount its Drive folder there: what happened
+    /// Start a colab host's runtime (`colab new`, billed) and give it access to its Drive folder: what happened
     pub async fn host_start(&self, alias: &str) -> Result<Value> {
         let (h, c) = self.colab_host(alias)?;
         let started = c.start().await?;
@@ -43,9 +43,9 @@ impl App {
             self.colab.changes.fetch_add(1, Ordering::AcqRel);
         }
         self.refresh_host(alias, true)?;
-        // `waiting` mounts Drive where the trainings need it, and says why it could not
+        // `waiting` connects Drive where the trainings need it, and says why it could not
         let drive = match self.executors.get(alias)?.waiting().await {
-            None if h.data.drive_remote.is_some() => "mounted".to_string(),
+            None if h.data.drive_remote.is_some() => "ready".to_string(),
             None => "none".to_string(),
             Some(w) => w.reason,
         };
@@ -54,8 +54,8 @@ impl App {
         Ok(json!({"started": started, "session": c.session, "drive": drive}))
     }
 
-    /// Stop a colab host's runtime (`colab stop`), which ends its billing, after unmounting Drive and deleting the
-    /// secrets there. Refused while trainings run on it
+    /// Stop a colab host's runtime (`colab stop`), which ends its billing, after copying its stream cache to Drive
+    /// and deleting the secrets there. Refused while trainings run on it
     pub async fn host_stop(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
         let busy: Vec<String> = self.db().list(true)?.into_iter().filter(|e| e.status.active() && e.executor == alias).map(|e| e.name).collect();

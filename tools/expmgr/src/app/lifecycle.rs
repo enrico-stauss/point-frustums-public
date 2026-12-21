@@ -298,6 +298,7 @@ impl App {
             build,
             resume: resume.map(Path::to_path_buf),
             stream: adapter.stream.clone(),
+            checkpoints: adapter.checkpoints.clone(),
         })
     }
 

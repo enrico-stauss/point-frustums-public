@@ -81,17 +81,17 @@ pub enum HostCommand {
     Check { alias: String },
     /// Remove a host
     Rm { alias: String },
-    /// Start a colab host's runtime (`colab new`, billed: compute units per hour) and mount its Drive folder
+    /// Start a colab host's runtime (`colab new`, billed: compute units per hour) and give it access to its Drive folder
     Start { alias: String },
-    /// Stop a colab host's runtime (`colab stop`): Drive unmounted and its token and credentials deleted there first
+    /// Stop a colab host's runtime (`colab stop`): its stream cache copied to Drive and its token and credentials deleted there first
     Stop { alias: String },
 }
 
 /// How the host's trainings read data; with `host set`, "" clears one
 #[derive(Args)]
 pub struct DataArgs {
-    /// The stream cache directory on the host, sized to keep every chunk (colab default: /content/drive/cache with a
-    /// Drive folder, else <workdir>/cache)
+    /// The stream cache directory on the host, sized to keep every chunk (colab default: <workdir>/cache, copied to and
+    /// from the Drive folder)
     #[arg(long)]
     stream_cache: Option<String>,
     /// A colab host's Drive folder as an rclone remote of this machine, e.g. expmgr-drive:expmgr (README: Colab)

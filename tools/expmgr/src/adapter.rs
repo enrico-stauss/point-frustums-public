@@ -73,7 +73,7 @@ pub struct StreamKeys {
 }
 
 /// What a checkpoint of a run is (entries found below the run directory)
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoints {
     /// The name of an entry (`*` and `?`); empty: the training writes none
@@ -96,9 +96,10 @@ pub struct Checkpoints {
     pub rolling: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Newest {
+    #[default]
     Mtime,
     Step,
 }

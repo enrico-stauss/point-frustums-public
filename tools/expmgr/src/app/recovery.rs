@@ -6,8 +6,8 @@ use super::*;
 use crate::executor::Executor;
 
 impl App {
-    /// Wait while the executor cannot prepare the training (`Executor::waiting`, e.g. Drive not mounted on a colab
-    /// host): the reason is the experiment's `error` meanwhile, so it shows where it waits. A recovery starts the
+    /// Wait while the executor cannot prepare the training (`Executor::waiting`, e.g. a colab host whose session
+    /// does not run): the reason is the experiment's `error` meanwhile, so it shows where it waits. A recovery starts the
     /// executor's machine (once) if it is down. False if it was stopped meanwhile (then it is stopped). A server restart
     /// puts it back into the queue (`recover`), and it waits again
     pub(super) async fn wait_until_ready(&self, name: &str, x: &dyn Executor, recovering: bool) -> Result<bool> {

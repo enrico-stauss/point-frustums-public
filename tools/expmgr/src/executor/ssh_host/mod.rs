@@ -93,13 +93,20 @@ impl HostState {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
     }
 
-    /// What the Drive mount of a colab host's runtime is doing
+    /// A colab host runtime's access to its Drive folder
     pub fn drive(&self) -> colab::Drive {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).drive.clone()
     }
 
     pub fn set_drive(&self, drive: colab::Drive) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).drive = drive;
+    }
+
+    /// The stream cache was copied to Drive at `at`
+    pub fn cache_saved(&self, at: f64) {
+        if let colab::Drive::Ready { cache_saved, .. } = &mut self.0.lock().unwrap_or_else(|e| e.into_inner()).drive {
+            *cache_saved = Some(at);
+        }
     }
 }
 
@@ -118,8 +125,11 @@ struct Watch {
     /// One prepare at a time per shared directory of the host (an environment, a cached extension): trainings of
     /// several slots may be prepared at once
     shared: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
-    /// A colab host's last Drive mount
+    /// A colab host runtime's access to its Drive folder
     drive: colab::Drive,
+    /// A copy of the stream cache to Drive runs, and when the last one started
+    cache_saving: bool,
+    cache_saved_at: f64,
     /// The checkpoint entries on Drive per run folder (listed once, then added to as they are copied)
     kept: HashMap<String, HashSet<String>>,
 }
@@ -474,8 +484,8 @@ impl Executor for SshHost {
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })
     }
 
-    /// A colab host waits for its runtime; one whose checkpoints or stream cache are on Drive also mounts Drive on it
-    /// and waits for that: it never streams elsewhere
+    /// A colab host waits for its runtime; one with a Drive folder (its checkpoints and stream cache are kept there)
+    /// also gives the runtime access to it and waits for that
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async move {
             let colab = self.colab.as_ref()?;
@@ -487,15 +497,15 @@ impl Executor for SshHost {
                 Ok(false) => return reason(missing(), true),
                 Err(e) => return reason(format!("waiting for the Colab CLI: {e:#}"), false),
             }
-            self.needs_drive()?;
-            let mounted = match self.drive_mounted().await {
-                Ok(false) => self.mount_drive().await.and_then(|()| Ok(true)),
-                other => other,
+            self.drive_remote()?;
+            let ready = match self.drive_ready().await {
+                Ok(false) => self.connect_drive().await,
+                other => other.map(drop),
             };
-            match mounted {
-                Ok(_) => None,
+            match ready {
+                Ok(()) => None,
                 Err(e) if colab::session_missing(&e) => reason(missing(), true),
-                Err(e) => reason(format!("waiting for Drive on {alias} (the stream cache and checkpoints are there): {e:#}"), false),
+                Err(e) => reason(format!("waiting for Drive on {alias} (the stream cache and checkpoints are kept there): {e:#}"), false),
             }
         })
     }
@@ -511,18 +521,22 @@ impl Executor for SshHost {
 
     fn keep<'a>(&'a self, local_dir: &'a Path, rels: Vec<String>, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if self.drive_remote().is_some() && !rels.is_empty() {
+            if self.drive_remote().is_none() {
+                return;
+            }
+            if !rels.is_empty() {
                 if let Err(e) = self.keep_on_drive(local_dir, rels, rule).await {
                     tracing::warn!("host {}: {e:#}", self.alias);
                 }
             }
+            self.save_cache_due().await;
         })
     }
 
     fn release(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             match &self.colab {
-                Some(_) => self.unmount_drive().await,
+                Some(_) => self.forget_drive().await,
                 None => Ok(()),
             }
         })

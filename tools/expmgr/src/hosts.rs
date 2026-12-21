@@ -50,13 +50,13 @@ pub enum Kind {
     Colab,
 }
 
-/// How a host's trainings read their data: where the stream's chunks are cached, and (colab) which Drive folder is
-/// mounted for that cache
+/// How a host's trainings read their data: where the stream's chunks are cached, and (colab) which Drive folder keeps
+/// that cache and the checkpoints
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DataAccess {
     /// The training's stream cache directory on the host (the adapter's `stream` keys), sized to keep every chunk
     pub stream_cache: Option<String>,
-    /// A colab host's Drive folder as an rclone remote of this machine (`expmgr-drive:expmgr`), mounted at `host start`
+    /// A colab host's Drive folder as an rclone remote of this machine (`expmgr-drive:expmgr`), copied to and from with rclone
     pub drive_remote: Option<String>,
 }
 
