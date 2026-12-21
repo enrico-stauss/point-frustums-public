@@ -105,6 +105,13 @@ function hostCard(h) {
 }
 
 /* Add (no `h`) or change a host: only the fields that changed are sent */
+/** A whole number of at least 1 from a field, else an error that names the field (Number("abc") would be sent as null) */
+function count(text, label) {
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${label} must be a whole number of at least 1, not "${text}"`);
+  return n;
+}
+
 function hostDialog(h, after) {
   const d = document.createElement("dialog");
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
@@ -126,9 +133,9 @@ function hostDialog(h, after) {
     ev.preventDefault();
     const val = (id) => $(id, d).value.trim();
     const build_env = Object.fromEntries(val("#hf-env").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => [l.split("=")[0], l.split("=").slice(1).join("=")]));
-    const gpus = val("#hf-gpus") === "" ? null : Number(val("#hf-gpus"));
-    const body = { workdir: val("#hf-workdir"), gpus, slots: Number(val("#hf-slots") || 1), build_env };
     try {
+      const gpus = val("#hf-gpus") === "" ? null : count(val("#hf-gpus"), "GPUs per training");
+      const body = { workdir: val("#hf-workdir"), gpus, slots: count(val("#hf-slots") || "1", "Slots"), build_env };
       if (h) {
         const changed = Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(k === "gpus" ? h.gpus ?? null : h[k])));
         await api(`/hosts/${encodeURIComponent(h.alias)}`, { method: "PATCH", json: changed });

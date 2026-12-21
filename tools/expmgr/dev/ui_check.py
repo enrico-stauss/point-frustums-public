@@ -17,6 +17,20 @@ import urllib.parse
 import urllib.request
 
 
+# Fills the add-host dialog with Slots "abc" and submits; throws unless the dialog shows the field's error
+BAD_SLOTS = """(async () => {
+  const d = document.querySelector('dialog[open]');
+  d.querySelector('#hf-alias').value = 'ui-check-host';
+  d.querySelector('#hf-workdir').value = '/nonexistent';
+  d.querySelector('#hf-slots').value = 'abc';
+  d.querySelector('#hf').requestSubmit();
+  await new Promise((r) => setTimeout(r, 300));
+  const msg = d.querySelector('#hf-msg').innerText;
+  if (!msg.includes('Slots must be a whole number')) throw new Error('no dialog error for Slots abc: ' + msg);
+  return msg;
+})()"""
+
+
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
@@ -110,6 +124,9 @@ def main() -> int:
                 # The dialog that adds a host: open, shoot, close
                 steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 0.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add.png")})
+                # A count that is no whole number is refused in the dialog, not sent (as null)
+                steps.append({"eval": BAD_SLOTS, "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add-error.png")})
                 steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
