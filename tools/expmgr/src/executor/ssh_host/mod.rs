@@ -408,6 +408,10 @@ impl Executor for SshHost {
         false
     }
 
+    fn refuses_trainings(&self) -> Option<&'static str> {
+        cfg!(windows).then_some(WINDOWS_SERVER)
+    }
+
     fn placement(&self) -> Option<crate::adapter::Placement> {
         let devices = u32::try_from(self.gpus?).ok()?;
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })

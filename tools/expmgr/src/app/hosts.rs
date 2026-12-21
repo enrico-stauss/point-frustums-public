@@ -106,10 +106,16 @@ impl App {
                  or `--on {ANY_REMOTE}`"
             );
         }
-        let db = self.db();
-        if cfg!(windows) && (on == ANY_REMOTE || db.host(on)?.is_some()) {
-            bail!(crate::executor::ssh_host::WINDOWS_SERVER);
+        // Refused where it would run (for any-remote: on any host it might pick); the executor knows why
+        let refused = match on {
+            "local" => None,
+            ANY_REMOTE => self.executors.all().iter().filter(|x| x.id() != "local").find_map(|x| x.refuses_trainings()),
+            _ => self.executors.get(on)?.refuses_trainings(),
+        };
+        if let Some(why) = refused {
+            bail!(why);
         }
+        let db = self.db();
         let e = db.must_get(name)?;
         if e.kind != "managed" || !e.status.editable() {
             bail!("{name} cannot be placed in status {}: only before it starts", e.status.as_str());
