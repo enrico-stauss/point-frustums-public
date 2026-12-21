@@ -343,6 +343,7 @@ mod tests {
             last_seen: None,
             last_status: None,
             build_env: Default::default(),
+            costs: Default::default(),
         };
         let p = dir.path().to_path_buf();
         let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };

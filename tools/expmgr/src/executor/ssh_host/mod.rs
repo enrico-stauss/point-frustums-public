@@ -545,6 +545,7 @@ mod tests {
             last_seen: None,
             last_status: None,
             build_env: BTreeMap::new(),
+            costs: Default::default(),
         };
         let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
         let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
@@ -575,6 +576,7 @@ mod tests {
             last_seen: None,
             last_status: None,
             build_env: BTreeMap::new(),
+            costs: Default::default(),
         };
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
