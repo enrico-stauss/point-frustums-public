@@ -35,11 +35,13 @@ kind = "argv"
 train = ["{python}", "fake_training.py", "{config}"]
 resume_env = { FAKE_RESUME = "{ckpt}" }
 stop_signal = "INT"
+events = "events.out.tfevents.*"
 [adapter.checkpoints]
 pattern = "*.ckpt"
 directory = false
 step_after = "step="
 newest = "step"
+rolling = "rolling.ckpt"
 "#;
 
 /// A project, a host's workdir and the transport's root (removed to make the host unreachable)
@@ -117,8 +119,12 @@ async fn server(s: &Setup) -> Harness {
 }
 
 async fn create(h: &Harness, name: &str) {
+    create_with(h, name, json!({})).await
+}
+
+async fn create_with(h: &Harness, name: &str, options: Value) {
     let (g, n) = name.split_once('/').unwrap();
-    let r = h.send(Method::POST, "/api/experiments", json!({"group": g, "name": n})).await;
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": g, "name": n, "options": options})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
 }
 
@@ -187,7 +193,7 @@ async fn a_windows_server_runs_no_training_on_a_host() {
 async fn a_training_on_a_host_runs_and_finishes() {
     let s = setup(json!({"steps": 30, "every": 10, "sleep": 0.1}));
     let h = server(&s).await;
-    create(&h, "g/a").await;
+    create_with(&h, "g/a", json!({"ckpt_pull": "none"})).await;
     h.send(Method::POST, "/api/experiments/g/a/start?validate=0&on=gpu1", json!({})).await;
     let e = h.wait_status("g/a", &["running", "failed"], 120).await;
     assert_eq!(e["status"], "running", "{e}\n{}", std::fs::read_to_string(Path::new(e["run_dir"].as_str().unwrap()).join("build.log")).unwrap_or_default());
@@ -349,4 +355,152 @@ async fn resume_on_the_same_host() {
     assert!(log.contains(&format!("resumed from {}/{ckpt}", run_dir_on_host(&s, "g/c"))), "on the host, from its checkpoint:\n{log}");
     let losses = h.get("/api/experiments/g/c/scalars?tags=loss").await["loss"].as_array().unwrap().len();
     assert!(losses >= 60, "the first run's steps and the resumed ones: {losses}");
+}
+
+/// The checkpoints of a run as `(path, where)`, and the pull state
+#[cfg(unix)]
+async fn places(h: &Harness, name: &str) -> Vec<(String, String)> {
+    let list = h.get(&format!("/api/experiments/{name}/checkpoints")).await;
+    list.as_array().unwrap().iter().map(|c| (c["path"].as_str().unwrap().to_string(), c["where"].as_str().unwrap().to_string())).collect()
+}
+
+#[cfg(unix)]
+fn place_of(places: &[(String, String)], path: &str) -> String {
+    places.iter().find(|(p, _)| p == path).map_or("absent".into(), |(_, w)| w.clone())
+}
+
+/// Policy `none` pulls nothing, also at the end; a pull on demand brings `last`, one path, the TensorBoard files, and
+/// the checkpoint list says where each entry is. A bad pull is refused with the choices
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_on_demand_brings_the_named_files() {
+    let s = setup(json!({"steps": 30, "every": 10, "sleep": 0.05}));
+    let h = server(&s).await;
+    create_with(&h, "g/d", json!({"ckpt_pull": "none"})).await;
+    h.send(Method::POST, "/api/experiments/g/d/start?validate=0&on=gpu1", json!({})).await;
+    let e = h.wait_status("g/d", &["finished", "failed", "interrupted"], 120).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    let run = PathBuf::from(e["run_dir"].as_str().unwrap());
+    let all = places(&h, "g/d").await;
+    assert_eq!(all.iter().map(|(_, w)| w.as_str()).collect::<Vec<_>>(), ["remote"; 3], "nothing pulled: {all:?}");
+
+    let (status, v) = h.call(Method::POST, "/api/experiments/g/d/pull", Some(json!({"ckpt": "../x"})), true).await;
+    assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("give last, best, all"), "{v}");
+    let r = h.send(Method::POST, "/api/experiments/g/d/pull", json!({"ckpt": "last", "tb": true})).await;
+    assert_eq!(r["queued"], json!(["ckpt/step=30.ckpt", "tb/events.out.tfevents.fake"]), "{r}");
+    wait_until("last pulled", async || place_of(&places(&h, "g/d").await, "ckpt/step=30.ckpt") == "both").await;
+    wait_until("the event file", async || run.join("tb/events.out.tfevents.fake").exists()).await;
+    h.send(Method::POST, "/api/experiments/g/d/pull", json!({"ckpt": "ckpt/step=10.ckpt"})).await;
+    wait_until("one by its path", async || place_of(&places(&h, "g/d").await, "ckpt/step=10.ckpt") == "both").await;
+    assert_eq!(place_of(&places(&h, "g/d").await, "ckpt/step=20.ckpt"), "remote");
+    wait_until("the intent done", async || h.app.pull_state("g/d").is_none()).await;
+}
+
+/// Policy `new` brings each complete checkpoint while the run goes on, never the rolling one; at the end everything
+/// kept is here
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_new_pulls_checkpoints_during_the_run() {
+    let s = setup(json!({"steps": 80, "every": 10, "sleep": 0.1, "rolling": true}));
+    let h = server(&s).await;
+    create(&h, "g/n").await;
+    h.send(Method::POST, "/api/experiments/g/n/start?validate=0&on=gpu1", json!({})).await;
+    h.wait_status("g/n", &["running"], 120).await;
+    wait_until("a checkpoint pulled while it runs", async || place_of(&places(&h, "g/n").await, "ckpt/step=10.ckpt") == "both").await;
+    assert_eq!(h.get("/api/experiments/g/n").await["status"], "running");
+    let e = h.wait_status("g/n", &["finished", "failed", "interrupted"], 60).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    let at_end = places(&h, "g/n").await;
+    for step in (10..=80).step_by(10) {
+        assert_eq!(place_of(&at_end, &format!("ckpt/step={step}.ckpt")), "both", "{at_end:?}");
+    }
+    assert_eq!(place_of(&at_end, "ckpt/rolling.ckpt"), "remote", "the rolling one stays on the host");
+}
+
+/// Policy `end`: finalize waits for the pull of last and best. A pull that cannot write holds the run in `running`
+/// ("finishing: pulling ..."); once it can, the files come and the run finishes
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_pull_comes_before_finalize() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup(json!({"steps": 20, "every": 10, "sleep": 0.2, "rolling": true}));
+    let h = server(&s).await;
+    create_with(&h, "g/e", json!({"ckpt_pull": "end"})).await;
+    h.send(Method::POST, "/api/experiments/g/e/start?validate=0&on=gpu1", json!({})).await;
+    let e = h.wait_status("g/e", &["running"], 120).await;
+    let ckpt = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt");
+    std::fs::create_dir_all(&ckpt).unwrap();
+    std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o555)).unwrap();
+    wait_until("held for the pull", async || {
+        let e = h.get("/api/experiments/g/e").await;
+        e["error"].as_str().is_some_and(|m| m.starts_with("finishing: pulling ckpt/step=20.ckpt, ckpt/step=10.ckpt"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.get("/api/experiments/g/e").await["status"], "running", "finalize waits");
+    std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = h.wait_status("g/e", &["finished", "failed", "interrupted"], 30).await;
+    assert_eq!((e["status"].as_str(), &e["error"]), (Some("finished"), &Value::Null), "{e}");
+    assert!(ckpt.join("step=20.ckpt").exists() && ckpt.join("step=10.ckpt").exists() && !ckpt.join("rolling.ckpt").exists());
+}
+
+/// A server restart between the intent and the transfer: the next server finishes the pull
+#[cfg(unix)]
+#[test]
+fn a_pull_cut_short_by_a_restart_is_finished() {
+    let s = setup(json!({"steps": 10, "every": 10, "sleep": 0}));
+    let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = runtime();
+    let h = rt.block_on(server(&s));
+    let run = rt.block_on(async {
+        create_with(&h, "g/r", json!({"ckpt_pull": "none"})).await;
+        h.send(Method::POST, "/api/experiments/g/r/start?validate=0&on=gpu1", json!({})).await;
+        let e = h.wait_status("g/r", &["finished", "failed"], 120).await;
+        PathBuf::from(e["run_dir"].as_str().unwrap())
+    });
+    let db_path = h.app.settings.db_path();
+    drop(h);
+    rt.shutdown_background();
+    // As the pull writes it before its transfer
+    let intent = json!({"items": ["ckpt/step=10.ckpt"]});
+    expmgr::db::Db::open(&db_path).unwrap().set_state("pull:g/r", Some(&intent)).unwrap();
+    assert!(!run.join("ckpt/step=10.ckpt").exists());
+
+    let rt = runtime();
+    let h = rt.block_on(server(&s));
+    rt.block_on(wait_until("pulled by the next server", async || run.join("ckpt/step=10.ckpt").exists()));
+    rt.block_on(wait_until("the intent done", async || h.app.pull_state("g/r").is_none()));
+    drop(h);
+    rt.shutdown_background();
+}
+
+/// With its host gone, a run resumes here from a pulled checkpoint (`--on local`), its path relative to the run
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pulled_checkpoint_resumes_here_when_the_host_is_gone() {
+    let s = setup(json!({"steps": 100000, "every": 5, "sleep": 0.1}));
+    let h = server(&s).await;
+    create(&h, "g/m").await;
+    h.send(Method::POST, "/api/experiments/g/m/start?validate=0&on=gpu1", json!({})).await;
+    h.wait_status("g/m", &["running"], 120).await;
+    wait_until("a pulled checkpoint", async || places(&h, "g/m").await.iter().any(|(_, w)| w == "both")).await;
+    h.send(Method::POST, "/api/experiments/g/m/stop", json!({})).await;
+    h.wait_status("g/m", &["stopped", "failed"], 30).await;
+    h.send(Method::DELETE, "/api/hosts/gpu1", json!({})).await;
+    let here = places(&h, "g/m").await;
+    assert!(!here.is_empty() && here.iter().all(|(_, w)| w == "local"), "the pulled copies: {here:?}");
+
+    let (status, v) = h.call(Method::POST, "/api/experiments/g/m/resume", None, true).await;
+    assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("--on local"), "{v}");
+    let newest = here.iter().filter_map(|(p, _)| p.strip_prefix("ckpt/step=")?.strip_suffix(".ckpt")?.parse::<u64>().ok()).max().unwrap();
+    let (status, v) = h.call(Method::POST, "/api/experiments/g/m/resume?on=local", None, true).await;
+    assert!(status.is_success(), "{v}");
+    assert_eq!(v["checkpoint"], format!("ckpt/step={newest}.ckpt"));
+    let e = h.wait_status("g/m", &["running", "failed", "interrupted"], 60).await;
+    assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("running"), Some("local")), "{e}");
+    wait_until("resumed here", async || log_of(&h, "g/m").await.contains(&format!("resumed from {}/ckpt", e["run_dir"].as_str().unwrap()))).await;
+    let log = log_of(&h, "g/m").await;
+    assert!(log.contains(&format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())), "{log}");
+    h.send(Method::POST, "/api/experiments/g/m/stop", json!({})).await;
+    h.wait_status("g/m", &["stopped", "failed"], 30).await;
 }

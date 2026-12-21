@@ -821,6 +821,12 @@ impl Db {
         Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
     }
 
+    /// The keys of the scheduler state that start with `prefix`
+    pub fn state_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT key FROM state WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        Ok(stmt.query_map([prefix], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_state(&self, key: &str, value: Option<&serde_json::Value>) -> Result<()> {
         match value {
             Some(v) => self.conn.execute(

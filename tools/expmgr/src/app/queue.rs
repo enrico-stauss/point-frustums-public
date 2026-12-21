@@ -9,6 +9,9 @@ impl App {
         if let Err(e) = self.recover().await {
             tracing::error!("recover: {e:#}");
         }
+        if let Err(e) = self.resume_pulls() {
+            tracing::error!("recover: pulls: {e:#}");
+        }
         loop {
             if let Err(e) = self.tick().await {
                 tracing::error!("scheduler: {e:#}");
@@ -27,7 +30,8 @@ impl App {
         let started = active.into_iter().filter(|e| e.status != Status::Preparing).collect();
         for (e, state) in self.poll_all(started).await {
             match state {
-                RunState::Gone { exit } => {
+                // Finalize waits for the pull of its last and best checkpoints
+                RunState::Gone { exit } if !self.pulling_at_end(&e).await => {
                     if let Err(err) = self.finalize(&e.name, exit) {
                         tracing::error!("finalize {}: {err:#}", e.name);
                     }
@@ -109,8 +113,10 @@ impl App {
             polls.spawn(async move {
                 let state = app.poll(&e).await;
                 if matches!(state, RunState::Alive | RunState::Gone { .. }) {
-                    if let Err(err) = app.checkpoints(&e).await {
-                        tracing::warn!("{}: checkpoints: {err:#}", e.name);
+                    match app.checkpoints(&e).await {
+                        Ok(listed) if state == RunState::Alive => app.pull_new(&e, &listed).await,
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!("{}: checkpoints: {err:#}", e.name),
                     }
                 }
                 (e, state)
@@ -169,7 +175,7 @@ impl App {
             // Each resume goes to the head of the queue: in reverse, so that the first ends up first
             for name in names.iter().rev() {
                 match self.get(name) {
-                    Ok(e) if e.status == Status::Interrupted => match self.resume(name).await {
+                    Ok(e) if e.status == Status::Interrupted => match self.resume(name, None).await {
                         Ok(ckpt) => resumed.push(json!({"name": name, "checkpoint": ckpt})),
                         Err(err) => errors.push(json!({"name": name, "error": format!("{err:#}")})),
                     },

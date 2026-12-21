@@ -15,6 +15,7 @@ pub fn check_client_options(options: &Value) -> Result<()> {
         );
     }
     super::RestartPolicy::of(options)?;
+    super::PullPolicy::of(options)?;
     Ok(())
 }
 

@@ -77,11 +77,11 @@ impl App {
     }
 
     /// The cached listing of a run, without asking its executor
-    fn cached_listing(&self, name: &str) -> Listing {
+    pub(super) fn cached_listing(&self, name: &str) -> Listing {
         self.ckpts.listings.lock().unwrap().get(name).cloned().unwrap_or_default()
     }
 
-    /// Forget a run's listing: expmgr changed its checkpoints (resume, restart, delete; a pull once there is one)
+    /// Forget a run's listing: expmgr changed its checkpoints (resume, restart, delete)
     pub(super) fn forget_checkpoints(&self, name: &str) {
         self.ckpts.listings.lock().unwrap().remove(name);
     }

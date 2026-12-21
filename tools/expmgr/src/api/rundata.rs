@@ -137,10 +137,30 @@ pub(super) async fn checkpoints(State(app): S, UrlPath((g, n)): UrlPath<(String,
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     // The cached listing if the executor does not answer in time (see `App::listing`)
-    let entries = app.listing(&e).await.entries()?;
-    let out: Vec<Value> = entries
+    let places = app.checkpoint_places(&e).await?;
+    let pulling = app.pull_state(&name).map(|p| p["items"].clone()).unwrap_or_default();
+    let out: Vec<Value> = places
         .into_iter()
-        .map(|c| json!({"path": c.rel, "bytes": c.bytes, "modified": c.mtime, "step": c.step, "complete": c.complete}))
+        .map(|(c, place)| {
+            let queued = pulling.as_array().is_some_and(|a| a.contains(&json!(c.rel)));
+            json!({"path": c.rel, "bytes": c.bytes, "modified": c.mtime, "step": c.step, "complete": c.complete,
+                   "where": place, "pulling": queued})
+        })
         .collect();
     Ok(Json(Value::Array(out)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PullBody {
+    /// last, best, all or a checkpoint's path
+    ckpt: Option<String>,
+    #[serde(default)]
+    tb: bool,
+}
+
+/// Queue a pull of a run's checkpoints and event files into its local run directory (a background transfer)
+pub(super) async fn pull(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<PullBody>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    let queued = app.pull(&name, b.ckpt.as_deref(), b.tb).await?;
+    Ok(Json(json!({"queued": queued, "pull": app.pull_state(&name)})))
 }
