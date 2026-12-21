@@ -220,7 +220,8 @@ async fn any_remote_takes_the_first_free_enabled_reachable_host() {
     h.send(Method::PATCH, "/api/hosts/a", json!({"enabled": false})).await;
     let hosts = h.get("/api/hosts").await;
     let row = |alias: &str| hosts.as_array().unwrap().iter().find(|x| x["alias"] == alias).unwrap().clone();
-    assert_eq!(row("a")["enabled"].as_bool(), Some(false), "{hosts}");
+    assert_eq!((row("a")["enabled"].as_bool(), row("b")["unreachable_since"].is_f64()), (Some(false), true), "{hosts}");
+    assert!(row("c")["unreachable_since"].is_null(), "{hosts}");
 
     queue(&h, "g/x", "any-remote").await;
     wait_until("x runs on c", async || status(&h, "g/x").await == "running").await;
@@ -228,10 +229,17 @@ async fn any_remote_takes_the_first_free_enabled_reachable_host() {
     queue(&h, "g/y", "any-remote").await;
     queue(&h, "g/on-b", "b").await;
     assert_eq!(statuses(&h, &["g/y", "g/on-b"]).await, ["queued", "queued"], "nothing takes them while c is busy");
+    assert_eq!(h.get("/api/hosts").await[2]["running"], json!(["g/x"]));
     c.end("g/x");
     wait_until("y runs on c", async || status(&h, "g/y").await == "running").await;
     assert!(a.started().is_empty() && b.started().is_empty());
     assert_eq!(status(&h, "g/on-b").await, "queued");
+    let hosts = h.get("/api/hosts").await;
+    let row = |alias: &str| hosts.as_array().unwrap().iter().find(|x| x["alias"] == alias).unwrap().clone();
+    assert_eq!((row("b")["queued"].clone(), row("c")["queued"].clone()), (json!(1), json!(0)), "{hosts}");
+    assert!(row("a")["idle_since"].is_null() && row("c")["idle_since"].is_null(), "a never ran one, c runs y: {hosts}");
+    c.end("g/y");
+    wait_until("c is idle", async || h.get("/api/hosts").await[2]["idle_since"].is_f64()).await;
 
     // Where it may run is checked, and only the server sets it
     let (code, v) = h.call(Method::POST, "/api/experiments/g/on-b/place", Some(json!({"on": "nope"})), true).await;

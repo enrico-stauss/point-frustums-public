@@ -64,6 +64,38 @@ impl App {
         answered_at.is_none_or(|at| at < failed_at).then_some(failed_at)
     }
 
+    /// The host's last answer to a poll of its runs (GPUs with their utilization), and when
+    pub fn host_last_answer(&self, alias: &str) -> Option<(f64, Value)> {
+        let state = self.host_states.lock().unwrap_or_else(|e| e.into_inner()).get(alias).cloned();
+        state?.last_answer()
+    }
+
+    /// The hosts with what the server knows of them now: since when one does not answer, its trainings (running,
+    /// queued for it), since when it is idle (the end of its last training), and the GPUs of its last answer
+    pub fn hosts_view(&self) -> Result<Vec<Value>> {
+        let (hosts, experiments) = {
+            let db = self.db();
+            (db.hosts()?, db.list(true)?)
+        };
+        let mut out = vec![];
+        for h in hosts {
+            let on_it: Vec<&Experiment> = experiments.iter().filter(|e| e.executor == h.alias).collect();
+            let running: Vec<&str> = on_it.iter().filter(|e| e.status.active()).map(|e| e.name.as_str()).collect();
+            let queued = experiments.iter().filter(|e| e.status == Status::Queued && placement_of(e) == h.alias).count();
+            let last_ended = on_it.iter().filter_map(|e| e.ended).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
+            let answer = self.host_last_answer(&h.alias);
+            let mut v = serde_json::to_value(&h)?;
+            v["unreachable_since"] = json!(self.host_unreachable_since(&h));
+            v["running"] = json!(running);
+            v["queued"] = json!(queued);
+            v["idle_since"] = json!(if running.is_empty() { last_ended } else { None });
+            v["answered_at"] = json!(answer.as_ref().map(|(at, _)| at));
+            v["gpus_now"] = answer.map_or(Value::Null, |(_, a)| a["gpus"].clone());
+            out.push(v);
+        }
+        Ok(out)
+    }
+
     /// Where an experiment's next training runs: `local`, a host's alias or `any-remote` (the first free host that is
     /// enabled and answers). Before it starts (also while queued), and not for a pending resume, whose checkpoint is on
     /// the host it ran on. The placement it had before, to put back

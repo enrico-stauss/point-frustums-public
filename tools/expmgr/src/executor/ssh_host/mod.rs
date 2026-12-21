@@ -132,12 +132,17 @@ pub struct SshHost {
     python_version: tokio::sync::OnceCell<Option<String>>,
 }
 
+/// How the server reaches a host: ssh to its alias, or `Local` where the settings say so (tests, rehearsals)
+pub fn transport_for(alias: &str, s: &crate::settings::Settings) -> Transport {
+    match &s.hosts_local_root {
+        Some(root) => Transport::Local { root: root.clone() },
+        None => Transport::Ssh { alias: alias.to_string() },
+    }
+}
+
 /// The executor of a host: over ssh, or over `Local` where the settings say so (tests, rehearsals)
 pub fn for_host(h: &Host, s: &crate::settings::Settings, state: std::sync::Arc<HostState>) -> std::sync::Arc<dyn Executor> {
-    let transport = match &s.hosts_local_root {
-        Some(root) => Transport::Local { root: root.clone() },
-        None => Transport::Ssh { alias: h.alias.clone() },
-    };
+    let transport = transport_for(&h.alias, s);
     let local = LocalPaths { repo: s.repo.clone(), python: s.python.clone(), pylib: s.pylib.clone(), experiments: s.experiments.clone() };
     std::sync::Arc::new(SshHost::new(h, transport, local, state))
 }

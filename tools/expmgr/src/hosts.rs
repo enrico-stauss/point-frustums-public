@@ -274,7 +274,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// tool leaves its section empty. The disk is that of the workdir or, before it exists, of its nearest parent
 const PROBE: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cuda/bin"
 s() { printf '@@ %s\n' "$1"; }
-s gpus; nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv,noheader,nounits 2>/dev/null
+s gpus; nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null
 s nvcc; nvcc --version 2>/dev/null
 s git; git --version 2>/dev/null
 s uv; uv --version 2>/dev/null
@@ -307,7 +307,7 @@ fn version(text: &str, marker: &[&str]) -> Option<String> {
     words[at + marker.len()..].iter().find_map(head)
 }
 
-/// The probe's output as the host's status: GPUs (name, compute capability, memory), the driver, `cuda_arch` for
+/// The probe's output as the host's status: GPUs (name, compute capability, memory, utilization in %), the driver, `cuda_arch` for
 /// `TORCH_CUDA_ARCH_LIST`, the tool versions (null: missing) and the free disk of the workdir
 pub fn parse_probe(stdout: &str) -> Value {
     let mut sections = std::collections::HashMap::new();
@@ -316,19 +316,22 @@ pub fn parse_probe(stdout: &str) -> Value {
         sections.insert(name.trim(), body.trim());
     }
     let section = |name: &str| sections.get(name).copied().unwrap_or("");
-    let rows: Vec<Vec<&str>> = section("gpus").lines().map(|l| l.split(',').map(str::trim).collect()).collect();
+    // name, compute capability, driver, memory and (from 5-P4 on) utilization; "[N/A]" where a GPU reports none
+    let rows: Vec<Vec<&str>> = section("gpus").lines().map(|l| l.split(',').map(str::trim).collect()).filter(|f: &Vec<&str>| f.len() >= 4).collect();
     let gpus: Vec<Value> = rows
         .iter()
-        .filter(|f| f.len() == 4)
-        .map(|f| json!({"name": f[0], "compute_cap": f[1], "memory_mib": f[3].parse::<i64>().ok()}))
+        .map(|f| {
+            let util = f.get(4).and_then(|u| u.parse::<i64>().ok());
+            json!({"name": f[0], "compute_cap": f[1], "memory_mib": f[3].parse::<i64>().ok(), "utilization": util})
+        })
         .collect();
-    let mut archs: Vec<&str> = rows.iter().filter(|f| f.len() == 4).map(|f| f[1]).collect();
+    let mut archs: Vec<&str> = rows.iter().map(|f| f[1]).collect();
     archs.sort();
     archs.dedup();
     let free_kib = section("disk").split_whitespace().nth(3).and_then(|v| v.parse::<f64>().ok());
     json!({
         "gpus": gpus,
-        "driver": rows.iter().find(|f| f.len() == 4).map(|f| f[2]),
+        "driver": rows.first().map(|f| f[2]),
         "cuda_arch": if archs.is_empty() { None } else { Some(archs.join(";")) },
         "nvcc": version(section("nvcc"), &["release"]),
         "git": version(section("git"), &["git", "version"]),
@@ -343,7 +346,7 @@ pub fn parse_probe(stdout: &str) -> Value {
 mod tests {
     use super::*;
 
-    const GPU_VM: &str = "@@ gpus\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559\n\
+    const GPU_VM: &str = "@@ gpus\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559, 97\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559, [N/A]\n\
         @@ nvcc\nnvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2024 NVIDIA Corporation\n\
         Built on Thu_Mar_28_02:18:24_PDT_2024\nCuda compilation tools, release 12.4, V12.4.131\nBuild cuda_12.4.r12.4/compiler.34097967_0\n\
         @@ git\ngit version 2.34.1\n@@ uv\nuv 0.5.11\n@@ python3\nPython 3.10.12\n\
@@ -362,7 +365,8 @@ mod tests {
         };
         let vm = parse_probe(GPU_VM);
         assert_eq!(vm["gpus"].as_array().unwrap().len(), 2);
-        assert_eq!(vm["gpus"][0], json!({"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_mib": 81559}));
+        let h100 = |util| json!({"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_mib": 81559, "utilization": util});
+        assert_eq!(vm["gpus"], json!([h100(json!(97)), h100(Value::Null)]), "utilization, or none where nvidia-smi has none");
         let expected = json!({"driver": "550.54.15", "cuda_arch": "9.0", "nvcc": "12.4", "git": "2.34.1", "uv": "0.5.11",
                               "python3": "3.10.12", "rsync": "3.2.7", "disk_free_gb": 1776.0});
         assert_eq!(without_gpus(vm), expected);
@@ -375,7 +379,8 @@ mod tests {
         assert_eq!(without_gpus(mac), expected);
 
         let colab = parse_probe(COLAB_T4);
-        assert_eq!(colab["gpus"], json!([{"name": "Tesla T4", "compute_cap": "7.5", "memory_mib": 15360}]));
+        // The answer of a probe before the utilization column
+        assert_eq!(colab["gpus"], json!([{"name": "Tesla T4", "compute_cap": "7.5", "memory_mib": 15360, "utilization": null}]));
         let expected = json!({"driver": "535.104.05", "cuda_arch": "7.5", "nvcc": "12.2", "git": "2.34.1", "uv": null,
                               "python3": "3.11.13", "rsync": "3.2.3", "disk_free_gb": 185.7});
         assert_eq!(without_gpus(colab), expected);

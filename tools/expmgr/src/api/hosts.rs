@@ -6,15 +6,14 @@ use serde_json::Map;
 
 use super::*;
 use crate::hosts::{self, Host, HostChange};
-use crate::ssh::Transport;
 
 fn no_host(alias: &str) -> ApiError {
     let fix = format!("add it with `expmgr host add {alias} --workdir <path>`");
     ApiError(StatusCode::NOT_FOUND, format!("no host named {alias}; {fix}"))
 }
 
-pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Host>>> {
-    Ok(Json(blocking(move || app.db().hosts()).await?))
+pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
+    Ok(Json(blocking(move || app.hosts_view()).await?))
 }
 
 #[derive(Deserialize)]
@@ -80,7 +79,8 @@ pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>) 
 pub(super) async fn host_check(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Host>> {
     let (app2, a) = (app.clone(), alias.clone());
     let host = blocking(move || app2.db().host(&a)).await?.ok_or_else(|| no_host(&alias))?;
-    let result = hosts::probe(&Transport::Ssh { alias: alias.clone() }, &host.workdir).await;
+    let transport = crate::executor::ssh_host::transport_for(&alias, &app.settings);
+    let result = hosts::probe(&transport, &host.workdir).await;
     let (app2, a) = (app.clone(), alias.clone());
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     let host = blocking(move || {
