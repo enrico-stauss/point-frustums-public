@@ -235,13 +235,20 @@ impl SshHost {
     /// Run the agent on the host (`remote.py <args>`): its JSON answer. After a failure the package is checked again
     /// (a host that was set up anew under the same alias has none)
     async fn agent(&self, args: &[String]) -> Result<Value> {
+        self.agent_input(args, None).await
+    }
+
+    /// `agent` with `input` on its stdin
+    async fn agent_input(&self, args: &[String], input: Option<&[u8]>) -> Result<Value> {
         self.ensure_agent().await?;
         let mut argv = vec!["python3".to_string(), format!("{}/expmgr/remote.py", self.pylib_dir())];
         argv.extend(args.iter().cloned());
         let what = args.first().map_or("", String::as_str);
         let answer = async {
-            let out = self.host().await?.run(&argv, AGENT_TIMEOUT).await?.check(&format!("remote.py {what} on {}", self.alias))?;
-            serde_json::from_str(out.stdout.trim()).with_context(|| format!("remote.py {what} on {}: {}", self.alias, out.stdout.trim()))
+            let (out, stdout) = self.host().await?.run_input(&argv, input, AGENT_TIMEOUT).await?;
+            out.check(&format!("remote.py {what} on {}", self.alias))?;
+            let stdout = String::from_utf8_lossy(&stdout);
+            serde_json::from_str(stdout.trim()).with_context(|| format!("remote.py {what} on {}: {}", self.alias, stdout.trim()))
         };
         let answer = answer.await;
         if answer.is_err() {
@@ -395,10 +402,11 @@ impl Executor for SshHost {
             let explicit = s.proc.env.iter().map(|(k, v)| (k.clone(), map.apply(v))).collect();
             let env = launch_env(passed, explicit, self.meta_env());
             let run = &layout.run;
-            let mut args = vec!["launch".to_string(), "--cwd".into(), layout.code.clone(), "--log".into(), format!("{run}/run.log"), "--".into(), "env".into()];
-            args.extend(env.into_iter().map(|(k, v)| format!("{k}={v}")));
+            // The variables on stdin: their values (tokens of [env].pass) never on the host's command lines
+            let mut args = vec!["launch".to_string(), "--cwd".into(), layout.code.clone(), "--log".into(), format!("{run}/run.log"), "--env-stdin".into(), "--".into()];
             args.extend(s.proc.argv.iter().map(|a| map.apply(a)));
-            let started = self.agent(&args).await?;
+            let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+            let started = self.agent_input(&args, Some(&serde_json::to_vec(&env)?)).await?;
             let id = HostId {
                 alias: self.alias.clone(),
                 pid: started["pid"].as_i64().context("remote.py launch named no pid")?,

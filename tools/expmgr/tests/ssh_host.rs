@@ -215,6 +215,10 @@ async fn a_training_on_a_host_runs_and_finishes() {
     let build = std::fs::read_to_string(run.join("build.log")).unwrap();
     assert!(build.contains("no GPU count") && build.contains("prepared"), "{build}");
     assert!(run.join(".remote/metrics.db").exists() && !run.join(".metrics.db.tmp").exists());
+    // The variables went on stdin: the launch record names them, its command line holds no value
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/.expmgr-launch.json", run_dir_on_host(&s, "g/a"))).unwrap()).unwrap();
+    assert!(record["env"].as_array().unwrap().contains(&json!("EXPMGR_RUN_DIR")), "{record}");
+    assert!(!record.to_string().contains(&format!("EXPMGR_RUN_DIR={}", run_dir_on_host(&s, "g/a"))), "{record}");
 
     let ckpts = h.get("/api/experiments/g/a/checkpoints").await;
     let steps: Vec<i64> = ckpts.as_array().unwrap().iter().map(|c| c["step"].as_i64().unwrap()).collect();
