@@ -251,6 +251,11 @@ pub trait Executor: Send + Sync {
         true
     }
 
+    /// Why this server places no training on it, if it does not (a host of a Windows server: `WINDOWS_SERVER`)
+    fn refuses_trainings(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The hardware its trainings get, which the adapter passes on (`Adapter::hardware`); None: the config's own
     fn placement(&self) -> Option<crate::adapter::Placement> {
         None

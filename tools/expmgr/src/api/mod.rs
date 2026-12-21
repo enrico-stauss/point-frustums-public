@@ -73,6 +73,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/validate", post(validate))
         .route("/experiments/{group}/{name}/start", post(start))
         .route("/experiments/{group}/{name}/stop", post(stop))
+        .route("/experiments/{group}/{name}/place", post(place))
         .route("/experiments/{group}/{name}/rebase", post(rebase))
         .route("/experiments/{group}/{name}/diff", get(diff))
         .route("/experiments/{group}/{name}/log", get(log))

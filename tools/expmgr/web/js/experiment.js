@@ -1,6 +1,7 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
 import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { action, copyBlock, metricLine, progressBlock, showError } from "./experiments.js";
+import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
 import { metricsTab } from "./metrics.js";
@@ -10,13 +11,13 @@ import { experimentOptions, newExperimentDialog } from "./newexp.js";
 export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
 
 export async function experimentPage(main, name, tab) {
-  const [e, groups] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups")]);
+  const [e, groups, hosts] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts")]);
   const managed = e.kind === "managed";
   const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
   const group = groups.find((g) => g.name === e.group) || {};
   const isBaseline = group.baseline === e.name;
   main.innerHTML = `
-    <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}
+    <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}${e.unreachable_since ? `<span class="badge stalled" title="The host has not answered since ${esc(clock(e.unreachable_since))}">unreachable</span>` : ""}${hostBadge(e)}
       ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
       <div class="actions" id="actions"></div></div>
     ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
@@ -39,7 +40,10 @@ export async function experimentPage(main, name, tab) {
     btns.push(`<button title="Hide it from the lists (nothing is deleted; unarchive any time)" id="archive">${e.archived ? "Unarchive" : "Archive"}</button>`);
     if (managed || !e.alive) btns.push(`<button title="Delete it (asks what to remove)" class="danger" data-act="delete" data-name="${esc(name)}">Delete</button>`);
   }
+  const picker = placementPicker(e, hosts);
+  if (picker) btns.unshift(picker);
   actions.innerHTML = btns.join("");
+  bindPlacement(actions, () => route());
   actions.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => action(b.dataset.act, name, () => route())));
   $("#fork").onclick = () => newExperimentDialog({ parent: name });
   $("#baseline").onclick = async () => {
@@ -106,7 +110,7 @@ export async function overviewTab(el, e) {
     const opts = e.options || {};
     const editable = e.kind === "managed" && !["running", "preparing", "stopping"].includes(e.status);
     morph(el, `
-      ${failed}
+      ${failed}${unreachableNote(e)}
       ${p ? `<div class="card section">${progressBlock(e)}${metricLine(e) ? `<div style="margin-top:8px">${metricLine(e)}</div>` : ""}</div>` : ""}
       <div class="grid2 section">
         <div class="card"><h3>Details</h3><dl class="kv">

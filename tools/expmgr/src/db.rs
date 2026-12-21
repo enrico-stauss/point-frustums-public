@@ -534,7 +534,7 @@ impl Db {
                  ALTER TABLE jobs ADD COLUMN cancelled_at REAL;",
             )?;
         }
-        // Hosts (hosts.rs): the columns of later phases (slots, build_env, enabled, ...) come with their first use
+        // Hosts (hosts.rs): the columns of later phases come with their first use
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS hosts (
                 alias TEXT PRIMARY KEY,     -- a Host of ~/.ssh/config (user, key and port stay there)
@@ -557,6 +557,13 @@ impl Db {
                  ALTER TABLE hosts ADD COLUMN idle_shutdown_min INTEGER;
                  ALTER TABLE hosts ADD COLUMN idle_poll_hours REAL;
                  ALTER TABLE hosts ADD COLUMN shutdown_cmd TEXT;",
+            )?;
+        }
+        // How many trainings the host runs at once (one N-GPU DDP run takes one), and whether it takes new ones
+        if !self.has_column("hosts", "slots")? {
+            self.conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN slots INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;",
             )?;
         }
         self.migrate_groups()
@@ -1241,7 +1248,8 @@ mod tests {
 
     /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
     /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
-    /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts, host transfers
+    /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts, host transfers (a03266f), host
+    /// slots
     #[test]
     fn every_older_schema_migrates() {
         const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
@@ -1257,6 +1265,8 @@ mod tests {
         const STOP_STAGE: &str = "ALTER TABLE experiments ADD COLUMN stop_stage INTEGER NOT NULL DEFAULT 0;";
         const HOSTS: &str = "CREATE TABLE hosts (alias TEXT PRIMARY KEY, workdir TEXT NOT NULL, gpus INTEGER, cuda_arch TEXT,
             last_seen REAL, last_status TEXT, build_env TEXT); INSERT INTO hosts (alias, workdir) VALUES ('old', '/w');";
+        const TRANSFERS: &str = "ALTER TABLE hosts ADD COLUMN bwlimit_kbps INTEGER; ALTER TABLE hosts ADD COLUMN idle_shutdown_min INTEGER;
+            ALTER TABLE hosts ADD COLUMN idle_poll_hours REAL; ALTER TABLE hosts ADD COLUMN shutdown_cmd TEXT;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
@@ -1264,6 +1274,7 @@ mod tests {
             ("before stop stage", vec![GROUPS, EXECUTOR, JOBS, STOP_AT]),
             ("before hosts", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE]),
             ("before host transfers", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS]),
+            ("before host slots", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1295,6 +1306,11 @@ mod tests {
             db.add_host("gpu1", "/w", None, &Default::default()).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             let bwlimit: Option<i64> = db.conn.query_row("SELECT bwlimit_kbps FROM hosts WHERE alias = 'gpu1'", [], |r| r.get(0)).unwrap();
             assert_eq!(bwlimit, None, "{stage}");
+            // A host of before keeps its row and gets one slot, enabled
+            let hosts: Vec<(String, i64, bool)> = db.hosts().unwrap().into_iter().map(|h| (h.alias, h.slots, h.enabled)).collect();
+            let old = hosts.iter().find(|h| h.0 == "old").map(|h| (h.1, h.2));
+            assert!(applied.contains(&HOSTS) == old.is_some() && old.is_none_or(|o| o == (1, true)), "{stage}: {hosts:?}");
+            assert!(hosts.iter().all(|h| (h.1, h.2) == (1, true)), "{stage}: {hosts:?}");
             drop(db);
             Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
         }

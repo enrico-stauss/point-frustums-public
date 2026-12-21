@@ -5,7 +5,7 @@ use super::*;
 pub(super) const INDEX: &str = include_str!("../../web/index.html");
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 11] = [
+const JS_MODULES: [(&str, &str); 12] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
@@ -17,6 +17,7 @@ const JS_MODULES: [(&str, &str); 11] = [
     ("data.js", include_str!("../../web/js/data.js")),
     ("chunks.js", include_str!("../../web/js/chunks.js")),
     ("system.js", include_str!("../../web/js/system.js")),
+    ("hosts.js", include_str!("../../web/js/hosts.js")),
 ];
 
 pub(super) async fn js_module(UrlPath(file): UrlPath<String>) -> Response {

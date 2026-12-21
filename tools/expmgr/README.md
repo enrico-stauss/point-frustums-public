@@ -13,10 +13,12 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
 - **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
   metric differences to it, and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
-  to the queue; the queue can be reordered (drag, also on touch screens). One experiment runs at a time.
-- **Trainings outside of expmgr block the queue** (the command lines of `[external]` in `expmgr.toml`, here any
-  `point_frustums fit` process), so that two trainings never share the GPU by accident. An experiment can be
-  marked to ignore them (Overview → Options), e.g. a small CPU debug run.
+  to the queue; the queue can be reordered (drag, also on touch screens). One training runs at a time on this
+  machine, and on each host as many as it has slots (see Trainings on a host).
+- **Trainings outside of expmgr hold back the trainings placed on this machine** (the command lines of `[external]`
+  in `expmgr.toml`, here any `point_frustums fit` process), so that two trainings never share the GPU by accident;
+  trainings placed on hosts go on. An experiment can be marked to ignore them (Overview → Options), e.g. a small CPU
+  debug run.
 - **Trainings are detached** from the server: restarting or killing the server never affects a running training; the
   server re-adopts it by pid at the next start. A waiter shell writes the exit code to `run/run.log.exit`, so it is
   known even if the training ended while no server ran. Trainings start, are polled and signalled through an executor
@@ -152,8 +154,8 @@ check runs, is refused with that job's id: a second click never starts the same 
   overlap when one lies inside the other (local paths canonicalised, URIs by component within scheme and host). A job
   waits while its `writes` overlap what a started job reads or writes (or its `reads` what one writes), what a
   queued or active experiment reads (every location in its resolved config and in the files of `[worktree].link`),
-  or while a training outside of expmgr runs. The queue head waits while a started job writes what it reads
-  (`/system` → `queue_waiting`).
+  or while a training outside of expmgr runs. A queued experiment waits while a started job writes what it
+  reads, and with it the later ones of its placement (`/system` → `queue_waiting`: the first that waits).
 - Disk: per filesystem, the check's `disk` needs plus those of the started jobs plus `[locks].disk_margin_gb`
   (default 10) must be free, at submission (else HTTP 409 with `disk_check`) and before the start (where a deficit
   caused only by running jobs' reservations makes it wait, while a need that cannot fit even alone fails it).
@@ -371,9 +373,22 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
 
 The server runs on Linux or macOS for this (a Windows server refuses `start --on`, see Platforms).
 
-A host of `expmgr host` runs trainings: `expmgr start NAME --on ALIAS` stores the host with the experiment
-(`experiments.executor`; `--on local` moves it back), and the queue head starts where it is placed (one training at a
-time over all places, for now). Resume continues on the same host. Jobs still run on this machine.
+A host of `expmgr host` runs trainings. **Placement**: `expmgr start NAME --on ALIAS` (or the picker next to Queue on
+the Experiments and the experiment page, or `expmgr place NAME ALIAS` for a draft or a queued one, which keeps its place
+in the queue) stores where it runs in `options.placement`: `local`, a host's alias, or `any-remote` (the first free host,
+in alias order, that is enabled and answers). Without one it runs where it ran before (`experiments.executor`, which the
+scheduler sets when it starts it). A resume continues on the host of its run and checkpoint; it cannot be placed
+elsewhere. Jobs still run on this machine.
+
+**Slots.** This machine runs one training at a time, a host as many as its `slots` (default 1; one N-GPU DDP run takes
+one slot). Each tick starts the queue in order where the placement has a free slot: first in, first out within a
+placement, and a busy host holds back only what is placed on it. One that waits for a job (see Locks) holds back the
+later ones of its placement, but an `any-remote` one behind it may take that host's free slot meanwhile, so no slot
+idles while something could run there. A host with `--disable` takes no new trainings (its
+running ones go on); one that does not answer, or whose last check failed and that has not answered since, takes none
+either until a check reaches it. The queue's hold stops every placement; a training outside of expmgr only this
+machine's. The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
+utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it.
 
 ```sh
 expmgr host add gpu1 --workdir /nvme/expmgr --gpus 2 --build-env FORCE_CUDA=1   # Host gpu1 in ~/.ssh/config
@@ -425,7 +440,8 @@ shared/<name>                    what the links point to: put the host's .data-r
   `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
   best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
 - **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
-  (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here.
+  (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here, and its placement becomes `local`
+  (a later restart does not go back to the old host).
 - **Idle watchdog** (opt-in, `--idle-shutdown-min N`): prepare installs `remote.py watchdog` on the host (crontab, else a
   detached loop; stdlib only). It runs the host's `--shutdown-cmd` (default `sudo shutdown -h now`, which needs
   passwordless sudo) once no expmgr training ran for N minutes AND the server has not polled for `--idle-poll-hours`
@@ -457,7 +473,8 @@ expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
-expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local]   # --on: run it on a host (kept)
+expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local|any-remote]   # --on: where it runs (kept)
+expmgr place NAME ALIAS|local|any-remote     # draft/queued: change where it runs (a queued one keeps its place)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
 expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
 expmgr resume NAME [--on local]             # interrupted/failed/stopped: continue from the newest checkpoint (--on local: a pulled one, host gone)
@@ -479,8 +496,8 @@ expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
-expmgr host add ALIAS --workdir /abs/path [--gpus N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
-expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
+expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
+expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 ```
@@ -530,7 +547,8 @@ All under `/api`, JSON unless noted:
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
-| POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS` or `local`: where it runs, kept) |
+| POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS`, `local` or `any-remote`: where it runs, kept) |
+| POST | `/experiments/{group}/{name}/place` | `{on: ALIAS \| local \| any-remote}`: where a draft or queued one runs (`placement` in its JSON; `executor`: where it runs or ran) |
 | POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}`; `?on=local`: from the newest pulled checkpoint here (host gone) |
 | POST | `/experiments/{group}/{name}/pull` | `{ckpt: last\|best\|all\|<path>, tb?}`: copy a host run's checkpoints (and event files) here in the background → `{queued, pull}` |
@@ -576,8 +594,8 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while it has queued or running trainings) |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`) / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |

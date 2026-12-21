@@ -102,6 +102,11 @@ impl Harness {
 }
 
 pub async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: impl FnOnce(&mut settings::Settings)) -> Harness {
+    harness_of(repo, executor.into_iter().collect(), tune).await
+}
+
+/// A server with these executors besides the local one (one named `local` or after a host replaces it)
+pub async fn harness_of(repo: &Path, executors: Vec<Arc<dyn Executor>>, tune: impl FnOnce(&mut settings::Settings)) -> Harness {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var("EXPMGR_TEST_PYTHON")
         .map(PathBuf::from)
@@ -115,10 +120,7 @@ pub async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tun
     s.tick = Duration::from_millis(300);
     s.reimport_every = Duration::from_secs(3600);
     tune(&mut s);
-    let app = match executor {
-        Some(x) => App::with_executors(s, vec![x]).unwrap(),
-        None => App::new(s).unwrap(),
-    };
+    let app = App::with_executors(s, executors).unwrap();
     tokio::spawn(app.clone().scheduler());
     let token = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
     Harness { router: api::router(app.clone()), app, token }

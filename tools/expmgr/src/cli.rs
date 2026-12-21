@@ -66,10 +66,14 @@ pub enum ClientCommand {
         /// Start even while a training outside of expmgr is running (e.g. a small CPU debug run)
         #[arg(long)]
         ignore_external: bool,
-        /// Run it on this host (an alias of `expmgr host ls`), or `local`; kept for later starts and resumes
+        /// Run it on this host (an alias of `expmgr host ls`), `local`, or `any-remote` (the first free host that is
+        /// enabled and answers); kept for later starts
         #[arg(long)]
         on: Option<String>,
     },
+    /// Change where a draft or queued experiment runs: a host's alias, `local` or `any-remote` (a queued one keeps its
+    /// place in the queue)
+    Place { name: String, on: String },
     /// Move the base of a draft or queued experiment (or of all in --group) onto a newer commit, keeping its uncommitted
     /// changes and its config; reports conflicts, the default config values that changed and the validation
     Rebase {
@@ -627,6 +631,9 @@ impl ClientCommand {
                     bail!("rebase failed or incomplete (see above)");
                 }
             }
+            ClientCommand::Place { name, on } => {
+                print(&c.send("POST", &format!("/api/experiments/{}/place", id_path(&name)), Some(json!({"on": on})))?)
+            }
             ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
             ClientCommand::Resume { name, on } => {
                 let on = on.map(|o| format!("?on={}", enc(&o))).unwrap_or_default();
@@ -798,11 +805,16 @@ mod tests {
             "new", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
-            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull",
+            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
+            "host add", "host set", "host check", "host rm", "host ls",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
-        let names: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
-        let missing: Vec<&str> = ui_actions.into_iter().filter(|a| !names.contains(a)).collect();
+        let has = |action: &str| {
+            let mut words = action.split(' ');
+            let top = cmd.find_subcommand(words.next().unwrap());
+            words.fold(top, |c, w| c.and_then(|c| c.find_subcommand(w))).is_some()
+        };
+        let missing: Vec<&str> = ui_actions.into_iter().filter(|a| !has(a)).collect();
         assert!(missing.is_empty(), "UI actions without a CLI command: {missing:?}");
     }
 }

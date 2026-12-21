@@ -1,6 +1,14 @@
-//! The scheduler: the queue, its hold, and the tick that launches the next queued experiment
+//! The scheduler: the queue, its hold, and the tick that launches queued experiments where their placement has a free
+//! slot (one per executor: local 1, a host its `slots`)
 
 use super::*;
+use super::hosts::{ANY_REMOTE, placement_of};
+
+/// The free slots of each executor, and the hosts `any-remote` takes, in the order it tries them
+struct Slots {
+    free: HashMap<String, i64>,
+    remote: Vec<String>,
+}
 
 impl App {
     pub async fn scheduler(self: Arc<Self>) {
@@ -40,49 +48,9 @@ impl App {
                 _ => {}
             }
         }
-        let active = self.db().list(true)?.into_iter().any(|e| e.status.active());
+        // The queue hold stops every placement; else each starts what its free slots allow
         let held = self.db().state(QUEUE_HOLD)?.is_some();
-        let mut waiting = None;
-        if !active && !held {
-            // Trainings outside of expmgr block the queue, except for experiments marked to ignore
-            // them (e.g. a small CPU debug run next to a GPU training)
-            let blocked = self.settings.block_on_external && !self.external_processes().is_empty();
-            let ignores = |e: &Experiment| e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
-            let next = self.db().with_status(Status::Queued)?.into_iter().find(|e| !blocked || ignores(e));
-            // The head waits while a job writes what it reads
-            let gate = next.as_ref().and_then(|e| Some((e.name.clone(), self.queue_gate(e)?)));
-            if gate.is_some() {
-                waiting = gate;
-            } else {
-                if let Some(next) = next {
-                    // Mark busy before writing `preparing` so write_config, rebase and delete cannot race with launch
-                    if let Ok(busy) = self.mark_busy_for_task(&next.name) {
-                        let still_queued = {
-                            let db = self.db();
-                            if db.get(&next.name)?.is_some_and(|e| e.status == Status::Queued) {
-                                db.update(&next.name, &[("status", s("preparing")), ("error", null())])?;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if still_queued {
-                            let app = self.clone();
-                            tokio::spawn(async move {
-                                let _busy = busy;
-                                if let Err(e) = app.clone().launch(&next.name).await {
-                                    tracing::error!("launch {}: {e:#}", next.name);
-                                    let _ = app.db().update(
-                                        &next.name,
-                                        &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))],
-                                    );
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let waiting = if held { None } else { self.start_queued()? };
         *self.queue_waiting.lock().unwrap() = waiting;
         // Keep the imports of running legacy runs fresh
         let due = now() - *self.last_reimport.lock().unwrap() >= self.settings.reimport_every.as_secs_f64();
@@ -101,6 +69,91 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Start the queued experiments the free slots allow, in queue order: each where its placement has a free slot.
+    /// FIFO within a placement (a later experiment never passes the first one of its placement that waits); a busy
+    /// host holds back only the experiments placed on it. The queue head that waits for a job, if one does
+    fn start_queued(self: &Arc<Self>) -> Result<Option<(String, String)>> {
+        let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+        let mut slots = self.slots(&active)?;
+        // A training outside expmgr blocks the machine it runs on (asked once per tick, and only if needed)
+        let mut outside: HashMap<String, bool> = HashMap::new();
+        let mut blocked = |id: &str| {
+            *outside.entry(id.to_string()).or_insert_with(|| self.settings.block_on_external && !self.external_on(id, &active).is_empty())
+        };
+        let (mut waits, mut waiting) = (HashSet::new(), None);
+        let queued = self.db().with_status(Status::Queued)?;
+        for e in queued {
+            let placement = placement_of(&e).to_string();
+            if waits.contains(&placement) {
+                continue;
+            }
+            let candidates = if placement == ANY_REMOTE { slots.remote.clone() } else { vec![placement.clone()] };
+            let free: Vec<String> = candidates.into_iter().filter(|id| slots.free.get(id).is_some_and(|n| *n > 0)).collect();
+            if free.is_empty() {
+                waits.insert(placement);
+                continue;
+            }
+            // Experiments marked to ignore outside trainings (a small CPU debug run next to a GPU training) pass the
+            // others of their placement while one runs
+            let ignores = e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
+            let Some(target) = free.into_iter().find(|id| ignores || !blocked(id)) else { continue };
+            // It waits while a job writes what it reads, and so do the others placed where it is (FIFO there). An
+            // any-remote one behind it may still take that host's free slot: work-conserving, intended
+            if let Some(reason) = self.queue_gate(&e) {
+                waiting.get_or_insert((e.name.clone(), reason));
+                waits.insert(placement);
+                continue;
+            }
+            if self.launch_queued(&e.name, &target)? {
+                *slots.free.entry(target).or_default() -= 1;
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// One slot per executor; a host has its `slots` while it is enabled and answers, else none. The active trainings
+    /// take theirs
+    fn slots(&self, active: &[Experiment]) -> Result<Slots> {
+        let mut free: HashMap<String, i64> = self.executors.all().iter().map(|x| (x.id().to_string(), 1)).collect();
+        let mut remote = vec![];
+        let hosts = self.db().hosts()?;
+        for h in hosts {
+            let Some(n) = free.get_mut(&h.alias) else { continue };
+            let takes = h.enabled && self.host_unreachable_since(&h).is_none();
+            *n = if takes { h.slots } else { 0 };
+            if takes {
+                remote.push(h.alias);
+            }
+        }
+        for e in active {
+            *free.entry(e.executor.clone()).or_default() -= 1;
+        }
+        Ok(Slots { free, remote })
+    }
+
+    /// Launch a queued experiment on `target` (in the background); false if it is no longer queued or busy
+    fn launch_queued(self: &Arc<Self>, name: &str, target: &str) -> Result<bool> {
+        // Mark busy before writing `preparing` so write_config, rebase and delete cannot race with launch
+        let Ok(busy) = self.mark_busy_for_task(name) else { return Ok(false) };
+        {
+            let db = self.db();
+            if !db.get(name)?.is_some_and(|e| e.status == Status::Queued) {
+                return Ok(false);
+            }
+            // Where it runs, with the status: a restart finds a preparation with its executor
+            db.update(name, &[("status", s("preparing")), ("error", null()), ("executor", s(target))])?;
+        }
+        let (app, name) = (self.clone(), name.to_string());
+        tokio::spawn(async move {
+            let _busy = busy;
+            if let Err(e) = app.clone().launch(&name).await {
+                tracing::error!("launch {name}: {e:#}");
+                let _ = app.db().update(&name, &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))]);
+            }
+        });
+        Ok(true)
     }
 
     /// Poll (and sync) the started trainings at once, so that a slow host delays only its own runs, and list the
@@ -140,15 +193,14 @@ impl App {
     /// Training processes that this server did not start, as each executor sees them on its machines
     pub fn external_processes(&self) -> Vec<procs::TrainingProcess> {
         let active: Vec<Experiment> = self.db().list(true).unwrap_or_default().into_iter().filter(|e| e.status.active()).collect();
-        let m = self.manifest();
-        self.executors
-            .all()
-            .into_iter()
-            .flat_map(|x| {
-                let ours: Vec<Handle> = active.iter().filter(|e| e.executor == x.id()).filter_map(Handle::of).collect();
-                x.external_processes(&ours, &m)
-            })
-            .collect()
+        self.executors.all().into_iter().flat_map(|x| self.external_on(x.id(), &active)).collect()
+    }
+
+    /// Training processes on one executor's machines that none of the `active` trainings is
+    pub fn external_on(&self, id: &str, active: &[Experiment]) -> Vec<procs::TrainingProcess> {
+        let Ok(x) = self.executors.get(id) else { return vec![] };
+        let ours: Vec<Handle> = active.iter().filter(|e| e.executor == id).filter_map(Handle::of).collect();
+        x.external_processes(&ours, &self.manifest())
     }
 
     /// The queue hold: set after a restart that found interrupted trainings (or by the user); nothing starts while it

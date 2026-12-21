@@ -20,6 +20,9 @@ pub enum HostCommand {
         /// A variable of the extension's build there, NAME=value (repeat it), e.g. FORCE_CUDA=1
         #[arg(long, value_parser = env_pair)]
         build_env: Vec<(String, String)>,
+        /// How many trainings it runs at once (one N-GPU DDP run takes one; default 1)
+        #[arg(long)]
+        slots: Option<i64>,
         #[command(flatten)]
         costs: CostArgs,
     },
@@ -41,6 +44,15 @@ pub enum HostCommand {
         /// Forget the build variables
         #[arg(long)]
         clear_build_env: bool,
+        /// How many trainings it runs at once (one N-GPU DDP run takes one)
+        #[arg(long)]
+        slots: Option<i64>,
+        /// Take new trainings again
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Take no new trainings (the running ones go on): a hold of this host only
+        #[arg(long)]
+        disable: bool,
         #[command(flatten)]
         costs: CostArgs,
     },
@@ -88,13 +100,13 @@ impl CostArgs {
 impl HostCommand {
     pub(super) fn run(self, c: &Client) -> Result<()> {
         match self {
-            HostCommand::Add { alias, workdir, gpus, build_env, costs } => {
+            HostCommand::Add { alias, workdir, gpus, build_env, slots, costs } => {
                 let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
-                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env});
+                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots});
                 costs.into_body(body.as_object_mut().expect("an object"));
                 print(&c.send("POST", "/api/hosts", Some(body))?)
             }
-            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, costs } => {
+            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, costs } => {
                 let mut body = Map::new();
                 costs.into_body(&mut body);
                 if let Some(w) = workdir {
@@ -106,6 +118,12 @@ impl HostCommand {
                 if !build_env.is_empty() || clear_build_env {
                     let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
                     body.insert("build_env".into(), Value::Object(env));
+                }
+                if let Some(n) = slots {
+                    body.insert("slots".into(), json!(n));
+                }
+                if enable || disable {
+                    body.insert("enabled".into(), json!(enable));
                 }
                 print(&c.send("PATCH", &format!("/api/hosts/{}", enc(&alias)), Some(Value::Object(body)))?)
             }

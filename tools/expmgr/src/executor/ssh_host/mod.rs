@@ -72,6 +72,22 @@ impl HostState {
     pub fn answered(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.succeeded();
     }
+
+    /// Since when the host does not answer the polls of its runs (None: it answered the last one, or was not asked)
+    pub fn unreachable_since(&self) -> Option<f64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.since()
+    }
+
+    /// Wait until no other prepare of this server uses the host's shared directory `dir`, and hold it
+    pub(super) async fn exclusive(&self, dir: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.0.lock().unwrap_or_else(|e| e.into_inner()).shared.entry(dir.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// The host's last answer to a poll (`remote.py status`: its GPUs with their utilization, the free disk) and when
+    pub fn last_answer(&self) -> Option<(f64, Value)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +102,9 @@ struct Watch {
     attempts: u64,
     /// The `db_mtime` of each run directory whose store was copied last
     copied: HashMap<String, f64>,
+    /// One prepare at a time per shared directory of the host (an environment, a cached extension): trainings of
+    /// several slots may be prepared at once
+    shared: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub struct SshHost {
@@ -113,12 +132,17 @@ pub struct SshHost {
     python_version: tokio::sync::OnceCell<Option<String>>,
 }
 
+/// How the server reaches a host: ssh to its alias, or `Local` where the settings say so (tests, rehearsals)
+pub fn transport_for(alias: &str, s: &crate::settings::Settings) -> Transport {
+    match &s.hosts_local_root {
+        Some(root) => Transport::Local { root: root.clone() },
+        None => Transport::Ssh { alias: alias.to_string() },
+    }
+}
+
 /// The executor of a host: over ssh, or over `Local` where the settings say so (tests, rehearsals)
 pub fn for_host(h: &Host, s: &crate::settings::Settings, state: std::sync::Arc<HostState>) -> std::sync::Arc<dyn Executor> {
-    let transport = match &s.hosts_local_root {
-        Some(root) => Transport::Local { root: root.clone() },
-        None => Transport::Ssh { alias: h.alias.clone() },
-    };
+    let transport = transport_for(&h.alias, s);
     let local = LocalPaths { repo: s.repo.clone(), python: s.python.clone(), pylib: s.pylib.clone(), experiments: s.experiments.clone() };
     std::sync::Arc::new(SshHost::new(h, transport, local, state))
 }
@@ -384,6 +408,10 @@ impl Executor for SshHost {
         false
     }
 
+    fn refuses_trainings(&self) -> Option<&'static str> {
+        cfg!(windows).then_some(WINDOWS_SERVER)
+    }
+
     fn placement(&self) -> Option<crate::adapter::Placement> {
         let devices = u32::try_from(self.gpus?).ok()?;
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })
@@ -541,16 +569,7 @@ mod tests {
     /// often the scheduler polls; the polls in between answer Unreachable since the first failure without asking
     #[tokio::test]
     async fn an_unreachable_host_is_asked_less_and_less_often() {
-        let host = Host {
-            alias: "gone".into(),
-            workdir: "/w".into(),
-            gpus: None,
-            cuda_arch: None,
-            last_seen: None,
-            last_status: None,
-            build_env: BTreeMap::new(),
-            costs: Default::default(),
-        };
+        let host = Host::bare("gone", "/w");
         let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
         let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
         let mut x = SshHost::new(&host, Transport::Local { root: missing }, local, Default::default());
@@ -572,16 +591,7 @@ mod tests {
     }
 
     fn local_host(root: &Path) -> SshHost {
-        let host = Host {
-            alias: "h".into(),
-            workdir: "/w".into(),
-            gpus: None,
-            cuda_arch: None,
-            last_seen: None,
-            last_status: None,
-            build_env: BTreeMap::new(),
-            costs: Default::default(),
-        };
+        let host = Host::bare("h", "/w");
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
         SshHost::new(&host, Transport::Local { root: p }, local, Default::default())

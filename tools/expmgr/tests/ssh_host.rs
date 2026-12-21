@@ -153,13 +153,13 @@ async fn placement_is_checked() {
         // A Windows server places no training on a host (yet): the queue's refusal is tested with it placed directly
         let (status, v) = h.call(Method::POST, "/api/experiments/g/p/start?validate=0&on=gpu1", None, true).await;
         assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("need a Linux or macOS server"), "{v}");
-        h.app.db().update("g/p", &[("executor", "gpu1".to_string().into())]).unwrap();
+        h.app.db().update("g/p", &[("options", json!({"placement": "gpu1"}).to_string().into())]).unwrap();
         h.send(Method::POST, "/api/experiments/g/p/start?validate=0", json!({})).await;
     } else {
         h.send(Method::POST, "/api/experiments/g/p/start?validate=0&on=gpu1", json!({})).await;
     }
     let e = h.get("/api/experiments/g/p").await;
-    assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("queued"), Some("gpu1")));
+    assert_eq!((e["status"].as_str(), e["placement"].as_str()), (Some("queued"), Some("gpu1")));
     let (status, v) = h.call(Method::DELETE, "/api/hosts/gpu1", None, true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert!(v["error"].as_str().unwrap().contains("g/p"), "{v}");
@@ -179,8 +179,8 @@ async fn a_windows_server_runs_no_training_on_a_host() {
     create(&h, "g/w").await;
     let (status, v) = h.call(Method::POST, "/api/experiments/g/w/start?validate=0&on=gpu1", None, true).await;
     assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("need a Linux or macOS server"), "{v}");
-    assert_eq!(h.get("/api/experiments/g/w").await["executor"], "local", "a refused start changes nothing");
-    h.app.db().update("g/w", &[("executor", "gpu1".to_string().into())]).unwrap();
+    assert_eq!(h.get("/api/experiments/g/w").await["placement"], "local", "a refused start changes nothing");
+    h.app.db().update("g/w", &[("options", json!({"placement": "gpu1"}).to_string().into())]).unwrap();
     h.send(Method::POST, "/api/experiments/g/w/start?validate=0", json!({})).await;
     let e = h.wait_status("g/w", &["failed", "error", "interrupted"], 60).await;
     assert!(e["error"].as_str().unwrap_or_default().contains("need a Linux or macOS server"), "{e}");
@@ -542,6 +542,7 @@ async fn a_pulled_checkpoint_resumes_here_when_the_host_is_gone() {
     assert_eq!(v["checkpoint"], format!("ckpt/step={newest}.ckpt"));
     let e = h.wait_status("g/m", &["running", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("running"), Some("local")), "{e}");
+    assert_eq!(e["placement"], "local", "it stays here once its resume started: {e}");
     wait_until("resumed here", async || log_of(&h, "g/m").await.contains(&format!("resumed from {}/ckpt", e["run_dir"].as_str().unwrap()))).await;
     let log = log_of(&h, "g/m").await;
     assert!(log.contains(&format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())), "{log}");

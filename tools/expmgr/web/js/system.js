@@ -15,7 +15,7 @@ export async function systemPage(main) {
         <div class="card"><h3>Scheduler</h3><dl class="kv">
           <dt>Running</dt><dd>${s.active.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ") || "–"}</dd>
           <dt>Queue</dt><dd>${s.queue.map(esc).join(" → ") || "–"}</dd>
-          <dt>External</dt><dd>${s.block_on_external ? "a training not started by expmgr blocks the queue" : "ignored"}${s.blocked_by_external ? " — <b>blocking now</b>" : ""}</dd>
+          <dt>External</dt><dd>${s.block_on_external ? "a training not started by expmgr holds back the trainings placed on this machine" : "ignored"}${s.blocked_by_external ? " — <b>blocking now</b>" : ""}</dd>
           <dt>Disk free</dt><dd>${s.disk_free ? (s.disk_free / 1e9).toFixed(1) + " GB" : "–"}</dd>
           <dt>Repository</dt><dd class="mono small">${esc(s.repo)}</dd>
           <dt>Version</dt><dd>${esc(s.version)}</dd></dl></div>

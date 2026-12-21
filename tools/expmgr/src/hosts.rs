@@ -29,6 +29,29 @@ pub struct Host {
     pub build_env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub costs: Costs,
+    /// How many trainings it runs at once (one N-GPU DDP run takes one slot)
+    pub slots: i64,
+    /// Whether it takes new trainings (a hold of this host only; its running ones go on)
+    pub enabled: bool,
+}
+
+impl Host {
+    /// A host as `add` makes it, never checked
+    #[cfg(test)]
+    pub(crate) fn bare(alias: &str, workdir: &str) -> Self {
+        Self {
+            alias: alias.into(),
+            workdir: workdir.into(),
+            gpus: None,
+            cuda_arch: None,
+            last_seen: None,
+            last_status: None,
+            build_env: BTreeMap::new(),
+            slots: 1,
+            enabled: true,
+            costs: Costs::default(),
+        }
+    }
 }
 
 /// What bounds a host's cost: the bandwidth of a pull, and the idle watchdog (off without `idle_shutdown_min`)
@@ -110,8 +133,37 @@ fn validate_gpus(gpus: Option<i64>) -> Result<()> {
     }
 }
 
+/// A change of a host: what it names changes, the rest stays (`host set`, `PATCH /hosts/{alias}`)
+#[derive(Debug, Default, Deserialize)]
+pub struct HostChange {
+    pub workdir: Option<String>,
+    /// Omitted: keep; null: clear; a number: set
+    #[serde(default, deserialize_with = "present")]
+    pub gpus: Option<Option<i64>>,
+    /// Replaces the whole set
+    pub build_env: Option<BTreeMap<String, String>>,
+    pub slots: Option<i64>,
+    pub enabled: Option<bool>,
+    /// The cost keys (`Costs`) it names
+    #[serde(flatten)]
+    pub costs: Map<String, Value>,
+}
+
+/// A key that is present, also as null, is Some (serde's `default` makes an omitted one None)
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
+/// A host runs at least one training at a time; one that should run none is disabled
+pub fn validate_slots(alias: &str, slots: Option<i64>) -> Result<()> {
+    match slots {
+        Some(n) if n < 1 => bail!("slots {n}: give at least 1, or disable the host with `expmgr host set {alias} --disable`"),
+        _ => Ok(()),
+    }
+}
+
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
-                       idle_poll_hours, shutdown_cmd";
+                       idle_poll_hours, shutdown_cmd, slots, enabled";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -129,6 +181,8 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
             idle_poll_hours: r.get(9)?,
             shutdown_cmd: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()),
         },
+        slots: r.get(11)?,
+        enabled: r.get(12)?,
     })
 }
 
@@ -158,18 +212,19 @@ impl Db {
         Ok(())
     }
 
-    /// Change the given fields only (`gpus`: None keeps it, Some(None) clears it; `build_env` replaces the whole set);
-    /// false if there is no such host
-    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<Option<i64>>, build_env: Option<&BTreeMap<String, String>>) -> Result<bool> {
-        if let Some(w) = workdir {
+    /// Change the fields `change` names only; false if there is no such host
+    pub fn update_host(&self, alias: &str, change: &HostChange) -> Result<bool> {
+        if let Some(w) = &change.workdir {
             validate_workdir(w)?;
         }
-        validate_gpus(gpus.flatten())?;
-        build_env.map(validate_env).transpose()?;
-        let env = build_env.map(serde_json::to_string).transpose()?;
-        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env) \
-                   WHERE alias = ?1";
-        Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten(), env])? > 0)
+        validate_gpus(change.gpus.flatten())?;
+        change.build_env.as_ref().map(validate_env).transpose()?;
+        validate_slots(alias, change.slots)?;
+        let env = change.build_env.as_ref().map(serde_json::to_string).transpose()?;
+        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env), \
+                   slots = COALESCE(?6, slots), enabled = COALESCE(?7, enabled) WHERE alias = ?1";
+        let (gpus_given, gpus) = (change.gpus.is_some(), change.gpus.flatten());
+        Ok(self.conn.execute(sql, params![alias, change.workdir, gpus_given, gpus, env, change.slots, change.enabled])? > 0)
     }
 
     /// Change the cost keys `patch` names (null: back to the default), keep the others
@@ -219,7 +274,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// tool leaves its section empty. The disk is that of the workdir or, before it exists, of its nearest parent
 const PROBE: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cuda/bin"
 s() { printf '@@ %s\n' "$1"; }
-s gpus; nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv,noheader,nounits 2>/dev/null
+s gpus; nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null
 s nvcc; nvcc --version 2>/dev/null
 s git; git --version 2>/dev/null
 s uv; uv --version 2>/dev/null
@@ -252,7 +307,7 @@ fn version(text: &str, marker: &[&str]) -> Option<String> {
     words[at + marker.len()..].iter().find_map(head)
 }
 
-/// The probe's output as the host's status: GPUs (name, compute capability, memory), the driver, `cuda_arch` for
+/// The probe's output as the host's status: GPUs (name, compute capability, memory, utilization in %), the driver, `cuda_arch` for
 /// `TORCH_CUDA_ARCH_LIST`, the tool versions (null: missing) and the free disk of the workdir
 pub fn parse_probe(stdout: &str) -> Value {
     let mut sections = std::collections::HashMap::new();
@@ -261,19 +316,22 @@ pub fn parse_probe(stdout: &str) -> Value {
         sections.insert(name.trim(), body.trim());
     }
     let section = |name: &str| sections.get(name).copied().unwrap_or("");
-    let rows: Vec<Vec<&str>> = section("gpus").lines().map(|l| l.split(',').map(str::trim).collect()).collect();
+    // name, compute capability, driver, memory and (from 5-P4 on) utilization; "[N/A]" where a GPU reports none
+    let rows: Vec<Vec<&str>> = section("gpus").lines().map(|l| l.split(',').map(str::trim).collect()).filter(|f: &Vec<&str>| f.len() >= 4).collect();
     let gpus: Vec<Value> = rows
         .iter()
-        .filter(|f| f.len() == 4)
-        .map(|f| json!({"name": f[0], "compute_cap": f[1], "memory_mib": f[3].parse::<i64>().ok()}))
+        .map(|f| {
+            let util = f.get(4).and_then(|u| u.parse::<i64>().ok());
+            json!({"name": f[0], "compute_cap": f[1], "memory_mib": f[3].parse::<i64>().ok(), "utilization": util})
+        })
         .collect();
-    let mut archs: Vec<&str> = rows.iter().filter(|f| f.len() == 4).map(|f| f[1]).collect();
+    let mut archs: Vec<&str> = rows.iter().map(|f| f[1]).collect();
     archs.sort();
     archs.dedup();
     let free_kib = section("disk").split_whitespace().nth(3).and_then(|v| v.parse::<f64>().ok());
     json!({
         "gpus": gpus,
-        "driver": rows.iter().find(|f| f.len() == 4).map(|f| f[2]),
+        "driver": rows.first().map(|f| f[2]),
         "cuda_arch": if archs.is_empty() { None } else { Some(archs.join(";")) },
         "nvcc": version(section("nvcc"), &["release"]),
         "git": version(section("git"), &["git", "version"]),
@@ -288,7 +346,7 @@ pub fn parse_probe(stdout: &str) -> Value {
 mod tests {
     use super::*;
 
-    const GPU_VM: &str = "@@ gpus\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559\n\
+    const GPU_VM: &str = "@@ gpus\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559, 97\nNVIDIA H100 80GB HBM3, 9.0, 550.54.15, 81559, [N/A]\n\
         @@ nvcc\nnvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2024 NVIDIA Corporation\n\
         Built on Thu_Mar_28_02:18:24_PDT_2024\nCuda compilation tools, release 12.4, V12.4.131\nBuild cuda_12.4.r12.4/compiler.34097967_0\n\
         @@ git\ngit version 2.34.1\n@@ uv\nuv 0.5.11\n@@ python3\nPython 3.10.12\n\
@@ -307,7 +365,8 @@ mod tests {
         };
         let vm = parse_probe(GPU_VM);
         assert_eq!(vm["gpus"].as_array().unwrap().len(), 2);
-        assert_eq!(vm["gpus"][0], json!({"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_mib": 81559}));
+        let h100 = |util| json!({"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_mib": 81559, "utilization": util});
+        assert_eq!(vm["gpus"], json!([h100(json!(97)), h100(Value::Null)]), "utilization, or none where nvidia-smi has none");
         let expected = json!({"driver": "550.54.15", "cuda_arch": "9.0", "nvcc": "12.4", "git": "2.34.1", "uv": "0.5.11",
                               "python3": "3.10.12", "rsync": "3.2.7", "disk_free_gb": 1776.0});
         assert_eq!(without_gpus(vm), expected);
@@ -320,7 +379,8 @@ mod tests {
         assert_eq!(without_gpus(mac), expected);
 
         let colab = parse_probe(COLAB_T4);
-        assert_eq!(colab["gpus"], json!([{"name": "Tesla T4", "compute_cap": "7.5", "memory_mib": 15360}]));
+        // The answer of a probe before the utilization column
+        assert_eq!(colab["gpus"], json!([{"name": "Tesla T4", "compute_cap": "7.5", "memory_mib": 15360, "utilization": null}]));
         let expected = json!({"driver": "535.104.05", "cuda_arch": "7.5", "nvcc": "12.2", "git": "2.34.1", "uv": null,
                               "python3": "3.11.13", "rsync": "3.2.3", "disk_free_gb": 185.7});
         assert_eq!(without_gpus(colab), expected);
@@ -366,17 +426,21 @@ mod tests {
             assert!(db.add_host(alias, workdir, None, &BTreeMap::new()).is_err(), "{alias} {workdir}");
         }
         assert!(db.add_host("gpu2", "/w", Some(0), &BTreeMap::new()).unwrap_err().to_string().contains("at least 1"));
-        assert!(db.update_host("gpu1", None, Some(Some(-1)), None).is_err());
-        assert!(db.update_host("gpu1", Some("/w\0"), None, None).is_err());
-        assert!(db.update_host("gpu1", None, Some(None), None).unwrap());
+        let gpus = |n| HostChange { gpus: Some(n), ..Default::default() };
+        assert!(db.update_host("gpu1", &gpus(Some(-1))).is_err());
+        assert!(db.update_host("gpu1", &HostChange { workdir: Some("/w\0".into()), ..Default::default() }).is_err());
+        assert!(db.update_host("gpu1", &HostChange { slots: Some(0), ..Default::default() }).unwrap_err().to_string().contains("--disable"));
+        assert!(db.update_host("gpu1", &gpus(None)).unwrap());
         assert_eq!(db.host("gpu1").unwrap().unwrap().gpus, None);
-        assert!(db.update_host("gpu1", None, Some(Some(2)), None).unwrap());
-        assert!(db.update_host("gpu1", None, None, None).unwrap());
-        assert!(!db.update_host("nope", None, Some(Some(2)), None).unwrap());
+        assert!(db.update_host("gpu1", &gpus(Some(2))).unwrap());
+        assert!(db.update_host("gpu1", &HostChange { slots: Some(3), enabled: Some(false), ..Default::default() }).unwrap());
+        assert!(db.update_host("gpu1", &HostChange::default()).unwrap());
+        assert!(!db.update_host("nope", &gpus(Some(2))).unwrap());
         db.host_checked("gpu1", &Ok(parse_probe(COLAB_T4))).unwrap();
         db.host_checked("gpu1", &Err(anyhow::anyhow!("unreachable"))).unwrap();
         let h = db.host("gpu1").unwrap().unwrap();
         assert_eq!((h.workdir.as_str(), h.gpus, h.cuda_arch.as_deref()), ("/nvme/expmgr", Some(2), Some("7.5")));
+        assert_eq!((h.slots, h.enabled), (3, false), "a change of other fields keeps them");
         assert!(h.last_seen.is_some() && h.last_status.unwrap()["error"] == "unreachable");
         let patch = |v: Value| db.patch_host_costs("gpu1", v.as_object().unwrap());
         patch(json!({"bwlimit_kbps": 500, "idle_shutdown_min": 30})).unwrap();

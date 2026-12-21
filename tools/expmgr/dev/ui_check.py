@@ -17,6 +17,20 @@ import urllib.parse
 import urllib.request
 
 
+# Fills the add-host dialog with Slots "abc" and submits; throws unless the dialog shows the field's error
+BAD_SLOTS = """(async () => {
+  const d = document.querySelector('dialog[open]');
+  d.querySelector('#hf-alias').value = 'ui-check-host';
+  d.querySelector('#hf-workdir').value = '/nonexistent';
+  d.querySelector('#hf-slots').value = 'abc';
+  d.querySelector('#hf').requestSubmit();
+  await new Promise((r) => setTimeout(r, 300));
+  const msg = d.querySelector('#hf-msg').innerText;
+  if (!msg.includes('Slots must be a whole number')) throw new Error('no dialog error for Slots abc: ' + msg);
+  return msg;
+})()"""
+
+
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
@@ -35,7 +49,12 @@ def main() -> int:
     # Runs with a value of any key metric of the project
     with_metrics = [e["name"] for e in experiments if e.get("summary")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
-    pages = [("list", "#/"), ("system", "#/system"), ("compare", "#/compare?names=" + ",".join(with_metrics[:3]))]
+    pages = [
+        ("list", "#/"),
+        ("hosts", "#/hosts"),
+        ("system", "#/system"),
+        ("compare", "#/compare?names=" + ",".join(with_metrics[:3])),
+    ]
     pages += [("data", "#/data")] + [(f"data-{i}", f"#/data/{d}") for i, d in enumerate(datasets)]
     if names:
         e = with_metrics[0] if with_metrics else names[0]
@@ -101,6 +120,14 @@ def main() -> int:
                     }
                 )
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
+            if label == "hosts":
+                # The dialog that adds a host: open, shoot, close
+                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add.png")})
+                # A count that is no whole number is refused in the dialog, not sent (as null)
+                steps.append({"eval": BAD_SLOTS, "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add-error.png")})
+                steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})

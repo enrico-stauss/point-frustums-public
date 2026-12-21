@@ -512,6 +512,10 @@ impl App {
         let ckpt = ckpt.rel;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
         options["resume_from"] = json!(ckpt);
+        if let Some(o) = moved {
+            // It stays there: a later restart or resume does not go back to the old host
+            options["placement"] = json!(o);
+        }
         let mut fields = vec![("options", options.to_string().into())];
         if let Some(o) = moved {
             // The run's handle is its old executor's: none until the launch there

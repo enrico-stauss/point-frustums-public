@@ -534,3 +534,34 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
   .cmp-panel #cmp-list { max-height: none; flex: 1; min-height: 0; }
   .cmp-panel label { padding-top: 4px; padding-bottom: 4px; }
 }
+
+/* Hosts: the badge of where an experiment runs, the placement picker, the host cards */
+.tag.host { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); margin-left: 6px; white-space: nowrap; }
+.placement { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); white-space: nowrap; }
+.placement select { max-width: 150px; font-size: 12.5px; padding: 2px 4px; }
+.queue li .qbreak { display: none; }
+.msg.warn { background: color-mix(in srgb, var(--serious) 14%, transparent); }
+.msg.warn .badge { margin-right: 4px; }
+.err-ink { color: var(--critical); }
+.badge.idle { color: var(--good-ink); }
+.badge.disabled { color: var(--ink-3); }
+.host-card .title .badge { margin-left: 2px; }
+.host-card { display: flex; flex-direction: column; gap: 10px; }
+.host-actions { margin-top: auto; padding-top: 4px; }
+.small > .tag.host:first-child, .faint > .tag.host { margin-left: 2px; }
+@media (max-width: 760px) {
+  /* Every tab stays visible: the nav wraps instead of scrolling out of sight */
+  header.top nav { flex-wrap: wrap; row-gap: 2px; max-width: 100%; }
+  header.top nav a { padding: 6px 8px; white-space: nowrap; }
+  /* The placement picker and Unqueue on a second line of the queue item */
+  .queue li:has(.qbreak) { flex-wrap: wrap; row-gap: 6px; }
+  .queue li .qbreak { display: block; order: 9; flex-basis: 100%; height: 0; }
+  .queue li .placement { order: 10; flex: 1; padding-left: 40px; }
+  .queue li .placement select { max-width: 200px; }
+  .queue li:has(.qbreak) [data-act=unqueue] { order: 11; }
+}
+@media (max-width: 480px) {
+  /* Phones: the six tabs as a 3 x 2 grid across the full width */
+  header.top nav { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; gap: 2px; }
+  header.top nav a { text-align: center; }
+}
