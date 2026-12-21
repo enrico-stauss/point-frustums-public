@@ -422,8 +422,8 @@ shared/<name>                    what the links point to: put the host's .data-r
   `--bwlimit-kbps`; a file appears only whole. The intent is stored first, so a server restart finishes it. `last` is the
   newest complete entry other than the rolling one, `best` the other complete ones (Lightning's top-1). The option
   `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run, `end` only at the end,
-  `none` never by itself. Under `new` and `end` the run is finalized only once last and best are here (or the pull
-  failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
+  `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
+  best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
 - **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
   (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here.
 - **Idle watchdog** (opt-in, `--idle-shutdown-min N`): prepare installs `remote.py watchdog` on the host (crontab, else a
@@ -431,7 +431,7 @@ shared/<name>                    what the links point to: put the host's .data-r
   passwordless sudo) once no expmgr training ran for N minutes AND the server has not polled for `--idle-poll-hours`
   (default 2). **On many providers a shut-down machine is still billed** (disks, reserved instances, stopped-but-kept
   VMs): use the provider's own stop or delete command as `--shutdown-cmd` where that is what ends billing. Setting
-  `--idle-shutdown-min 0` turns it off at the next prepare.
+  `--idle-shutdown-min 0` turns it off at the next prepare (its config, crontab line and loop go).
 - A host with queued or running trainings cannot be removed. A host that does not answer is asked again after 15 s,
   then at doubling waits up to 5 min (every attempt may run your ProxyCommand), and from the start after an answer; it
   is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
