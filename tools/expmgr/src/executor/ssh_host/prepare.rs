@@ -165,6 +165,10 @@ impl SshHost {
 
     pub(super) async fn prepare_run(&self, s: &LaunchSpec, log_path: &Path) -> Result<()> {
         let mut log = BuildLog(std::fs::File::create(log_path).with_context(|| format!("{}", log_path.display()))?);
+        if cfg!(windows) {
+            log.note(super::WINDOWS_SERVER);
+            anyhow::bail!(super::WINDOWS_SERVER);
+        }
         log.note(&format!("preparing {} on host {} (workdir {})", s.experiment, self.alias, self.workdir));
         let result = self.prepare_steps(s, &mut log).await;
         if let Err(err) = &result {

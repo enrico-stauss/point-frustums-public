@@ -70,7 +70,9 @@ macOS and Linux, and Windows (CI runs the tests on all three). On Windows:
   copies, which do not follow later changes of the main checkout's file (the creation log says so);
 - the disk check counts per volume (`C:\`), outside trainings are found by their command lines (no `ps`);
 - placeholders expand to Windows paths (`C:\...`): quote them inside a `sh -c` string (`'{repo}/x'`), where an
-  unquoted backslash escapes the next character, and name `sh`, not `/bin/sh`, in `argv`.
+  unquoted backslash escapes the next character, and name `sh`, not `/bin/sh`, in `argv`;
+- trainings on a host (`start --on`) are refused for now: they need a Linux or macOS server (the path mapping to the
+  host and rsync take Windows paths for something else). Hosts can still be added and checked.
 
 ### The Python package outside the server
 
@@ -365,6 +367,8 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
   repeated.
 
 ## Trainings on a host (ssh-host)
+
+The server runs on Linux or macOS for this (a Windows server refuses `start --on`, see Platforms).
 
 A host of `expmgr host` runs trainings: `expmgr start NAME --on ALIAS` stores the host with the experiment
 (`experiments.executor`; `--on local` moves it back), and the queue head starts where it is placed (one training at a

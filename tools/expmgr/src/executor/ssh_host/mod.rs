@@ -134,6 +134,11 @@ fn launch_env(passed: Vec<(String, String)>, explicit: Vec<(String, String)>, me
     env
 }
 
+/// Why a Windows server runs no training on a host yet (TEMPORARY: see map/temporary.md): the path mapping keeps `\`
+/// and `;` (PYTHONPATH) in what goes to the host, and rsync takes `C:\...` for a remote name
+pub const WINDOWS_SERVER: &str = "trainings on a host need a Linux or macOS server for now (this server runs on Windows); \
+                                  start it without --on to run it here";
+
 /// The content key of the Python package `pylib/expmgr` (its .py files)
 fn pylib_key(pylib: &Path) -> String {
     use sha2::Digest;
