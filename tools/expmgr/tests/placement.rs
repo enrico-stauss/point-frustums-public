@@ -25,6 +25,11 @@ key_paths = []
 [adapter]
 kind = "argv"
 train = ["{python}", "never-run.py", "{config}"]
+
+[[jobs]]
+kind = "writer"
+argv = ["/bin/sh", "-c", "echo '{{\"done\": 0, \"total\": 1}}' >\"$EXPMGR_PROGRESS\"; sleep 120"]
+writes = ["{repo}/data"]
 "#;
 
 /// A machine that runs trainings: it records what it started and ends a training when the test says so
@@ -269,4 +274,31 @@ async fn an_outside_training_blocks_only_local_placements() {
     here.outside.store(false, Ordering::SeqCst);
     wait_until("l1 runs here", async || status(&h, "g/l1").await == "running").await;
     assert_eq!(h.get("/api/experiments/g/l1").await["executor"], "local");
+}
+
+/// A training that waits for a job holds back only the others placed where it is; one for any-remote behind it may take
+/// that host's free slot meanwhile (work-conserving, intended)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_training_waiting_for_a_job_leaves_its_host_to_any_remote() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let h = server(repo.path(), &[a.clone()], false).await;
+    let data = expmgr::files::canonicalize(repo.path()).unwrap().join("data");
+    let writer = h.send(Method::POST, "/api/jobs", json!({"kind": "writer", "params": {}})).await["job"].as_i64().unwrap();
+    wait_until("the writer runs", async || h.get(&format!("/api/jobs/{writer}")).await["progress"]["started"].is_f64()).await;
+
+    create(&h, "g/reads").await;
+    h.send(Method::PUT, "/api/experiments/g/reads/config", Value::String(format!("data_root: {}\n", data.join("x").display()))).await;
+    h.send(Method::POST, "/api/experiments/g/reads/start?validate=0&on=a", json!({})).await;
+    queue(&h, "g/on-a", "a").await;
+    wait_until("reads waits for the job", async || h.get("/api/system").await["queue_waiting"]["experiment"] == "g/reads").await;
+    queue(&h, "g/anywhere", "any-remote").await;
+    wait_until("anywhere runs on a", async || status(&h, "g/anywhere").await == "running").await;
+    assert_eq!(statuses(&h, &["g/reads", "g/on-a"]).await, ["queued", "queued"], "FIFO within a: on-a waits behind reads");
+
+    // The job ends and a is free again: the one that waited starts first
+    h.send(Method::POST, &format!("/api/jobs/{writer}/cancel"), json!({})).await;
+    a.end("g/anywhere");
+    wait_until("reads runs on a", async || status(&h, "g/reads").await == "running").await;
+    assert_eq!(status(&h, "g/on-a").await, "queued");
 }

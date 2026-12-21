@@ -99,7 +99,8 @@ impl App {
             // others of their placement while one runs
             let ignores = e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
             let Some(target) = free.into_iter().find(|id| ignores || !blocked(id)) else { continue };
-            // It waits while a job writes what it reads
+            // It waits while a job writes what it reads, and so do the others placed where it is (FIFO there). An
+            // any-remote one behind it may still take that host's free slot: work-conserving, intended
             if let Some(reason) = self.queue_gate(&e) {
                 waiting.get_or_insert((e.name.clone(), reason));
                 waits.insert(placement);

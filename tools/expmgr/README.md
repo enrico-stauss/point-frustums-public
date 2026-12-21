@@ -382,7 +382,9 @@ elsewhere. Jobs still run on this machine.
 
 **Slots.** This machine runs one training at a time, a host as many as its `slots` (default 1; one N-GPU DDP run takes
 one slot). Each tick starts the queue in order where the placement has a free slot: first in, first out within a
-placement, and a busy host holds back only what is placed on it. A host with `--disable` takes no new trainings (its
+placement, and a busy host holds back only what is placed on it. One that waits for a job (see Locks) holds back the
+later ones of its placement, but an `any-remote` one behind it may take that host's free slot meanwhile, so no slot
+idles while something could run there. A host with `--disable` takes no new trainings (its
 running ones go on); one that does not answer, or whose last check failed and that has not answered since, takes none
 either until a check reaches it. The queue's hold stops every placement; a training outside of expmgr only this
 machine's. The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
