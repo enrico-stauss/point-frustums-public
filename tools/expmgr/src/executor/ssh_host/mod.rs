@@ -474,22 +474,27 @@ impl Executor for SshHost {
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })
     }
 
-    /// A colab host whose checkpoints or stream cache are on Drive waits for its runtime and mounts Drive on it: it
-    /// never streams elsewhere
+    /// A colab host waits for its runtime; one whose checkpoints or stream cache are on Drive also mounts Drive on it
+    /// and waits for that: it never streams elsewhere
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async move {
-            let colab = self.needs_drive()?;
+            let colab = self.colab.as_ref()?;
             let (alias, session) = (&self.alias, &colab.session);
             let reason = |reason: String, startable: bool| Some(Waiting { reason, startable });
+            let missing = || format!("waiting for the colab session {session} of {alias}: start it with `expmgr host start {alias}`");
+            match colab.running().await {
+                Ok(true) => {}
+                Ok(false) => return reason(missing(), true),
+                Err(e) => return reason(format!("waiting for the Colab CLI: {e:#}"), false),
+            }
+            self.needs_drive()?;
             let mounted = match self.drive_mounted().await {
                 Ok(false) => self.mount_drive().await.and_then(|()| Ok(true)),
                 other => other,
             };
             match mounted {
                 Ok(_) => None,
-                Err(e) if colab::session_missing(&e) => {
-                    reason(format!("waiting for the colab session {session} of {alias}: start it with `expmgr host start {alias}`"), true)
-                }
+                Err(e) if colab::session_missing(&e) => reason(missing(), true),
                 Err(e) => reason(format!("waiting for Drive on {alias} (the stream cache and checkpoints are there): {e:#}"), false),
             }
         })

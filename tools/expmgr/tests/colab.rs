@@ -297,12 +297,14 @@ fn no_secret_in(dir: &Path) {
 }
 
 /// A colab host whose session does not run is never connected to (the ProxyCommand would create a billed runtime): a
-/// check is refused, a training waits with the reason, and no runtime is started for it
+/// training waits with the reason (also on a host without Drive), no runtime is started for it, a check is refused
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_session_is_never_connected_to() {
     let s = setup(10, 5);
     let (api, _) = cloudflare().await;
     let h = server(&s, &api).await;
+    // Without Drive too: the session is what it waits for (found on Colab: such a launch failed at once)
+    h.send(Method::PATCH, "/api/hosts/cb", json!({"drive_remote": null})).await;
     create(&h, "g/w", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/w/start?validate=0&on=cb", json!({})).await;
     let waiting = async || h.get("/api/experiments/g/w").await["error"].as_str().unwrap_or_default().contains("waiting for the colab session s1");
