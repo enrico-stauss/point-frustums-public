@@ -333,7 +333,10 @@ impl SshHost {
                 // The log is shorter than the status said (replaced): the next status tells its size
                 break;
             }
-            tokio::fs::OpenOptions::new().create(true).append(true).open(&local).await?.write_all(&bytes).await?;
+            // A tokio file writes in the background: flushed, so the next chunk's append comes after this one
+            let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&local).await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
             have += bytes.len() as u64;
         }
         Ok(())
