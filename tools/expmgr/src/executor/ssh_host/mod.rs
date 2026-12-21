@@ -78,6 +78,12 @@ impl HostState {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.since()
     }
 
+    /// Wait until no other prepare of this server uses the host's shared directory `dir`, and hold it
+    pub(super) async fn exclusive(&self, dir: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.0.lock().unwrap_or_else(|e| e.into_inner()).shared.entry(dir.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
     /// The host's last answer to a poll (`remote.py status`: its GPUs with their utilization, the free disk) and when
     pub fn last_answer(&self) -> Option<(f64, Value)> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
@@ -96,6 +102,9 @@ struct Watch {
     attempts: u64,
     /// The `db_mtime` of each run directory whose store was copied last
     copied: HashMap<String, f64>,
+    /// One prepare at a time per shared directory of the host (an environment, a cached extension): trainings of
+    /// several slots may be prepared at once
+    shared: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub struct SshHost {

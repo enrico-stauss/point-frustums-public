@@ -247,6 +247,7 @@ for name; do mkdir -p "$(dirname "$code/$name")"; ln -sfn "$shared/$name" "$code
 command -v uv >/dev/null || { echo "uv is not installed on the host: install it (https://docs.astral.sh/uv/), then start again" >&2; exit 1; }
 cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-install-project "$@"; touch "$env/.expmgr-complete""#;
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _only = self.watch.exclusive(&venv.dir).await;
                 self.step(log, "environment (uv sync --frozen)", sync, &args).await?;
             }
             None => log.note("note: the commit has no uv.lock: the training runs with the host's python3"),
@@ -284,6 +285,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
     async fn build_extension(&self, log: &mut BuildLog, l: &Layout, b: &crate::executor::BuildSpec, map: &Mapper) -> Result<()> {
         let env = l.venv.as_ref().map_or("python3", |v| v.abi.as_str());
         let cache = ext_cache(&self.workdir, &b.key, self.cuda_arch.as_deref(), env, &self.build_env);
+        // Another training of the host may build the same extension now: it finds it cached once that one is done
+        let _only = self.watch.exclusive(&cache).await;
         let cached = self.host().await?.run(&["test".into(), "-f".into(), format!("{cache}/.expmgr-complete")], STEP_TIMEOUT).await?.ok;
         // `$3` unquoted: the artifact's file name pattern
         let copy = r#"found=0; for f in "$1"/$3; do [ -e "$f" ] || continue; mkdir -p "$2"; cp "$f" "$2/"; found=1; done
@@ -361,6 +364,33 @@ mod tests {
         // `Local` runs in its root: the file by its path there
         x.write_file(&mut log, "configs/big.yaml", &text).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("configs/big.yaml")).unwrap(), text);
+    }
+
+    /// Two trainings prepared at once on one host (two slots) build a missing extension once: the second waits and
+    /// takes it from the cache, never building into the same cache next to the first
+    #[tokio::test]
+    async fn one_build_of_an_extension_at_a_time_per_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = crate::files::canonicalize(dir.path()).unwrap().display().to_string().replace('\\', "/");
+        let host = crate::hosts::Host::bare("h", &wd);
+        let p = dir.path().to_path_buf();
+        let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
+        let x = SshHost::new(&host, crate::ssh::Transport::Local { root: p }, local, Default::default());
+        // A build that fails if another one runs at the same time
+        let script = format!("mkdir {wd}/building || exit 3; sleep 1; echo built > ext.so; rmdir {wd}/building");
+        let build = crate::executor::BuildSpec { argv: vec!["sh".into(), "-c".into(), script], key: "k".into(), artifacts: vec![(".".into(), "ext.so".into())] };
+        let prepare = async |name: &str| {
+            let code = format!("{wd}/experiments/g/{name}/code");
+            std::fs::create_dir_all(&code).unwrap();
+            let l = Layout { code: code.clone(), run: format!("{wd}/run-{name}"), python: "python3".into(), venv: None };
+            let mut log = BuildLog(std::fs::File::create(dir.path().join(format!("{name}.log"))).unwrap());
+            let built = x.build_extension(&mut log, &l, &build, &Mapper::new([])).await;
+            (built.map(|_| std::fs::read_to_string(format!("{code}/ext.so")).unwrap()), std::fs::read_to_string(dir.path().join(format!("{name}.log"))).unwrap())
+        };
+        let ((a, log_a), (b, log_b)) = tokio::join!(prepare("a"), prepare("b"));
+        assert_eq!((a.unwrap(), b.unwrap()), ("built\n".to_string(), "built\n".to_string()), "{log_a}\n{log_b}");
+        let from_cache = [&log_a, &log_b].iter().filter(|l| l.contains("extension from the cache")).count();
+        assert_eq!(from_cache, 1, "{log_a}\n{log_b}");
     }
 
     /// Fresh runs in the same second each keep the earlier one beside the run directory, never inside another
