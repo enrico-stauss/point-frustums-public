@@ -1,5 +1,6 @@
 /* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
 import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { refreshSched } from "./main.js";
 import { newExperimentDialog } from "./newexp.js";
 
@@ -8,7 +9,7 @@ export async function experimentsPage(main) {
   main.innerHTML = `<div class="empty">Loading…</div>`;
   const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
   const draw = async () => {
-    const [list, sys, groups] = await Promise.all([api("/experiments"), api("/system"), api("/groups")]);
+    const [list, sys, groups, hosts] = await Promise.all([api("/experiments"), api("/system"), api("/groups"), api("/hosts")]);
     const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
     const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
     const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
@@ -22,9 +23,9 @@ export async function experimentsPage(main) {
         <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
       <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}</span>
         ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
-        <ol class="queue" id="queue">${queue.map(queueItem).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
+        <ol class="queue" id="queue">${queue.map((e, i) => queueItem(e, i, hosts)).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
       <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
-        <div class="grid2">${drafts.map(draftCard).join("") || `<div class="empty">No drafts.</div>`}</div></div>
+        <div class="grid2">${drafts.map((e) => draftCard(e, hosts)).join("") || `<div class="empty">No drafts.</div>`}</div></div>
       <div class="section"><div class="section-head row"><h2>History</h2>
         <select id="hist-group" aria-label="Group"><option value="">All groups</option>${groups.map((g) => `<option ${g.name === state.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
         <input id="hist-filter" placeholder="Filter…" value="${esc(state.filter)}" style="max-width:200px">
@@ -33,6 +34,7 @@ export async function experimentsPage(main) {
     if (focused) { const f = $("#hist-filter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
     $("#new-exp").onclick = () => newExperimentDialog({});
     bindQueue($("#queue"), queue.map((e) => e.name), draw);
+    bindPlacement(main, draw);
     main.querySelectorAll("[data-act]").forEach((b) => (b.onclick = (ev) => { ev.preventDefault(); action(b.dataset.act, b.dataset.name, draw); }));
     $("#hist-filter").oninput = (ev) => { state.filter = ev.target.value; draw(); };
     $("#hist-group").onchange = (ev) => { state.group = ev.target.value; draw(); };
@@ -55,9 +57,9 @@ export async function experimentsPage(main) {
 export function queueHint(sys, queue) {
   if (!queue.length) return "";
   if (sys.queue_hold) return "On hold: nothing new starts until you continue. Drag to reorder.";
-  if (sys.active.length) return `Starts after ${esc(sys.active[0])}. Drag to reorder.`;
   if (sys.blocked_by_external) return `Waiting for ${sys.external_processes.map((p) => `${p.kind} ${p.pid}`).join(", ")} outside of expmgr (see System). Drag to reorder.`;
   if (sys.queue_waiting) return `${esc(sys.queue_waiting.experiment)}: ${esc(sys.queue_waiting.reason)}. Drag to reorder.`;
+  if (sys.active.length) return "Each starts when the place it runs on has a free slot. Drag to reorder.";
   return "Starting… Drag to reorder.";
 }
 
@@ -119,23 +121,24 @@ export function runningCard(e) {
   const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
   return `<div class="card exp-card">
     <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
-    ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
-    ${progressBlock(e)}${metricLine(e)}</div>`;
+    ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+    ${unreachableNote(e)}${progressBlock(e)}${metricLine(e)}</div>`;
 }
 
-export function queueItem(e, i) {
+export function queueItem(e, i, hosts = []) {
   return `<li data-name="${esc(e.name)}">
     <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
     <span class="pos">${i + 1}</span>
-    <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>
+    <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>${hosts.length ? "" : hostBadge(e)}
     <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
     ${behindText(e) ? `<span class="faint small hide-phone">${esc(behindText(e))}</span>` : ""}
+    ${hosts.length ? `<span class="qbreak"></span>${placementPicker(e, hosts)}` : ""}
     <button class="icon" data-act="up" data-name="${esc(e.name)}" title="Move up" aria-label="Move up">↑</button>
     <button class="icon" data-act="down" data-name="${esc(e.name)}" title="Move down" aria-label="Move down">↓</button>
     <button class="icon" data-act="unqueue" data-name="${esc(e.name)}" title="Back to drafts">Unqueue</button></li>`;
 }
 
-export function draftCard(e) {
+export function draftCard(e, hosts = []) {
   const err = e.status === "error" ? `<div class="msg err small">${esc((e.error || "").slice(0, 400))}</div>` : "";
   const busy = e.status === "creating" || e.busy;
   return `<div class="card exp-card">
@@ -144,7 +147,7 @@ export function draftCard(e) {
     <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}${behindText(e) ? " · " + esc(behindText(e)) : ""}</div>${err}
     <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
       <button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Queue</button>
-      <span class="grow"></span>
+      ${placementPicker(e, hosts)}<span class="grow"></span>
       <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
 }
 
@@ -200,7 +203,7 @@ export function historyTable(list, state, baseline) {
       const isBase = baseline && e.name === baseline.name;
       const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
       return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
-        <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}</td>
+        <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}</td>
         <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
         <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
         ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${d(s[m.key]?.last, b[m.key]?.last, m.better !== "min", m.digits)}</td>`).join("")}</tr>`;

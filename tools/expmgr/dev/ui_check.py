@@ -35,7 +35,12 @@ def main() -> int:
     # Runs with a value of any key metric of the project
     with_metrics = [e["name"] for e in experiments if e.get("summary")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
-    pages = [("list", "#/"), ("system", "#/system"), ("compare", "#/compare?names=" + ",".join(with_metrics[:3]))]
+    pages = [
+        ("list", "#/"),
+        ("hosts", "#/hosts"),
+        ("system", "#/system"),
+        ("compare", "#/compare?names=" + ",".join(with_metrics[:3])),
+    ]
     pages += [("data", "#/data")] + [(f"data-{i}", f"#/data/{d}") for i, d in enumerate(datasets)]
     if names:
         e = with_metrics[0] if with_metrics else names[0]
@@ -101,6 +106,11 @@ def main() -> int:
                     }
                 )
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
+            if label == "hosts":
+                # The dialog that adds a host: open, shoot, close
+                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add.png")})
+                steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})

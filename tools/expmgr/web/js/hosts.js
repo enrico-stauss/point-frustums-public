@@ -1,0 +1,181 @@
+/* expmgr web UI: The Hosts page (machines reached over ssh by their ~/.ssh/config alias: add, check, change, remove),
+   and what other pages show of hosts: the host badge, the unreachable state and the placement picker */
+import { $, ago, api, badge, clock, dur, esc, every, morph, now, toast } from "./core.js";
+import { showError } from "./experiments.js";
+
+// --- shared: badge, unreachable state, placement picker --------------------------------------------------------------
+const STARTED = ["preparing", "running", "stopping", "finished", "failed", "stopped", "interrupted"];
+
+/* Where an experiment runs or ran (`executor`), or where it will run (`placement`) before it starts; nothing for this
+   machine */
+export function hostBadge(e) {
+  if (e.kind !== "managed") return "";
+  const where = STARTED.includes(e.status) && e.started ? e.executor : e.placement;
+  if (!where || where === "local") return "";
+  const title = where === "any-remote" ? "Runs on the first free host that is enabled and answers" : `Runs on host ${where}`;
+  return `<span class="tag host" title="${esc(title)}">⌂ ${esc(where)}</span>`;
+}
+
+/* A host that does not answer while a training runs there: the training may go on unseen */
+export function unreachableNote(e) {
+  if (!e.unreachable_since) return "";
+  const since = `${clock(e.unreachable_since)} (${dur(now() - e.unreachable_since)})`;
+  return `<div class="msg warn small"><span class="badge stalled">unreachable</span> Host <b>${esc(e.executor)}</b> has not answered since ${since}. The training may run on; expmgr asks again, less and less often. <a href="#/hosts">Check the host</a> once it is back.</div>`;
+}
+
+/* The choices of a placement: this machine, the first free host, each host (a disabled or unreachable one marked) */
+export function placementOptions(hosts, current) {
+  const opt = (value, label) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label)}</option>`;
+  const state = (h) => (!h.enabled ? " (disabled)" : h.unreachable_since ? " (unreachable)" : "");
+  return [opt("local", "this machine"), opt("any-remote", "any free host"), ...hosts.map((h) => opt(h.alias, h.alias + state(h)))].join("");
+}
+
+/* A select that places a draft or queued experiment (nothing while there are no hosts): `data-place` holds its name */
+export function placementPicker(e, hosts) {
+  if (!hosts.length || e.kind !== "managed" || !["draft", "queued", "error"].includes(e.status)) return "";
+  return `<label class="placement small" title="Where it runs: this machine, the first free host, or one host">on
+    <select data-place="${esc(e.name)}" aria-label="Where ${esc(e.name)} runs">${placementOptions(hosts, e.placement)}</select></label>`;
+}
+
+/* Bind the pickers under `root` (properties, not listeners: `morph` reuses the elements) */
+export function bindPlacement(root, after) {
+  root.querySelectorAll("select[data-place]").forEach((sel) => (sel.onchange = async () => {
+    try {
+      await api(`/experiments/${sel.dataset.place.split("/").map(encodeURIComponent).join("/")}/place`, { method: "POST", json: { on: sel.value } });
+      toast(`${sel.dataset.place} runs on ${sel.value === "local" ? "this machine" : sel.value === "any-remote" ? "any free host" : sel.value}`);
+    } catch (err) { showError(err.message); }
+    if (after) after();
+  }));
+}
+
+// --- the hosts page --------------------------------------------------------------------------------------------------
+/* What the host is now: disabled, unreachable, busy, idle, or not checked yet */
+function hostState(h) {
+  const off = h.enabled ? "" : badge("disabled");
+  if (h.unreachable_since) return `${off}<span class="badge stalled" title="Since ${esc(clock(h.unreachable_since))}">unreachable</span>`;
+  if (off) return off;
+  if (h.running.length) return `<span class="badge running">busy ${h.running.length}/${h.slots}</span>`;
+  if (!h.last_seen) return `<span class="badge draft">not checked</span>`;
+  return badge("idle");
+}
+
+/* GPU names (count) and, if a poll or check reported it, their utilization */
+function gpuLine(h) {
+  const now = h.gpus_now || [], seen = (h.last_status && h.last_status.gpus) || [];
+  const gpus = now.length ? now : seen;
+  if (!gpus.length) return `<span class="faint">${h.last_seen ? "none found" : "not known yet (no successful check)"}</span>`;
+  const names = [...new Set(gpus.map((g) => g.name))].map((n) => `${gpus.filter((g) => g.name === n).length}× ${esc(n)}`).join(", ");
+  const util = gpus.filter((g) => Number.isFinite(g.utilization)).map((g) => `${g.utilization} %`);
+  const at = now.length ? h.answered_at : h.last_seen;
+  return `${names}${util.length ? ` · <b>${util.join(" / ")}</b> busy <span class="faint">(${ago(at)})</span>` : ""}`;
+}
+
+function lastCheck(h) {
+  const s = h.last_status;
+  if (!s) return `<span class="faint">never</span>`;
+  if (s.error) return `<span class="err-ink">failed ${ago(s.at)}</span><div class="mono small faint" style="overflow-wrap:anywhere">${esc(String(s.error).slice(0, 300))}</div>`;
+  const tools = ["python3", "uv", "git", "rsync", "nvcc"].map((t) => `${t} ${s[t] ? esc(s[t]) : "–"}`).join(" · ");
+  return `ok ${ago(h.last_seen)}${s.disk_free_gb !== undefined && s.disk_free_gb !== null ? ` · ${esc(s.disk_free_gb)} GB free` : ""}<div class="small faint">${tools}</div>`;
+}
+
+function idleLine(h) {
+  if (h.running.length) return h.running.map((n) => `<a href="#/exp/${n.split("/").map(encodeURIComponent).join("/")}">${esc(n)}</a>`).join(", ");
+  return h.idle_since ? `idle for ${dur(now() - h.idle_since)}` : `<span class="faint">no training yet</span>`;
+}
+
+function hostCard(h) {
+  const a = esc(h.alias);
+  const env = Object.entries(h.build_env || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(" ");
+  return `<div class="card host-card" data-name="${a}">
+    <div class="title row"><b class="mono">${a}</b>${hostState(h)}</div>
+    ${h.unreachable_since ? `<div class="msg warn small">Not answering since ${clock(h.unreachable_since)} (${dur(now() - h.unreachable_since)}): no new training starts here; running ones are asked again, less and less often. Check it once it is back.</div>` : ""}
+    <dl class="kv">
+      <dt>Trainings</dt><dd>${idleLine(h)}${h.queued ? ` · ${h.queued} queued for it` : ""}</dd>
+      <dt>GPUs</dt><dd>${gpuLine(h)}</dd>
+      <dt>Slots</dt><dd>${esc(h.slots)} <span class="faint small">(trainings at once)</span> · GPUs per training ${h.gpus ? esc(h.gpus) : `<span class="faint">config's own</span>`}</dd>
+      <dt>Workdir</dt><dd class="mono small">${esc(h.workdir)}</dd>
+      ${env ? `<dt>Build env</dt><dd class="mono small">${env}</dd>` : ""}
+      <dt>Last check</dt><dd>${lastCheck(h)}</dd></dl>
+    <div class="row host-actions">
+      <button class="icon" data-host-act="check" data-alias="${a}" title="Probe the host over ssh: GPUs, CUDA, tools, free disk">Check</button>
+      <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables">Edit</button>
+      <button class="icon" data-host-act="${h.enabled ? "disable" : "enable"}" data-alias="${a}" title="${h.enabled ? "Take no new trainings (the running ones go on)" : "Take new trainings again"}">${h.enabled ? "Disable" : "Enable"}</button>
+      <span class="grow"></span>
+      <button class="icon danger" data-host-act="remove" data-alias="${a}" title="Remove the host (refused while trainings are queued for it or run there)">Remove</button></div></div>`;
+}
+
+/* Add (no `h`) or change a host: only the fields that changed are sent */
+function hostDialog(h, after) {
+  const d = document.createElement("dialog");
+  const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
+  d.innerHTML = `<div class="dlg-head"><b>${h ? `Host ${esc(h.alias)}` : "Add a host"}</b></div>
+    <form class="dlg-body" id="hf">
+      ${h ? "" : `<label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" required></label>
+        <div class="small faint">The name of a <span class="mono">Host</span> entry in ~/.ssh/config of this machine (user, key and port stay there).</div>`}
+      <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
+      <div class="row"><label class="field">GPUs per training <input id="hf-gpus" inputmode="numeric" value="${esc(h && h.gpus ? h.gpus : "")}" placeholder="config's own"></label>
+        <label class="field">Slots <input id="hf-slots" inputmode="numeric" value="${esc(h ? h.slots : 1)}"></label></div>
+      <label class="field">Build env <textarea id="hf-env" rows="2" placeholder="FORCE_CUDA=1">${esc(env)}</textarea></label>
+      <div class="small faint">One NAME=value per line, for the build of the extension there.</div>
+      <div id="hf-msg"></div></form>
+    <div class="dlg-foot"><button type="button" id="hf-close">Cancel</button><button class="primary" type="submit" form="hf">${h ? "Save" : "Add"}</button></div>`;
+  document.body.append(d);
+  d.addEventListener("close", () => d.remove());
+  $("#hf-close", d).onclick = () => d.close();
+  $("#hf", d).onsubmit = async (ev) => {
+    ev.preventDefault();
+    const val = (id) => $(id, d).value.trim();
+    const build_env = Object.fromEntries(val("#hf-env").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => [l.split("=")[0], l.split("=").slice(1).join("=")]));
+    const gpus = val("#hf-gpus") === "" ? null : Number(val("#hf-gpus"));
+    const body = { workdir: val("#hf-workdir"), gpus, slots: Number(val("#hf-slots") || 1), build_env };
+    try {
+      if (h) {
+        const changed = Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(k === "gpus" ? h.gpus ?? null : h[k])));
+        await api(`/hosts/${encodeURIComponent(h.alias)}`, { method: "PATCH", json: changed });
+      } else {
+        await api("/hosts", { method: "POST", json: { alias: val("#hf-alias"), ...body } });
+      }
+      d.close();
+      toast(h ? `${h.alias} changed` : `${val("#hf-alias")} added; check it to see what it offers`);
+      after();
+    } catch (err) { $("#hf-msg", d).innerHTML = `<div class="msg err">${esc(err.message)}</div>`; }
+  };
+  d.showModal();
+}
+
+async function hostAction(act, alias, hosts, after) {
+  const h = hosts.find((x) => x.alias === alias);
+  try {
+    if (act === "edit") return hostDialog(h, after);
+    if (act === "check") {
+      toast(`Checking ${alias}…`);
+      try { await api(`/hosts/${encodeURIComponent(alias)}/check`, { method: "POST" }); toast(`${alias} answers`); }
+      catch (err) { showError(`${alias} does not answer`, err.message); }
+    } else if (act === "enable" || act === "disable") {
+      await api(`/hosts/${encodeURIComponent(alias)}`, { method: "PATCH", json: { enabled: act === "enable" } });
+      toast(act === "enable" ? `${alias} takes trainings again` : `${alias} takes no new trainings`);
+    } else if (act === "remove") {
+      if (!confirm(`Remove host ${alias}? Its files on the host stay.`)) return;
+      await api(`/hosts/${encodeURIComponent(alias)}`, { method: "DELETE" });
+      toast(`${alias} removed`);
+    }
+  } catch (err) { showError(err.message); }
+  after();
+}
+
+export async function hostsPage(main) {
+  main.innerHTML = `<div class="row section"><h1 class="grow">Hosts</h1>
+      <button class="primary" id="add-host" title="Add a machine reached over ssh by its alias">＋ Add host</button></div>
+    <div class="small muted section">Trainings placed on a host run there over ssh; each host runs as many at once as it has slots.
+      Place an experiment with the picker next to Queue, or <span class="mono">expmgr start --on &lt;alias&gt;</span>.</div>
+    <div class="grid2" id="hosts"></div>`;
+  const draw = async () => {
+    const hosts = await api("/hosts");
+    const root = $("#hosts");
+    morph(root, hosts.map(hostCard).join("") || `<div class="empty">No hosts. Add one by its ~/.ssh/config alias.</div>`);
+    root.querySelectorAll("[data-host-act]").forEach((b) => (b.onclick = () => hostAction(b.dataset.hostAct, b.dataset.alias, hosts, draw)));
+  };
+  $("#add-host").onclick = () => hostDialog(null, draw);
+  await draw();
+  every(10000, () => { if (!document.querySelector("dialog[open]")) draw(); });
+}
