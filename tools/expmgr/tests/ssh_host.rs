@@ -193,6 +193,8 @@ async fn a_windows_server_runs_no_training_on_a_host() {
 async fn a_training_on_a_host_runs_and_finishes() {
     let s = setup(json!({"steps": 30, "every": 10, "sleep": 0.1}));
     let h = server(&s).await;
+    let host = h.send(Method::PATCH, "/api/hosts/gpu1", json!({"bwlimit_kbps": 100000})).await;
+    assert_eq!((&host["bwlimit_kbps"], &host["idle_shutdown_min"]), (&json!(100000), &Value::Null), "{host}");
     create_with(&h, "g/a", json!({"ckpt_pull": "none"})).await;
     h.send(Method::POST, "/api/experiments/g/a/start?validate=0&on=gpu1", json!({})).await;
     let e = h.wait_status("g/a", &["running", "failed"], 120).await;
@@ -220,6 +222,8 @@ async fn a_training_on_a_host_runs_and_finishes() {
     let run = PathBuf::from(e["run_dir"].as_str().unwrap());
     let build = std::fs::read_to_string(run.join("build.log")).unwrap();
     assert!(build.contains("no GPU count") && build.contains("prepared"), "{build}");
+    assert!(!build.contains("idle watchdog") && !s.workdir.join("watchdog.json").exists(), "off without idle_shutdown_min");
+    assert!(s.workdir.join(".expmgr-polled").exists(), "each poll is marked for the watchdog");
     assert!(run.join(".remote/metrics.db").exists() && !run.join(".metrics.db.tmp").exists());
     // The variables went on stdin: the launch record names them, its command line holds no value
     let record: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/.expmgr-launch.json", run_dir_on_host(&s, "g/a"))).unwrap()).unwrap();

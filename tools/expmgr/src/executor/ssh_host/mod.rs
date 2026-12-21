@@ -95,8 +95,8 @@ pub struct SshHost {
     gpus: Option<i64>,
     cuda_arch: Option<String>,
     build_env: BTreeMap<String, String>,
-    /// The bandwidth of a fetch (KiB/s)
-    bwlimit_kbps: Option<i64>,
+    /// The bandwidth of a fetch, the idle watchdog
+    costs: crate::hosts::Costs,
     /// What the last check found (GPU, driver, CUDA), for the run meta
     checked: Value,
     local: LocalPaths,
@@ -170,7 +170,7 @@ impl SshHost {
             gpus: h.gpus,
             cuda_arch: h.cuda_arch.clone(),
             build_env: h.build_env.clone(),
-            bwlimit_kbps: h.costs.bwlimit_kbps,
+            costs: h.costs.clone(),
             checked: h.last_status.clone().filter(|s| s.get("error").is_none()).unwrap_or(Value::Null),
             pylib_key: pylib_key(&local.pylib),
             local,
@@ -277,7 +277,8 @@ impl SshHost {
             dirs.sort();
             dirs
         };
-        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone()];
+        let polled = format!("{}/.expmgr-polled", self.workdir);
+        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone(), "--polled".into(), polled];
         args.extend(dirs.into_iter().flat_map(|d| ["--dir".to_string(), d]));
         let asked = self.now();
         self.due(asked)?;
@@ -509,7 +510,7 @@ impl Executor for SshHost {
         Box::pin(async move {
             let id = h.id::<HostId>()?;
             let local = local_dir.join(rel);
-            self.host().await?.pull(&format!("{}/{rel}", id.run_dir), &local, self.bwlimit_kbps).await?;
+            self.host().await?.pull(&format!("{}/{rel}", id.run_dir), &local, self.costs.bwlimit_kbps).await?;
             Ok(local)
         })
     }

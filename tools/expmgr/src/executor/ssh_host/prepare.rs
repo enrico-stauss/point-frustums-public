@@ -186,11 +186,28 @@ impl SshHost {
         result
     }
 
+    /// The idle watchdog as the host's row says (turned off without `idle_shutdown_min`), at every prepare
+    async fn install_watchdog(&self, log: &mut BuildLog) -> Result<()> {
+        let c = &self.costs;
+        let mut args = vec!["watchdog-install".to_string(), "--workdir".into(), self.workdir.clone()];
+        if let Some(min) = c.idle_shutdown_min {
+            args.extend(["--idle-min".into(), min.to_string(), "--poll-hours".into(), c.idle_poll_hours.unwrap_or(2.0).to_string()]);
+            let command = c.shutdown_cmd.clone().unwrap_or_else(|| ["sudo", "shutdown", "-h", "now"].map(String::from).to_vec());
+            args.extend(["--command-json".into(), serde_json::to_string(&command)?]);
+        }
+        let installed = self.agent(&args).await?;
+        if let Some(how) = installed["installed"].as_str() {
+            log.note(&format!("== idle watchdog ({how}): shuts the host down after {} min without a training", c.idle_shutdown_min.unwrap_or(0)));
+        }
+        Ok(())
+    }
+
     async fn prepare_steps(&self, s: &LaunchSpec, log: &mut BuildLog) -> Result<()> {
         let l = self.layout(s).await?;
         let wd = self.workdir.as_str();
         log.note("== the server's Python package");
         self.ensure_agent().await?;
+        self.install_watchdog(log).await?;
 
         // The code: the snapshot commit pushed into the host's repository, checked out in the experiment's worktree
         let repo = format!("{wd}/repo.git");
