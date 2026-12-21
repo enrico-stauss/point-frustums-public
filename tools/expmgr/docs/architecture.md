@@ -69,7 +69,7 @@ stateDiagram-v2
     error --> queued: start after the config is fixed
     draft --> queued: start (after validation)
     queued --> draft: unqueue, or config edited
-    queued --> preparing: queue head, nothing running, no lock, no outside training
+    queued --> preparing: first in the queue with a free slot where it is placed, no lock, no outside training if local
     preparing --> running: snapshot commit, process spawned
     preparing --> queued: restart found no process
     preparing --> failed: launch error
@@ -134,7 +134,7 @@ tools plus the CLI, a budget per event, a report in the run directory), for reac
 Jobs (builds, dataset syncs, renders, ledgers) are commands of the manifest's `[[jobs]]` or built in. They run
 detached like trainings, in **slots** (`data`, `analysis`, `meta`, …), and declare the **Locations** they read and
 write (`/path`, `s3://…`, `ssh://alias/path`). A job waits while it would write what a training or another job uses;
-the queue head waits while a job writes what it reads; a job without the disk space it needs fails at once.
+a queued training waits while a job writes what it reads; a job without the disk space it needs fails at once.
 
 ## 7. Growth path
 
