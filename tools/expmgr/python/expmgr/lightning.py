@@ -249,12 +249,18 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
 
 def _executor_record(trainer: Trainer) -> dict:
     """Where the run trains (A11, the cost record): the executor that launched it, the accelerator and the number and
-    type of the GPUs it uses (none on a CPU)"""
+    type of the GPUs it uses (none on a CPU); on a host also its alias, its driver and CUDA toolkit (as its last check
+    found them, passed by the server) and the CUDA torch was built for"""
     device = trainer.strategy.root_device
     gpus = 0 if device.type == "cpu" else trainer.num_devices * trainer.num_nodes
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
-    return {"name": os.environ.get("EXPMGR_EXECUTOR", "local"), "accelerator": device.type, "gpus": gpus,
-            "gpu_name": gpu_name}  # fmt: skip
+    record = {"name": os.environ.get("EXPMGR_EXECUTOR", "local"), "accelerator": device.type, "gpus": gpus,
+              "gpu_name": gpu_name}  # fmt: skip
+    host = {"host_alias": "EXPMGR_HOST_ALIAS", "driver": "EXPMGR_GPU_DRIVER", "cuda": "EXPMGR_CUDA"}
+    record.update({key: os.environ[var] for key, var in host.items() if os.environ.get(var)})
+    if device.type == "cuda":
+        record["torch_cuda"] = torch.version.cuda
+    return record
 
 
 def _global_zero_only(hook):

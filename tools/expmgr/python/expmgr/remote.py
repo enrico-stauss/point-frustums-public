@@ -3,21 +3,23 @@ The remote agent of expmgr: what the server runs on a host over SSH to start, wa
 Standard library only, so it runs with the host's `python3` before any venv exists. Every command prints one JSON
 object on stdout.
 
-    python3 remote.py launch --cwd C --log D/run.log -- argv...   {pid, pgid, boot_id, started}
+    python3 remote.py launch --cwd C --log D/run.log [--env-stdin] -- argv...   {pid, pgid, boot_id, started}
     python3 remote.py status [--disk W] --dir D...                {boot_id, disk_free, gpus[], dirs{D: {...}}}
     python3 remote.py snapshot --db SRC --out DST                  {bytes}
     python3 remote.py stop --pid P --signal TERM [--group]         {sent}
-    python3 remote.py ckpts --dir D                                {ckpts[{rel, bytes, mtime}]}
+    python3 remote.py ckpts --dir D [--pattern P] [--directories]  {ckpts[{rel, bytes, mtime}]}
 
 A launch is detached (a new session, so it survives the SSH connection) and runs under a small supervisor that waits
 for it and writes its exit code to `D/.exit`, D being the directory of the log; `D/.expmgr-launch.json` records the
-launch. So `status --dir D` tells "still running" from "exited with code N" from "lost" (no `.exit`, the process gone:
+launch (without the values of the variables `--env-stdin` read: `{"NAME": "value", ...}` on stdin, set for the training
+over the host's environment and kept off the command line, where `ps` shows them). So `status --dir D` tells "still running" from "exited with code N" from "lost" (no `.exit`, the process gone:
 killed with SIGKILL, or the host rebooted, which the boot id shows).
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import math
 import os
@@ -99,7 +101,7 @@ def _read_json(path: str):
 
 
 # --- launch ---------------------------------------------------------------------------------------------------------
-def launch(cwd: str, log: str, argv: list[str]) -> dict:
+def launch(cwd: str, log: str, argv: list[str], env: dict[str, str] | None = None) -> dict:
     directory = os.path.dirname(os.path.abspath(log))
     os.makedirs(directory, exist_ok=True)
     # The exit of an earlier launch in this directory (a resume) must not describe this one
@@ -122,6 +124,7 @@ def launch(cwd: str, log: str, argv: list[str]) -> dict:
             *argv,
         ],  # fmt: skip
         cwd=cwd,
+        env={**os.environ, **env} if env else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -134,7 +137,15 @@ def launch(cwd: str, log: str, argv: list[str]) -> dict:
     if not started:
         supervisor.wait()
         raise SystemExit(f"remote: the supervisor failed to start {argv!r} (see {log})")
-    record = {**json.loads(started), "supervisor": supervisor.pid, "argv": argv, "cwd": cwd, "log": log}
+    # The names of the variables only: their values (tokens) stay out of the files on the host
+    record = {
+        **json.loads(started),
+        "supervisor": supervisor.pid,
+        "argv": argv,
+        "cwd": cwd,
+        "log": log,
+        "env": sorted(env or {}),
+    }
     _write_json(os.path.join(directory, RECORD), record)
     return {k: record[k] for k in ("pid", "pgid", "boot_id", "started")}
 
@@ -320,11 +331,15 @@ def stop(pid: int, sig: str, group: bool) -> dict:
     return {"sent": True}
 
 
-def ckpts(directory: str) -> dict:
+def ckpts(directory: str, pattern: str = "*.ckpt", directories: bool = False) -> dict:
+    """The files of the checkpoint entries below `directory` by the adapter's rule (the server makes the entries): the
+    files whose name matches `pattern`, or with `directories` every file below a directory whose name matches it"""
     found = []
     for root, _, files in os.walk(directory):
+        below = os.path.relpath(root, directory).split(os.sep)
+        in_entry = directories and any(fnmatch.fnmatchcase(part, pattern) for part in below if part != ".")
         for name in files:
-            if name.endswith(".ckpt"):
+            if in_entry or (not directories and fnmatch.fnmatchcase(name, pattern)):
                 path = os.path.join(root, name)
                 try:
                     st = os.stat(path)
@@ -340,6 +355,7 @@ def main(args: list[str] | None = None) -> int:
     p = sub.add_parser("launch")
     p.add_argument("--cwd", required=True)
     p.add_argument("--log", required=True)
+    p.add_argument("--env-stdin", action="store_true", help="read the training's variables as a JSON object on stdin")
     p.add_argument("argv", nargs=argparse.REMAINDER)
     p = sub.add_parser("_supervise")
     p.add_argument("--log", required=True)
@@ -357,6 +373,8 @@ def main(args: list[str] | None = None) -> int:
     p.add_argument("--group", action="store_true", help="signal the process group of pid")
     p = sub.add_parser("ckpts")
     p.add_argument("--dir", required=True)
+    p.add_argument("--pattern", default="*.ckpt", help="the name of an entry (`*` and `?`)")
+    p.add_argument("--directories", action="store_true", help="entries are directories: list the files in them")
     ns = parser.parse_args(args)
 
     argv = getattr(ns, "argv", [])
@@ -367,7 +385,10 @@ def main(args: list[str] | None = None) -> int:
     if ns.command == "_supervise":
         return supervise(ns.log, ns.fd, argv)
     if ns.command == "launch":
-        result = launch(ns.cwd, ns.log, argv)
+        env = json.load(sys.stdin) if ns.env_stdin else None
+        if env is not None and not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+            parser.error("--env-stdin: a JSON object of strings on stdin")
+        result = launch(ns.cwd, ns.log, argv, env)
     elif ns.command == "status":
         result = status(ns.dirs, ns.disk)
     elif ns.command == "snapshot":
@@ -375,7 +396,7 @@ def main(args: list[str] | None = None) -> int:
     elif ns.command == "stop":
         result = stop(ns.pid, ns.signal, ns.group)
     else:
-        result = ckpts(ns.dir)
+        result = ckpts(ns.dir, ns.pattern, ns.directories)
     print(json.dumps(result))
     return 0
 

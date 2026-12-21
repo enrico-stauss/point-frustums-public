@@ -545,6 +545,10 @@ impl Db {
                 last_status TEXT            -- JSON: what the last check found, or its error
             );",
         )?;
+        // The environment of a build on the host (JSON object), e.g. FORCE_CUDA=1
+        if !self.has_column("hosts", "build_env")? {
+            self.conn.execute_batch("ALTER TABLE hosts ADD COLUMN build_env TEXT;")?;
+        }
         self.migrate_groups()
     }
 
@@ -1269,7 +1273,7 @@ mod tests {
             assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");
             let jobs = db.jobs(Some("g/run"), 10).unwrap();
             assert_eq!((jobs.len(), jobs[0].status.as_str(), jobs[0].slot.as_deref()), (1, "done", None), "{stage}");
-            db.add_host("gpu1", "/w", None).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
+            db.add_host("gpu1", "/w", None, &Default::default()).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             drop(db);
             Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
         }

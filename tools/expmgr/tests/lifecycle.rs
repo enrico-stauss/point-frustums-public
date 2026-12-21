@@ -14,6 +14,9 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+mod common;
+use common::*;
+
 const TOY: &str = include_str!("../python/tests/toy.py");
 /// A file that exists outside every test repository
 const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
@@ -31,25 +34,6 @@ const SH: &str = if cfg!(windows) { "sh" } else { "/bin/sh" };
 /// A path as the fake shell scripts, TOML and JSON strings of these tests take it (forward slashes: no escapes)
 fn fwd(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
-}
-
-/// On Windows the manifest and the check scripts of the repository root name `sh`, not `/bin/sh`
-fn portable_shell(repo: &Path) {
-    if cfg!(windows) {
-        for entry in std::fs::read_dir(repo).unwrap().flatten() {
-            let path = entry.path();
-            if path.file_name().is_some_and(|n| n == "expmgr.toml") || path.extension().is_some_and(|x| x == "sh") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                std::fs::write(&path, text.replace("\"/bin/sh\"", "\"sh\"")).unwrap();
-            }
-        }
-    }
-}
-
-fn sh(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new(args[0]).args(&args[1..]).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// The toy project's manifest: its own module, base config and overlay directories, a linked machine-local file, no
@@ -117,103 +101,12 @@ fn project() -> tempfile::TempDir {
     dir
 }
 
-struct Harness {
-    app: Arc<App>,
-    router: axum::Router,
-    token: String,
-}
-
-impl Harness {
-    async fn call(&self, method: Method, path: &str, body: Option<Value>, auth: bool) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(path);
-        if auth {
-            req = req.header("Authorization", format!("Bearer {}", self.token));
-        }
-        let req = match body {
-            Some(Value::String(text)) => req.header("Content-Type", "text/plain").body(Body::from(text)).unwrap(),
-            Some(b) => req.header("Content-Type", "application/json").body(Body::from(b.to_string())).unwrap(),
-            None => req.body(Body::empty()).unwrap(),
-        };
-        let res = self.router.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
-        (status, value)
-    }
-
-    async fn get(&self, path: &str) -> Value {
-        let (status, v) = self.call(Method::GET, path, None, true).await;
-        assert!(status.is_success(), "GET {path}: {status} {v}");
-        v
-    }
-
-    async fn send(&self, method: Method, path: &str, body: Value) -> Value {
-        let (status, v) = self.call(method.clone(), path, Some(body), true).await;
-        assert!(status.is_success(), "{method} {path}: {status} {v}");
-        v
-    }
-
-    async fn wait_job(&self, id: i64) -> Value {
-        for _ in 0..600 {
-            let job = self.get(&format!("/api/jobs/{id}")).await;
-            if job["status"] != "running" {
-                return job;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        panic!("job {id} did not finish");
-    }
-
-    /// Wait for a job that must succeed; its record (with the log) if it did not
-    async fn wait_done(&self, id: i64) -> Value {
-        let job = self.wait_job(id).await;
-        assert_eq!(job["status"], "done", "{job}");
-        job
-    }
-
-    async fn wait_status(&self, name: &str, wanted: &[&str], secs: u64) -> Value {
-        let mut last = Value::Null;
-        for _ in 0..secs * 5 {
-            last = self.get(&format!("/api/experiments/{name}")).await;
-            if wanted.contains(&last["status"].as_str().unwrap_or("")) {
-                return last;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let log = self.get(&format!("/api/experiments/{name}/log")).await;
-        panic!("{name}: status {} not in {wanted:?}\n{last}\n{}", last["status"], log["text"]);
-    }
-}
-
 async fn harness(repo: &Path) -> Harness {
     harness_with(repo, None).await
 }
 
 async fn harness_with(repo: &Path, executor: Option<Arc<dyn Executor>>) -> Harness {
     harness_tuned(repo, executor, |_| {}).await
-}
-
-async fn harness_tuned(repo: &Path, executor: Option<Arc<dyn Executor>>, tune: impl FnOnce(&mut settings::Settings)) -> Harness {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let python = std::env::var("EXPMGR_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| settings::main_checkout(&manifest).unwrap().join(expmgr::manifest::VENV_PYTHON));
-    portable_shell(repo);
-    let mut s = settings::Settings::new(repo).unwrap();
-    s.python = python;
-    s.pylib = manifest.join("python");
-    s.block_on_external = false; // real trainings may run on this machine
-    s.caffeinate = false;
-    s.tick = Duration::from_millis(300);
-    s.reimport_every = Duration::from_secs(3600);
-    tune(&mut s);
-    let app = match executor {
-        Some(x) => App::with_executors(s, vec![x]).unwrap(),
-        None => App::new(s).unwrap(),
-    };
-    tokio::spawn(app.clone().scheduler());
-    let token = std::fs::read_to_string(app.settings.cli_key_path()).unwrap();
-    Harness { router: api::router(app.clone()), app, token }
 }
 
 /// The pid in a local executor's handle (the test reads the executor's own id; the core never does)
@@ -958,16 +851,6 @@ fn job_project() -> tempfile::TempDir {
 
 async fn run_job(h: &Harness, kind: &str, params: Value) -> i64 {
     h.send(Method::POST, "/api/jobs", json!({"kind": kind, "params": params})).await["job"].as_i64().unwrap()
-}
-
-async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
-    for _ in 0..150 {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("timed out: {what}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3283,7 +3166,24 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     let e = h.get("/api/experiments/g/u").await;
     assert_eq!((e["status"].as_str(), &e["alive"]), (Some("running"), &Value::Null), "{e}");
     let (status, body) = h.call(Method::GET, "/api/experiments/g/u/checkpoints", None, true).await;
-    assert!(!status.is_success() && body.to_string().contains("serve this state with the expmgr build that started it"), "{body}");
+    assert!(!status.is_success() && body.to_string().contains("expmgr host add nowhere"), "{body}");
+}
+
+/// A refused start places nothing: `?on=` writes the executor only once the start's own checks passed, so the run
+/// stays where it was
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_start_places_nothing() {
+    let repo = job_project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    let h = harness_with(repo.path(), Some(Arc::new(ElsewhereExecutor::default()))).await;
+    placed(&h, "f", "local").await;
+    // Failed during creation: an error without its config
+    let e = h.app.get("g/f").unwrap();
+    std::fs::remove_file(h.app.config_path(&e).unwrap()).unwrap();
+    h.app.db().update("g/f", &[("status", "error".to_string().into())]).unwrap();
+    let (status, v) = h.call(Method::POST, "/api/experiments/g/f/start?validate=0&on=elsewhere", None, true).await;
+    assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("failed during creation"), "{v}");
+    assert_eq!(h.get("/api/experiments/g/f").await["executor"], "local", "a refused start changes nothing");
 }
 
 /// After a server restart, a training and a job on a second executor are polled again through the registry (by the

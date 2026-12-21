@@ -27,6 +27,8 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
     v["alive"] = json!(alive);
+    // A host that does not answer: the training may run on, unseen since then
+    v["unreachable_since"] = json!(app.unreachable_since(&e.name));
     // The process as its executor names it (local: `pid 4242`)
     v["process"] = json!(app.run_of(e).ok().flatten().map(|(x, h)| x.describe(&h)));
     v["busy"] = json!(app.is_busy(&e.name));
@@ -197,11 +199,32 @@ pub(super) struct StartQuery {
     validate: Option<u8>,
     /// Start even while a training outside of expmgr runs (sets the experiment's `ignore_external` option)
     ignore_external: Option<u8>,
+    /// Where it runs: a host's alias, or `local` (stored with the experiment; omitted: where it ran before)
+    on: Option<String>,
 }
 
 /// Start = validate the config, then queue (`?validate=0` queues directly)
 pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
+    // Placed only when the start would go ahead, and placed back when it is refused after all (a race)
+    let placed_from = match &q.on {
+        Some(on) => {
+            app.start_refused(&name, q.validate != Some(0))?;
+            let before = app.get(&name)?.executor;
+            app.place(&name, on)?;
+            Some(before)
+        }
+        None => None,
+    };
+    let started = start_placed(&app, &name, &q);
+    if let (Err(_), Some(before)) = (&started, placed_from) {
+        app.db().update(&name, &[("executor", before.into())])?;
+    }
+    started
+}
+
+fn start_placed(app: &std::sync::Arc<crate::app::App>, name: &str, q: &StartQuery) -> ApiResult<Json<Value>> {
+    let name = name.to_string();
     if let Some(flag) = q.ignore_external {
         let e = app.get(&name)?;
         // Checked before the option is written: a refused start changes nothing

@@ -52,6 +52,41 @@ def test_launch_runs_detached_and_records_the_exit(tmp_path):
     assert d["log_bytes"] == os.path.getsize(log)
 
 
+def test_launch_takes_its_variables_from_stdin_and_records_no_values(tmp_path):
+    """Ensure that the variables of a launch reach the training from stdin and that no file of the run directory nor the
+    command line holds their values"""
+    run = tmp_path / "run"
+    log = str(run / "run.log")
+    code = "import os; print(os.environ['HF_TOKEN'], os.environ['EXPMGR_RUN_DIR'], 'PATH' in os.environ)"
+    argv = [
+        sys.executable,
+        "-I",
+        REMOTE,
+        "launch",
+        "--cwd",
+        str(tmp_path),
+        "--log",
+        log,
+        "--env-stdin",
+        "--",
+        sys.executable,
+        "-c",
+        code,
+    ]
+    env = {"HF_TOKEN": "hf_s3cr3t", "EXPMGR_RUN_DIR": str(run)}
+    out = subprocess.run(argv, input=json.dumps(env), capture_output=True, text=True, timeout=60, check=True)
+    assert json.loads(out.stdout)["pid"] > 0
+    d = wait_for(lambda: (s := agent("status", "--dir", str(run))["dirs"][str(run)])["exit_code"] is not None and s)
+    assert d["exit_code"] == 0
+    with open(log, encoding="utf-8") as fp:
+        assert fp.read().strip() == f"hf_s3cr3t {run} True", "set over the host's environment"
+    for name in os.listdir(run):
+        if name != "run.log":
+            assert "hf_s3cr3t" not in (run / name).read_text(encoding="utf-8"), name
+    with open(run / remote.RECORD, encoding="utf-8") as fp:
+        assert json.load(fp)["env"] == ["EXPMGR_RUN_DIR", "HF_TOKEN"]
+
+
 def test_stop_and_a_relaunch_in_the_same_directory(tmp_path):
     run = tmp_path / "run"
     log = str(run / "run.log")
@@ -163,6 +198,21 @@ def test_ckpts(tmp_path):
     rel = os.path.join("lightning_logs", "version_0", "checkpoints")
     assert [(c["rel"], c["bytes"]) for c in found] == [(os.path.join(rel, "a.ckpt"), 10),
                                                        (os.path.join(rel, "last.ckpt"), 3)]  # fmt: skip
+
+
+def test_ckpts_by_pattern_and_directories(tmp_path):
+    """Ensure that ckpts selects the files of the adapter's entries: matching names, or every file below a matching
+    directory."""
+    (tmp_path / "ckpt" / "step_10").mkdir(parents=True)
+    (tmp_path / "ckpt" / "step_10" / "weights.npy").write_bytes(b"w" * 4)
+    (tmp_path / "ckpt" / "step_10" / "COMMITTED").write_text("")
+    (tmp_path / "ckpt" / "other").mkdir()
+    (tmp_path / "ckpt" / "other" / "x.npy").write_text("x")
+    (tmp_path / "a.pt").write_text("pt")
+    found = agent("ckpts", "--dir", str(tmp_path), "--pattern", "step_*", "--directories")["ckpts"]
+    step = os.path.join("ckpt", "step_10")
+    assert sorted(c["rel"] for c in found) == [os.path.join(step, "COMMITTED"), os.path.join(step, "weights.npy")]
+    assert [c["rel"] for c in agent("ckpts", "--dir", str(tmp_path), "--pattern", "*.pt")["ckpts"]] == ["a.pt"]
 
 
 def test_macos_boottime_drift_stays_alive(tmp_path):

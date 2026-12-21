@@ -92,6 +92,9 @@ pub struct Train {
     pub overlay_dirs: Vec<String>,
     /// `module:function` called in the training process for the point cloud frames (not used yet)
     pub frame_hook: Option<String>,
+    /// The uv dependency groups a training's environment needs besides the default ones (`uv sync --group` each), where
+    /// an executor makes it (ssh-host)
+    pub uv_groups: Vec<String>,
 }
 
 
@@ -658,6 +661,10 @@ impl Manifest {
             ensure!(!m.tag.is_empty(), "summary.tag of {:?} is empty", m.key);
             ensure!(m.digits <= 12, "summary.digits of {:?}: at most 12", m.key);
         }
+        for g in &self.train.uv_groups {
+            let plain = !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            ensure!(plain, "train.uv_groups: {g:?} is no group name (letters, digits and ._- only)");
+        }
         if let Some(h) = &self.train.frame_hook {
             ensure!(h.contains(':'), "train.frame_hook is module:function ({h:?})");
         }
@@ -855,6 +862,8 @@ mod tests {
         assert!(parse("[build]\ncommand = []\nkey_paths = []\n").is_ok());
         assert!(parse("[env]\npass = [\"A=1\"]\n").is_err());
         assert!(parse("[train]\nframe_hook = \"mod.fn\"\n").is_err());
+        assert_eq!(parse("[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\nuv_groups = [\"ndk\"]\n").unwrap().train.uv_groups, ["ndk"]);
+        assert!(parse("[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\nuv_groups = [\"a b\"]\n").is_err());
         assert!(parse("[train]\nbase_config = \"\"\n").is_err());
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), "[train\n").unwrap();

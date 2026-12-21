@@ -43,6 +43,9 @@ pub struct Settings {
     /// A preview (`serve --read-only`): no scheduler, no jobs, no import; every request that changes something is
     /// refused but logging in. It serves a snapshot of the real state's database in its own state directory
     pub read_only: bool,
+    /// Reach every host through `Transport::Local` with this directory as its working directory instead of ssh: the
+    /// host's workdir is then a directory of this machine (tests and rehearsals of the ssh-host executor)
+    pub hosts_local_root: Option<PathBuf>,
     /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
     pub manifest: Manifest,
 }
@@ -91,6 +94,7 @@ impl Settings {
             reimport_every: std::time::Duration::from_secs(300),
             caffeinate: cfg!(target_os = "macos"),
             read_only: false,
+            hosts_local_root: None,
             manifest,
             repo,
         }

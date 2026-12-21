@@ -6,7 +6,7 @@
 //! `lightning-cli` is today's behaviour (the default); `argv` is a plain command (a numpy or JAX loop, Hydra, ...).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -401,23 +401,32 @@ impl Checkpoints {
         if self.pattern.is_empty() {
             return vec![];
         }
-        let mut entries: BTreeMap<PathBuf, (u64, f64)> = BTreeMap::new();
-        for (path, meta) in crate::files::walk([run_dir.to_path_buf()], |p| self.directory || self.matches(p)) {
+        let files = crate::files::walk([run_dir.to_path_buf()], |p| self.directory || self.matches(p))
+            .into_iter()
+            .map(|(path, meta)| (crate::files::rel_slash(&path, run_dir), meta.len(), crate::files::mtime(&meta)));
+        self.entries(files, |entry, marker| run_dir.join(entry).join(marker).exists())
+    }
+
+    /// The entries made of a run's files (`rel` with '/', bytes, mtime), sorted by path; `has` tells whether an entry
+    /// holds its completion marker
+    pub fn entries(&self, files: impl IntoIterator<Item = (String, u64, f64)>, has: impl Fn(&str, &str) -> bool) -> Vec<Ckpt> {
+        let mut entries: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+        for (rel, bytes, mtime) in files {
             let entry = if self.directory {
-                path.ancestors().skip(1).take_while(|a| *a != run_dir && a.starts_with(run_dir)).find(|a| self.matches(a))
+                // The nearest matching directory above the file, below the run directory
+                Path::new(&rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).find(|a| self.matches(a))
             } else {
-                Some(path.as_path())
+                Some(Path::new(&rel)).filter(|p| self.matches(p))
             };
             let Some(entry) = entry else { continue };
-            let e = entries.entry(entry.to_path_buf()).or_insert((0, 0.0));
-            e.0 += meta.len();
-            e.1 = e.1.max(crate::files::mtime(&meta));
+            let e = entries.entry(entry.to_string_lossy().replace('\\', "/")).or_insert((0, 0.0));
+            e.0 += bytes;
+            e.1 = e.1.max(mtime);
         }
         entries
             .into_iter()
-            .map(|(path, (bytes, mtime))| {
-                let rel = crate::files::rel_slash(&path, run_dir);
-                let complete = self.complete.as_ref().is_none_or(|marker| path.join(marker).exists());
+            .map(|(rel, (bytes, mtime))| {
+                let complete = self.complete.as_ref().is_none_or(|marker| has(&rel, marker));
                 Ckpt { step: self.step(&rel), rel, bytes, mtime, complete }
             })
             .collect()
