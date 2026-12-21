@@ -75,11 +75,15 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
     listed.sort_by_key(|(i, _)| *i);
     let interrupted: Vec<Value> = listed.into_iter().map(|(_, v)| v).collect();
     let queue: Vec<String> = app.db().with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
-    let active: Vec<String> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).map(|e| e.name).collect();
+    let active: Vec<crate::db::Experiment> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
+    let local_external = !app.external_on("local", &active).is_empty();
+    let local_busy = active.iter().any(|e| e.executor == "local");
+    let active: Vec<String> = active.into_iter().map(|e| e.name).collect();
     Ok(Json(json!({
         "external_processes": external,
         "legacy_running": app.running_legacy_runs(),
-        "blocked_by_external": app.settings.block_on_external && !external.is_empty() && active.is_empty(),
+        // A training outside expmgr holds back the trainings placed here (hosts go on)
+        "blocked_by_external": app.settings.block_on_external && local_external && !local_busy,
         "block_on_external": app.settings.block_on_external,
         "queue": queue,
         "active": active,

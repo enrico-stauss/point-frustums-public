@@ -1,7 +1,22 @@
 //! Hosts as places to run: each row of the hosts table is an executor of the registry under its alias, made again
-//! whenever the row changes; an experiment names its host in `experiments.executor`
+//! whenever the row changes. An experiment asks for a place in `options.placement` (`local`, a host's alias or
+//! `any-remote`); the scheduler writes where it runs into `experiments.executor` when it starts it
 
 use super::*;
+use crate::hosts::Host;
+
+/// The placement that takes the first free host that is enabled and answers
+pub const ANY_REMOTE: &str = "any-remote";
+
+/// Where an experiment's next training may run: its `options.placement`, else (set before placements, or never) the
+/// executor it ran on. A pending resume stays where its run and checkpoint are
+pub fn placement_of(e: &Experiment) -> &str {
+    let asked = e.options.get("placement").and_then(Value::as_str);
+    match asked {
+        Some(p) if e.options.get("resume_from").is_none() => p,
+        _ => &e.executor,
+    }
+}
 
 impl App {
     /// The host's executor made again from its row (it was added or changed, or a check succeeded: `answered`, which
@@ -17,11 +32,14 @@ impl App {
         Ok(())
     }
 
-    /// Remove a host; refused while an experiment is queued or runs there (its runs would have no executor)
+    /// Remove a host; refused while an experiment is queued for it or runs there (its runs would have no executor)
     pub fn remove_host(&self, alias: &str) -> Result<bool> {
         let db = self.db();
-        let busy = |e: &Experiment| matches!(e.status, Status::Queued | Status::Preparing | Status::Running | Status::Stopping);
-        let using: Vec<String> = db.list(true)?.into_iter().filter(|e| e.executor == alias && busy(e)).map(|e| e.name).collect();
+        let uses = |e: &Experiment| match e.status {
+            Status::Queued => placement_of(e) == alias,
+            _ => e.status.active() && e.executor == alias,
+        };
+        let using: Vec<String> = db.list(true)?.into_iter().filter(uses).map(|e| e.name).collect();
         if let Some(first) = using.first() {
             bail!(
                 "host {alias} has queued or running trainings ({}); stop or unqueue them first (`expmgr stop {first}`), \
@@ -35,21 +53,65 @@ impl App {
         Ok(removed)
     }
 
-    /// Where an experiment's next training runs: `local` or a host's alias. Only before it is queued
-    pub fn place(&self, name: &str, on: &str) -> Result<()> {
-        if on != "local" && !self.executors.contains(on) {
-            bail!("no host named {on}; add it with `expmgr host add {on} --workdir <path>`, or start without --on to run here");
+    /// Since when a host does not answer: its runs' polls fail, or its last check failed and nothing answered since
+    pub fn host_unreachable_since(&self, h: &Host) -> Option<f64> {
+        let state = self.host_states.lock().unwrap_or_else(|e| e.into_inner()).get(&h.alias).cloned();
+        if let Some(since) = state.as_ref().and_then(|s| s.unreachable_since()) {
+            return Some(since);
+        }
+        let failed_at = h.last_status.as_ref().filter(|s| s.get("error").is_some()).map(|s| s["at"].as_f64().unwrap_or(0.0))?;
+        let answered_at = state.and_then(|s| s.last_answer()).map(|(at, _)| at);
+        answered_at.is_none_or(|at| at < failed_at).then_some(failed_at)
+    }
+
+    /// Where an experiment's next training runs: `local`, a host's alias or `any-remote` (the first free host that is
+    /// enabled and answers). Before it starts (also while queued), and not for a pending resume, whose checkpoint is on
+    /// the host it ran on. The placement it had before, to put back
+    pub fn place(&self, name: &str, on: &str) -> Result<Option<Value>> {
+        if on != "local" && on != ANY_REMOTE && !self.executors.contains(on) {
+            bail!(
+                "no host named {on}; add it with `expmgr host add {on} --workdir <path>`, or place it with `--on local` \
+                 or `--on {ANY_REMOTE}`"
+            );
         }
         let db = self.db();
-        if cfg!(windows) && db.host(on)?.is_some() {
+        if cfg!(windows) && (on == ANY_REMOTE || db.host(on)?.is_some()) {
             bail!(crate::executor::ssh_host::WINDOWS_SERVER);
         }
         let e = db.must_get(name)?;
-        if e.kind != "managed" || !e.status.editable() || e.status == Status::Queued {
-            bail!("{name} cannot be placed in status {}: only before it is queued (unqueue it with `expmgr stop {name}`)", e.status.as_str());
+        if e.kind != "managed" || !e.status.editable() {
+            bail!("{name} cannot be placed in status {}: only before it starts", e.status.as_str());
         }
-        db.update(name, &[("executor", s(on))])
+        if e.options.get("resume_from").is_some() && on != e.executor {
+            bail!(
+                "{name} resumes its run on {}, where its checkpoint is; unqueue it (`expmgr stop {name}`) and restart it \
+                 to run on {on} from the beginning",
+                e.executor
+            );
+        }
+        let before = e.options.get("placement").cloned();
+        db.update(name, &[("options", with_placement(&e.options, Some(json!(on))).to_string().into())])?;
+        // A queued one may start at once in its new place
+        self.wake.notify_one();
+        Ok(before)
     }
+
+    /// Put back the placement `place` returned (a start that was refused after it placed)
+    pub fn unplace(&self, name: &str, before: Option<Value>) -> Result<()> {
+        let db = self.db();
+        let e = db.must_get(name)?;
+        db.update(name, &[("options", with_placement(&e.options, before).to_string().into())])
+    }
+}
+
+/// The options with `placement` set (or removed); the others stay
+fn with_placement(options: &Value, placement: Option<Value>) -> Value {
+    let mut o = options.as_object().cloned().unwrap_or_default();
+    match placement {
+        Some(p) => o.insert("placement".into(), p),
+        None => o.remove("placement"),
+    };
+    Value::Object(o)
 }
 
 #[cfg(test)]

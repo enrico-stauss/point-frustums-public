@@ -1,0 +1,260 @@
+//! Slots and placement: the scheduler starts each queued experiment where its placement (`local`, a host, or
+//! `any-remote`) has a free slot. Fake executors stand in for the hosts, so that a test decides when a training ends
+//! and whether a training outside expmgr runs; they outlive a server restart like real processes do.
+
+mod common;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::{Method, StatusCode};
+use common::{Harness, harness_of, sh, wait_until};
+use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, Poll, ProcSpec, RunState, Signal};
+use serde_json::{Value, json};
+
+const MANIFEST: &str = r#"
+[project]
+name = "placed"
+[train]
+base_config = "fake.json"
+[build]
+key_paths = []
+[adapter]
+kind = "argv"
+train = ["{python}", "never-run.py", "{config}"]
+"#;
+
+/// A machine that runs trainings: it records what it started and ends a training when the test says so
+struct FakeHost {
+    id: String,
+    /// The run logs of the trainings it started
+    started: Mutex<Vec<String>>,
+    /// The experiments whose training ended
+    ended: Mutex<HashSet<String>>,
+    /// A training outside expmgr runs on it
+    outside: AtomicBool,
+}
+
+impl FakeHost {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self { id: id.into(), started: Mutex::default(), ended: Mutex::default(), outside: AtomicBool::new(false) })
+    }
+
+    fn end(&self, name: &str) {
+        self.ended.lock().unwrap().insert(name.to_string());
+    }
+
+    /// The experiments it started, in order
+    fn started(&self) -> Vec<String> {
+        let name = |log: &String| log.split("/experiments/").nth(1).and_then(|r| r.strip_suffix("/run/run.log")).unwrap().to_string();
+        self.started.lock().unwrap().iter().map(name).collect()
+    }
+}
+
+impl Executor for FakeHost {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn spawn<'a>(&'a self, p: &'a ProcSpec) -> BoxFuture<'a, anyhow::Result<Handle>> {
+        let log = p.log.display().to_string().replace('\\', "/");
+        self.started.lock().unwrap().push(log.clone());
+        Box::pin(async move { Handle::new(&self.id, expmgr::db::now(), json!({"log": log})) })
+    }
+
+    fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Poll> {
+        let log: String = h.id::<Value>().unwrap()["log"].as_str().unwrap().to_string();
+        let ended = self.ended.lock().unwrap().iter().any(|n| log.contains(&format!("/{n}/run/")));
+        Box::pin(async move { Poll::single(if ended { RunState::Gone { exit: Some(0) } } else { RunState::Alive }) })
+    }
+
+    fn signal<'a>(&'a self, _h: &'a Handle, _sig: Signal) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn sync<'a>(&'a self, _h: &'a Handle, _dir: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn checkpoints<'a>(&'a self, _h: &'a Handle, _rule: &'a expmgr::adapter::Checkpoints) -> BoxFuture<'a, anyhow::Result<Vec<Ckpt>>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn fetch<'a>(&'a self, _h: &'a Handle, rel: &'a str, dir: &'a Path) -> BoxFuture<'a, anyhow::Result<PathBuf>> {
+        Box::pin(async move { Ok(dir.join(rel)) })
+    }
+
+    fn external_processes(&self, _ours: &[Handle], _m: &expmgr::manifest::Manifest) -> Vec<expmgr::procs::TrainingProcess> {
+        let outside = expmgr::procs::TrainingProcess { pid: 99, pgid: 99, command: "python train.py".into(), kind: "training".into() };
+        if self.outside.load(Ordering::SeqCst) { vec![outside] } else { vec![] }
+    }
+}
+
+/// A project whose trainings never run here, and the hosts table with `hosts` (alias, slots)
+fn project(hosts: &[(&str, i64)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    std::fs::write(repo.join(".gitignore"), "training_logs/\n").unwrap();
+    std::fs::write(repo.join("expmgr.toml"), MANIFEST).unwrap();
+    std::fs::write(repo.join("fake.json"), "{}").unwrap();
+    for args in [
+        vec!["git", "init", "-q", "-b", "main"],
+        vec!["git", "config", "user.email", "test@example.com"],
+        vec!["git", "config", "user.name", "Test"],
+        vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "add", "."],
+        vec!["git", "commit", "-q", "-m", "init"],
+    ] {
+        sh(repo, &args);
+    }
+    // The rows exist before the server, so that the fakes given to it take the place of the hosts' own executors
+    let settings = expmgr::settings::Settings::new(repo).unwrap();
+    let db = expmgr::db::Db::open(&settings.db_path()).unwrap();
+    for (alias, slots) in hosts {
+        db.add_host(alias, &format!("/hosts/{alias}"), None, &Default::default()).unwrap();
+        let change = expmgr::hosts::HostChange { slots: Some(*slots), ..Default::default() };
+        db.update_host(alias, &change).unwrap();
+    }
+    dir
+}
+
+/// A server with these executors; a host it reaches itself (one changed through the API) is a directory that does
+/// not exist, never ssh
+async fn server(repo: &Path, fakes: &[Arc<FakeHost>], block_on_external: bool) -> Harness {
+    let executors = fakes.iter().map(|f| f.clone() as Arc<dyn Executor>).collect();
+    let nowhere = repo.join("no-such-host-root");
+    harness_of(repo, executors, move |s| {
+        s.hosts_local_root = Some(nowhere);
+        s.block_on_external = block_on_external;
+    })
+    .await
+}
+
+async fn create(h: &Harness, name: &str) {
+    let (g, n) = name.split_once('/').unwrap();
+    let r = h.send(Method::POST, "/api/experiments", json!({"group": g, "name": n})).await;
+    h.wait_done(r["job"].as_i64().unwrap()).await;
+}
+
+/// Create and queue `name` on `on`
+async fn queue(h: &Harness, name: &str, on: &str) {
+    create(h, name).await;
+    h.send(Method::POST, &format!("/api/experiments/{name}/start?validate=0&on={on}"), json!({})).await;
+}
+
+async fn status(h: &Harness, name: &str) -> String {
+    h.get(&format!("/api/experiments/{name}")).await["status"].as_str().unwrap().to_string()
+}
+
+/// The statuses of `names` (after a few ticks, so that what would start has started)
+async fn statuses(h: &Harness, names: &[&str]) -> Vec<String> {
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut out = vec![];
+    for n in names {
+        out.push(status(h, n).await);
+    }
+    out
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// Two hosts run a training each at once; when the one on host a ends, the next one placed on a starts although the
+/// queue's head waits for the busy host b; each placement keeps its order; the queue hold stops all of them. The
+/// server restarts between the starts and the end
+#[test]
+fn each_host_runs_its_own_queue_in_order() {
+    let repo = project(&[("a", 1), ("b", 1)]);
+    let (a, b) = (FakeHost::new("a"), FakeHost::new("b"));
+    let names = ["g/a1", "g/b1", "g/b2", "g/a2", "g/a3"];
+    let rt1 = runtime();
+    let h = rt1.block_on(server(repo.path(), &[a.clone(), b.clone()], false));
+    rt1.block_on(async {
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        for name in names {
+            queue(&h, name, &name[2..3]).await;
+        }
+        assert_eq!(statuses(&h, &names).await, ["queued"; 5], "the hold stops every placement");
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        wait_until("a1 and b1 run", async || status(&h, "g/a1").await == "running" && status(&h, "g/b1").await == "running").await;
+        assert_eq!(statuses(&h, &names[2..]).await, ["queued"; 3], "one slot each");
+        let e = h.get("/api/experiments/g/b1").await;
+        assert_eq!((e["executor"].as_str(), e["placement"].as_str()), (Some("b"), Some("b")), "{e}");
+    });
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = runtime();
+    let h = rt2.block_on(server(repo.path(), &[a.clone(), b.clone()], false));
+    rt2.block_on(async {
+        assert_eq!(statuses(&h, &names).await, ["running", "running", "queued", "queued", "queued"], "adopted, nothing more");
+        a.end("g/a1");
+        wait_until("a2 runs on a", async || status(&h, "g/a2").await == "running").await;
+        assert_eq!(statuses(&h, &["g/a1", "g/b2", "g/a3"]).await, ["finished", "queued", "queued"]);
+        assert_eq!((a.started(), b.started()), (vec!["g/a1".to_string(), "g/a2".into()], vec!["g/b1".to_string()]));
+        // Placed elsewhere while queued, it keeps its place in the queue
+        h.send(Method::POST, "/api/experiments/g/a3/place", json!({"on": "b"})).await;
+        b.end("g/b1");
+        wait_until("b2 runs on b", async || status(&h, "g/b2").await == "running").await;
+        assert_eq!(status(&h, "g/a3").await, "queued", "after b2, its elder on b");
+    });
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// `any-remote` takes the first free host that is enabled and answers: a disabled host and one whose last check failed
+/// take nothing, also when a training is placed on them by name
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_remote_takes_the_first_free_enabled_reachable_host() {
+    let repo = project(&[("a", 1), ("b", 1), ("c", 1)]);
+    {
+        let db = expmgr::db::Db::open(&expmgr::settings::Settings::new(repo.path()).unwrap().db_path()).unwrap();
+        db.host_checked("b", &Err(anyhow::anyhow!("ssh: connect to host b: Connection timed out"))).unwrap();
+    }
+    let (a, b, c) = (FakeHost::new("a"), FakeHost::new("b"), FakeHost::new("c"));
+    let h = server(repo.path(), &[a.clone(), b.clone(), c.clone()], false).await;
+    h.send(Method::PATCH, "/api/hosts/a", json!({"enabled": false})).await;
+    let hosts = h.get("/api/hosts").await;
+    let row = |alias: &str| hosts.as_array().unwrap().iter().find(|x| x["alias"] == alias).unwrap().clone();
+    assert_eq!(row("a")["enabled"].as_bool(), Some(false), "{hosts}");
+
+    queue(&h, "g/x", "any-remote").await;
+    wait_until("x runs on c", async || status(&h, "g/x").await == "running").await;
+    assert_eq!(h.get("/api/experiments/g/x").await["executor"], "c");
+    queue(&h, "g/y", "any-remote").await;
+    queue(&h, "g/on-b", "b").await;
+    assert_eq!(statuses(&h, &["g/y", "g/on-b"]).await, ["queued", "queued"], "nothing takes them while c is busy");
+    c.end("g/x");
+    wait_until("y runs on c", async || status(&h, "g/y").await == "running").await;
+    assert!(a.started().is_empty() && b.started().is_empty());
+    assert_eq!(status(&h, "g/on-b").await, "queued");
+
+    // Where it may run is checked, and only the server sets it
+    let (code, v) = h.call(Method::POST, "/api/experiments/g/on-b/place", Some(json!({"on": "nope"})), true).await;
+    assert!(code == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("no host named nope"), "{v}");
+    let (code, v) = h.call(Method::PATCH, "/api/experiments/g/on-b", Some(json!({"options": {"placement": "c"}})), true).await;
+    assert!(code == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("expmgr place"), "{v}");
+    let (code, v) = h.call(Method::DELETE, "/api/hosts/b", None, true).await;
+    assert!(code == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("g/on-b"), "queued for it: {v}");
+}
+
+/// A training outside expmgr on this machine holds back only the trainings placed here
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outside_training_blocks_only_local_placements() {
+    let repo = project(&[("a", 1)]);
+    let (here, a) = (FakeHost::new("local"), FakeHost::new("a"));
+    here.outside.store(true, Ordering::SeqCst);
+    let h = server(repo.path(), &[here.clone(), a.clone()], true).await;
+    queue(&h, "g/l1", "local").await;
+    queue(&h, "g/a1", "a").await;
+    wait_until("a1 runs on a", async || status(&h, "g/a1").await == "running").await;
+    assert_eq!(status(&h, "g/l1").await, "queued");
+    assert_eq!(h.get("/api/system").await["blocked_by_external"], true);
+    here.outside.store(false, Ordering::SeqCst);
+    wait_until("l1 runs here", async || status(&h, "g/l1").await == "running").await;
+    assert_eq!(h.get("/api/experiments/g/l1").await["executor"], "local");
+}

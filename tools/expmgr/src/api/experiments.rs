@@ -27,6 +27,8 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
     v["alive"] = json!(alive);
+    // Where its next training runs (`executor`: where it runs or ran)
+    v["placement"] = json!(crate::app::placement_of(e));
     // A host that does not answer: the training may run on, unseen since then
     v["unreachable_since"] = json!(app.unreachable_since(&e.name));
     // The process as its executor names it (local: `pid 4242`)
@@ -199,7 +201,7 @@ pub(super) struct StartQuery {
     validate: Option<u8>,
     /// Start even while a training outside of expmgr runs (sets the experiment's `ignore_external` option)
     ignore_external: Option<u8>,
-    /// Where it runs: a host's alias, or `local` (stored with the experiment; omitted: where it ran before)
+    /// Where it runs: a host's alias, `local` or `any-remote` (stored with the experiment; omitted: as placed before)
     on: Option<String>,
 }
 
@@ -210,17 +212,28 @@ pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
     let placed_from = match &q.on {
         Some(on) => {
             app.start_refused(&name, q.validate != Some(0))?;
-            let before = app.get(&name)?.executor;
-            app.place(&name, on)?;
-            Some(before)
+            Some(app.place(&name, on)?)
         }
         None => None,
     };
     let started = start_placed(&app, &name, &q);
     if let (Err(_), Some(before)) = (&started, placed_from) {
-        app.db().update(&name, &[("executor", before.into())])?;
+        app.unplace(&name, before)?;
     }
     started
+}
+
+#[derive(Deserialize)]
+pub(super) struct PlaceBody {
+    on: String,
+}
+
+/// Change where a draft or a queued experiment runs (`local`, a host's alias or `any-remote`); a queued one keeps its
+/// place in the queue
+pub(super) async fn place(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(b): Json<PlaceBody>) -> ApiResult<Json<Value>> {
+    let name = format!("{g}/{n}");
+    app.place(&name, &b.on)?;
+    Ok(Json(json!({"ok": true, "placement": b.on})))
 }
 
 fn start_placed(app: &std::sync::Arc<crate::app::App>, name: &str, q: &StartQuery) -> ApiResult<Json<Value>> {

@@ -72,6 +72,16 @@ impl HostState {
     pub fn answered(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.succeeded();
     }
+
+    /// Since when the host does not answer the polls of its runs (None: it answered the last one, or was not asked)
+    pub fn unreachable_since(&self) -> Option<f64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).backoff.since()
+    }
+
+    /// The host's last answer to a poll (`remote.py status`: its GPUs with their utilization, the free disk) and when
+    pub fn last_answer(&self) -> Option<(f64, Value)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
+    }
 }
 
 #[derive(Default)]

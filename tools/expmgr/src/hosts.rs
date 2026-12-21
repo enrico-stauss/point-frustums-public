@@ -133,6 +133,35 @@ fn validate_gpus(gpus: Option<i64>) -> Result<()> {
     }
 }
 
+/// A change of a host: what it names changes, the rest stays (`host set`, `PATCH /hosts/{alias}`)
+#[derive(Debug, Default, Deserialize)]
+pub struct HostChange {
+    pub workdir: Option<String>,
+    /// Omitted: keep; null: clear; a number: set
+    #[serde(default, deserialize_with = "present")]
+    pub gpus: Option<Option<i64>>,
+    /// Replaces the whole set
+    pub build_env: Option<BTreeMap<String, String>>,
+    pub slots: Option<i64>,
+    pub enabled: Option<bool>,
+    /// The cost keys (`Costs`) it names
+    #[serde(flatten)]
+    pub costs: Map<String, Value>,
+}
+
+/// A key that is present, also as null, is Some (serde's `default` makes an omitted one None)
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
+/// A host runs at least one training at a time; one that should run none is disabled
+pub fn validate_slots(alias: &str, slots: Option<i64>) -> Result<()> {
+    match slots {
+        Some(n) if n < 1 => bail!("slots {n}: give at least 1, or disable the host with `expmgr host set {alias} --disable`"),
+        _ => Ok(()),
+    }
+}
+
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
                        idle_poll_hours, shutdown_cmd, slots, enabled";
 
@@ -183,18 +212,19 @@ impl Db {
         Ok(())
     }
 
-    /// Change the given fields only (`gpus`: None keeps it, Some(None) clears it; `build_env` replaces the whole set);
-    /// false if there is no such host
-    pub fn update_host(&self, alias: &str, workdir: Option<&str>, gpus: Option<Option<i64>>, build_env: Option<&BTreeMap<String, String>>) -> Result<bool> {
-        if let Some(w) = workdir {
+    /// Change the fields `change` names only; false if there is no such host
+    pub fn update_host(&self, alias: &str, change: &HostChange) -> Result<bool> {
+        if let Some(w) = &change.workdir {
             validate_workdir(w)?;
         }
-        validate_gpus(gpus.flatten())?;
-        build_env.map(validate_env).transpose()?;
-        let env = build_env.map(serde_json::to_string).transpose()?;
-        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env) \
-                   WHERE alias = ?1";
-        Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten(), env])? > 0)
+        validate_gpus(change.gpus.flatten())?;
+        change.build_env.as_ref().map(validate_env).transpose()?;
+        validate_slots(alias, change.slots)?;
+        let env = change.build_env.as_ref().map(serde_json::to_string).transpose()?;
+        let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env), \
+                   slots = COALESCE(?6, slots), enabled = COALESCE(?7, enabled) WHERE alias = ?1";
+        let (gpus_given, gpus) = (change.gpus.is_some(), change.gpus.flatten());
+        Ok(self.conn.execute(sql, params![alias, change.workdir, gpus_given, gpus, env, change.slots, change.enabled])? > 0)
     }
 
     /// Change the cost keys `patch` names (null: back to the default), keep the others
@@ -391,17 +421,21 @@ mod tests {
             assert!(db.add_host(alias, workdir, None, &BTreeMap::new()).is_err(), "{alias} {workdir}");
         }
         assert!(db.add_host("gpu2", "/w", Some(0), &BTreeMap::new()).unwrap_err().to_string().contains("at least 1"));
-        assert!(db.update_host("gpu1", None, Some(Some(-1)), None).is_err());
-        assert!(db.update_host("gpu1", Some("/w\0"), None, None).is_err());
-        assert!(db.update_host("gpu1", None, Some(None), None).unwrap());
+        let gpus = |n| HostChange { gpus: Some(n), ..Default::default() };
+        assert!(db.update_host("gpu1", &gpus(Some(-1))).is_err());
+        assert!(db.update_host("gpu1", &HostChange { workdir: Some("/w\0".into()), ..Default::default() }).is_err());
+        assert!(db.update_host("gpu1", &HostChange { slots: Some(0), ..Default::default() }).unwrap_err().to_string().contains("--disable"));
+        assert!(db.update_host("gpu1", &gpus(None)).unwrap());
         assert_eq!(db.host("gpu1").unwrap().unwrap().gpus, None);
-        assert!(db.update_host("gpu1", None, Some(Some(2)), None).unwrap());
-        assert!(db.update_host("gpu1", None, None, None).unwrap());
-        assert!(!db.update_host("nope", None, Some(Some(2)), None).unwrap());
+        assert!(db.update_host("gpu1", &gpus(Some(2))).unwrap());
+        assert!(db.update_host("gpu1", &HostChange { slots: Some(3), enabled: Some(false), ..Default::default() }).unwrap());
+        assert!(db.update_host("gpu1", &HostChange::default()).unwrap());
+        assert!(!db.update_host("nope", &gpus(Some(2))).unwrap());
         db.host_checked("gpu1", &Ok(parse_probe(COLAB_T4))).unwrap();
         db.host_checked("gpu1", &Err(anyhow::anyhow!("unreachable"))).unwrap();
         let h = db.host("gpu1").unwrap().unwrap();
         assert_eq!((h.workdir.as_str(), h.gpus, h.cuda_arch.as_deref()), ("/nvme/expmgr", Some(2), Some("7.5")));
+        assert_eq!((h.slots, h.enabled), (3, false), "a change of other fields keeps them");
         assert!(h.last_seen.is_some() && h.last_status.unwrap()["error"] == "unreachable");
         let patch = |v: Value| db.patch_host_costs("gpu1", v.as_object().unwrap());
         patch(json!({"bwlimit_kbps": 500, "idle_shutdown_min": 30})).unwrap();

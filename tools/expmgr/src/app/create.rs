@@ -4,15 +4,17 @@ use super::storage::only_empty_dirs;
 use super::*;
 
 /// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
-pub const SERVER_OPTIONS: [&str; 6] = ["resume_from", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
+pub const SERVER_OPTIONS: [&str; 7] =
+    ["resume_from", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {
     for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
-        ensure!(
-            !SERVER_OPTIONS.contains(&key.as_str()),
-            "the option {key} is set by expmgr itself; to continue from a checkpoint use `expmgr resume <experiment>`"
-        );
+        let how = match key.as_str() {
+            "placement" => "to choose where it runs use `expmgr place <experiment> <host|local|any-remote>`",
+            _ => "to continue from a checkpoint use `expmgr resume <experiment>`",
+        };
+        ensure!(!SERVER_OPTIONS.contains(&key.as_str()), "the option {key} is set by expmgr itself; {how}");
     }
     super::RestartPolicy::of(options)?;
     super::PullPolicy::of(options)?;
