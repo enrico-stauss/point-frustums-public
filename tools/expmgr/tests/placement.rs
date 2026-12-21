@@ -218,6 +218,10 @@ async fn any_remote_takes_the_first_free_enabled_reachable_host() {
     let (a, b, c) = (FakeHost::new("a"), FakeHost::new("b"), FakeHost::new("c"));
     let h = server(repo.path(), &[a.clone(), b.clone(), c.clone()], false).await;
     h.send(Method::PATCH, "/api/hosts/a", json!({"enabled": false})).await;
+    // A host and its slots are added together or not at all
+    let (code, v) = h.call(Method::POST, "/api/hosts", Some(json!({"alias": "d", "workdir": "/w", "slots": 0})), true).await;
+    assert!(code == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("at least 1"), "{v}");
+    assert_eq!(h.get("/api/hosts").await.as_array().unwrap().len(), 3, "no host d without its slots");
     let hosts = h.get("/api/hosts").await;
     let row = |alias: &str| hosts.as_array().unwrap().iter().find(|x| x["alias"] == alias).unwrap().clone();
     assert_eq!((row("a")["enabled"].as_bool(), row("b")["unreachable_since"].is_f64()), (Some(false), true), "{hosts}");
