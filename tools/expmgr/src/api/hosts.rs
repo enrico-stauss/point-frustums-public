@@ -26,6 +26,10 @@ pub(super) struct HostBody {
     #[serde(flatten)]
     costs: Map<String, Value>,
     slots: Option<i64>,
+    #[serde(default)]
+    kind: hosts::Kind,
+    colab_session: Option<String>,
+    colab_gpu: Option<String>,
 }
 
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
@@ -35,6 +39,7 @@ pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResul
         let tx = db.conn.unchecked_transaction()?;
         db.add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
         db.update_host(&b.alias, &HostChange { slots: b.slots, ..Default::default() })?;
+        db.set_kind(&b.alias, b.kind, b.colab_session.as_deref(), b.colab_gpu.as_deref())?;
         db.patch_host_costs(&b.alias, &b.costs)?;
         tx.commit()?;
         drop(db);

@@ -23,8 +23,19 @@ pub enum HostCommand {
         /// How many trainings it runs at once (one N-GPU DDP run takes one; default 1)
         #[arg(long)]
         slots: Option<i64>,
+        /// ssh (default), or colab: a Colab runtime started and stopped with the Colab CLI (`host start`, `host stop`)
+        #[arg(long, default_value = "ssh", value_parser = ["ssh", "colab"])]
+        kind: String,
+        /// A colab host's session (`colab new -s NAME`; the ProxyCommand of the alias names the same)
+        #[arg(long)]
+        session: Option<String>,
+        /// A colab host's GPU for `host start` (T4, L4, A100, ...)
+        #[arg(long)]
+        gpu: Option<String>,
         #[command(flatten)]
         costs: CostArgs,
+        #[command(flatten)]
+        data: DataArgs,
     },
     /// Change a host: only the options given change
     Set {
@@ -53,8 +64,16 @@ pub enum HostCommand {
         /// Take no new trainings (the running ones go on): a hold of this host only
         #[arg(long)]
         disable: bool,
+        /// A colab host's session
+        #[arg(long)]
+        session: Option<String>,
+        /// A colab host's GPU for `host start`
+        #[arg(long)]
+        gpu: Option<String>,
         #[command(flatten)]
         costs: CostArgs,
+        #[command(flatten)]
+        data: DataArgs,
     },
     /// The hosts with what their last check found
     Ls,
@@ -62,6 +81,28 @@ pub enum HostCommand {
     Check { alias: String },
     /// Remove a host
     Rm { alias: String },
+}
+
+/// How the host's trainings read data; with `host set`, "" clears one
+#[derive(Args)]
+pub struct DataArgs {
+    /// The stream cache directory on the host, sized to keep every chunk (colab default: <workdir>/cache; below
+    /// /content/drive it is on Drive, which `host start` mounts)
+    #[arg(long)]
+    stream_cache: Option<String>,
+    /// A colab host's Drive folder as an rclone remote of this machine, e.g. expmgr-drive:expmgr (README: Colab)
+    #[arg(long)]
+    drive_remote: Option<String>,
+}
+
+impl DataArgs {
+    fn into_body(self, body: &mut Map<String, Value>) {
+        for (k, v) in [("stream_cache", self.stream_cache), ("drive_remote", self.drive_remote)] {
+            if let Some(v) = v {
+                body.insert(k.into(), if v.is_empty() { Value::Null } else { json!(v) });
+            }
+        }
+    }
 }
 
 /// The bandwidth of pulls and the idle watchdog; with `host set`, 0 (or an empty command) goes back to the default
@@ -100,15 +141,23 @@ impl CostArgs {
 impl HostCommand {
     pub(super) fn run(self, c: &Client) -> Result<()> {
         match self {
-            HostCommand::Add { alias, workdir, gpus, build_env, slots, costs } => {
+            HostCommand::Add { alias, workdir, gpus, build_env, slots, kind, session, gpu, costs, data } => {
                 let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
-                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots});
+                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots, "kind": kind,
+                                      "colab_session": session, "colab_gpu": gpu});
                 costs.into_body(body.as_object_mut().expect("an object"));
+                data.into_body(body.as_object_mut().expect("an object"));
                 print(&c.send("POST", "/api/hosts", Some(body))?)
             }
-            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, costs } => {
+            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, session, gpu, costs, data } => {
                 let mut body = Map::new();
                 costs.into_body(&mut body);
+                data.into_body(&mut body);
+                for (k, v) in [("colab_session", session), ("colab_gpu", gpu)] {
+                    if let Some(v) = v {
+                        body.insert(k.into(), json!(v));
+                    }
+                }
                 if let Some(w) = workdir {
                     body.insert("workdir".into(), json!(w));
                 }

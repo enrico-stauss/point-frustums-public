@@ -33,6 +33,68 @@ pub struct Host {
     pub slots: i64,
     /// Whether it takes new trainings (a hold of this host only; its running ones go on)
     pub enabled: bool,
+    /// `ssh`, or `colab`: a Colab runtime, started and stopped through the Colab CLI
+    pub kind: Kind,
+    /// A colab host's session (`colab new -s`) and GPU (`--gpu`)
+    pub colab_session: Option<String>,
+    pub colab_gpu: Option<String>,
+    #[serde(flatten)]
+    pub data: DataAccess,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Ssh,
+    Colab,
+}
+
+/// How a host's trainings read their data: where the stream's chunks are cached, and (colab) which Drive folder is
+/// mounted for that cache
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DataAccess {
+    /// The training's stream cache directory on the host (the adapter's `stream` keys), sized to keep every chunk
+    pub stream_cache: Option<String>,
+    /// A colab host's Drive folder as an rclone remote of this machine (`expmgr-drive:expmgr`), mounted at `host start`
+    pub drive_remote: Option<String>,
+}
+
+impl DataAccess {
+    fn validate(&self) -> Result<()> {
+        if let Some(p) = &self.stream_cache {
+            ensure!(
+                p.starts_with('/') && crate::ssh::is_plain_path(p),
+                "stream_cache {p:?}: give an absolute path on the host of letters, digits and /._-+@=, only"
+            );
+        }
+        if let Some(r) = &self.drive_remote {
+            let (name, path) = r.split_once(':').unwrap_or(("", ""));
+            ensure!(
+                is_name(name) && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+                "drive_remote {r:?}: give an rclone remote and folder of this machine, e.g. expmgr-drive:expmgr"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A name of letters, digits, '.', '_' and '-' (a session, a GPU, an rclone remote)
+fn is_name(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A colab host names its session (and, for `host start`, its GPU); an ssh host neither
+pub fn validate_colab(kind: Kind, session: Option<&str>, gpu: Option<&str>) -> Result<()> {
+    match kind {
+        Kind::Colab => {
+            let session = session.context("a colab host needs its session: `--session NAME` (`colab new -s NAME`)")?;
+            ensure!(is_name(session), "colab session {session:?}: use letters, digits, '.', '_', '-'");
+            ensure!(gpu.is_none_or(is_name), "colab GPU {gpu:?}: give the Colab CLI's name, e.g. T4, L4, A100");
+        }
+        Kind::Ssh => ensure!(session.is_none() && gpu.is_none(), "a session and a GPU are for colab hosts (`--kind colab`)"),
+    }
+    Ok(())
 }
 
 impl Host {
@@ -50,6 +112,10 @@ impl Host {
             slots: 1,
             enabled: true,
             costs: Costs::default(),
+            kind: Kind::Ssh,
+            colab_session: None,
+            colab_gpu: None,
+            data: DataAccess::default(),
         }
     }
 }
@@ -144,7 +210,10 @@ pub struct HostChange {
     pub build_env: Option<BTreeMap<String, String>>,
     pub slots: Option<i64>,
     pub enabled: Option<bool>,
-    /// The cost keys (`Costs`) it names
+    /// A colab host's session and GPU
+    pub colab_session: Option<String>,
+    pub colab_gpu: Option<String>,
+    /// The cost keys (`Costs`) and data keys (`DataAccess`) it names
     #[serde(flatten)]
     pub costs: Map<String, Value>,
 }
@@ -163,7 +232,7 @@ pub fn validate_slots(alias: &str, slots: Option<i64>) -> Result<()> {
 }
 
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
-                       idle_poll_hours, shutdown_cmd, slots, enabled";
+                       idle_poll_hours, shutdown_cmd, slots, enabled, kind, colab_session, colab_gpu, stream_cache, drive_remote";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -183,6 +252,10 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         },
         slots: r.get(11)?,
         enabled: r.get(12)?,
+        kind: if r.get::<_, String>(13)? == "colab" { Kind::Colab } else { Kind::Ssh },
+        colab_session: r.get(14)?,
+        colab_gpu: r.get(15)?,
+        data: DataAccess { stream_cache: r.get(16)?, drive_remote: r.get(17)? },
     })
 }
 
@@ -212,6 +285,14 @@ impl Db {
         Ok(())
     }
 
+    /// Make a host a colab host of `session` (and `gpu`), or keep it an ssh host
+    pub fn set_kind(&self, alias: &str, kind: Kind, session: Option<&str>, gpu: Option<&str>) -> Result<()> {
+        validate_colab(kind, session, gpu)?;
+        let kind = if kind == Kind::Colab { "colab" } else { "ssh" };
+        self.conn.execute("UPDATE hosts SET kind = ?2, colab_session = ?3, colab_gpu = ?4 WHERE alias = ?1", params![alias, kind, session, gpu])?;
+        Ok(())
+    }
+
     /// Change the fields `change` names only; false if there is no such host
     pub fn update_host(&self, alias: &str, change: &HostChange) -> Result<bool> {
         if let Some(w) = &change.workdir {
@@ -221,27 +302,29 @@ impl Db {
         change.build_env.as_ref().map(validate_env).transpose()?;
         validate_slots(alias, change.slots)?;
         let env = change.build_env.as_ref().map(serde_json::to_string).transpose()?;
+        if change.colab_session.is_some() || change.colab_gpu.is_some() {
+            let Some(h) = self.host(alias)? else { return Ok(false) };
+            let session = change.colab_session.as_deref().or(h.colab_session.as_deref());
+            self.set_kind(alias, h.kind, session, change.colab_gpu.as_deref().or(h.colab_gpu.as_deref()))?;
+        }
         let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env), \
                    slots = COALESCE(?6, slots), enabled = COALESCE(?7, enabled) WHERE alias = ?1";
         let (gpus_given, gpus) = (change.gpus.is_some(), change.gpus.flatten());
         Ok(self.conn.execute(sql, params![alias, change.workdir, gpus_given, gpus, env, change.slots, change.enabled])? > 0)
     }
 
-    /// Change the cost keys `patch` names (null: back to the default), keep the others
+    /// Change the cost and data keys `patch` names (null: back to the default), keep the others
     pub fn patch_host_costs(&self, alias: &str, patch: &Map<String, Value>) -> Result<()> {
         let host = self.host(alias)?.with_context(|| format!("no host named {alias}; add it with `expmgr host add {alias}`"))?;
-        let Value::Object(mut merged) = serde_json::to_value(&host.costs)? else { unreachable!("a struct") };
-        for (k, v) in patch {
-            if let Some(slot) = merged.get_mut(k) {
-                *slot = v.clone();
-            }
-        }
-        let costs: Costs = serde_json::from_value(Value::Object(merged)).context("the host's cost keys")?;
+        let costs: Costs = merged(&host.costs, patch).context("the host's cost keys")?;
         costs.validate()?;
+        let data: DataAccess = merged(&host.data, patch).context("the host's data keys")?;
+        data.validate()?;
         let cmd = costs.shutdown_cmd.as_ref().map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "UPDATE hosts SET bwlimit_kbps = ?2, idle_shutdown_min = ?3, idle_poll_hours = ?4, shutdown_cmd = ?5 WHERE alias = ?1",
-            params![alias, costs.bwlimit_kbps, costs.idle_shutdown_min, costs.idle_poll_hours, cmd],
+            "UPDATE hosts SET bwlimit_kbps = ?2, idle_shutdown_min = ?3, idle_poll_hours = ?4, shutdown_cmd = ?5, stream_cache = ?6, \
+             drive_remote = ?7 WHERE alias = ?1",
+            params![alias, costs.bwlimit_kbps, costs.idle_shutdown_min, costs.idle_poll_hours, cmd, data.stream_cache, data.drive_remote],
         )?;
         Ok(())
     }
@@ -264,6 +347,17 @@ impl Db {
         };
         Ok(())
     }
+}
+
+/// `current` with the keys of `patch` that it has replaced
+fn merged<T: Serialize + serde::de::DeserializeOwned>(current: &T, patch: &Map<String, Value>) -> Result<T> {
+    let Value::Object(mut merged) = serde_json::to_value(current)? else { bail!("not a struct") };
+    for (k, v) in patch {
+        if let Some(slot) = merged.get_mut(k) {
+            *slot = v.clone();
+        }
+    }
+    Ok(serde_json::from_value(Value::Object(merged))?)
 }
 
 /// How long a check may take (the first connection of a proxied host, e.g. Colab's, is slow)
@@ -452,5 +546,30 @@ mod tests {
         let expected = Costs { bwlimit_kbps: Some(500), shutdown_cmd: Some(vec!["colab".into(), "stop".into()]), ..Default::default() };
         assert_eq!((h.costs, h.gpus), (expected, Some(2)), "merged; only cost keys");
         assert!(db.delete_host("gpu1").unwrap() && db.hosts().unwrap().is_empty());
+    }
+
+    /// A colab host names its session; the data keys merge like the cost keys
+    #[test]
+    fn colab_hosts_and_data_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        db.add_host("c", "/content/expmgr", None, &BTreeMap::new()).unwrap();
+        assert!(db.set_kind("c", Kind::Colab, None, None).unwrap_err().to_string().contains("--session"));
+        assert!(db.set_kind("c", Kind::Ssh, Some("s"), None).is_err(), "a session only for colab");
+        assert!(db.set_kind("c", Kind::Colab, Some("-x"), None).is_err());
+        db.set_kind("c", Kind::Colab, Some("pf-train"), Some("T4")).unwrap();
+        db.update_host("c", &HostChange { colab_gpu: Some("A100".into()), ..Default::default() }).unwrap();
+        let patch = |v: Value| db.patch_host_costs("c", v.as_object().unwrap());
+        patch(json!({"stream_cache": "/content/drive/cache", "drive_remote": "expmgr-drive:expmgr"})).unwrap();
+        patch(json!({"bwlimit_kbps": 9})).unwrap();
+        for bad in [json!({"stream_cache": "rel"}), json!({"drive_remote": "no-colon"}), json!({"drive_remote": "-o:x"}), json!({"stream_cache": "/a b"})] {
+            assert!(patch(bad.clone()).is_err(), "{bad}");
+        }
+        let h = db.host("c").unwrap().unwrap();
+        assert_eq!((h.kind, h.colab_session.as_deref(), h.colab_gpu.as_deref()), (Kind::Colab, Some("pf-train"), Some("A100")));
+        assert_eq!((h.costs.bwlimit_kbps, h.data.drive_remote.as_deref()), (Some(9), Some("expmgr-drive:expmgr")), "merged");
+        patch(json!({"drive_remote": null})).unwrap();
+        assert_eq!(db.host("c").unwrap().unwrap().data.drive_remote, None, "null clears it");
+        assert_eq!(serde_json::to_value(&h).unwrap()["kind"], "colab");
     }
 }
