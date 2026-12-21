@@ -188,12 +188,16 @@ async fn ensure_master(_alias: &str) -> Result<()> {
 /// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
 /// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
 fn plain_remote_path(path: &str) -> Result<&str> {
-    let plain = path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b));
-    if !plain || !path.starts_with('/') {
+    if !is_plain_path(path) || !path.starts_with('/') {
         bail!("the path {path:?} on the host is not plain (letters, digits and /._-+@=, only): choose a workdir and \
                experiment names of these characters (`expmgr host set <alias> --workdir ...`)");
     }
     Ok(path)
+}
+
+/// Whether a path on a host has only the characters that rsync and git take unquoted (see `plain_remote_path`)
+pub fn is_plain_path(path: &str) -> bool {
+    path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b))
 }
 
 /// How long a file transfer may take (a checkpoint of a few GB over a slow link)

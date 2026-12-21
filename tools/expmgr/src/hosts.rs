@@ -48,6 +48,10 @@ pub fn validate_workdir(workdir: &str) -> Result<()> {
     if !workdir.starts_with('/') || workdir.chars().any(char::is_control) {
         bail!("workdir {workdir:?} must be an absolute path on the host without control characters, e.g. /nvme/expmgr");
     }
+    // What rsync and git take unquoted: refused here rather than at the first start on the host
+    if !crate::ssh::is_plain_path(workdir) {
+        bail!("workdir {workdir:?} may hold letters, digits and /._-+@=, only (rsync and git take it unquoted), e.g. /nvme/expmgr");
+    }
     let rest = workdir.trim_matches('/');
     let drive = rest.len() == 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.ends_with(':');
     if rest.is_empty() || drive {
@@ -298,7 +302,7 @@ mod tests {
         let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
         db.add_host("gpu1", "/nvme/expmgr", Some(4), &BTreeMap::new()).unwrap();
         assert!(db.add_host("gpu1", "/other", None, &BTreeMap::new()).unwrap_err().to_string().contains("exists"));
-        let refused = [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("local", "/w"), ("gpu2", "rel"), ("gpu2", "/a\nb")];
+        let refused = [("-oProxyCommand=x", "/w"), ("a b", "/w"), ("local", "/w"), ("gpu2", "rel"), ("gpu2", "/a\nb"), ("gpu2", "/my work"), ("gpu2", "/w/$HOME"), ("gpu2", "/w/ä")];
         let refused = refused.into_iter().chain([("gpu2", "/"), ("gpu2", "//"), ("gpu2", "/c:/"), ("gpu2", "/C:")]);
         for (alias, workdir) in refused {
             assert!(db.add_host(alias, workdir, None, &BTreeMap::new()).is_err(), "{alias} {workdir}");
