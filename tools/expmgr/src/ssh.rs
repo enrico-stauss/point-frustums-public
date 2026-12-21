@@ -367,7 +367,7 @@ fn copy_like_rsync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Res
     let tmp = dst.with_file_name(format!(".{}.expmgr-tmp", dst.file_name().unwrap_or_default().to_string_lossy()));
     std::fs::copy(src, &tmp)?;
     std::fs::File::options().write(true).open(&tmp)?.set_modified(std::fs::metadata(src)?.modified()?)?;
-    std::fs::rename(&tmp, dst)
+    crate::files::rename_retrying(&tmp, dst)
 }
 
 /// rsync with `--partial` or `--partial-dir` in its args: a transfer the connection dropped (Colab's bridge does on long ones) goes on
