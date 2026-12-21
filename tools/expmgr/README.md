@@ -459,8 +459,8 @@ A Colab runtime as a host, started and stopped with the Colab CLI (`uv tool inst
 
 ```sh
 expmgr host add colab1 --kind colab --session pf1 --gpu T4 --workdir /content/expmgr --drive-remote expmgr-drive:
-expmgr host start colab1     # colab new -s pf1 --gpu T4 (billed per hour), then Drive mounted there
-expmgr host stop colab1      # Drive unmounted, its token and credentials deleted there, then colab stop -s pf1
+expmgr host start colab1     # colab new -s pf1 --gpu T4 (billed per hour), then rclone and the Drive remote there
+expmgr host stop colab1      # stream cache to Drive, token and credentials deleted there, colab stop -s pf1
 ```
 
 The ssh alias stays yours, in `~/.ssh/config`:
@@ -477,11 +477,12 @@ Host colab1
   (`colab sessions`, cached 15 s) before every new connection to a colab host and opens none to a session that is not
   running; an open shared connection needs no check. A missing session means its runs are lost (not unreachable).
   Runtimes start only by `host start` (also the Hosts page) or by a recovery under the restart policy below.
-- **Drive** (with `--drive-remote`): an rclone remote of this machine for one Drive folder, mounted on the runtime at
-  `/content/drive` with `rclone mount` (VFS cache `full`, 20 GB, in the workdir); rclone is installed there if missing.
-  The remote's config, with its token, goes on stdin into `<workdir>/.expmgr-secrets/rclone.conf` (0700/0600; never on
-  Drive, never in a command line or log) and is deleted at `host stop`. A training waits ("waiting for Drive …") until
-  the mount shows. Setup once:
+- **Drive** (with `--drive-remote`): an rclone remote of this machine for one Drive folder, which the runtime copies to
+  and from with rclone (installed there if missing); nothing is mounted (a FUSE mount ends a Colab runtime within
+  seconds). The remote's config, with its token, goes on stdin into `<workdir>/.expmgr-secrets/rclone.conf`
+  (0700/0600; never on Drive, never in a command line or log) and is deleted at `host stop`. A training waits ("waiting
+  for Drive …") until the runtime has both. This machine lists the run's Drive folder with its own rclone (`lsjson`).
+  Setup once:
 
   ```sh
   brew install rclone
@@ -489,22 +490,25 @@ Host colab1
   # a browser window asks for your Google account once; drive.file: rclone sees only files it created
   ```
 
-- **Stream cache on Drive**: the adapter's `[adapter.stream]` keys (`streaming_cache_dir`, `streaming_cache_size`) are
-  set in the host's config copy: `/content/drive/cache` with Drive (else `<workdir>/cache`, or `--stream-cache`), sized
-  to keep every chunk. A later runtime reads the chunks from Drive instead of the bucket.
+- **Stream cache kept on Drive**: the adapter's `[adapter.stream]` keys (`streaming_cache_dir`,
+  `streaming_cache_size`) are set in the host's config copy: `<workdir>/cache` (or `--stream-cache`), sized to keep every
+  chunk. With Drive, each prepare first copies `cache/` from the Drive folder into it (`rclone copy`: what is there is
+  skipped); while trainings run, the chunks not changed for 2 minutes (no `*.lock`, `*.tmp`, `*.partial` or `*.bin.*`
+  file of a download) go back to Drive every 10 minutes, and all of them at `host stop`. A later runtime reads the
+  chunks from its disk instead of the bucket.
 - **Checkpoints on Drive**: each complete checkpoint (the adapter's rule; never the rolling one) is copied from the run
   directory in /content to `experiments/<group>/<name>/run/` in the Drive folder with `rclone copyto` (a file appears
   there only whole). The store and the log stay in /content and are synced here as on every host.
 - **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`): a lost run is queued first,
   a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per run), Drive is
-  mounted, and it resumes from the newest checkpoint kept on Drive, else from the newest one pulled here. The store
+  connected, its stream cache copied back, and it resumes from the newest checkpoint kept on Drive, else from the newest one pulled here. The store
   here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
   after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
   on the experiment.
 - **Idle stop**: `--idle-shutdown-min N` stops the runtime from this machine (`colab stop`) after N minutes without a
   training or a queued one for it; the on-host watchdog is off for colab hosts (a runtime cannot end its billing).
-- The Hosts page shows the session (running for how long), the Drive mount and the account's compute units
-  (`colab usage`, asked every minute) with Start/Stop buttons.
+- The Hosts page shows the session (running for how long), Drive (ready since, the cache's last copy) and the account's
+  compute units (`colab usage`, asked every minute) with Start/Stop buttons.
 - One `colab ssh` connection at a time (a second gets HTTP 429): one master connection per host carries every ssh,
   rsync and git push. Uploads through the bridge run at about 2.2 MB/s; rsync resumes dropped transfers.
 
@@ -519,6 +523,9 @@ credentials, 6 h, renewed at half their life while the run goes on). The parent 
 # 2. A Cloudflare API token (My Profile > API Tokens > Custom) with Account > Workers R2 Storage > Edit, for the account
 security add-generic-password -s expmgr-r2-mint -a <account_id>:<parent_access_key_id> -w   # prompts for token 2
 ```
+
+Cloudflare's docs do not name the permission the minting token needs; Workers R2 Storage > Edit is the best guess,
+checked at the first setup (map/temporary.md).
 
 On the host the credentials go on stdin into `<workdir>/.expmgr-secrets/r2-<hash>.json` (0600), read through an AWS
 profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the training gets only `AWS_CONFIG_FILE` and
@@ -659,8 +666,8 @@ All under `/api`, JSON unless noted:
 | GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, drive, usage, asked_at, error}` / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?, drive_remote?}` |
 | PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
-| POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed) and mount its Drive folder; `{started, session, drive}` |
-| POST | `/hosts/{alias}/stop` | a colab host: unmount Drive, delete its secrets there, stop the runtime (`colab stop`); refused while trainings run on it |
+| POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed) and give it access to its Drive folder; `{started, session, drive}` |
+| POST | `/hosts/{alias}/stop` | a colab host: copy its stream cache to Drive, delete its secrets there, stop the runtime (`colab stop`); refused while trainings run on it |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
