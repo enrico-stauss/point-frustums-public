@@ -143,6 +143,7 @@ export async function overviewTab(el, e) {
         toast(`Pulling ${b.dataset.pull}`);
         ckpts = await checkpoints();
         draw(e);
+        poll();
       } catch (err) { showError(err.message); }
     }));
     el.querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = async (ev) => {
@@ -163,17 +164,25 @@ export async function overviewTab(el, e) {
     };
   };
   draw(e);
-  // Also for a run on a host: its checkpoints come here by pulls
-  const onHost = ckpts.some((c) => c.where !== "local");
-  if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive || onHost || (e.jobs || []).some((j) => j.status === "running")) {
+  // Refreshed while the run or one of its jobs is active, or a pull of its checkpoints goes on (a Download starts it)
+  let cur = e;
+  let polling = false;
+  const live = () => ["running", "preparing", "stopping", "queued", "creating"].includes(cur.status) || cur.alive
+    || (cur.jobs || []).some((j) => j.status === "running") || ckpts.some((c) => c.pulling);
+  function poll() {
+    if (polling) return;
+    polling = true;
     every(5000, async () => {
+      // Idle once nothing goes on (an ended run whose pulls are done) until the next Download
+      if (!live()) return;
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
       ckpts = await checkpoints();
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
-      if (fresh.status !== e.status && !hasTypedInput(el)) route(); else draw(fresh);
+      if (fresh.status !== e.status && !hasTypedInput(el)) route(); else { cur = fresh; draw(fresh); }
     });
   }
+  if (live()) poll();
 }
 
 // Config: a foldable tree compared with the group's baseline (or any experiment), and the editor
