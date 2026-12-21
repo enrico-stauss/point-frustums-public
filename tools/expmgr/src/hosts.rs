@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::db::{Db, now};
 use crate::ssh::Transport;
@@ -27,6 +27,38 @@ pub struct Host {
     pub last_status: Option<Value>,
     /// Set for the build of the extension there (besides TORCH_CUDA_ARCH_LIST from `cuda_arch`), e.g. FORCE_CUDA=1
     pub build_env: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub costs: Costs,
+}
+
+/// What bounds a host's cost: the bandwidth of a pull, and the idle watchdog (off without `idle_shutdown_min`)
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Costs {
+    /// rsync's --bwlimit of a pull (KiB/s); None: unlimited
+    pub bwlimit_kbps: Option<i64>,
+    /// The watchdog shuts the host down after this many minutes without a training of expmgr ...
+    pub idle_shutdown_min: Option<i64>,
+    /// ... and this many hours without a poll of the server (None: 2)
+    pub idle_poll_hours: Option<f64>,
+    /// How it shuts the host down (argv; None: `sudo shutdown -h now`)
+    pub shutdown_cmd: Option<Vec<String>>,
+}
+
+impl Costs {
+    fn validate(&self) -> Result<()> {
+        let positive = |what: &str, v: Option<f64>| match v {
+            Some(v) if !(v.is_finite() && v > 0.0) => bail!("{what} {v}: give a positive number, or null for the default"),
+            _ => Ok(()),
+        };
+        positive("bwlimit_kbps", self.bwlimit_kbps.map(|v| v as f64))?;
+        positive("idle_shutdown_min", self.idle_shutdown_min.map(|v| v as f64))?;
+        positive("idle_poll_hours", self.idle_poll_hours)?;
+        if let Some(argv) = &self.shutdown_cmd {
+            let ok = !argv.is_empty() && argv.iter().all(|a| !a.is_empty() && !a.chars().any(char::is_control));
+            ensure!(ok, "shutdown_cmd {argv:?}: give the command's words, e.g. [\"sudo\", \"shutdown\", \"-h\", \"now\"]");
+        }
+        Ok(())
+    }
 }
 
 /// An alias goes to ssh as its destination: a leading '-' would be read as an option. `local` is the id of the
@@ -78,7 +110,8 @@ fn validate_gpus(gpus: Option<i64>) -> Result<()> {
     }
 }
 
-const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env";
+const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
+                       idle_poll_hours, shutdown_cmd";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -90,6 +123,12 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         last_seen: r.get(4)?,
         last_status: status.and_then(|s| serde_json::from_str(&s).ok()),
         build_env: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        costs: Costs {
+            bwlimit_kbps: r.get(7)?,
+            idle_shutdown_min: r.get(8)?,
+            idle_poll_hours: r.get(9)?,
+            shutdown_cmd: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()),
+        },
     })
 }
 
@@ -131,6 +170,25 @@ impl Db {
         let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env) \
                    WHERE alias = ?1";
         Ok(self.conn.execute(sql, params![alias, workdir, gpus.is_some(), gpus.flatten(), env])? > 0)
+    }
+
+    /// Change the cost keys `patch` names (null: back to the default), keep the others
+    pub fn patch_host_costs(&self, alias: &str, patch: &Map<String, Value>) -> Result<()> {
+        let host = self.host(alias)?.with_context(|| format!("no host named {alias}; add it with `expmgr host add {alias}`"))?;
+        let Value::Object(mut merged) = serde_json::to_value(&host.costs)? else { unreachable!("a struct") };
+        for (k, v) in patch {
+            if let Some(slot) = merged.get_mut(k) {
+                *slot = v.clone();
+            }
+        }
+        let costs: Costs = serde_json::from_value(Value::Object(merged)).context("the host's cost keys")?;
+        costs.validate()?;
+        let cmd = costs.shutdown_cmd.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE hosts SET bwlimit_kbps = ?2, idle_shutdown_min = ?3, idle_poll_hours = ?4, shutdown_cmd = ?5 WHERE alias = ?1",
+            params![alias, costs.bwlimit_kbps, costs.idle_shutdown_min, costs.idle_poll_hours, cmd],
+        )?;
+        Ok(())
     }
 
     pub fn delete_host(&self, alias: &str) -> Result<bool> {
@@ -320,6 +378,15 @@ mod tests {
         let h = db.host("gpu1").unwrap().unwrap();
         assert_eq!((h.workdir.as_str(), h.gpus, h.cuda_arch.as_deref()), ("/nvme/expmgr", Some(2), Some("7.5")));
         assert!(h.last_seen.is_some() && h.last_status.unwrap()["error"] == "unreachable");
+        let patch = |v: Value| db.patch_host_costs("gpu1", v.as_object().unwrap());
+        patch(json!({"bwlimit_kbps": 500, "idle_shutdown_min": 30})).unwrap();
+        patch(json!({"idle_shutdown_min": null, "shutdown_cmd": ["colab", "stop"], "gpus": 9})).unwrap();
+        for bad in [json!({"bwlimit_kbps": 0}), json!({"idle_poll_hours": -1.0}), json!({"shutdown_cmd": []})] {
+            assert!(patch(bad.clone()).is_err(), "{bad}");
+        }
+        let h = db.host("gpu1").unwrap().unwrap();
+        let expected = Costs { bwlimit_kbps: Some(500), shutdown_cmd: Some(vec!["colab".into(), "stop".into()]), ..Default::default() };
+        assert_eq!((h.costs, h.gpus), (expected, Some(2)), "merged; only cost keys");
         assert!(db.delete_host("gpu1").unwrap() && db.hosts().unwrap().is_empty());
     }
 }

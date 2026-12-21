@@ -343,3 +343,120 @@ def test_ckpts_skips_vanished_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "stat", flaky_stat)
     found = remote.ckpts(str(tmp_path))["ckpts"]
     assert [c["rel"] for c in found] == ["keep.ckpt"]
+
+
+@pytest.mark.parametrize(
+    ("busy", "idle_s", "silent_s", "expected"),
+    [
+        (False, 30 * 60, 2 * 3600, True),  # idle and no poll for long enough
+        (True, 30 * 60, 2 * 3600, False),  # a training runs
+        (False, 29 * 60, 2 * 3600, False),  # not idle long enough
+        (False, 30 * 60, 2 * 3600 - 1, False),  # the server polled lately (the Mac is on)
+        (False, 0, 0, False),
+    ],
+)
+def test_the_watchdog_shuts_down_only_idle_and_unpolled(busy, idle_s, silent_s, expected):
+    """Ensure that the watchdog decides on shutdown only with no training for N minutes and no poll for H hours"""
+    now = 1_000_000.0
+    assert remote.should_shut_down(now, busy, now - idle_s, now - silent_s, idle_min=30, poll_hours=2) is expected
+
+
+def _age(path, seconds: float) -> None:
+    t = time.time() - seconds
+    os.utime(path, (t, t))
+
+
+def test_the_watchdog_runs_the_hosts_command_when_idle(tmp_path):
+    """Ensure that a check runs the configured command once the host is idle and unpolled, and nothing without a config
+    or while a training of expmgr runs"""
+    workdir, marker = str(tmp_path), tmp_path / "shut-down"
+    assert agent("watchdog", "--workdir", workdir) == {"shutdown": False, "configured": False}
+    command = json.dumps([sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"])
+    with open(tmp_path / remote.WATCHDOG, "w", encoding="utf-8") as fp:
+        json.dump({"idle_min": 1, "poll_hours": 1, "command": json.loads(command)}, fp)
+    agent("status", "--dir", str(tmp_path / "experiments"), "--polled", str(tmp_path / remote.POLLED))
+    assert agent("watchdog", "--workdir", workdir)["shutdown"] is False, "polled just now"
+    for name in (remote.WATCHDOG, remote.POLLED):
+        _age(tmp_path / name, 2 * 3600)
+
+    run = tmp_path / "experiments" / "g" / "n" / "run"
+    agent(
+        "launch",
+        "--cwd",
+        str(tmp_path),
+        "--log",
+        str(run / "run.log"),
+        "--",
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+    )
+    assert agent("watchdog", "--workdir", workdir)["shutdown"] is False, "a training runs"
+    assert (tmp_path / remote.BUSY).exists()
+    agent("stop", "--pid", str(remote._read_json(str(run / remote.RECORD))["pid"]), "--signal", "KILL", "--group")
+    wait_for(lambda: not agent("status", "--dir", str(run))["dirs"][str(run)]["alive"])
+    assert agent("watchdog", "--workdir", workdir)["shutdown"] is False, "idle for less than a minute"
+    _age(tmp_path / remote.BUSY, 120)
+    assert agent("watchdog", "--workdir", workdir)["shutdown"] is True
+    assert marker.exists()
+    assert "idle since" in (tmp_path / "watchdog.log").read_text(encoding="utf-8")
+
+
+def test_the_watchdog_is_installed_in_cron_once_and_turned_off(tmp_path, monkeypatch):
+    """Ensure that installing twice leaves one crontab line (the user's own lines kept), that turning the watchdog off
+    removes its config and its line, and that a crontab without the line is not written when it is off"""
+    table = ["0 3 * * * backup"]
+    writes = []
+
+    def fake_run(argv, **kwargs):
+        if argv == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(argv, 0, "\n".join(table) + "\n", "")
+        writes.append(kwargs["input"])
+        table[:] = kwargs["input"].splitlines()
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote.shutil, "which", lambda name: "/usr/bin/crontab")
+    monkeypatch.setattr(remote.subprocess, "run", fake_run)
+    for _ in range(2):
+        assert remote.watchdog_install(str(tmp_path), 30, 2, ["colab", "stop"]) == {"installed": "cron"}
+    assert table[0] == "0 3 * * * backup" and len(table) == 2 and table[1].endswith(f"# expmgr-watchdog {tmp_path}")
+    config = json.loads((tmp_path / remote.WATCHDOG).read_text(encoding="utf-8"))
+    assert config == {"idle_min": 30, "poll_hours": 2, "command": ["colab", "stop"]}
+    assert remote.watchdog_install(str(tmp_path), None, 2, []) == {"installed": None}
+    assert not (tmp_path / remote.WATCHDOG).exists()
+    assert table == ["0 3 * * * backup"], "its line removed, the user's kept"
+    written = len(writes)
+    assert remote.watchdog_install(str(tmp_path), None, 2, []) == {"installed": None}
+    assert len(writes) == written, "off already: the crontab is not written"
+
+
+def test_the_watchdog_loop_runs_once_and_stops_when_turned_off(tmp_path, monkeypatch):
+    """Ensure that without crontab one detached loop runs per workdir, that a pid the system reused for another
+    process is not taken for the loop, and that turning the watchdog off stops the loop"""
+    monkeypatch.setattr(remote.shutil, "which", lambda name: None)
+    workdir = str(tmp_path)
+    # Idle for a day and polled just now (the install): the loop never runs the command here
+    assert remote.watchdog_install(workdir, 24 * 60, 2, ["true"]) == {"installed": "loop"}
+    pid = json.loads((tmp_path / remote.WATCHDOG_PID).read_text(encoding="utf-8"))
+    try:
+        assert remote._watchdog_loop(workdir) == pid
+        assert remote.watchdog_install(workdir, 24 * 60, 2, ["true"]) == {"installed": "loop"}
+        assert json.loads((tmp_path / remote.WATCHDOG_PID).read_text(encoding="utf-8")) == pid, "no second loop"
+        (tmp_path / remote.WATCHDOG_PID).write_text(str(os.getpid()), encoding="utf-8")
+        assert remote._watchdog_loop(workdir) is None, "a live process that is not the loop"
+        (tmp_path / remote.WATCHDOG_PID).write_text(str(pid), encoding="utf-8")
+
+        assert remote.watchdog_install(workdir, None, 2, []) == {"installed": None}
+        deadline = time.time() + 10
+        while remote._pid_alive(pid) and time.time() < deadline:
+            # Reaped by this process, its parent
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            time.sleep(0.05)
+        assert not remote._pid_alive(pid)
+        assert not (tmp_path / remote.WATCHDOG_PID).exists() and not (tmp_path / remote.WATCHDOG).exists()
+    finally:
+        if remote._pid_alive(pid):
+            os.kill(pid, 9)

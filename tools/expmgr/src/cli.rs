@@ -84,7 +84,21 @@ pub enum ClientCommand {
     /// Stop a running experiment (the adapter's stop signal, SIGINT by default), or take a queued one back to draft
     Stop { name: String },
     /// Continue an interrupted, failed or stopped training from its newest checkpoint (first in the queue)
-    Resume { name: String },
+    Resume {
+        name: String,
+        /// Resume here (`local`) from the newest checkpoint pulled from its host, e.g. when the host is gone
+        #[arg(long)]
+        on: Option<String>,
+    },
+    /// Copy a run's checkpoints (last, best, all or a path of `checkpoints`) and TensorBoard files from its host into
+    /// its local run directory, in the background
+    Pull {
+        name: String,
+        #[arg(long)]
+        ckpt: Option<String>,
+        #[arg(long)]
+        tb: bool,
+    },
     /// Start an interrupted, failed or stopped training over: its run is kept aside, the experiment is a draft again
     Restart { name: String },
     /// Show the queue, or set its order (all queued experiments, in the new order)
@@ -614,7 +628,13 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
-            ClientCommand::Resume { name } => print(&c.send("POST", &format!("/api/experiments/{}/resume", id_path(&name)), None)?),
+            ClientCommand::Resume { name, on } => {
+                let on = on.map(|o| format!("?on={}", enc(&o))).unwrap_or_default();
+                print(&c.send("POST", &format!("/api/experiments/{}/resume{on}", id_path(&name)), None)?)
+            }
+            ClientCommand::Pull { name, ckpt, tb } => {
+                print(&c.send("POST", &format!("/api/experiments/{}/pull", id_path(&name)), Some(json!({"ckpt": ckpt, "tb": tb})))?)
+            }
             ClientCommand::Restart { name } => print(&c.send("POST", &format!("/api/experiments/{}/restart", id_path(&name)), None)?),
             ClientCommand::Queue { order } => {
                 if order.is_empty() {
@@ -778,7 +798,7 @@ mod tests {
             "new", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
-            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke",
+            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
         let names: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();

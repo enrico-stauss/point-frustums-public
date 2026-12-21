@@ -4,16 +4,23 @@ Standard library only, so it runs with the host's `python3` before any venv exis
 object on stdout.
 
     python3 remote.py launch --cwd C --log D/run.log [--env-stdin] -- argv...   {pid, pgid, boot_id, started}
-    python3 remote.py status [--disk W] --dir D...                {boot_id, disk_free, gpus[], dirs{D: {...}}}
+    python3 remote.py status [--disk W] [--polled F] --dir D...    {boot_id, disk_free, gpus[], dirs{D: {...}}}
     python3 remote.py snapshot --db SRC --out DST                  {bytes}
     python3 remote.py stop --pid P --signal TERM [--group]         {sent}
     python3 remote.py ckpts --dir D [--pattern P] [--directories]  {ckpts[{rel, bytes, mtime}]}
+    python3 remote.py watchdog-install --workdir W [--idle-min N --poll-hours H --command-json ARGV]  {installed}
+    python3 remote.py watchdog --workdir W [--loop]                {shutdown}
 
 A launch is detached (a new session, so it survives the SSH connection) and runs under a small supervisor that waits
 for it and writes its exit code to `D/.exit`, D being the directory of the log; `D/.expmgr-launch.json` records the
 launch (without the values of the variables `--env-stdin` read: `{"NAME": "value", ...}` on stdin, set for the training
 over the host's environment and kept off the command line, where `ps` shows them). So `status --dir D` tells "still running" from "exited with code N" from "lost" (no `.exit`, the process gone:
 killed with SIGKILL, or the host rebooted, which the boot id shows).
+
+The idle watchdog (opt-in per host) is a dead man's switch for a host that costs money while it idles: run every
+minute (cron, or a loop where there is no cron), it shuts the host down once no training of expmgr ran for N minutes
+AND the server has not polled for H hours (`status --polled` marks each poll), e.g. because the Mac is off. Many
+providers bill a stopped machine's disk, and some the machine itself: shutdown is not always the end of the bill.
 """
 
 from __future__ import annotations
@@ -279,8 +286,10 @@ def parse_nvidia_smi(text: str) -> list[dict]:
     return result
 
 
-def status(dirs: list[str], disk: str | None) -> dict:
+def status(dirs: list[str], disk: str | None, polled: str | None = None) -> dict:
     boot = boot_id()
+    if polled:
+        _touch(polled)
     return {
         "boot_id": boot,
         "disk_free": shutil.disk_usage(disk or (dirs[0] if dirs and os.path.isdir(dirs[0]) else ".")).free,
@@ -349,6 +358,127 @@ def ckpts(directory: str, pattern: str = "*.ckpt", directories: bool = False) ->
     return {"ckpts": sorted(found, key=lambda c: c["mtime"])}
 
 
+# --- idle watchdog --------------------------------------------------------------------------------------------------
+WATCHDOG = "watchdog.json"
+POLLED = ".expmgr-polled"
+BUSY = ".expmgr-busy"
+CRON_MARK = "# expmgr-watchdog"
+WATCHDOG_PID = ".expmgr-watchdog.pid"
+
+
+def _touch(path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "a", encoding="utf-8"):
+        os.utime(path)
+
+
+def should_shut_down(
+    now: float, busy: bool, last_busy: float, last_poll: float, idle_min: float, poll_hours: float
+) -> bool:
+    """Whether the host is idle: no training of expmgr for `idle_min` minutes and no poll for `poll_hours` hours"""
+    return not busy and now - last_busy >= idle_min * 60 and now - last_poll >= poll_hours * 3600
+
+
+def _busy(workdir: str) -> bool:
+    """Whether a training launched below `workdir` runs (its launch record, its process alive in this boot)"""
+    boot = boot_id()
+    experiments = os.path.join(workdir, "experiments")
+    for root, _, files in os.walk(experiments):
+        if RECORD in files and dir_status(root, boot)["alive"]:
+            return True
+    return False
+
+
+def watchdog(workdir: str) -> dict:
+    """One check: shut the host down if it is idle (the config's command); nothing without a config"""
+    config = _read_json(os.path.join(workdir, WATCHDOG))
+    if not config:
+        return {"shutdown": False, "configured": False}
+    installed = _mtime(os.path.join(workdir, WATCHDOG)) or time.time()
+    busy = _busy(workdir)
+    if busy:
+        _touch(os.path.join(workdir, BUSY))
+    last_busy = _mtime(os.path.join(workdir, BUSY)) or installed
+    last_poll = max(_mtime(os.path.join(workdir, POLLED)) or 0.0, installed)
+    now = time.time()
+    if not should_shut_down(now, busy, last_busy, last_poll, config["idle_min"], config["poll_hours"]):
+        return {"shutdown": False, "configured": True}
+    with open(os.path.join(workdir, "watchdog.log"), "a", encoding="utf-8") as fp:
+        fp.write(
+            f"{time.ctime(now)}: idle since {time.ctime(last_busy)}, last poll {time.ctime(last_poll)}: {config['command']}\n"
+        )
+    subprocess.run(config["command"], check=False, timeout=120)
+    return {"shutdown": True, "configured": True}
+
+
+def _command_line(pid: int) -> str:
+    """The command line of a running process ("" if it is gone): /proc on Linux, else ps"""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fp:
+            return fp.read().replace(b"\0", b" ").decode(errors="replace")
+    except FileNotFoundError:
+        if os.path.isdir("/proc/self"):
+            return ""
+    except OSError:
+        pass
+    ps = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return ps.stdout.strip()
+
+
+def _watchdog_loop(workdir: str) -> int | None:
+    """The pid of this workdir's watchdog loop if it runs: the pid file's process, if its command line is that loop's
+    (a pid the system reused for another process is not)"""
+    pid = _read_json(os.path.join(workdir, WATCHDOG_PID))
+    if not (isinstance(pid, int) and _pid_alive(pid)):
+        return None
+    line = _command_line(pid)
+    return pid if "watchdog" in line and "--loop" in line and workdir in line else None
+
+
+def _crontab_set(mark: str, line: str | None) -> None:
+    """Replace the crontab line ending in `mark` by `line` (None: remove it); the other lines are kept, and a crontab
+    without such a line is not written when there is nothing to add"""
+    listed = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
+    current = listed.stdout.splitlines() if listed.returncode == 0 else []
+    kept = [entry for entry in current if not entry.endswith(mark)]
+    if line is None and len(kept) == len(current):
+        return
+    subprocess.run(["crontab", "-"], input="\n".join([*kept, *([line] if line else [])]) + "\n", text=True, check=True)
+
+
+def watchdog_install(workdir: str, idle_min: float | None, poll_hours: float, command: list[str]) -> dict:
+    """Write the watchdog's config and make it run every minute: a crontab line, or a detached loop where there is no
+    crontab (e.g. in a container). None turns it off: the config, the crontab line and the loop go"""
+    path = os.path.join(workdir, WATCHDOG)
+    mark = f"{CRON_MARK} {workdir}"
+    has_cron = shutil.which("crontab") is not None
+    if idle_min is None:
+        if os.path.exists(path):
+            os.remove(path)
+        if has_cron:
+            _crontab_set(mark, None)
+        loop = _watchdog_loop(workdir)
+        if loop is not None:
+            os.kill(loop, signal.SIGTERM)
+        if os.path.exists(os.path.join(workdir, WATCHDOG_PID)):
+            os.remove(os.path.join(workdir, WATCHDOG_PID))
+        return {"installed": None}
+    os.makedirs(workdir, exist_ok=True)
+    _write_json(path, {"idle_min": idle_min, "poll_hours": poll_hours, "command": command})
+    if has_cron:
+        _crontab_set(
+            mark,
+            f"* * * * * {sys.executable} {os.path.abspath(__file__)} watchdog --workdir {workdir} >/dev/null 2>&1 {mark}",
+        )
+        return {"installed": "cron"}
+    if _watchdog_loop(workdir) is None:
+        loop = subprocess.Popen([sys.executable, os.path.abspath(__file__), "watchdog", "--workdir", workdir, "--loop"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)  # fmt: skip
+        _write_json(os.path.join(workdir, WATCHDOG_PID), loop.pid)
+    return {"installed": "loop"}
+
+
 def main(args: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="remote.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -364,6 +494,7 @@ def main(args: list[str] | None = None) -> int:
     p = sub.add_parser("status")
     p.add_argument("--dir", action="append", default=[], dest="dirs")
     p.add_argument("--disk", help="the directory whose file system's free space is reported (default the first --dir)")
+    p.add_argument("--polled", help="a file whose mtime marks this poll (the idle watchdog reads it)")
     p = sub.add_parser("snapshot")
     p.add_argument("--db", required=True)
     p.add_argument("--out", required=True)
@@ -375,6 +506,14 @@ def main(args: list[str] | None = None) -> int:
     p.add_argument("--dir", required=True)
     p.add_argument("--pattern", default="*.ckpt", help="the name of an entry (`*` and `?`)")
     p.add_argument("--directories", action="store_true", help="entries are directories: list the files in them")
+    p = sub.add_parser("watchdog")
+    p.add_argument("--workdir", required=True)
+    p.add_argument("--loop", action="store_true", help="check every minute while the config exists (no cron)")
+    p = sub.add_parser("watchdog-install")
+    p.add_argument("--workdir", required=True)
+    p.add_argument("--idle-min", type=float, help="minutes without a training; leave out to turn the watchdog off")
+    p.add_argument("--poll-hours", type=float, default=2.0)
+    p.add_argument("--command-json", default='["sudo", "shutdown", "-h", "now"]', help="the shutdown command (argv)")
     ns = parser.parse_args(args)
 
     argv = getattr(ns, "argv", [])
@@ -390,7 +529,14 @@ def main(args: list[str] | None = None) -> int:
             parser.error("--env-stdin: a JSON object of strings on stdin")
         result = launch(ns.cwd, ns.log, argv, env)
     elif ns.command == "status":
-        result = status(ns.dirs, ns.disk)
+        result = status(ns.dirs, ns.disk, ns.polled)
+    elif ns.command == "watchdog":
+        result = watchdog(ns.workdir)
+        while ns.loop and result["configured"] and not result["shutdown"]:
+            time.sleep(60)
+            result = watchdog(ns.workdir)
+    elif ns.command == "watchdog-install":
+        result = watchdog_install(ns.workdir, ns.idle_min, ns.poll_hours, json.loads(ns.command_json))
     elif ns.command == "snapshot":
         result = snapshot(ns.db, ns.out)
     elif ns.command == "stop":

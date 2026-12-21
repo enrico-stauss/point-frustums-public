@@ -242,9 +242,15 @@ fn start_placed(app: &std::sync::Arc<crate::app::App>, name: &str, q: &StartQuer
     Ok(Json(json!({"job": app.validate_job(&name, true)?})))
 }
 
-pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+pub(super) struct ResumeQuery {
+    /// Resume on this executor (`local`) from a pulled checkpoint
+    on: Option<String>,
+}
+
+pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ResumeQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    Ok(Json(json!({"checkpoint": app.resume(&name).await?})))
+    Ok(Json(json!({"checkpoint": app.resume(&name, q.on.as_deref()).await?})))
 }
 
 pub(super) async fn restart(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {

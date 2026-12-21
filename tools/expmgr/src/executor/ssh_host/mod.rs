@@ -95,6 +95,8 @@ pub struct SshHost {
     gpus: Option<i64>,
     cuda_arch: Option<String>,
     build_env: BTreeMap<String, String>,
+    /// The bandwidth of a fetch, the idle watchdog
+    costs: crate::hosts::Costs,
     /// What the last check found (GPU, driver, CUDA), for the run meta
     checked: Value,
     local: LocalPaths,
@@ -168,6 +170,7 @@ impl SshHost {
             gpus: h.gpus,
             cuda_arch: h.cuda_arch.clone(),
             build_env: h.build_env.clone(),
+            costs: h.costs.clone(),
             checked: h.last_status.clone().filter(|s| s.get("error").is_none()).unwrap_or(Value::Null),
             pylib_key: pylib_key(&local.pylib),
             local,
@@ -274,7 +277,8 @@ impl SshHost {
             dirs.sort();
             dirs
         };
-        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone()];
+        let polled = format!("{}/.expmgr-polled", self.workdir);
+        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone(), "--polled".into(), polled];
         args.extend(dirs.into_iter().flat_map(|d| ["--dir".to_string(), d]));
         let asked = self.now();
         self.due(asked)?;
@@ -348,7 +352,7 @@ impl SshHost {
         let snapshot = format!("{run_dir}/.expmgr-snapshot.db");
         self.agent(&["snapshot".into(), "--db".into(), format!("{run_dir}/metrics.db"), "--out".into(), snapshot.clone()]).await?;
         let mirror = local_dir.join(".remote").join("metrics.db");
-        self.host().await?.pull(&snapshot, &mirror).await?;
+        self.host().await?.pull(&snapshot, &mirror, None).await?;
         let (tmp, target) = (local_dir.join(".metrics.db.tmp"), local_dir.join("metrics.db"));
         // A store of some hundred MB: off the async threads
         tokio::task::spawn_blocking(move || {
@@ -501,12 +505,12 @@ impl Executor for SshHost {
         })
     }
 
-    /// Copied into the same place of the local run directory (rsync sends only what changed)
+    /// Copied into the same place of the local run directory (rsync sends only what changed), at the host's bandwidth
     fn fetch<'a>(&'a self, h: &'a Handle, rel: &'a str, local_dir: &'a Path) -> BoxFuture<'a, Result<PathBuf>> {
         Box::pin(async move {
             let id = h.id::<HostId>()?;
             let local = local_dir.join(rel);
-            self.host().await?.pull(&format!("{}/{rel}", id.run_dir), &local).await?;
+            self.host().await?.pull(&format!("{}/{rel}", id.run_dir), &local, self.costs.bwlimit_kbps).await?;
             Ok(local)
         })
     }
@@ -545,6 +549,7 @@ mod tests {
             last_seen: None,
             last_status: None,
             build_env: BTreeMap::new(),
+            costs: Default::default(),
         };
         let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
         let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
@@ -575,6 +580,7 @@ mod tests {
             last_seen: None,
             last_status: None,
             build_env: BTreeMap::new(),
+            costs: Default::default(),
         };
         let p = root.to_path_buf();
         let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };

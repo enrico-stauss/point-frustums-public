@@ -3141,7 +3141,8 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     wait_until("polled and synced", async || far.called("poll") > 0 && far.called("sync") > 0).await;
 
     let ckpts = h.get("/api/experiments/g/r/checkpoints").await;
-    assert_eq!(ckpts, json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true}]));
+    let listed = json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true, "where": "local", "pulling": false}]);
+    assert_eq!(ckpts, listed);
     let (status, body) = h.call(Method::POST, "/api/experiments/g/r/render", Some(json!({"ckpt": "run.log", "indices": "1"})), true).await;
     assert!(status == StatusCode::BAD_REQUEST && body.to_string().contains("not a checkpoint of g/r"), "{body}");
     for outside in ["../g/other/run.log", "/etc/passwd"] {

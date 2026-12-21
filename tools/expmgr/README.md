@@ -114,7 +114,8 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | `config_arg` | `--config {file}` | the arguments of one file |
 | `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
 | `path_keys` | *(none)* | config keys whose relative local paths resolve against the repository root at creation (so trainings run in a worktree read the repository's data and locks see absolute locations) |
-| `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`. Listing, storage and resume use it |
+| `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`; `rolling` names an entry rewritten in place during the run (a pull policy skips it). Listing, storage, pulls and resume use it |
+| `events` | `events.out.tfevents.*` | the TensorBoard event files a pull with `tb` brings from a host; none (`argv`) |
 | `resume_args`, `resume_env` | env `EXPMGR_RESUME = "{ckpt}"` | how a resume passes the checkpoint: `{ckpt}` (absolute path) or `{step}` |
 | `stop_signal` | `INT` | `INT`, `TERM` or `HUP`: asks the training to checkpoint and exit; SIGTERM and SIGKILL follow after the grace periods |
 | `members` | `MASTER_ADDR`, `MASTER_PORT`, `NODE_RANK` | variable names for a multi-process launch (`coordinator`, `port`, `count`, `id`): declared for the remote executor, not used yet |
@@ -415,6 +416,22 @@ shared/<name>                    what the links point to: put the host's .data-r
   answers again.
 - **Stop** sends the same escalation through `remote.py stop` to the training's process group. **Checkpoints** are
   listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
+- **Pulls** copy checkpoints (and with `tb` the adapter's `events` files) from the host into the same places of the
+  local run directory: `expmgr pull NAME --ckpt last|best|all|<path> [--tb]`, the Download button of the checkpoint list,
+  or `POST .../pull`. One pull per run at a time, in the background, rsync with `--partial-dir` at the host's
+  `--bwlimit-kbps`; a file appears only whole. The intent is stored first, so a server restart finishes it. `last` is the
+  newest complete entry other than the rolling one, `best` the other complete ones (Lightning's top-1). The option
+  `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run, `end` only at the end,
+  `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
+  best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
+- **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
+  (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here.
+- **Idle watchdog** (opt-in, `--idle-shutdown-min N`): prepare installs `remote.py watchdog` on the host (crontab, else a
+  detached loop; stdlib only). It runs the host's `--shutdown-cmd` (default `sudo shutdown -h now`, which needs
+  passwordless sudo) once no expmgr training ran for N minutes AND the server has not polled for `--idle-poll-hours`
+  (default 2). **On many providers a shut-down machine is still billed** (disks, reserved instances, stopped-but-kept
+  VMs): use the provider's own stop or delete command as `--shutdown-cmd` where that is what ends billing. Setting
+  `--idle-shutdown-min 0` turns it off at the next prepare (its config, crontab line and loop go).
 - A host with queued or running trainings cannot be removed. A host that does not answer is asked again after 15 s,
   then at doubling waits up to 5 min (every attempt may run your ProxyCommand), and from the start after an answer; it
   is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
@@ -424,7 +441,7 @@ shared/<name>                    what the links point to: put the host's .data-r
 
 - A runtime takes one `colab ssh` connection at a time and answers a second with HTTP 429: expmgr opens one master
   connection per host and sends every ssh, rsync and git push through it (Linux and macOS).
-- The bridge drops long transfers now and then; rsync runs with `--partial`, so the next attempt goes on from there.
+- The bridge drops long transfers now and then; rsync runs with `--partial-dir`, so the next attempt goes on from there.
   Uploads through it run at about 2.2 MB/s: a cold `uv sync` and the CUDA build take minutes, later prepares reuse the
   host's environment and extension caches.
 - An idle runtime is reclaimed: its runs become interrupted (a new boot) or lost with it.
@@ -443,7 +460,8 @@ expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NA
 expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local]   # --on: run it on a host (kept)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
 expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
-expmgr resume NAME                          # interrupted/failed/stopped: continue from the newest checkpoint
+expmgr resume NAME [--on local]             # interrupted/failed/stopped: continue from the newest checkpoint (--on local: a pulled one, host gone)
+expmgr pull NAME [--ckpt last|best|all|PATH] [--tb]   # a host's run: copy checkpoints (and event files) here in the background
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
 expmgr queue [NAME ...]                     # show / set the order
 expmgr hold ; expmgr continue [--resume]    # hold the queue / continue it (--resume: the interrupted trainings first)
@@ -463,6 +481,7 @@ expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; ex
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
+    # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 ```
 
@@ -513,7 +532,8 @@ All under `/api`, JSON unless noted:
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS` or `local`: where it runs, kept) |
 | POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
-| POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}` |
+| POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}`; `?on=local`: from the newest pulled checkpoint here (host gone) |
+| POST | `/experiments/{group}/{name}/pull` | `{ckpt: last\|best\|all\|<path>, tb?}`: copy a host run's checkpoints (and event files) here in the background → `{queued, pull}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
 | POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
 | GET | `/experiments/{group}/{name}/diff` | the code diff against its base |
@@ -521,7 +541,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
 | GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
 | GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |
-| GET | `/experiments/{group}/{name}/checkpoints` | its checkpoint entries (path, bytes, modified, step, complete) |
+| GET | `/experiments/{group}/{name}/checkpoints` | its checkpoint entries (path, bytes, modified, step, complete, `where`: remote/local/both, `pulling`) |
 | GET, DELETE | `/experiments/{group}/{name}/pointclouds` | the point cloud frames / delete those of `?tag=` |
 | DELETE | `/experiments/{group}/{name}/pointclouds/{id}` | delete one frame |
 | GET | `/experiments/{group}/{name}/pointclouds/{id}/points` | its points (zlib, `Content-Encoding: deflate`) |
@@ -556,8 +576,8 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?, build_env?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, build_env?}` (only those named change; `gpus: null` clears it; `build_env` replaces the set) / remove it (refused while it has queued or running trainings) |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`) / `{alias, workdir, gpus?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while it has queued or running trainings) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |

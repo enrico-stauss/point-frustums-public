@@ -1,7 +1,7 @@
 //! `expmgr host`: remote machines, by their alias in ~/.ssh/config (routes `/api/hosts`)
 
 use anyhow::Result;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 
 use super::{Client, enc, print};
@@ -20,6 +20,8 @@ pub enum HostCommand {
         /// A variable of the extension's build there, NAME=value (repeat it), e.g. FORCE_CUDA=1
         #[arg(long, value_parser = env_pair)]
         build_env: Vec<(String, String)>,
+        #[command(flatten)]
+        costs: CostArgs,
     },
     /// Change a host: only the options given change
     Set {
@@ -39,6 +41,8 @@ pub enum HostCommand {
         /// Forget the build variables
         #[arg(long)]
         clear_build_env: bool,
+        #[command(flatten)]
+        costs: CostArgs,
     },
     /// The hosts with what their last check found
     Ls,
@@ -48,15 +52,51 @@ pub enum HostCommand {
     Rm { alias: String },
 }
 
+/// The bandwidth of pulls and the idle watchdog; with `host set`, 0 (or an empty command) goes back to the default
+#[derive(Args)]
+pub struct CostArgs {
+    /// The bandwidth of a pull from the host, KiB/s
+    #[arg(long)]
+    bwlimit_kbps: Option<i64>,
+    /// Shut the host down after this many minutes without a training of expmgr (and --idle-poll-hours without a poll)
+    #[arg(long)]
+    idle_shutdown_min: Option<i64>,
+    /// The hours without a poll of this server before the watchdog shuts the host down (default 2)
+    #[arg(long)]
+    idle_poll_hours: Option<f64>,
+    /// How the watchdog shuts the host down, its words split at spaces (default "sudo shutdown -h now")
+    #[arg(long)]
+    shutdown_cmd: Option<String>,
+}
+
+impl CostArgs {
+    /// The keys given, a 0 or "" as null (the default)
+    fn into_body(self, body: &mut Map<String, Value>) {
+        let mut put = |k: &str, v: Option<Value>, unset: bool| {
+            if let Some(v) = v {
+                body.insert(k.into(), if unset { Value::Null } else { v });
+            }
+        };
+        put("bwlimit_kbps", self.bwlimit_kbps.map(|v| json!(v)), self.bwlimit_kbps == Some(0));
+        put("idle_shutdown_min", self.idle_shutdown_min.map(|v| json!(v)), self.idle_shutdown_min == Some(0));
+        put("idle_poll_hours", self.idle_poll_hours.map(|v| json!(v)), self.idle_poll_hours == Some(0.0));
+        let words = self.shutdown_cmd.as_deref().map(|c| c.split_whitespace().collect::<Vec<_>>());
+        put("shutdown_cmd", words.as_ref().map(|w| json!(w)), words.as_ref().is_some_and(Vec::is_empty));
+    }
+}
+
 impl HostCommand {
     pub(super) fn run(self, c: &Client) -> Result<()> {
         match self {
-            HostCommand::Add { alias, workdir, gpus, build_env } => {
+            HostCommand::Add { alias, workdir, gpus, build_env, costs } => {
                 let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
-                print(&c.send("POST", "/api/hosts", Some(json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env})))?)
+                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env});
+                costs.into_body(body.as_object_mut().expect("an object"));
+                print(&c.send("POST", "/api/hosts", Some(body))?)
             }
-            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env } => {
+            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, costs } => {
                 let mut body = Map::new();
+                costs.into_body(&mut body);
                 if let Some(w) = workdir {
                     body.insert("workdir".into(), json!(w));
                 }

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::Map;
+
 use super::*;
 use crate::hosts::{self, Host};
 use crate::ssh::Transport;
@@ -22,11 +24,19 @@ pub(super) struct HostBody {
     gpus: Option<i64>,
     #[serde(default)]
     build_env: BTreeMap<String, String>,
+    #[serde(flatten)]
+    costs: Map<String, Value>,
 }
 
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
     Ok(Json(blocking(move || {
-        app.db().add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
+        // One transaction: a refused cost key adds no host
+        let db = app.db();
+        let tx = db.conn.unchecked_transaction()?;
+        db.add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
+        db.patch_host_costs(&b.alias, &b.costs)?;
+        tx.commit()?;
+        drop(db);
         app.refresh_host(&b.alias, false)?;
         app.db().host(&b.alias)
     })
@@ -41,6 +51,9 @@ pub(super) struct HostPatch {
     gpus: Option<Option<i64>>,
     /// Replaces the whole set
     build_env: Option<BTreeMap<String, String>>,
+    /// The cost keys (`hosts::Costs`) it names
+    #[serde(flatten)]
+    costs: Map<String, Value>,
 }
 
 /// A key that is present, also as null, is Some (serde's `default` makes an omitted one None)
@@ -56,9 +69,14 @@ pub(super) async fn host_patch(
 ) -> ApiResult<Json<Host>> {
     let a = alias.clone();
     let host = blocking(move || {
-        if !app.db().update_host(&a, b.workdir.as_deref(), b.gpus, b.build_env.as_ref())? {
+        let db = app.db();
+        let tx = db.conn.unchecked_transaction()?;
+        if !db.update_host(&a, b.workdir.as_deref(), b.gpus, b.build_env.as_ref())? {
             return Ok(None);
         }
+        db.patch_host_costs(&a, &b.costs)?;
+        tx.commit()?;
+        drop(db);
         app.refresh_host(&a, false)?;
         app.db().host(&a)
     })

@@ -86,6 +86,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/images", get(images))
         .route("/experiments/{group}/{name}/images/{id}", get(image))
         .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
+        .route("/experiments/{group}/{name}/pull", post(pull))
         .route("/experiments/{group}/{name}/render", post(render))
         .route("/experiments/{group}/{name}/render-info", get(render_info))
         .route("/experiments/{group}/{name}/ledgers", get(ledgers_of).post(ledger_create))

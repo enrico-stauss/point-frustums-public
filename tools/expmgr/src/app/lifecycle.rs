@@ -485,18 +485,25 @@ impl App {
 
     /// Resume an interrupted, failed or stopped training from the newest checkpoint of its run: it is queued first and
     /// gets it as the adapter says (lightning-cli: EXPMGR_RESUME, continued in the same log directory by expmgr.launch).
-    /// Returns the checkpoint.
-    pub async fn resume(&self, name: &str) -> Result<String> {
+    /// Returns the checkpoint. `on` another executor than the run's (this machine: `local`) resumes there from the
+    /// newest checkpoint pulled into the run directory, e.g. when its host is gone
+    pub async fn resume(&self, name: &str, on: Option<&str>) -> Result<String> {
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
         let adapter = &self.manifest().adapter;
-        let ckpt = self
-            .newest_checkpoint(&e)
-            .await?
-            .with_context(|| format!("{name} has no complete checkpoint to resume from; restart it to train from the beginning"))?;
+        let moved = on.filter(|o| *o != e.executor);
+        if let Some(o) = moved {
+            ensure!(self.executors.get(o)?.runs_here(), "{name}: a pulled checkpoint resumes on this machine only (--on local)");
+        }
+        let newest = match moved {
+            Some(_) => Ok(adapter.checkpoints.newest(self.local_entries(&e).await)),
+            None => self.newest_checkpoint(&e).await,
+        };
+        let newest = newest.with_context(|| format!("{name}: its checkpoints; to resume here from a pulled one: `expmgr resume {name} --on local`"))?;
+        let ckpt = newest.with_context(|| format!("{name} has no complete checkpoint to resume from; restart it to train from the beginning"))?;
         ensure!(
             ckpt.step.is_some() || !adapter.resume_needs_step(),
             "{name}: the adapter resumes by step, but the checkpoint {} names none (see [adapter.checkpoints].step_after)",
@@ -505,7 +512,12 @@ impl App {
         let ckpt = ckpt.rel;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
         options["resume_from"] = json!(ckpt);
-        self.db().update(name, &[("options", options.to_string().into())])?;
+        let mut fields = vec![("options", options.to_string().into())];
+        if let Some(o) = moved {
+            // The run's handle is its old executor's: none until the launch there
+            fields.extend([("executor", s(o)), ("executor_state", null())]);
+        }
+        self.db().update(name, &fields)?;
         self.db().enqueue_front(name)?;
         self.forget_checkpoints(name);
         self.wake.notify_one();
