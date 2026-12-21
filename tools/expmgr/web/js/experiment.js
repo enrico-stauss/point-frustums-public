@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { action, copyBlock, metricLine, progressBlock, showError } from "./experiments.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
@@ -76,10 +76,30 @@ function dataBlock(ds) {
     ${Object.entries(d.splits || {}).map(([s, f]) => `<div>${esc(s)} <span class="mono" title="${esc(f)}">${fp(f)}</span> ${flag(d.current?.[s])}</div>`).join("")}</div>`).join("");
 }
 
+/* The run's checkpoints, newest first, and where each is: a run on a host has them there, here (pulled) or both; a
+   Download per complete entry that is on the host only */
+function ckptBlock(e, ckpts) {
+  if (!ckpts.length) return "";
+  const host = esc(e.executor || "the host");
+  const places = { local: "here", remote: `on ${host}`, both: `here and on ${host}` };
+  const size = (b) => (b >= 1e9 ? `${num(b / 1e9, 1)} GB` : b >= 1e6 ? `${num(b / 1e6, 1)} MB` : b >= 1e3 ? `${num(b / 1e3, 1)} kB` : `${b} B`);
+  const get = (c) => (c.pulling ? `<span class="faint small">pulling…</span>`
+    : `<button class="icon" data-pull="${esc(c.path)}" title="Copy it from ${host} into the run directory here (in the background)">Download</button>`);
+  const rows = [...ckpts].sort((a, b) => (b.modified || 0) - (a.modified || 0)).map((c) => `<tr>
+    <td><span class="mono small" style="word-break:break-all">${esc(c.path)}</span>${c.complete ? "" : ` <span class="faint small">(being written)</span>`}
+      <div class="faint small">${c.step != null ? `step ${c.step} · ` : ""}saved ${ago(c.modified)}</div></td>
+    <td class="n num small">${size(c.bytes)}</td>
+    <td class="small">${places[c.where] || esc(c.where)}${c.where === "remote" && c.complete ? `<div style="margin-top:4px">${get(c)}</div>` : ""}</td></tr>`).join("");
+  return `<div class="card section" style="padding:0"><h3 style="padding:12px 14px 0">Checkpoints</h3><div class="table-wrap"><table>
+    <thead><tr><th>Path</th><th class="n">Size</th><th>Where</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
+
 export async function overviewTab(el, e) {
   // The project's jobs that run on an experiment or one of its checkpoints; the producers of the point clouds and the
   // ledgers are started from their views (Point clouds tab, Duel)
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
+  const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
+  let ckpts = await checkpoints();
   const draw = (e) => {
     const p = e.progress;
     const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
@@ -113,9 +133,18 @@ export async function overviewTab(el, e) {
           ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
         </div></div>
       ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>` : ""}
+      ${ckptBlock(e, ckpts)}
       ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
       ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
     el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind], e.name)));
+    el.querySelectorAll("[data-pull]").forEach((b) => (b.onclick = async () => {
+      try {
+        await api(`/experiments/${ep(e.name)}/pull`, { method: "POST", json: { ckpt: b.dataset.pull } });
+        toast(`Pulling ${b.dataset.pull}`);
+        ckpts = await checkpoints();
+        draw(e);
+      } catch (err) { showError(err.message); }
+    }));
     el.querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = async (ev) => {
       ev.preventDefault();
       try { await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }); toast(`Cancelling job ${b.dataset.cancel}`); } catch (err) { showError(err.message); }
@@ -134,10 +163,13 @@ export async function overviewTab(el, e) {
     };
   };
   draw(e);
-  if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive || (e.jobs || []).some((j) => j.status === "running")) {
+  // Also for a run on a host: its checkpoints come here by pulls
+  const onHost = ckpts.some((c) => c.where !== "local");
+  if (["running", "preparing", "stopping", "queued", "creating"].includes(e.status) || e.alive || onHost || (e.jobs || []).some((j) => j.status === "running")) {
     every(5000, async () => {
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
+      ckpts = await checkpoints();
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
       if (fresh.status !== e.status && !hasTypedInput(el)) route(); else draw(fresh);
     });

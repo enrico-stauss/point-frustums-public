@@ -65,6 +65,10 @@ enum Command {
         /// <repo>/training_logs/experiments)
         #[arg(long)]
         experiments: Option<PathBuf>,
+        /// A rehearsal of trainings on hosts: every host is a directory of this machine (its workdir), reached
+        /// without ssh, so that a host's runs, pulls and pages are tried out with no machine besides this one
+        #[arg(long, hide = true)]
+        hosts_local_root: Option<PathBuf>,
     },
     /// Pair a device (browser): a one-time code, valid for 10 minutes, with login links and a QR code
     Pair {
@@ -112,7 +116,8 @@ async fn run() -> Result<()> {
         settings
     };
     match args.command {
-        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments } => {
+        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+            settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
                 std::fs::create_dir_all(&p)?;
                 settings.state = expmgr::files::canonicalize(&p)?;
