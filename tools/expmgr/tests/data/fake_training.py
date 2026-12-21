@@ -7,7 +7,8 @@ survives (a hung teardown); FAKE_RESUME names the checkpoint it continues from. 
 `ckpt/rolling.ckpt` at every step; it writes one TensorBoard event file, `tb/events.out.tfevents.fake`.
 
 A config of `key: value` lines (YAML's flat form, each value JSON or a plain string) stands for a stream's: the fake
-prints its `cache_dir` and `cache_size`, and, under an AWS profile (tests/colab.rs), runs the profile's
+prints its `cache_dir` and `cache_size` and how many chunks the cache had, writes a chunk
+(`stream/chunk-N.bin`, with the `.lock` file litdata leaves) with each checkpoint, and, under an AWS profile (tests/colab.rs), runs the profile's
 `credential_process` and prints the expiry of what it got (never the keys).
 
     python fake_training.py <config: JSON, or key: value lines>
@@ -57,8 +58,13 @@ def credentials() -> None:
 
 def main() -> int:
     config = load(sys.argv[1])
+    chunks = None
     if "cache_dir" in config:
         print(f"stream cache {config['cache_dir']} size {config.get('cache_size')}", flush=True)
+    if config.get("cache_dir"):
+        chunks = os.path.join(config["cache_dir"], "stream")
+        os.makedirs(chunks, exist_ok=True)
+        print(f"cache had {sum(n.endswith('.bin') for n in os.listdir(chunks))} chunks", flush=True)
     if os.environ.get("AWS_PROFILE"):
         credentials()
     for name in config.get("ignore", []):
@@ -87,6 +93,10 @@ def main() -> int:
         if step % config["every"] == 0:
             with open(os.path.join(run, "ckpt", f"step={step}.ckpt"), "w", encoding="utf-8") as fp:
                 fp.write(str(step))
+            if chunks:
+                for name in (f"chunk-{step}.bin", f"chunk-{step}.bin.lock"):
+                    with open(os.path.join(chunks, name), "w", encoding="utf-8") as fp:
+                        fp.write(str(step))
         time.sleep(config["sleep"])
     store.close()
     print("done", flush=True)
