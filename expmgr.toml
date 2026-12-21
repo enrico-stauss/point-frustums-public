@@ -24,6 +24,10 @@ uv_groups = ["ndk"]
 [adapter]
 path_keys = ["streaming_data_root", "data_root", "streaming_cache_dir"]
 
+[adapter.checkpoints]
+# The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: no pull policy copies it
+rolling = "rolling.ckpt"
+
 [worktree]
 # Machine specific files of the main checkout (ignored by git), symlinked into every experiment worktree
 link = [".data-root.yaml"]
