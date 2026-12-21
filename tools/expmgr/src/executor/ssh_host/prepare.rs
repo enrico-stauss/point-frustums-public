@@ -48,6 +48,23 @@ impl Venv {
     }
 }
 
+/// Where the host caches the extension: per source key, GPU architecture, environment (lock and Python) and, when the
+/// host has one, its build env (`FORCE_CUDA=1` builds another extension than none)
+fn ext_cache(workdir: &str, key: &str, cuda_arch: Option<&str>, env: &str, build_env: &std::collections::BTreeMap<String, String>) -> String {
+    use sha2::Digest;
+    let arch = cuda_arch.map_or("cpu".to_string(), |a| format!("sm{}", a.replace(';', "_")));
+    let mut dir = format!("{workdir}/ext/{key}-{arch}-{env}");
+    if !build_env.is_empty() {
+        let mut hash = sha2::Sha256::new();
+        for (k, v) in build_env {
+            hash.update(format!("{k}={v}\0").as_bytes());
+        }
+        let short: String = hash.finalize().iter().take(4).map(|b| format!("{b:02x}")).collect();
+        dir = format!("{dir}-env{short}");
+    }
+    dir
+}
+
 /// `major.minor` of an interpreter (`python -c ...`), None if it does not run or prints something else
 pub(super) async fn python_version(python: &Path) -> Option<String> {
     let code = "import sys; print('%d.%d' % sys.version_info[:2])";
@@ -237,9 +254,8 @@ mkdir -p "$1""#;
     /// The extension from the host's cache of its sources, GPU architecture and environment (a new uv.lock may bring
     /// another torch, whose ABI the build depends on), else built in the worktree and cached
     async fn build_extension(&self, log: &mut BuildLog, l: &Layout, b: &crate::executor::BuildSpec, map: &Mapper) -> Result<()> {
-        let arch = self.cuda_arch.as_deref().map_or("cpu".to_string(), |a| format!("sm{}", a.replace(';', "_")));
         let env = l.venv.as_ref().map_or("python3", |v| v.abi.as_str());
-        let cache = format!("{}/ext/{}-{arch}-{env}", self.workdir, b.key);
+        let cache = ext_cache(&self.workdir, &b.key, self.cuda_arch.as_deref(), env, &self.build_env);
         let cached = self.host().await?.run(&["test".into(), "-f".into(), format!("{cache}/.expmgr-complete")], STEP_TIMEOUT).await?.ok;
         // `$3` unquoted: the artifact's file name pattern
         let copy = r#"found=0; for f in "$1"/$3; do [ -e "$f" ] || continue; mkdir -p "$2"; cp "$f" "$2/"; found=1; done
@@ -294,6 +310,18 @@ mod tests {
         ];
         assert!(dirs.iter().all(|d| *d != v.dir), "{dirs:?}");
         assert_eq!(Venv::new("/w", lock, Some("3.14"), &[]).abi, v.abi);
+    }
+
+    /// Another build env (added, changed or removed) is another cached extension; without one the name stays as before
+    #[test]
+    fn the_extension_cache_follows_the_build_env() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let none = ext_cache("/w", "k1", Some("7.5"), "lock-py3.14", &env(&[]));
+        assert_eq!(none, "/w/ext/k1-sm7.5-lock-py3.14");
+        let forced = ext_cache("/w", "k1", Some("7.5"), "lock-py3.14", &env(&[("FORCE_CUDA", "1")]));
+        let other = ext_cache("/w", "k1", Some("7.5"), "lock-py3.14", &env(&[("FORCE_CUDA", "0")]));
+        assert!(forced.starts_with(&none) && forced != none && forced != other, "{forced} {other}");
+        assert_eq!(ext_cache("/w", "k1", Some("7.5"), "lock-py3.14", &env(&[("FORCE_CUDA", "1")])), forced, "stable");
     }
 
     #[tokio::test]
