@@ -406,7 +406,20 @@ shared/<name>                    what the links point to: put the host's .data-r
   answers again.
 - **Stop** sends the same escalation through `remote.py stop` to the training's process group. **Checkpoints** are
   listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
-- A host with queued or running trainings cannot be removed.
+- A host with queued or running trainings cannot be removed. A host that does not answer is asked again after 15 s,
+  then at doubling waits up to 5 min (every attempt may run your ProxyCommand), and from the start after an answer; it
+  is logged once when it stops answering and once when it answers again.
+
+**Colab as a host** (findings of the T4 test; P9 builds the session handling in):
+
+- A runtime takes one `colab ssh` connection at a time and answers a second with HTTP 429: expmgr opens one master
+  connection per host and sends every ssh, rsync and git push through it (Linux and macOS).
+- The bridge drops long transfers now and then; rsync runs with `--partial`, so the next attempt goes on from there.
+  Uploads through it run at about 2.2 MB/s: a cold `uv sync` and the CUDA build take minutes, later prepares reuse the
+  host's environment and extension caches.
+- An idle runtime is reclaimed: its runs become interrupted (a new boot) or lost with it.
+- The bridge creates a runtime for a session that is not running. Until P9, guard the ProxyCommand (a wrapper that
+  refuses a missing session) so that a poll of an unreachable host never starts a new, billed runtime.
 
 ## CLI (JSON output; for scripts and agents)
 

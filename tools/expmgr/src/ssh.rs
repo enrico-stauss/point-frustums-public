@@ -112,12 +112,22 @@ fn git_ssh_env() -> (&'static str, String) {
     ("GIT_SSH_COMMAND", ssh_command_line())
 }
 
+/// The ssh program (a test's fake in its thread)
+fn ssh_program() -> PathBuf {
+    #[cfg(test)]
+    if let Some(fake) = tests::FAKE_SSH.with(|f| f.borrow().clone()) {
+        return fake;
+    }
+    PathBuf::from("ssh")
+}
+
 /// The error of an ssh that could not connect or log in (exit 255)
 fn connect_error(alias: &str, stderr: &str) -> anyhow::Error {
+    let said = tail(stderr.trim(), 500);
+    let said = if said.is_empty() { "exit 255, no message from ssh or its ProxyCommand".to_string() } else { said.to_string() };
     anyhow::anyhow!(
-        "ssh {alias} failed ({}): make `ssh {alias} true` work without a prompt (the Host entry in ~/.ssh/config, \
-         its key in ssh-agent; BatchMode allows no password or passphrase)",
-        tail(stderr.trim(), 500)
+        "ssh {alias} failed ({said}): make `ssh {alias} true` work without a prompt (the Host entry in ~/.ssh/config, \
+         its key in ssh-agent; BatchMode allows no password or passphrase)"
     )
 }
 
@@ -132,19 +142,37 @@ async fn ensure_master(alias: &str) -> Result<()> {
     ensure_control_dir(&control_dir()).await?;
     let lock = OPENING.lock().unwrap().entry(alias.to_string()).or_default().clone();
     let _opening = lock.lock().await;
-    let ssh = |args: &[&str]| {
-        let mut cmd = tokio::process::Command::new("ssh");
-        cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let ssh = |options: &[String], args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(ssh_program());
+        cmd.args(options.iter().flat_map(|o| ["-o", o])).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
         cmd
     };
+    let options = ssh_options();
     // A running master answers on its socket, without a connection
-    if ssh(&["-O", "check", alias]).output().await.is_ok_and(|o| o.status.success()) {
+    if ssh(&options, &["-O", "check", alias]).output().await.is_ok_and(|o| o.status.success()) {
         return Ok(());
     }
     // `ssh alias true` becomes the master and stays (ControlPersist) after `true` ended
-    let open = tokio::time::timeout(Duration::from_secs(120), ssh(&[alias, "--", "true"]).output()).await;
+    let open = tokio::time::timeout(Duration::from_secs(120), ssh(&options, &[alias, "--", "true"]).output()).await;
     match open {
-        Ok(Ok(out)) if out.status.code() == Some(255) => Err(connect_error(alias, &String::from_utf8_lossy(&out.stderr))),
+        Ok(Ok(out)) if out.status.code() == Some(255) => {
+            // With ControlPersist ssh sends a ProxyCommand's stderr to /dev/null, and with it why the connection
+            // failed (e.g. "colab session ... is not running"): one connect without sharing says it. No master
+            // runs, so this is the only connection to the host
+            let plain: Vec<String> = ["BatchMode=yes"].iter().chain(&TIMEOUTS).map(|o| o.to_string()).chain(["ControlPath=none".into()]).collect();
+            let why = tokio::time::timeout(Duration::from_secs(120), ssh(&plain, &[alias, "--", "true"]).output()).await;
+            let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if let Ok(Ok(why)) = why {
+                if why.status.success() {
+                    return Ok(());
+                }
+                let why = String::from_utf8_lossy(&why.stderr).trim().to_string();
+                if !why.is_empty() && !stderr.contains(&why) {
+                    stderr = if stderr.is_empty() { why } else { format!("{why}\n{stderr}") };
+                }
+            }
+            Err(connect_error(alias, &stderr))
+        }
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(anyhow::Error::from(e).context(format!("starting ssh {alias}"))),
         Err(_) => bail!("connecting to {alias} did not end within 120 s; check that the host is up"),
@@ -176,7 +204,7 @@ impl Transport {
         let line = shell_line(argv);
         let mut cmd = match self {
             Transport::Ssh { alias } => {
-                let mut cmd = tokio::process::Command::new("ssh");
+                let mut cmd = tokio::process::Command::new(ssh_program());
                 cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args([alias.as_str(), "--", &line]);
                 cmd
             }
@@ -240,7 +268,7 @@ impl Transport {
             Transport::Ssh { alias } => {
                 let dst = plain_remote_path(dst)?;
                 self.run(&["mkdir".into(), "-p".into(), dst.into()], Duration::from_secs(60)).await?.check("mkdir on the host")?;
-                let mut args = vec!["-a".to_string(), "--delete".into()];
+                let mut args = vec!["-a".to_string(), "--delete".into(), "--partial".into()];
                 args.extend(rsync_shell());
                 args.extend(exclude.iter().map(|x| format!("--exclude={x}")));
                 args.extend([format!("{}/", src.display()), format!("{alias}:{dst}/")]);
@@ -267,7 +295,7 @@ impl Transport {
                 let probe = ["test".to_string(), "-d".into(), src.into()];
                 let dir = self.run(&probe, Duration::from_secs(60)).await?.ok;
                 let (src, dst) = if dir { (format!("{src}/"), format!("{}/", dst.display())) } else { (src.to_string(), dst.display().to_string()) };
-                let mut args = vec!["-az".to_string()];
+                let mut args = vec!["-az".to_string(), "--partial".into()];
                 args.extend(rsync_shell());
                 args.extend([format!("{alias}:{src}"), dst]);
                 ensure_master(alias).await?;
@@ -297,6 +325,8 @@ impl Transport {
     }
 }
 
+/// rsync with `--partial` in its args: a transfer the connection dropped (Colab's bridge does on long ones) goes on
+/// from the part it left at the next attempt
 async fn rsync(args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let cwd = std::env::temp_dir();
@@ -309,6 +339,34 @@ async fn rsync(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The ssh program of the commands made in this thread (a `#[tokio::test]` runs in one)
+        pub(super) static FAKE_SSH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A host that is not there: ssh exits 255 and, like with ControlPersist, a ProxyCommand's words reach only a
+    /// connection without sharing. The error says them
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_connect_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("ssh");
+        let script = r#"#!/bin/sh
+case "$*" in *ControlPersist*) exit 255;; esac
+echo "colab session pf-test is not running; not creating one" >&2
+exit 255
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE_SSH.with(|f| *f.borrow_mut() = Some(fake));
+        let ssh = Transport::Ssh { alias: "expmgr-test-fake".into() };
+        let err = ssh.run(&["true".to_string()], Duration::from_secs(30)).await.err().expect("no host").to_string();
+        FAKE_SSH.with(|f| *f.borrow_mut() = None);
+        assert!(err.contains("ssh expmgr-test-fake failed (colab session pf-test is not running; not creating one)"), "{err}");
+        assert!(connect_error("h", "").to_string().contains("(exit 255, no message from ssh or its ProxyCommand)"));
+    }
 
     fn args(cmd: &tokio::process::Command) -> Vec<String> {
         cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()

@@ -31,6 +31,7 @@ use crate::db::{Experiment, now};
 use crate::hosts::Host;
 use crate::ssh::Transport;
 
+mod backoff;
 mod prepare;
 
 /// How long a call of the agent may take
@@ -67,8 +68,10 @@ struct Watch {
     dirs: HashMap<String, f64>,
     /// The last status of the host: when it was asked for, and its answer
     last: Option<(f64, Value)>,
-    /// Since when the host does not answer
-    unreachable_since: Option<f64>,
+    /// Since when the host does not answer, and when to ask it again
+    backoff: backoff::Backoff,
+    /// Status requests that went to the host
+    attempts: u64,
     /// The `db_mtime` of each run directory whose store was copied last
     copied: HashMap<String, f64>,
 }
@@ -90,6 +93,8 @@ pub struct SshHost {
     status_lock: tokio::sync::Mutex<()>,
     /// Whether the server's Python package is on the host (checked once per executor)
     agent_ready: tokio::sync::Mutex<bool>,
+    /// The time (`db::now`; a test's own clock)
+    clock: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>,
     /// major.minor of the server's interpreter (the host's environment gets the same), None if it could not be read
     python_version: tokio::sync::OnceCell<Option<String>>,
 }
@@ -140,13 +145,30 @@ impl SshHost {
             status_lock: tokio::sync::Mutex::new(()),
             agent_ready: tokio::sync::Mutex::new(false),
             python_version: tokio::sync::OnceCell::new(),
+            clock: std::sync::Arc::new(now),
         }
     }
 
     /// The way to the host: every command and transfer of this executor goes through here, so that a check before
     /// any connection has one place (a Colab runtime must not be started by a routine poll: P9's session guard)
+    /// An unreachable host is asked again only when its backoff allows (by the status of a poll, which records it)
     async fn host(&self) -> Result<&Transport> {
+        self.due(self.now())?;
         Ok(&self.transport)
+    }
+
+    /// Whether the host may be asked at `t`: an error while its backoff waits
+    fn due(&self, t: f64) -> Result<()> {
+        let w = self.watch();
+        if !w.backoff.due(t) {
+            let since = t - w.backoff.since().unwrap_or(t);
+            bail!("host {} has not answered for {since:.0} s; next attempt in {:.0} s", self.alias, w.backoff.wait(t));
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
     }
 
     fn watch(&self) -> std::sync::MutexGuard<'_, Watch> {
@@ -209,24 +231,32 @@ impl SshHost {
                     return Ok(v.clone());
                 }
             }
-            w.dirs.retain(|_, t| now() - *t < WATCHED_FOR);
+            let t = self.now();
+            w.dirs.retain(|_, at| t - *at < WATCHED_FOR);
             let mut dirs: Vec<String> = w.dirs.keys().cloned().collect();
             dirs.sort();
             dirs
         };
         let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone()];
         args.extend(dirs.into_iter().flat_map(|d| ["--dir".to_string(), d]));
-        let asked = now();
+        let asked = self.now();
+        self.due(asked)?;
+        self.watch().attempts += 1;
         let answer = self.agent(&args).await;
         let mut w = self.watch();
         match &answer {
             Ok(v) => {
                 w.last = Some((asked, v.clone()));
-                w.unreachable_since = None;
+                if let Some(since) = w.backoff.succeeded() {
+                    tracing::info!("host {} answers again (after {:.0} s)", self.alias, asked - since);
+                }
             }
             Err(err) => {
-                tracing::warn!("host {}: {err:#}", self.alias);
-                w.unreachable_since.get_or_insert(asked);
+                if w.backoff.failed(asked) {
+                    tracing::warn!("host {} does not answer: {err:#} (asked again in {:.0} s, then less often)", self.alias, w.backoff.wait(asked));
+                } else {
+                    tracing::debug!("host {} still does not answer: {err:#} (next attempt in {:.0} s)", self.alias, w.backoff.wait(asked));
+                }
             }
         }
         answer
@@ -342,7 +372,7 @@ impl Executor for SshHost {
                 boot_id: started["boot_id"].as_str().unwrap_or_default().to_string(),
                 run_dir: run.clone(),
             };
-            self.watch().dirs.insert(run.clone(), now());
+            self.watch().dirs.insert(run.clone(), self.now());
             Handle::new(&self.alias, started["started"].as_f64().unwrap_or_else(now), id)
         })
     }
@@ -363,7 +393,7 @@ impl Executor for SshHost {
     fn poll<'a>(&'a self, h: &'a Handle) -> BoxFuture<'a, Poll> {
         Box::pin(async move {
             let Ok(id) = h.id::<HostId>() else { return Poll::single(RunState::Gone { exit: None }) };
-            let asked = now();
+            let asked = self.now();
             self.watch().dirs.insert(id.run_dir.clone(), asked);
             // The other runs of this tick register their directories first, so that one status serves them all
             tokio::task::yield_now().await;
@@ -371,7 +401,7 @@ impl Executor for SshHost {
                 // Every watched directory is in the status; one that is not is never taken for a lost run
                 Ok(status) if status["dirs"].get(&id.run_dir).is_some() => Self::state_of(&id, &status),
                 Ok(_) => RunState::Unreachable { since: asked },
-                Err(_) => RunState::Unreachable { since: self.watch().unreachable_since.unwrap_or(asked) },
+                Err(_) => RunState::Unreachable { since: self.watch().backoff.since().unwrap_or(asked) },
             })
         })
     }
@@ -391,7 +421,7 @@ impl Executor for SshHost {
             let known = self.watch().last.as_ref().map(|(_, v)| v["dirs"][&id.run_dir].clone()).filter(|d| d.is_object());
             let d = match known {
                 Some(d) => d,
-                None => self.status(now()).await?["dirs"][&id.run_dir].clone(),
+                None => self.status(self.now()).await?["dirs"][&id.run_dir].clone(),
             };
             self.sync_log(&format!("{}/run.log", id.run_dir), d["log_bytes"].as_u64().unwrap_or(0), local_dir).await?;
             if let Some(mtime) = d["db_mtime"].as_f64() {
@@ -458,6 +488,39 @@ impl SshHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that does not answer is asked 15 s after the first failure, then at doubling waits up to 5 min, however
+    /// often the scheduler polls; the polls in between answer Unreachable since the first failure without asking
+    #[tokio::test]
+    async fn an_unreachable_host_is_asked_less_and_less_often() {
+        let host = Host {
+            alias: "gone".into(),
+            workdir: "/w".into(),
+            gpus: None,
+            cuda_arch: None,
+            last_seen: None,
+            last_status: None,
+            build_env: BTreeMap::new(),
+        };
+        let missing = std::env::temp_dir().join("expmgr-test-no-such-host-root");
+        let local = LocalPaths { repo: missing.clone(), python: missing.clone(), pylib: missing.clone(), experiments: missing.clone() };
+        let mut x = SshHost::new(&host, Transport::Local { root: missing }, local);
+        let t = std::sync::Arc::new(Mutex::new(0.0));
+        let clock = t.clone();
+        x.clock = std::sync::Arc::new(move || *clock.lock().unwrap());
+        let handle = Handle::new("gone", 0.0, HostId { alias: "gone".into(), pid: 1, boot_id: "b".into(), run_dir: "/w/r".into() }).unwrap();
+        let mut asked_at = vec![];
+        for second in 1000..2000 {
+            *t.lock().unwrap() = second as f64;
+            let before = x.watch().attempts;
+            let state = x.poll(&handle).await.state;
+            assert_eq!(state, RunState::Unreachable { since: 1000.0 }, "at {second}");
+            if x.watch().attempts > before {
+                asked_at.push(second);
+            }
+        }
+        assert_eq!(asked_at, [1000, 1015, 1045, 1105, 1225, 1465, 1765]);
+    }
 
     #[test]
     fn boot_ids_of_linux_and_of_a_mac() {
