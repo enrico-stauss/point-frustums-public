@@ -102,6 +102,61 @@ fn ssh_command_line() -> String {
     std::iter::once("ssh".to_string()).chain(ssh_options().into_iter().flat_map(|o| ["-o".to_string(), o])).collect::<Vec<_>>().join(" ")
 }
 
+/// rsync's remote shell: expmgr's ssh, so a transfer goes through the host's master connection
+fn rsync_shell() -> [String; 2] {
+    ["-e".to_string(), ssh_command_line()]
+}
+
+/// git's ssh: expmgr's, so a push goes through the host's master connection
+fn git_ssh_env() -> (&'static str, String) {
+    ("GIT_SSH_COMMAND", ssh_command_line())
+}
+
+/// The error of an ssh that could not connect or log in (exit 255)
+fn connect_error(alias: &str, stderr: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ssh {alias} failed ({}): make `ssh {alias} true` work without a prompt (the Host entry in ~/.ssh/config, \
+         its key in ssh-agent; BatchMode allows no password or passphrase)",
+        tail(stderr.trim(), 500)
+    )
+}
+
+/// The host's master connection, opened once: every ssh, rsync and git of a host shares it (ControlMaster=auto
+/// alone does not suffice: commands that start together while there is no master each open their own connection,
+/// and a Colab runtime refuses a second one with HTTP 429). A lock per host orders the check and the opening
+#[cfg(unix)]
+async fn ensure_master(alias: &str) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static OPENING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    ensure_control_dir(&control_dir()).await?;
+    let lock = OPENING.lock().unwrap().entry(alias.to_string()).or_default().clone();
+    let _opening = lock.lock().await;
+    let ssh = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new("ssh");
+        cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        cmd
+    };
+    // A running master answers on its socket, without a connection
+    if ssh(&["-O", "check", alias]).output().await.is_ok_and(|o| o.status.success()) {
+        return Ok(());
+    }
+    // `ssh alias true` becomes the master and stays (ControlPersist) after `true` ended
+    let open = tokio::time::timeout(Duration::from_secs(120), ssh(&[alias, "--", "true"]).output()).await;
+    match open {
+        Ok(Ok(out)) if out.status.code() == Some(255) => Err(connect_error(alias, &String::from_utf8_lossy(&out.stderr))),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::Error::from(e).context(format!("starting ssh {alias}"))),
+        Err(_) => bail!("connecting to {alias} did not end within 120 s; check that the host is up"),
+    }
+}
+
+/// Windows' OpenSSH has no connection sharing: every command opens its own connection
+#[cfg(windows)]
+async fn ensure_master(_alias: &str) -> Result<()> {
+    Ok(())
+}
+
 /// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
 /// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
 fn plain_remote_path(path: &str) -> Result<&str> {
@@ -153,9 +208,8 @@ impl Transport {
 
     /// `run`, with stdout as the bytes it was (`Output::stdout` stays empty): a part of a file cut at any byte
     pub async fn run_raw(&self, argv: &[String], timeout: Duration) -> Result<(Output, Vec<u8>)> {
-        #[cfg(unix)]
-        if let Transport::Ssh { .. } = self {
-            ensure_control_dir(&control_dir()).await?;
+        if let Transport::Ssh { alias } = self {
+            ensure_master(alias).await?;
         }
         let what = argv.first().map_or("", String::as_str);
         let output = self.command(argv).output();
@@ -174,11 +228,7 @@ impl Transport {
         };
         // ssh exits 255 when it could not connect or log in (a remote command's own 255 is rare enough to read so)
         if let (Transport::Ssh { alias }, Some(255)) = (self, result.code) {
-            bail!(
-                "ssh {alias} failed ({}): make `ssh {alias} true` work without a prompt (the Host entry in ~/.ssh/config, \
-                 its key in ssh-agent; BatchMode allows no password or passphrase)",
-                tail(result.stderr.trim(), 500)
-            );
+            return Err(connect_error(alias, &result.stderr));
         }
         Ok((result, out.stdout))
     }
@@ -190,9 +240,11 @@ impl Transport {
             Transport::Ssh { alias } => {
                 let dst = plain_remote_path(dst)?;
                 self.run(&["mkdir".into(), "-p".into(), dst.into()], Duration::from_secs(60)).await?.check("mkdir on the host")?;
-                let mut args = vec!["-a".to_string(), "--delete".into(), "-e".into(), ssh_command_line()];
+                let mut args = vec!["-a".to_string(), "--delete".into()];
+                args.extend(rsync_shell());
                 args.extend(exclude.iter().map(|x| format!("--exclude={x}")));
                 args.extend([format!("{}/", src.display()), format!("{alias}:{dst}/")]);
+                ensure_master(alias).await?;
                 rsync(&args).await
             }
             Transport::Local { .. } => {
@@ -215,7 +267,11 @@ impl Transport {
                 let probe = ["test".to_string(), "-d".into(), src.into()];
                 let dir = self.run(&probe, Duration::from_secs(60)).await?.ok;
                 let (src, dst) = if dir { (format!("{src}/"), format!("{}/", dst.display())) } else { (src.to_string(), dst.display().to_string()) };
-                rsync(&["-az".into(), "-e".into(), ssh_command_line(), format!("{alias}:{src}"), dst]).await
+                let mut args = vec!["-az".to_string()];
+                args.extend(rsync_shell());
+                args.extend([format!("{alias}:{src}"), dst]);
+                ensure_master(alias).await?;
+                rsync(&args).await
             }
             Transport::Local { .. } => {
                 let (src, dst) = (std::path::PathBuf::from(src), dst.to_path_buf());
@@ -228,9 +284,14 @@ impl Transport {
     }
 
     /// Where `git push` reaches a directory on the host, and the variables that make git's ssh use expmgr's options
-    pub fn git_remote(&self, path: &str) -> Result<(String, Vec<(&'static str, String)>)> {
+    /// (its master connection, open when this returns)
+    pub async fn git_remote(&self, path: &str) -> Result<(String, Vec<(&'static str, String)>)> {
         match self {
-            Transport::Ssh { alias } => Ok((format!("{alias}:{}", plain_remote_path(path)?), vec![("GIT_SSH_COMMAND", ssh_command_line())])),
+            Transport::Ssh { alias } => {
+                let url = format!("{alias}:{}", plain_remote_path(path)?);
+                ensure_master(alias).await?;
+                Ok((url, vec![git_ssh_env()]))
+            }
             Transport::Local { .. } => Ok((path.to_string(), vec![])),
         }
     }
@@ -268,6 +329,22 @@ mod tests {
         let n = 2 * options.len();
         assert_eq!(a[..n], options.iter().flat_map(|o| ["-o", o]).collect::<Vec<_>>()[..]);
         assert_eq!(a[n..], ["gpu1", "--", r"'echo' 'a b' 'it'\''s'"]);
+    }
+
+    /// rsync and git start ssh themselves: with the transport's options, so they share its master connection
+    #[test]
+    fn rsync_and_git_share_the_master_connection() {
+        let ssh = args(&Transport::Ssh { alias: "gpu1".into() }.command(&["true".to_string()]));
+        let transport_line = format!("ssh {}", ssh[..ssh.len() - 3].join(" "));
+        let [flag, rsync_line] = rsync_shell();
+        let (git_var, git_line) = git_ssh_env();
+        assert_eq!((flag.as_str(), git_var), ("-e", "GIT_SSH_COMMAND"));
+        assert_eq!(rsync_line, transport_line);
+        assert_eq!(git_line, transport_line);
+        #[cfg(unix)]
+        for option in ["ControlMaster=auto".to_string(), "ControlPersist=10m".into(), format!("ControlPath={}/%C", control_dir().display())] {
+            assert!(rsync_line.contains(&format!("-o {option}")), "{rsync_line}");
+        }
     }
 
     /// A socket path stays under the limit in the directory this machine uses and in the fallback of any user

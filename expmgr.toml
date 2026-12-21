@@ -14,6 +14,8 @@ module = "point_frustums"
 base_config = "configs/point_frustums.yaml"
 # Searched recursively for overlay configs (`*` and `?` within one path component)
 overlay_dirs = ["configs", "training_logs/configs*"]
+# The uv dependency groups a training needs on a host (ssh-host: `uv sync --group` each); ndk holds nuscenes-devkit
+uv_groups = ["ndk"]
 
 # What a training is (tools/expmgr/README.md, "The framework adapter"): point-frustums uses the defaults of
 # kind = "lightning-cli" (python -m expmgr.launch fit --config ..., *.ckpt checkpoints, resume via EXPMGR_RESUME, SIGINT),

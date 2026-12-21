@@ -93,7 +93,8 @@ state paths (`[project]`), the training module, base config and overlay director
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
 experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
-Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); every other key is optional and
+Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
+names the uv dependency groups a training's environment on a host needs (ssh-host). Every other key is optional and
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
@@ -382,8 +383,9 @@ needs `rsync`. Below its workdir it holds:
 repo.git                         the snapshot commits (refs/heads/exp/<group>/<name>), pushed with git over ssh
 experiments/<group>/<name>/code  a worktree at the launch's commit; manifest worktree.link entries -> shared/<name>
 experiments/<group>/<name>/run   the run directory (checkpoints stay here; a new run keeps the old one as run.<time>)
-venvs/<uv.lock blob>             uv sync --frozen --no-install-project (without uv.lock: the host's python3)
-ext/<build key>-sm<arch>         the [build] artifacts per source key and GPU architecture
+venvs/<lock>-py<X.Y>-<groups>    uv sync --frozen --no-install-project --python X.Y --group ...: X.Y of the server's
+                                 interpreter, the groups of [train] uv_groups (without uv.lock: the host's python3)
+ext/<build key>-sm<arch>-<env>   the [build] artifacts per source key, GPU architecture, lock and Python version
 pylib/<key>/expmgr               this server's Python package (launcher, logger, the agent remote.py)
 shared/<name>                    what the links point to: put the host's .data-root.yaml or data streams here
 ```
@@ -443,7 +445,8 @@ expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs,
 
 Hosts are reached with `ssh -o BatchMode=yes`; `ssh ALIAS true` must work without a prompt (key in ssh-agent). A dead
 host fails within ~30 s (`ConnectTimeout=30`, enough for a proxied first connect such as Colab's; `ServerAliveInterval=15`,
-`ServerAliveCountMax=4`). On Linux and macOS the connections are shared (ControlMaster, `ControlPersist=10m`), with
+`ServerAliveCountMax=4`). On Linux and macOS the connections are shared (ControlMaster, `ControlPersist=10m`; ssh, rsync
+and git alike, and one master per host is opened under a lock, since a Colab runtime takes one connection only), with
 their sockets in `$XDG_RUNTIME_DIR/expmgr-ssh/` on Linux and else in `/tmp/expmgr-<uid>/` (mode 0700, owned by you; a
 socket path must stay under 104 bytes); Windows' OpenSSH has no connection sharing, so there every command opens its
 own connection. The host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). The

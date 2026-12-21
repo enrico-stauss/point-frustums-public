@@ -22,8 +22,39 @@ pub(super) struct Layout {
     pub run: String,
     /// The interpreter of the run: the venv of the commit's `uv.lock`, else the host's `python3`
     pub python: String,
-    /// The blob of `uv.lock` at the commit (the venv's key), if it has one
-    pub lock: Option<String>,
+    /// The environment of the commit's `uv.lock`, if it has one
+    pub venv: Option<Venv>,
+}
+
+/// A uv environment on the host: `venvs/<key>`, one per lock, Python version and dependency groups
+pub(super) struct Venv {
+    pub dir: String,
+    /// The Python version (major.minor) uv installs, None: uv's choice
+    pub python: Option<String>,
+    pub groups: Vec<String>,
+    /// What the extension's ABI depends on: the lock (its torch) and the Python version
+    pub abi: String,
+}
+
+impl Venv {
+    fn new(workdir: &str, lock: &str, python: Option<&str>, groups: &[String]) -> Self {
+        let py = python.map_or("pyuv".to_string(), |v| format!("py{v}"));
+        let mut key = format!("{lock}-{py}");
+        if !groups.is_empty() {
+            key = format!("{key}-{}", groups.join("+"));
+        }
+        let abi = format!("{}-{py}", &lock[..12.min(lock.len())]);
+        Venv { dir: format!("{workdir}/venvs/{key}"), python: python.map(str::to_string), groups: groups.to_vec(), abi }
+    }
+}
+
+/// `major.minor` of an interpreter (`python -c ...`), None if it does not run or prints something else
+pub(super) async fn python_version(python: &Path) -> Option<String> {
+    let code = "import sys; print('%d.%d' % sys.version_info[:2])";
+    let out = crate::procs::run(&python.to_string_lossy(), &["-c", code], &std::env::temp_dir(), &[]).await.ok()?;
+    let v = out.stdout.trim().to_string();
+    let plain = out.ok && v.split('.').count() == 2 && v.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    plain.then_some(v)
 }
 
 /// Replaces the server's paths in a string by the host's: the longest that matches at a path boundary first (the
@@ -80,11 +111,15 @@ impl SshHost {
         let exp = format!("{}/experiments/{}", self.workdir, s.experiment);
         let lock = crate::git::git(&s.proc.cwd, &["rev-parse", "--verify", "-q", &format!("{}:uv.lock", s.commit)]).await?;
         let lock = lock.ok.then(|| lock.stdout.trim().to_string()).filter(|l| !l.is_empty());
-        let python = match &lock {
-            Some(key) => format!("{}/venvs/{key}/bin/python", self.workdir),
-            None => "python3".to_string(),
+        let venv = match &lock {
+            Some(lock) => {
+                let version = self.python_version.get_or_init(|| python_version(&self.local.python)).await;
+                Some(Venv::new(&self.workdir, lock, version.as_deref(), &s.uv_groups))
+            }
+            None => None,
         };
-        Ok(Layout { code: format!("{exp}/code"), run: format!("{exp}/run"), python, lock })
+        let python = venv.as_ref().map_or("python3".to_string(), |v| format!("{}/bin/python", v.dir));
+        Ok(Layout { code: format!("{exp}/code"), run: format!("{exp}/run"), python, venv })
     }
 
     /// The server's paths in a launch → the host's: the run directory, the worktree, the interpreter, the Python
@@ -131,7 +166,7 @@ impl SshHost {
         let repo = format!("{wd}/repo.git");
         self.step(log, "repository", r#"[ -d "$1" ] || git init -q --bare "$1""#, &[&repo]).await?;
         log.note("== push");
-        let (url, env) = self.host().await?.git_remote(&repo)?;
+        let (url, env) = self.host().await?.git_remote(&repo).await?;
         let refspec = format!("{}:refs/heads/exp/{}", s.commit, s.experiment);
         let env: Vec<(&str, String)> = env.into_iter().collect();
         let pushed = crate::procs::run("git", &["push", "-q", "--force", &url, &refspec], &s.proc.cwd, &env).await?;
@@ -149,13 +184,23 @@ for name; do mkdir -p "$(dirname "$code/$name")"; ln -sfn "$shared/$name" "$code
         args.extend(s.links.iter().map(String::as_str));
         self.step(log, "links", links, &args).await?;
 
-        match &l.lock {
-            Some(key) => {
-                let venv = format!("{wd}/venvs/{key}");
+        match &l.venv {
+            Some(venv) => {
+                // The arguments of uv sync after the code and the environment: the Python version, the groups
+                let mut args = vec![l.code.clone(), venv.dir.clone()];
+                match &venv.python {
+                    Some(v) => args.extend(["--python".to_string(), v.clone()]),
+                    None => log.note(&format!(
+                        "note: the Python version of {} could not be read: uv chooses the host's",
+                        self.local.python.display()
+                    )),
+                }
+                args.extend(venv.groups.iter().flat_map(|g| ["--group".to_string(), g.clone()]));
                 let sync = r#"if [ -f "$2/.expmgr-complete" ]; then echo "the environment $2 exists"; exit 0; fi
 command -v uv >/dev/null || { echo "uv is not installed on the host: install it (https://docs.astral.sh/uv/), then start again" >&2; exit 1; }
-cd "$1"; UV_PROJECT_ENVIRONMENT="$2" uv sync --frozen --no-install-project; touch "$2/.expmgr-complete""#;
-                self.step(log, "environment (uv sync --frozen)", sync, &[&l.code, &venv]).await?;
+cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-install-project "$@"; touch "$env/.expmgr-complete""#;
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                self.step(log, "environment (uv sync --frozen)", sync, &args).await?;
             }
             None => log.note("note: the commit has no uv.lock: the training runs with the host's python3"),
         }
@@ -193,7 +238,7 @@ mkdir -p "$1""#;
     /// another torch, whose ABI the build depends on), else built in the worktree and cached
     async fn build_extension(&self, log: &mut BuildLog, l: &Layout, b: &crate::executor::BuildSpec, map: &Mapper) -> Result<()> {
         let arch = self.cuda_arch.as_deref().map_or("cpu".to_string(), |a| format!("sm{}", a.replace(';', "_")));
-        let env = l.lock.as_deref().map_or("python3", |k| &k[..12.min(k.len())]);
+        let env = l.venv.as_ref().map_or("python3", |v| v.abi.as_str());
         let cache = format!("{}/ext/{}-{arch}-{env}", self.workdir, b.key);
         let cached = self.host().await?.run(&["test".into(), "-f".into(), format!("{cache}/.expmgr-complete")], STEP_TIMEOUT).await?.ok;
         // `$3` unquoted: the artifact's file name pattern
@@ -233,6 +278,31 @@ mkdir -p "$1""#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of the lock, the Python version or the groups makes another environment; the extension's key follows
+    /// the lock and Python only
+    #[test]
+    fn an_environment_per_lock_python_and_groups() {
+        let lock = "0123456789abcdef";
+        let v = Venv::new("/w", lock, Some("3.14"), &["ndk".to_string()]);
+        assert_eq!((v.dir.as_str(), v.abi.as_str()), ("/w/venvs/0123456789abcdef-py3.14-ndk", "0123456789ab-py3.14"));
+        let dirs = [
+            Venv::new("/w", lock, Some("3.15"), &["ndk".to_string()]).dir,
+            Venv::new("/w", lock, Some("3.14"), &[]).dir,
+            Venv::new("/w", lock, None, &["ndk".to_string(), "dev".to_string()]).dir,
+            Venv::new("/w", "fedcba", Some("3.14"), &["ndk".to_string()]).dir,
+        ];
+        assert!(dirs.iter().all(|d| *d != v.dir), "{dirs:?}");
+        assert_eq!(Venv::new("/w", lock, Some("3.14"), &[]).abi, v.abi);
+    }
+
+    #[tokio::test]
+    async fn the_python_version_of_an_interpreter() {
+        let python = std::env::var("EXPMGR_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+        let v = python_version(Path::new(&python)).await.expect("python3 runs here");
+        assert!(v.starts_with("3."), "{v}");
+        assert_eq!(python_version(Path::new("/nonexistent/python")).await, None);
+    }
 
     #[test]
     fn paths_map_at_boundaries_longest_first() {

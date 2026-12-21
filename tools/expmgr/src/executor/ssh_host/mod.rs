@@ -90,6 +90,8 @@ pub struct SshHost {
     status_lock: tokio::sync::Mutex<()>,
     /// Whether the server's Python package is on the host (checked once per executor)
     agent_ready: tokio::sync::Mutex<bool>,
+    /// major.minor of the server's interpreter (the host's environment gets the same), None if it could not be read
+    python_version: tokio::sync::OnceCell<Option<String>>,
 }
 
 /// The executor of a host: over ssh, or over `Local` where the settings say so (tests, rehearsals)
@@ -137,6 +139,7 @@ impl SshHost {
             watch: Mutex::default(),
             status_lock: tokio::sync::Mutex::new(()),
             agent_ready: tokio::sync::Mutex::new(false),
+            python_version: tokio::sync::OnceCell::new(),
         }
     }
 

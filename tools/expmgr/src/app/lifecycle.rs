@@ -283,6 +283,7 @@ impl App {
             configs: vec![self.config_path(e)?],
             files,
             links: self.manifest().worktree.link.clone(),
+            uv_groups: self.manifest().train.uv_groups.clone(),
             build,
         })
     }

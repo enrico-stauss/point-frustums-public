@@ -57,6 +57,8 @@ pub struct LaunchSpec {
     pub files: Vec<(String, String)>,
     /// The manifest's `worktree.link` entries (local: linked at creation)
     pub links: Vec<String>,
+    /// The uv dependency groups of the training's environment (`[train] uv_groups`), where the executor makes it
+    pub uv_groups: Vec<String>,
     /// The extension to build where the training runs (None: none, or the server built it in the worktree)
     pub build: Option<BuildSpec>,
 }
