@@ -106,10 +106,13 @@ impl App {
                  or `--on {ANY_REMOTE}`"
             );
         }
-        // Refused where it would run (for any-remote: on any host it might pick); the executor knows why
+        // Refused where it would run (for any-remote: on any enabled host, which it might pick); the executor knows why
         let refused = match on {
             "local" => None,
-            ANY_REMOTE => self.executors.all().iter().filter(|x| x.id() != "local").find_map(|x| x.refuses_trainings()),
+            ANY_REMOTE => {
+                let enabled: Vec<String> = self.db().hosts()?.into_iter().filter(|h| h.enabled).map(|h| h.alias).collect();
+                enabled.iter().filter_map(|a| self.executors.get(a).ok()).find_map(|x| x.refuses_trainings())
+            }
             _ => self.executors.get(on)?.refuses_trainings(),
         };
         if let Some(why) = refused {
