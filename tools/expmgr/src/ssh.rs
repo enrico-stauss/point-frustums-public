@@ -309,9 +309,11 @@ impl Transport {
         }
     }
 
-    /// Copy the file or directory `src` on the host to the local `dst` (a directory's files into `dst`). Over ssh with
-    /// rsync, which sends only what changed against a `dst` already there
-    pub async fn pull(&self, src: &str, dst: &std::path::Path) -> Result<()> {
+    /// Copy the file or directory `src` on the host to the local `dst` (a directory's files into `dst`), at most
+    /// `bwlimit_kbps` KiB/s. Over ssh with rsync, which sends only what changed against a `dst` already there. A file
+    /// appears at `dst` only whole: a dropped transfer leaves its part in `PARTIAL_DIR` next to it, where the next one
+    /// goes on from
+    pub async fn pull(&self, src: &str, dst: &std::path::Path, bwlimit_kbps: Option<i64>) -> Result<()> {
         match self {
             Transport::Ssh { alias } => {
                 let src = plain_remote_path(src)?;
@@ -321,18 +323,19 @@ impl Transport {
                 let probe = ["test".to_string(), "-d".into(), src.into()];
                 let dir = self.run(&probe, Duration::from_secs(60)).await?.ok;
                 let (src, dst) = if dir { (format!("{src}/"), format!("{}/", dst.display())) } else { (src.to_string(), dst.display().to_string()) };
-                let mut args = vec!["-az".to_string(), "--partial".into()];
+                let mut args = vec!["-az".to_string(), format!("--partial-dir={PARTIAL_DIR}")];
+                args.extend(bwlimit_kbps.map(|k| format!("--bwlimit={k}")));
                 args.extend(rsync_shell());
                 args.extend([format!("{alias}:{src}"), dst]);
                 ensure_master(alias).await?;
                 rsync(&args).await
             }
-            Transport::Local { .. } => {
-                let (src, dst) = (std::path::PathBuf::from(src), dst.to_path_buf());
+            Transport::Local { root } => {
+                let (src, dst) = (root.join(src), dst.to_path_buf());
                 if let Some(parent) = dst.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
-                tokio::task::spawn_blocking(move || crate::files::copy_tree(&src, &dst)).await?.context("copying from the host")
+                tokio::task::spawn_blocking(move || copy_like_rsync(&src, &dst)).await?.context("copying from the host")
             }
         }
     }
@@ -351,7 +354,23 @@ impl Transport {
     }
 }
 
-/// rsync with `--partial` in its args: a transfer the connection dropped (Colab's bridge does on long ones) goes on
+/// Where a pull keeps the part of a file whose transfer dropped (rsync's --partial-dir, next to the file): never a
+/// file of the run, so that a listing of the local copy finds only whole ones
+pub const PARTIAL_DIR: &str = ".expmgr-partial";
+
+/// `Local`'s pull as rsync -a does it: a file whole at once (a temporary name, then a rename) with its mtime, so that
+/// the local copy compares equal to the host's
+fn copy_like_rsync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        return crate::files::copy_tree(src, dst);
+    }
+    let tmp = dst.with_file_name(format!(".{}.expmgr-tmp", dst.file_name().unwrap_or_default().to_string_lossy()));
+    std::fs::copy(src, &tmp)?;
+    std::fs::File::options().write(true).open(&tmp)?.set_modified(std::fs::metadata(src)?.modified()?)?;
+    std::fs::rename(&tmp, dst)
+}
+
+/// rsync with `--partial` or `--partial-dir` in its args: a transfer the connection dropped (Colab's bridge does on long ones) goes on
 /// from the part it left at the next attempt
 async fn rsync(args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

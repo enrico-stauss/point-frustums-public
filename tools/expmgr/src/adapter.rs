@@ -53,6 +53,9 @@ pub struct Adapter {
     /// Arguments that pass a hardware placement (`{accelerator}`, `{devices}`, `{nodes}`, `{overlay}`: the overlay
     /// file the lightning-cli adapter writes)
     pub hardware_args: Vec<String>,
+    /// The name of a run's TensorBoard event files (`*` and `?`), which a pull with `tb` brings; empty: none
+    #[serde(default)]
+    pub events: String,
 }
 
 /// What a checkpoint of a run is (entries found below the run directory)
@@ -73,6 +76,10 @@ pub struct Checkpoints {
     /// Among entries of the same time (within 1 s), the one of this name is the newest (Lightning's `last.ckpt`)
     #[serde(default)]
     pub prefer: Option<String>,
+    /// The name of an entry overwritten in place every few minutes: no pull policy copies it (a pull that names it
+    /// does), and it is neither `last` nor `best` of a pull
+    #[serde(default)]
+    pub rolling: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -158,6 +165,7 @@ impl Adapter {
                     step_after: Some("step=".into()),
                     newest: Newest::Mtime,
                     prefer: Some("last.ckpt".into()),
+                    rolling: None,
                 },
                 resume_args: vec![],
                 resume_env: BTreeMap::from([("EXPMGR_RESUME".into(), "{ckpt}".into())]),
@@ -169,6 +177,7 @@ impl Adapter {
                     id: Some("NODE_RANK".into()),
                 },
                 hardware_args: strings(&["--config", "{overlay}"]),
+                events: "events.out.tfevents.*".into(),
             },
             Kind::Argv => Self {
                 kind,
@@ -184,12 +193,14 @@ impl Adapter {
                     step_after: None,
                     newest: Newest::Mtime,
                     prefer: None,
+                    rolling: None,
                 },
                 resume_args: vec![],
                 resume_env: BTreeMap::new(),
                 stop_signal: StopSignal::INT,
                 members: MemberEnv::default(),
                 hardware_args: vec![],
+                events: String::new(),
             },
         }
     }
@@ -401,7 +412,9 @@ impl Checkpoints {
         if self.pattern.is_empty() {
             return vec![];
         }
-        let files = crate::files::walk([run_dir.to_path_buf()], |p| self.directory || self.matches(p))
+        // Not the part of a file whose pull dropped
+        let whole = |p: &Path| !p.components().any(|c| c.as_os_str() == crate::ssh::PARTIAL_DIR);
+        let files = crate::files::walk([run_dir.to_path_buf()], |p| whole(p) && (self.directory || self.matches(p)))
             .into_iter()
             .map(|(path, meta)| (crate::files::rel_slash(&path, run_dir), meta.len(), crate::files::mtime(&meta)));
         self.entries(files, |entry, marker| run_dir.join(entry).join(marker).exists())
@@ -576,6 +589,7 @@ mod tests {
             step_after: Some("step_".into()),
             newest: Newest::Step,
             prefer: None,
+            rolling: None,
         };
         let found = dirs.list(run);
         assert_eq!(found.iter().map(|c| (c.rel.as_str(), c.bytes, c.complete)).collect::<Vec<_>>(), [("ckpt/step_10", 6, true), ("ckpt/step_20", 3, false)]);
