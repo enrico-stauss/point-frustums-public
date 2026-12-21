@@ -286,7 +286,7 @@ pub trait Executor: Send + Sync {
         None
     }
 
-    /// Why a training cannot be prepared there now, if it cannot (a colab host whose Drive is not mounted): the core
+    /// Why a training cannot be prepared there now, if it cannot (a colab host whose session does not run): the core
     /// waits, shows the reason and asks again, instead of failing the training
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async { None })
@@ -298,21 +298,10 @@ pub trait Executor: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Keep complete checkpoint entries (`rels`, of the run directory `local_dir` mirrors) where they outlive the
-    /// machine (a colab runtime's Drive), once each; the caller runs it beside the poll. Elsewhere nothing
-    fn keep<'a>(&'a self, _local_dir: &'a Path, _rels: Vec<String>, _rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    /// Remove what the server put on the machine for its trainings' access (a colab runtime's Drive mount and
-    /// secrets), before the machine stops
+    /// Remove what the server put on the machine for its trainings' access (a colab runtime's secrets), before the
+    /// machine stops
     fn release(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
-    }
-
-    /// The checkpoint entries kept that way, by the adapter's rule (none where nothing is kept)
-    fn kept<'a>(&'a self, _local_dir: &'a Path, _rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
-        Box::pin(async { Ok(vec![]) })
     }
 
     /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging

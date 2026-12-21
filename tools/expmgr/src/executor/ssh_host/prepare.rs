@@ -137,6 +137,12 @@ impl BuildLog {
 }
 
 impl SshHost {
+    /// Where the trainings cache the stream: the host's setting, else a colab runtime's own disk (`<workdir>/cache`)
+    fn stream_cache(&self) -> Option<String> {
+        let colab = || self.colab.as_ref().map(|_| format!("{}/cache", self.workdir));
+        self.data.stream_cache.clone().or_else(colab)
+    }
+
     pub(super) async fn layout(&self, s: &LaunchSpec) -> Result<Layout> {
         let exp = format!("{}/experiments/{}", self.workdir, s.experiment);
         let lock = crate::git::git(&s.proc.cwd, &["rev-parse", "--verify", "-q", &format!("{}:uv.lock", s.commit)]).await?;
@@ -297,8 +303,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         Ok(())
     }
 
-    /// A resume on a host that lacks its checkpoint (a new runtime after a recovery): the copy kept on Drive, else the
-    /// one pulled to the server; and the run's store, so that the resumed run continues its records
+    /// A resume on a host that lacks its checkpoint (a new runtime after a recovery): the one pulled to the server is
+    /// uploaded; and the run's store, so that the resumed run continues its records
     async fn upload_resume(&self, log: &mut BuildLog, s: &LaunchSpec, run: &str) -> Result<()> {
         let Some(ckpt) = s.resume.as_ref() else { return Ok(()) };
         let rel = ckpt.strip_prefix(&s.run_dir).context("the checkpoint is not in the run directory")?;
@@ -312,11 +318,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         if has(format!("{run}/{rel}")).await? {
             return Ok(());
         }
-        if self.restore_from_drive(&s.run_dir, &rel, run).await? {
-            log.note(&format!("== the checkpoint {rel} from Drive"));
-            return Ok(());
-        }
-        ensure!(ckpt.is_file(), "the checkpoint {rel} to resume from is neither on {}, on its Drive nor here", self.alias);
+        ensure!(ckpt.is_file(), "the checkpoint {rel} to resume from is neither on {} nor here", self.alias);
         log.note(&format!("== upload the checkpoint {rel}"));
         self.host().await?.push_file(ckpt, &format!("{run}/{rel}")).await
     }

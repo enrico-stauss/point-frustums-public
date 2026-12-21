@@ -168,7 +168,8 @@ impl App {
                 let state = app.poll(&e).await;
                 if matches!(state, RunState::Alive | RunState::Gone { .. }) {
                     match app.checkpoints(&e).await {
-                        Ok(listed) => app.pull_new(&e, &listed, state != RunState::Alive).await,
+                        Ok(listed) if state == RunState::Alive => app.pull_new(&e, &listed).await,
+                        Ok(_) => {}
                         Err(err) => tracing::warn!("{}: checkpoints: {err:#}", e.name),
                     }
                 }

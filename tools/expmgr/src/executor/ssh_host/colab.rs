@@ -33,26 +33,11 @@ pub fn session_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.is::<SessionMissing>())
 }
 
-/// The last Drive mount of a host's runtime, for the Hosts page (whether it is mounted now is checked on the host)
-#[derive(Clone, Debug, Default, serde::Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum Drive {
-    #[default]
-    Unknown,
-    Mounted { at: f64 },
-    Failed { error: String, at: f64 },
-}
-
 #[derive(Clone, Debug)]
 pub struct Colab {
     cli: PathBuf,
     pub session: String,
     gpu: Option<String>,
-    /// Where Drive is mounted on the runtime (`/content/drive`)
-    pub drive: String,
-    /// rclone here (the remote's config comes from it) and on the runtime
-    pub rclone: PathBuf,
-    pub host_rclone: String,
 }
 
 impl Colab {
@@ -61,9 +46,6 @@ impl Colab {
             cli: s.colab_cli.clone(),
             session: session.into(),
             gpu: gpu.map(str::to_string),
-            drive: s.colab_drive.trim_end_matches('/').to_string(),
-            rclone: s.rclone.clone(),
-            host_rclone: s.colab_rclone.clone(),
         }
     }
 

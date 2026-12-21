@@ -567,14 +567,13 @@ impl Db {
             )?;
         }
         // The host kind (`ssh`, or `colab`: a runtime started and stopped through the Colab CLI, its session and GPU),
-        // and how its trainings read data: the stream cache directory, and a colab host's Drive folder (rclone remote)
+        // and how its trainings read data: the stream cache directory
         if !self.has_column("hosts", "kind")? {
             self.conn.execute_batch(
                 "ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh';
                  ALTER TABLE hosts ADD COLUMN colab_session TEXT;
                  ALTER TABLE hosts ADD COLUMN colab_gpu TEXT;
-                 ALTER TABLE hosts ADD COLUMN stream_cache TEXT;
-                 ALTER TABLE hosts ADD COLUMN drive_remote TEXT;",
+                 ALTER TABLE hosts ADD COLUMN stream_cache TEXT;",
             )?;
         }
         self.migrate_groups()

@@ -50,14 +50,11 @@ pub enum Kind {
     Colab,
 }
 
-/// How a host's trainings read their data: where the stream's chunks are cached, and (colab) which Drive folder is
-/// mounted for that cache
+/// How a host's trainings read their data: where the stream's chunks are cached
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DataAccess {
     /// The training's stream cache directory on the host (the adapter's `stream` keys), sized to keep every chunk
     pub stream_cache: Option<String>,
-    /// A colab host's Drive folder as an rclone remote of this machine (`expmgr-drive:expmgr`), mounted at `host start`
-    pub drive_remote: Option<String>,
 }
 
 impl DataAccess {
@@ -68,18 +65,11 @@ impl DataAccess {
                 "stream_cache {p:?}: give an absolute path on the host of letters, digits and /._-+@=, only"
             );
         }
-        if let Some(r) = &self.drive_remote {
-            let (name, path) = r.split_once(':').unwrap_or(("", ""));
-            ensure!(
-                is_name(name) && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
-                "drive_remote {r:?}: give an rclone remote and folder of this machine, e.g. expmgr-drive:expmgr"
-            );
-        }
         Ok(())
     }
 }
 
-/// A name of letters, digits, '.', '_' and '-' (a session, a GPU, an rclone remote)
+/// A name of letters, digits, '.', '_' and '-' (a session, a GPU)
 fn is_name(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
@@ -232,7 +222,7 @@ pub fn validate_slots(alias: &str, slots: Option<i64>) -> Result<()> {
 }
 
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
-                       idle_poll_hours, shutdown_cmd, slots, enabled, kind, colab_session, colab_gpu, stream_cache, drive_remote";
+                       idle_poll_hours, shutdown_cmd, slots, enabled, kind, colab_session, colab_gpu, stream_cache";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -255,7 +245,7 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         kind: if r.get::<_, String>(13)? == "colab" { Kind::Colab } else { Kind::Ssh },
         colab_session: r.get(14)?,
         colab_gpu: r.get(15)?,
-        data: DataAccess { stream_cache: r.get(16)?, drive_remote: r.get(17)? },
+        data: DataAccess { stream_cache: r.get(16)? },
     })
 }
 
@@ -322,9 +312,9 @@ impl Db {
         data.validate()?;
         let cmd = costs.shutdown_cmd.as_ref().map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "UPDATE hosts SET bwlimit_kbps = ?2, idle_shutdown_min = ?3, idle_poll_hours = ?4, shutdown_cmd = ?5, stream_cache = ?6, \
-             drive_remote = ?7 WHERE alias = ?1",
-            params![alias, costs.bwlimit_kbps, costs.idle_shutdown_min, costs.idle_poll_hours, cmd, data.stream_cache, data.drive_remote],
+            "UPDATE hosts SET bwlimit_kbps = ?2, idle_shutdown_min = ?3, idle_poll_hours = ?4, shutdown_cmd = ?5, stream_cache = ?6 \
+             WHERE alias = ?1",
+            params![alias, costs.bwlimit_kbps, costs.idle_shutdown_min, costs.idle_poll_hours, cmd, data.stream_cache],
         )?;
         Ok(())
     }
@@ -560,16 +550,16 @@ mod tests {
         db.set_kind("c", Kind::Colab, Some("pf-train"), Some("T4")).unwrap();
         db.update_host("c", &HostChange { colab_gpu: Some("A100".into()), ..Default::default() }).unwrap();
         let patch = |v: Value| db.patch_host_costs("c", v.as_object().unwrap());
-        patch(json!({"stream_cache": "/content/drive/cache", "drive_remote": "expmgr-drive:expmgr"})).unwrap();
+        patch(json!({"stream_cache": "/content/cache"})).unwrap();
         patch(json!({"bwlimit_kbps": 9})).unwrap();
-        for bad in [json!({"stream_cache": "rel"}), json!({"drive_remote": "no-colon"}), json!({"drive_remote": "-o:x"}), json!({"stream_cache": "/a b"})] {
+        for bad in [json!({"stream_cache": "rel"}), json!({"stream_cache": "/a b"})] {
             assert!(patch(bad.clone()).is_err(), "{bad}");
         }
         let h = db.host("c").unwrap().unwrap();
         assert_eq!((h.kind, h.colab_session.as_deref(), h.colab_gpu.as_deref()), (Kind::Colab, Some("pf-train"), Some("A100")));
-        assert_eq!((h.costs.bwlimit_kbps, h.data.drive_remote.as_deref()), (Some(9), Some("expmgr-drive:expmgr")), "merged");
-        patch(json!({"drive_remote": null})).unwrap();
-        assert_eq!(db.host("c").unwrap().unwrap().data.drive_remote, None, "null clears it");
+        assert_eq!((h.costs.bwlimit_kbps, h.data.stream_cache.as_deref()), (Some(9), Some("/content/cache")), "merged");
+        patch(json!({"stream_cache": null})).unwrap();
+        assert_eq!(db.host("c").unwrap().unwrap().data.stream_cache, None, "null clears it");
         assert_eq!(serde_json::to_value(&h).unwrap()["kind"], "colab");
     }
 }

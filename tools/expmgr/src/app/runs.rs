@@ -11,8 +11,8 @@ pub(crate) fn run_log(run_dir: &Path) -> PathBuf {
 
 /// What to do when a run is lost (its process ended without shutting down: crash, reboot, a host that went away);
 /// `options.restart_policy`, A6 of the architecture. `none`: the run is interrupted and resumed by hand.
-/// `restart-from-checkpoint`: it is queued first and resumes from its newest checkpoint (kept on a colab host's Drive,
-/// else pulled here); a colab host's runtime is started for it, which the user opts into with this policy
+/// `restart-from-checkpoint`: it is queued first and resumes from its newest checkpoint pulled here
+/// (uploaded to the new machine); a colab host's runtime is started for it, which the user opts into with this policy
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {

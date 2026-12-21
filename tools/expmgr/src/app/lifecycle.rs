@@ -171,7 +171,7 @@ impl App {
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
         let resume = match e.options.get("resume_from").and_then(Value::as_str) {
             Some(c) => Some(run_dir.join(c)),
-            None if recovering => Some(run_dir.join(self.recovery_checkpoint(&e, x.as_ref(), &run_dir).await?)),
+            None if recovering => Some(run_dir.join(self.recovery_checkpoint(&e).await?)),
             None => None,
         };
         let spec = self.launch_spec(x.as_ref(), &e, &worktree, &run_dir, &commit, resume.as_deref(), build)?;

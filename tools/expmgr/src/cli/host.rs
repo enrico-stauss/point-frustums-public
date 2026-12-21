@@ -81,30 +81,24 @@ pub enum HostCommand {
     Check { alias: String },
     /// Remove a host
     Rm { alias: String },
-    /// Start a colab host's runtime (`colab new`, billed: compute units per hour) and mount its Drive folder
+    /// Start a colab host's runtime (`colab new`, billed: compute units per hour)
     Start { alias: String },
-    /// Stop a colab host's runtime (`colab stop`): Drive unmounted and its token and credentials deleted there first
+    /// Stop a colab host's runtime (`colab stop`): its R2 credentials deleted there first
     Stop { alias: String },
 }
 
 /// How the host's trainings read data; with `host set`, "" clears one
 #[derive(Args)]
 pub struct DataArgs {
-    /// The stream cache directory on the host, sized to keep every chunk (colab default: /content/drive/cache with a
-    /// Drive folder, else <workdir>/cache)
+    /// The stream cache directory on the host, sized to keep every chunk (colab default: <workdir>/cache)
     #[arg(long)]
     stream_cache: Option<String>,
-    /// A colab host's Drive folder as an rclone remote of this machine, e.g. expmgr-drive:expmgr (README: Colab)
-    #[arg(long)]
-    drive_remote: Option<String>,
 }
 
 impl DataArgs {
     fn into_body(self, body: &mut Map<String, Value>) {
-        for (k, v) in [("stream_cache", self.stream_cache), ("drive_remote", self.drive_remote)] {
-            if let Some(v) = v {
-                body.insert(k.into(), if v.is_empty() { Value::Null } else { json!(v) });
-            }
+        if let Some(v) = self.stream_cache {
+            body.insert("stream_cache".into(), if v.is_empty() { Value::Null } else { json!(v) });
         }
     }
 }

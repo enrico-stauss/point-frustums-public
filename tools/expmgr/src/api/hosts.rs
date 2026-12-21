@@ -80,12 +80,12 @@ pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>) 
     }
 }
 
-/// Start a colab host's runtime (billed) and mount its Drive folder
+/// Start a colab host's runtime (billed)
 pub(super) async fn host_start(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
     Ok(Json(app.host_start(&alias).await?))
 }
 
-/// Stop a colab host's runtime, its Drive token and credentials deleted first
+/// Stop a colab host's runtime, its R2 credentials deleted there first
 pub(super) async fn host_stop(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
     Ok(Json(app.host_stop(&alias).await?))
 }

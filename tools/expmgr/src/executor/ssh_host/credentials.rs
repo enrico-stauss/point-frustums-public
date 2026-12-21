@@ -6,6 +6,8 @@
 //! The files per scope (`r2-<hash>`): `.json` the credentials (0600), `.config` the profile (no secret), `.scope` the
 //! bucket, prefix and expiry. The launch's environment names the profile and its file only.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -16,6 +18,12 @@ use crate::r2::{Scope, TTL_SECONDS};
 /// The profile of the minted credentials in their config file
 const PROFILE: &str = "expmgr-r2";
 
+/// The directory of the host's secrets, in its workdir (on a colab runtime under /content)
+const SECRETS: &str = ".expmgr-secrets";
+
+/// A secret from stdin into `$1/$2`: the directory 0700, the file 0600, whole or not at all
+const WRITE_SECRET: &str = r#"umask 077; mkdir -p "$1" && chmod 700 "$1" && cat > "$1/.$2.tmp" && mv -f "$1/.$2.tmp" "$1/$2""#;
+
 /// The scope of a launch's stream: its root in the configs, if it is an `s3://` one
 fn scope_of(s: &LaunchSpec) -> Option<Scope> {
     let keys = s.stream.as_ref()?;
@@ -24,6 +32,23 @@ fn scope_of(s: &LaunchSpec) -> Option<Scope> {
 }
 
 impl SshHost {
+    pub(super) fn secrets_dir(&self) -> String {
+        format!("{}/{SECRETS}", self.workdir)
+    }
+
+    /// A secret file on the host, through stdin (never a command line): 0600 in the 0700 secrets directory
+    async fn write_secret(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let argv: Vec<String> = ["sh", "-c", WRITE_SECRET, "sh", &self.secrets_dir(), name].map(String::from).to_vec();
+        let (out, _) = self.host().await?.run_input(&argv, Some(bytes), super::AGENT_TIMEOUT).await?;
+        out.check(&format!("writing {name} into the secrets directory of {}", self.alias)).map(drop)
+    }
+
+    /// Delete the secrets directory on the host (the R2 credentials): before a colab runtime stops
+    pub(super) async fn forget_secrets(&self) -> Result<()> {
+        let argv = ["rm".to_string(), "-rf".into(), self.secrets_dir()];
+        self.host().await?.run(&argv, Duration::from_secs(60)).await?.check("deleting the secrets").map(drop)
+    }
+
     fn scope_file(&self, scope: &Scope, ext: &str) -> String {
         format!("{}/{}.{ext}", self.secrets_dir(), scope.key())
     }

@@ -94,21 +94,15 @@ function limits(h) {
   return parts.length ? `<dt>Limits</dt><dd>${parts.join(" · ")}</dd>` : "";
 }
 
-/* A colab host: its session, Drive, and the account's compute units, as the Colab CLI said last */
+/* A colab host: its session and the account's compute units, as the Colab CLI said last */
 function colabLines(h) {
   const c = h.colab;
   if (!c) return "";
   const session = c.session_running === null || c.session_running === undefined ? `<span class="faint">not asked yet</span>`
     : c.session_running ? `running${c.running_since ? ` for ${dur(now() - c.running_since)}` : ""}${h.colab_gpu ? ` · ${esc(h.colab_gpu)}` : ""}` : `<span class="faint">not running</span>`;
-  const d = c.drive || {};
-  const drive = !h.drive_remote ? `<span class="faint">none (stream cache on the runtime's disk)</span>`
-    : d.state === "mounted" ? `<span class="mono small">${esc(h.drive_remote)}</span> mounted ${ago(d.at)}`
-    : d.state === "failed" ? `<span class="err-ink">mount failed ${ago(d.at)}</span><div class="mono small faint" style="overflow-wrap:anywhere">${esc(String(d.error).slice(0, 300))}</div>`
-    : `<span class="mono small">${esc(h.drive_remote)}</span> <span class="faint">mounted at start</span>`;
   const u = c.usage || {};
   const units = Number.isFinite(u.balance) ? `${esc(u.balance)} units left${Number.isFinite(u.rate_per_hour) ? ` · <b>${esc(u.rate_per_hour)}/h</b> now` : ""}` : `<span class="faint">${c.error ? esc(c.error.slice(0, 200)) : "not asked yet"}</span>`;
   return `<dt>Colab</dt><dd>session <span class="mono">${esc(h.colab_session)}</span> ${session}</dd>
-      <dt>Drive</dt><dd>${drive}</dd>
       <dt>Units</dt><dd>${units}</dd>`;
 }
 
@@ -129,8 +123,8 @@ function hostCard(h) {
       <dt>Last check</dt><dd>${lastCheck(h)}</dd></dl>
     <div class="row host-actions">
       ${h.colab ? (h.colab.session_running
-        ? `<button class="icon" data-host-act="stop" data-alias="${a}" title="Stop the runtime (ends its billing); Drive is unmounted and its token deleted there first">Stop runtime</button>`
-        : `<button class="icon" data-host-act="start" data-alias="${a}" title="Start a runtime (colab new: billed per hour) and mount its Drive folder">Start runtime</button>`) : ""}
+        ? `<button class="icon" data-host-act="stop" data-alias="${a}" title="Stop the runtime (ends its billing); its R2 credentials are deleted there first">Stop runtime</button>`
+        : `<button class="icon" data-host-act="start" data-alias="${a}" title="Start a runtime (colab new: billed per hour)">Start runtime</button>`) : ""}
       <button class="icon" data-host-act="check" data-alias="${a}" title="Probe the host over ssh: GPUs, CUDA, tools, free disk">Check</button>
       <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables, pull limit, idle shutdown">Edit</button>
       <button class="icon" data-host-act="${h.enabled ? "disable" : "enable"}" data-alias="${a}" title="${h.enabled ? "Take no new trainings (the running ones go on)" : "Take new trainings again"}">${h.enabled ? "Disable" : "Enable"}</button>
@@ -198,9 +192,9 @@ async function hostAction(act, alias, hosts, after) {
       if (!confirm(`Start a Colab runtime for ${alias}${h.colab_gpu ? ` (${h.colab_gpu})` : ""}? It spends compute units until it is stopped.`)) return;
       toast(`Starting ${alias}…`);
       const r = await api(`/hosts/${encodeURIComponent(alias)}/start`, { method: "POST" });
-      toast(`${alias}: runtime ${r.started ? "started" : "already running"} · Drive ${r.drive}`);
+      toast(`${alias}: runtime ${r.started ? "started" : "already running"}`);
     } else if (act === "stop") {
-      if (!confirm(`Stop the Colab runtime of ${alias}? Its disk is gone after it; Drive keeps the cache and checkpoints.`)) return;
+      if (!confirm(`Stop the Colab runtime of ${alias}? Its disk is gone after it (the stream cache, checkpoints not pulled here).`)) return;
       await api(`/hosts/${encodeURIComponent(alias)}/stop`, { method: "POST" });
       toast(`${alias}: runtime stopped`);
     } else if (act === "check") {
