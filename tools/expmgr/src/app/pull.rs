@@ -31,6 +31,8 @@ impl PullPolicy {
 pub(super) struct Pulls {
     working: Mutex<HashSet<String>>,
     seen: Mutex<HashMap<String, Vec<Ckpt>>>,
+    /// Since when an ended run's checkpoints could not be listed, so that its finalize waits only so long
+    unlisted: Mutex<HashMap<String, f64>>,
 }
 
 fn intent_key(name: &str) -> String {
@@ -258,7 +260,25 @@ impl App {
             return false;
         }
         let rule = self.manifest().adapter.checkpoints.clone();
-        let remote = self.cached_listing(&e.name).entries;
+        // What last and best are needs this tick's listing (`poll_all` lists an ended run): none or a failed one (a
+        // host that does not answer, a server just started) holds the run until one succeeds, at most the bound
+        let listing = self.cached_listing(&e.name);
+        if listing.listed_at.is_none() || listing.error.is_some() {
+            let since = *self.pulls.unlisted.lock().unwrap().entry(e.name.clone()).or_insert_with(now);
+            if now() - since >= super::runs::FINAL_SYNC_BOUND {
+                tracing::warn!("{}: its checkpoints could not be listed for {:.0} s; finished without pulling them", e.name, super::runs::FINAL_SYNC_BOUND);
+                self.pulls.unlisted.lock().unwrap().remove(&e.name);
+                return false;
+            }
+            let why = listing.error.as_deref().unwrap_or("not listed yet");
+            let note = format!("finishing: listing the checkpoints to pull ({why})");
+            if e.error.as_deref() != Some(note.as_str()) {
+                let _ = self.db().update(&e.name, &[("error", s(note))]);
+            }
+            return true;
+        }
+        self.pulls.unlisted.lock().unwrap().remove(&e.name);
+        let remote = listing.entries;
         let local = self.local_entries(e).await;
         let wanted = ["last", "best"].iter().flat_map(|w| select(&rule, &remote, w).unwrap_or_default());
         let missing: Vec<String> = wanted.filter(|rel| !local.iter().any(|l| remote.iter().any(|r| r.rel == *rel && same(l, r)))).collect();

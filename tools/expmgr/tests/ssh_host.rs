@@ -448,6 +448,46 @@ async fn the_end_pull_comes_before_finalize() {
     assert!(ckpt.join("step=20.ckpt").exists() && ckpt.join("step=10.ckpt").exists() && !ckpt.join("rolling.ckpt").exists());
 }
 
+/// Finalize needs a listing of the ended run to know its last and best: while the host's listing fails (here its
+/// agent refuses `ckpts`; a server started after the run ended has none either), the run waits, and once a listing
+/// succeeds they are pulled and the run finishes
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_pull_waits_for_a_listing() {
+    let s = setup(json!({"steps": 20, "every": 10, "sleep": 0.2}));
+    let h = server(&s).await;
+    create_with(&h, "g/l", json!({"ckpt_pull": "end"})).await;
+    h.send(Method::POST, "/api/experiments/g/l/start?validate=0&on=gpu1", json!({})).await;
+    let e = h.wait_status("g/l", &["running"], 120).await;
+    let agent = glob_one(&s.workdir.join("pylib"), "expmgr/remote.py");
+    let flag = agent.with_file_name("refuse-ckpts");
+    std::fs::write(&flag, "").unwrap();
+    let code = std::fs::read_to_string(&agent).unwrap();
+    let head = "def ckpts(directory: str, pattern: str = \"*.ckpt\", directories: bool = False) -> dict:\n";
+    let refuse = "    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"refuse-ckpts\")):\n        raise SystemExit(\"listing refused\")\n";
+    assert!(code.contains(head));
+    std::fs::write(&agent, code.replace(head, &format!("{head}{refuse}"))).unwrap();
+    wait_until("held for a listing", async || {
+        h.get("/api/experiments/g/l").await["error"].as_str().is_some_and(|m| m.starts_with("finishing: listing the checkpoints to pull"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.get("/api/experiments/g/l").await["status"], "running", "finalize waits");
+    std::fs::remove_file(&flag).unwrap();
+    let e2 = h.wait_status("g/l", &["finished", "failed", "interrupted"], 30).await;
+    assert_eq!((e2["status"].as_str(), &e2["error"]), (Some("finished"), &Value::Null), "{e2}");
+    let ckpt = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt");
+    assert!(ckpt.join("step=20.ckpt").exists() && ckpt.join("step=10.ckpt").exists());
+}
+
+/// The one file at `rel` below a directory of `root` (the agent's copy is in a directory named by its key)
+#[cfg(unix)]
+fn glob_one(root: &Path, rel: &str) -> PathBuf {
+    let found: Vec<PathBuf> = std::fs::read_dir(root).unwrap().map(|d| d.unwrap().path().join(rel)).filter(|p| p.exists()).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.into_iter().next().unwrap()
+}
+
 /// A server restart between the intent and the transfer: the next server finishes the pull
 #[cfg(unix)]
 #[test]
