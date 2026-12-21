@@ -111,7 +111,8 @@ impl App {
             "local" => None,
             ANY_REMOTE => {
                 let enabled: Vec<String> = self.db().hosts()?.into_iter().filter(|h| h.enabled).map(|h| h.alias).collect();
-                enabled.iter().filter_map(|a| self.executors.get(a).ok()).find_map(|x| x.refuses_trainings())
+                let each: Vec<_> = enabled.iter().filter_map(|a| self.executors.get(a).ok()).map(|x| x.refuses_trainings()).collect();
+                any_remote_refused(&each, cfg!(windows))
             }
             _ => self.executors.get(on)?.refuses_trainings(),
         };
@@ -145,6 +146,12 @@ impl App {
     }
 }
 
+/// Why any-remote is refused, from what each enabled host says (`Executor::refuses_trainings`): when one it might pick
+/// refuses, and on a Windows server also when there is none, since no host could ever take it there
+fn any_remote_refused(each: &[Option<&'static str>], windows: bool) -> Option<&'static str> {
+    each.iter().flatten().next().copied().or((windows && each.is_empty()).then_some(crate::executor::ssh_host::WINDOWS_SERVER))
+}
+
 /// The options with `placement` set (or removed); the others stay
 fn with_placement(options: &Value, placement: Option<Value>) -> Value {
     let mut o = options.as_object().cloned().unwrap_or_default();
@@ -158,6 +165,18 @@ fn with_placement(options: &Value, placement: Option<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// any-remote is refused when a host it might pick refuses trainings, and on a Windows server also with no enabled
+    /// host at all (it would wait for ever); elsewhere it waits for a host to be added or enabled
+    #[test]
+    fn any_remote_is_refused_where_no_host_could_take_it() {
+        use crate::executor::ssh_host::WINDOWS_SERVER;
+        assert_eq!(any_remote_refused(&[], true), Some(WINDOWS_SERVER));
+        assert_eq!(any_remote_refused(&[Some(WINDOWS_SERVER), None], true), Some(WINDOWS_SERVER));
+        assert_eq!(any_remote_refused(&[None], true), None, "a host that takes trainings (a fake in the tests)");
+        assert_eq!(any_remote_refused(&[], false), None);
+        assert_eq!(any_remote_refused(&[None, None], false), None);
+    }
 
     /// A host that does not answer keeps waiting, and since when, across a new executor of its row (a failed check
     /// makes none; `host set` does); a check that succeeds ends the wait
