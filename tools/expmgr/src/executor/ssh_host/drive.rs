@@ -28,8 +28,10 @@ const RCLONE_CONF: &str = "rclone.conf";
 /// How long a copy of a checkpoint to or from Drive may take
 const COPY_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
 
-/// rclone on the runtime, from rclone.org when missing ($1: where it goes)
-const INSTALL_RCLONE: &str = r#"test -x "$1" && exit 0
+/// rclone on the runtime, from rclone.org when missing ($1: where it goes). rclone mounts with `fusermount3`; Colab's
+/// Ubuntu has FUSE 2's `fusermount` only, which does the same for it (measured 2026-12-21, rclone 1.76.1)
+const INSTALL_RCLONE: &str = r#"if ! command -v fusermount3 >/dev/null && f=$(command -v fusermount); then ln -sf "$f" /usr/local/bin/fusermount3; fi
+test -x "$1" && exit 0
 set -e; t=$(mktemp -d); cd "$t"
 curl -fsSL -o rclone.zip https://downloads.rclone.org/rclone-current-linux-amd64.zip
 python3 -c 'import zipfile; zipfile.ZipFile("rclone.zip").extractall(".")'
