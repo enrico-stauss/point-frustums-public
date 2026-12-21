@@ -289,9 +289,16 @@ mkdir -p "$1""#;
     }
 
     /// A file on the host with this text, replaced whole
+    /// A file on the host with `text`, through stdin (a config can pass the 128 KiB of one argument)
     async fn write_file(&self, log: &mut BuildLog, path: &str, text: &str) -> Result<()> {
-        let script = r#"mkdir -p "$(dirname "$2")"; printf '%s' "$1" > "$2.tmp"; mv "$2.tmp" "$2""#;
-        self.step(log, &format!("write {path}"), script, &[text, path]).await.map(|_| ())
+        let title = format!("write {path}");
+        log.note(&format!("== {title}"));
+        let script = format!("{PATH_PRELUDE}\nmkdir -p \"$(dirname \"$1\")\"; cat > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"");
+        let argv: Vec<String> = vec!["sh".into(), "-c".into(), script, "sh".into(), path.into()];
+        let (out, _) = self.host().await?.run_input(&argv, Some(text.as_bytes()), STEP_TIMEOUT).await?;
+        log.note(out.log().trim_end());
+        out.check(&format!("{title} on {} (see run/build.log)", self.alias))?;
+        Ok(())
     }
 }
 
@@ -314,6 +321,30 @@ mod tests {
         ];
         assert!(dirs.iter().all(|d| *d != v.dir), "{dirs:?}");
         assert_eq!(Venv::new("/w", lock, Some("3.14"), &[]).abi, v.abi);
+    }
+
+    /// A file larger than one argument may be (128 KiB on Linux) and than all of them together (macOS: 1 MiB) arrives
+    /// whole
+    #[tokio::test]
+    async fn a_large_file_is_written_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::hosts::Host {
+            alias: "h".into(),
+            workdir: "/w".into(),
+            gpus: None,
+            cuda_arch: None,
+            last_seen: None,
+            last_status: None,
+            build_env: Default::default(),
+        };
+        let p = dir.path().to_path_buf();
+        let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
+        let x = SshHost::new(&host, crate::ssh::Transport::Local { root: p }, local, Default::default());
+        let mut log = BuildLog(std::fs::File::create(dir.path().join("build.log")).unwrap());
+        let text: String = (0..300_000).map(|i| format!("key_{i}: 'a value'\n")).collect();
+        // `Local` runs in its root: the file by its path there
+        x.write_file(&mut log, "configs/big.yaml", &text).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("configs/big.yaml")).unwrap(), text);
     }
 
     /// Another build env (added, changed or removed) is another cached extension; without one the name stays as before

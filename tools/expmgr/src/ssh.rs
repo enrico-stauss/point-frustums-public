@@ -240,11 +240,33 @@ impl Transport {
 
     /// `run`, with stdout as the bytes it was (`Output::stdout` stays empty): a part of a file cut at any byte
     pub async fn run_raw(&self, argv: &[String], timeout: Duration) -> Result<(Output, Vec<u8>)> {
+        self.run_input(argv, None, timeout).await
+    }
+
+    /// `run_raw` with `input` on the command's stdin (closed after it): content of any size, and nothing that `ps`
+    /// on the host shows (an argument is at most 128 KiB on Linux, and visible to every user there)
+    pub async fn run_input(&self, argv: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<(Output, Vec<u8>)> {
         if let Transport::Ssh { alias } = self {
             ensure_master(alias).await?;
         }
         let what = argv.first().map_or("", String::as_str);
-        let output = self.command(argv).output();
+        let mut cmd = self.command(argv);
+        if input.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+        let output = async {
+            let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+            let stdin = child.stdin.take();
+            let feed = async move {
+                if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                    use tokio::io::AsyncWriteExt;
+                    // A command that ends without reading all of it (an error) closes the pipe: its exit tells
+                    let _ = stdin.write_all(input).await;
+                }
+            };
+            let (_, out) = tokio::join!(feed, child.wait_with_output());
+            out
+        };
         let out = match tokio::time::timeout(timeout, output).await {
             Ok(out) => out.with_context(|| format!("starting `{what}` on {}", self.name()))?,
             Err(_) => {
