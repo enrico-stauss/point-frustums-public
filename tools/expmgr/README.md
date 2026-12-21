@@ -440,7 +440,8 @@ shared/<name>                    what the links point to: put the host's .data-r
   `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
   best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
 - **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
-  (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here.
+  (`?on=local`) resumes from the newest pulled checkpoint on this machine; the run continues here, and its placement becomes `local`
+  (a later restart does not go back to the old host).
 - **Idle watchdog** (opt-in, `--idle-shutdown-min N`): prepare installs `remote.py watchdog` on the host (crontab, else a
   detached loop; stdlib only). It runs the host's `--shutdown-cmd` (default `sudo shutdown -h now`, which needs
   passwordless sudo) once no expmgr training ran for N minutes AND the server has not polled for `--idle-poll-hours`

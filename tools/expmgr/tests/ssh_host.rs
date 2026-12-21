@@ -542,6 +542,7 @@ async fn a_pulled_checkpoint_resumes_here_when_the_host_is_gone() {
     assert_eq!(v["checkpoint"], format!("ckpt/step={newest}.ckpt"));
     let e = h.wait_status("g/m", &["running", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("running"), Some("local")), "{e}");
+    assert_eq!(e["placement"], "local", "it stays here once its resume started: {e}");
     wait_until("resumed here", async || log_of(&h, "g/m").await.contains(&format!("resumed from {}/ckpt", e["run_dir"].as_str().unwrap()))).await;
     let log = log_of(&h, "g/m").await;
     assert!(log.contains(&format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())), "{log}");
