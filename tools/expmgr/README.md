@@ -453,16 +453,76 @@ shared/<name>                    what the links point to: put the host's .data-r
   is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
   the host; a failed check (or `host set`) keeps it.
 
-**Colab as a host** (findings of the T4 test; P9 builds the session handling in):
+### Colab hosts (`--kind colab`)
 
-- A runtime takes one `colab ssh` connection at a time and answers a second with HTTP 429: expmgr opens one master
-  connection per host and sends every ssh, rsync and git push through it (Linux and macOS).
-- The bridge drops long transfers now and then; rsync runs with `--partial-dir`, so the next attempt goes on from there.
-  Uploads through it run at about 2.2 MB/s: a cold `uv sync` and the CUDA build take minutes, later prepares reuse the
-  host's environment and extension caches.
-- An idle runtime is reclaimed: its runs become interrupted (a new boot) or lost with it.
-- The bridge creates a runtime for a session that is not running. Until P9, guard the ProxyCommand (a wrapper that
-  refuses a missing session) so that a poll of an unreachable host never starts a new, billed runtime.
+A Colab runtime as a host, started and stopped with the Colab CLI (`uv tool install google-colab-cli`, signed in):
+
+```sh
+expmgr host add colab1 --kind colab --session pf1 --gpu T4 --workdir /content/expmgr --drive-remote expmgr-drive:
+expmgr host start colab1     # colab new -s pf1 --gpu T4 (billed per hour), then Drive mounted there
+expmgr host stop colab1      # Drive unmounted, its token and credentials deleted there, then colab stop -s pf1
+```
+
+The ssh alias stays yours, in `~/.ssh/config`:
+
+```
+Host colab1
+    ProxyCommand ~/.local/bin/colab ssh --proxy-mode -s pf1 -i ~/.ssh/colab.pub
+    User root
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+```
+
+- **No runtime unasked.** The ProxyCommand creates a runtime for a missing session (billed). So expmgr asks the CLI
+  (`colab sessions`, cached 15 s) before every new connection to a colab host and opens none to a session that is not
+  running; an open shared connection needs no check. A missing session means its runs are lost (not unreachable).
+  Runtimes start only by `host start` (also the Hosts page) or by a recovery under the restart policy below.
+- **Drive** (with `--drive-remote`): an rclone remote of this machine for one Drive folder, mounted on the runtime at
+  `/content/drive` with `rclone mount` (VFS cache `full`, 20 GB, in the workdir); rclone is installed there if missing.
+  The remote's config, with its token, goes on stdin into `<workdir>/.expmgr-secrets/rclone.conf` (0700/0600; never on
+  Drive, never in a command line or log) and is deleted at `host stop`. A training waits ("waiting for Drive …") until
+  the mount shows. Setup once:
+
+  ```sh
+  brew install rclone
+  rclone config create expmgr-drive drive scope=drive.file root_folder_id=<id of a folder for expmgr>
+  # a browser window asks for your Google account once; drive.file: rclone sees only files it created
+  ```
+
+- **Stream cache on Drive**: the adapter's `[adapter.stream]` keys (`streaming_cache_dir`, `streaming_cache_size`) are
+  set in the host's config copy: `/content/drive/cache` with Drive (else `<workdir>/cache`, or `--stream-cache`), sized
+  to keep every chunk. A later runtime reads the chunks from Drive instead of the bucket.
+- **Checkpoints on Drive**: each complete checkpoint (the adapter's rule; never the rolling one) is copied from the run
+  directory in /content to `experiments/<group>/<name>/run/` in the Drive folder with `rclone copyto` (a file appears
+  there only whole). The store and the log stay in /content and are synced here as on every host.
+- **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`): a lost run is queued first,
+  a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per run), Drive is
+  mounted, and it resumes from the newest checkpoint kept on Drive, else from the newest one pulled here. The store
+  here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
+  after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
+  on the experiment.
+- **Idle stop**: `--idle-shutdown-min N` stops the runtime from this machine (`colab stop`) after N minutes without a
+  training or a queued one for it; the on-host watchdog is off for colab hosts (a runtime cannot end its billing).
+- The Hosts page shows the session (running for how long), the Drive mount and the account's compute units
+  (`colab usage`, asked every minute) with Start/Stop buttons.
+- One `colab ssh` connection at a time (a second gets HTTP 429): one master connection per host carries every ssh,
+  rsync and git push. Uploads through the bridge run at about 2.2 MB/s; rsync resumes dropped transfers.
+
+### R2 credentials for a host's stream
+
+A training whose stream root (`[adapter.stream] root`, e.g. `streaming_data_root: s3://bucket/prefix`) is in R2 gets
+read-only credentials for that prefix only, minted on this machine per prepare (Cloudflare's temporary access
+credentials, 6 h, renewed at half their life while the run goes on). The parent token never leaves this machine:
+
+```sh
+# 1. In the Cloudflare dashboard: an R2 API token with Object Read on the bucket; note its Access Key ID (the parent)
+# 2. A Cloudflare API token (My Profile > API Tokens > Custom) with Account > Workers R2 Storage > Edit, for the account
+security add-generic-password -s expmgr-r2-mint -a <account_id>:<parent_access_key_id> -w   # prompts for token 2
+```
+
+On the host the credentials go on stdin into `<workdir>/.expmgr-secrets/r2-<hash>.json` (0600), read through an AWS
+profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the training gets only `AWS_CONFIG_FILE` and
+`AWS_PROFILE=expmgr-r2`. Without the Keychain item the host's own AWS configuration applies (said in the build log).
 
 ## CLI (JSON output; for scripts and agents)
 
@@ -500,6 +560,8 @@ expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NA
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--drive-remote REMOTE:PATH] [--stream-cache /abs] --workdir /content/expmgr
+expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime (start is billed)
 ```
 
 Hosts are reached with `ssh -o BatchMode=yes`; `ssh ALIAS true` must work without a prompt (key in ssh-agent). A dead
@@ -594,9 +656,11 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`) / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, drive, usage, asked_at, error}` / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?, drive_remote?}` |
 | PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
+| POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed) and mount its Drive folder; `{started, session, drive}` |
+| POST | `/hosts/{alias}/stop` | a colab host: unmount Drive, delete its secrets there, stop the runtime (`colab stop`); refused while trainings run on it |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
