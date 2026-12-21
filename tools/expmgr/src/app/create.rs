@@ -338,13 +338,43 @@ impl App {
         Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
     }
 
+    /// Why `name` cannot be started now, by validation first (`validate`) or directly: checked before a start writes
+    /// anything (`start --on` places it first), and again by the start itself
+    pub fn start_refused(&self, name: &str, validate: bool) -> Result<()> {
+        self.start_refusal(&self.get(name)?, validate)?;
+        if self.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(name) {
+            bail!("{name} is busy (creation, validation or preparation in progress)");
+        }
+        Ok(())
+    }
+
+    /// The status checks of a start (validated or direct)
+    fn start_refusal(&self, e: &Experiment, validate: bool) -> Result<()> {
+        let name = &e.name;
+        if validate {
+            if e.kind != "managed" || !e.status.editable() {
+                bail!("{name} cannot be validated/started in status {}", e.status.as_str());
+            }
+            if e.status == Status::Queued {
+                bail!("{name} is queued already");
+            }
+        } else {
+            if e.kind != "managed" || !matches!(e.status, Status::Draft | Status::Error) {
+                bail!("{name} cannot be started in status {}", e.status.as_str());
+            }
+            if e.status == Status::Error && !self.config_path(e).is_ok_and(|p| p.exists()) {
+                bail!("{name} failed during creation; delete and recreate it");
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_job(self: &Arc<Self>, name: &str, then_enqueue: bool) -> Result<i64> {
         let e = self.get(name)?;
-        if e.kind != "managed" || !e.status.editable() {
+        if then_enqueue {
+            self.start_refusal(&e, true)?;
+        } else if e.kind != "managed" || !e.status.editable() {
             bail!("{name} cannot be validated/started in status {}", e.status.as_str());
-        }
-        if then_enqueue && e.status == Status::Queued {
-            bail!("{name} is queued already");
         }
         let busy = self.mark_busy_for_task(name)?;
         let job = self.db().job_start(Some(name), if then_enqueue { "start" } else { "validate" })?;
@@ -383,13 +413,7 @@ impl App {
     /// Queue without validation (API option; the validation costs ~15 s)
     pub fn enqueue_now(&self, name: &str) -> Result<()> {
         let _busy = self.mark_busy(name)?;
-        let e = self.get(name)?;
-        if e.kind != "managed" || !matches!(e.status, Status::Draft | Status::Error) {
-            bail!("{name} cannot be started in status {}", e.status.as_str());
-        }
-        if e.status == Status::Error && !self.config_path(&e).is_ok_and(|p| p.exists()) {
-            bail!("{name} failed during creation; delete and recreate it");
-        }
+        self.start_refusal(&self.get(name)?, false)?;
         self.db().enqueue(name)?;
         self.wake.notify_one();
         Ok(())

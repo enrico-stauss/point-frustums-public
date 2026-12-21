@@ -40,10 +40,10 @@ impl App {
         if on != "local" && !self.executors.contains(on) {
             bail!("no host named {on}; add it with `expmgr host add {on} --workdir <path>`, or start without --on to run here");
         }
-        if on != "local" && cfg!(windows) {
+        let db = self.db();
+        if cfg!(windows) && db.host(on)?.is_some() {
             bail!(crate::executor::ssh_host::WINDOWS_SERVER);
         }
-        let db = self.db();
         let e = db.must_get(name)?;
         if e.kind != "managed" || !e.status.editable() || e.status == Status::Queued {
             bail!("{name} cannot be placed in status {}: only before it is queued (unqueue it with `expmgr stop {name}`)", e.status.as_str());

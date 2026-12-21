@@ -3169,6 +3169,23 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     assert!(!status.is_success() && body.to_string().contains("expmgr host add nowhere"), "{body}");
 }
 
+/// A refused start places nothing: `?on=` writes the executor only once the start's own checks passed, so the run
+/// stays where it was
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_start_places_nothing() {
+    let repo = job_project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_JOBS}{TOY_ANALYSIS}")).unwrap();
+    let h = harness_with(repo.path(), Some(Arc::new(ElsewhereExecutor::default()))).await;
+    placed(&h, "f", "local").await;
+    // Failed during creation: an error without its config
+    let e = h.app.get("g/f").unwrap();
+    std::fs::remove_file(h.app.config_path(&e).unwrap()).unwrap();
+    h.app.db().update("g/f", &[("status", "error".to_string().into())]).unwrap();
+    let (status, v) = h.call(Method::POST, "/api/experiments/g/f/start?validate=0&on=elsewhere", None, true).await;
+    assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("failed during creation"), "{v}");
+    assert_eq!(h.get("/api/experiments/g/f").await["executor"], "local", "a refused start changes nothing");
+}
+
 /// After a server restart, a training and a job on a second executor are polled again through the registry (by the
 /// executor id stored with them) and finish with what that executor reports
 #[test]

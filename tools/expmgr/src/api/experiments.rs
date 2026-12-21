@@ -206,9 +206,25 @@ pub(super) struct StartQuery {
 /// Start = validate the config, then queue (`?validate=0` queues directly)
 pub(super) async fn start(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<StartQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    if let Some(on) = &q.on {
-        app.place(&name, on)?;
+    // Placed only when the start would go ahead, and placed back when it is refused after all (a race)
+    let placed_from = match &q.on {
+        Some(on) => {
+            app.start_refused(&name, q.validate != Some(0))?;
+            let before = app.get(&name)?.executor;
+            app.place(&name, on)?;
+            Some(before)
+        }
+        None => None,
+    };
+    let started = start_placed(&app, &name, &q);
+    if let (Err(_), Some(before)) = (&started, placed_from) {
+        app.db().update(&name, &[("executor", before.into())])?;
     }
+    started
+}
+
+fn start_placed(app: &std::sync::Arc<crate::app::App>, name: &str, q: &StartQuery) -> ApiResult<Json<Value>> {
+    let name = name.to_string();
     if let Some(flag) = q.ignore_external {
         let e = app.get(&name)?;
         // Checked before the option is written: a refused start changes nothing
