@@ -279,20 +279,26 @@ impl SshHost {
         RunState::Alive
     }
 
-    /// The local `run.log` grown to the host's (by byte offset; a long gap over several syncs)
-    async fn sync_log(&self, remote_log: &str, remote_bytes: u64, local_dir: &Path) -> Result<()> {
-        let local = crate::app::run_log(local_dir);
-        let have = std::fs::metadata(&local).map_or(0, |m| m.len());
-        if remote_bytes <= have {
-            return Ok(());
-        }
-        let n = (remote_bytes - have).min(LOG_CHUNK);
-        let script = r#"tail -c "+$2" "$1" | head -c "$3""#;
-        let argv: Vec<String> = ["sh", "-c", script, "sh", remote_log].iter().map(|s| s.to_string()).chain([(have + 1).to_string(), n.to_string()]).collect();
-        let (out, bytes) = self.host().await?.run_raw(&argv, AGENT_TIMEOUT).await?;
-        out.check("reading the run's log on the host")?;
+    /// The local `run.log` grown to the host's size (by byte offset, in chunks): all of it, so that the end of a run
+    /// that wrote much since the last sync (its traceback) is there before finalize
+    async fn sync_log(&self, remote_log: &str, remote_bytes: u64, local_dir: &Path, chunk: u64) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        tokio::fs::OpenOptions::new().create(true).append(true).open(&local).await?.write_all(&bytes).await?;
+        let local = crate::app::run_log(local_dir);
+        let mut have = std::fs::metadata(&local).map_or(0, |m| m.len());
+        while have < remote_bytes {
+            let n = (remote_bytes - have).min(chunk);
+            let script = r#"tail -c "+$2" "$1" | head -c "$3""#;
+            let argv: Vec<String> =
+                ["sh", "-c", script, "sh", remote_log].iter().map(|s| s.to_string()).chain([(have + 1).to_string(), n.to_string()]).collect();
+            let (out, bytes) = self.host().await?.run_raw(&argv, AGENT_TIMEOUT).await?;
+            out.check("reading the run's log on the host")?;
+            if bytes.is_empty() {
+                // The log is shorter than the status said (replaced): the next status tells its size
+                break;
+            }
+            tokio::fs::OpenOptions::new().create(true).append(true).open(&local).await?.write_all(&bytes).await?;
+            have += bytes.len() as u64;
+        }
         Ok(())
     }
 
@@ -423,7 +429,7 @@ impl Executor for SshHost {
                 Some(d) => d,
                 None => self.status(self.now()).await?["dirs"][&id.run_dir].clone(),
             };
-            self.sync_log(&format!("{}/run.log", id.run_dir), d["log_bytes"].as_u64().unwrap_or(0), local_dir).await?;
+            self.sync_log(&format!("{}/run.log", id.run_dir), d["log_bytes"].as_u64().unwrap_or(0), local_dir, LOG_CHUNK).await?;
             if let Some(mtime) = d["db_mtime"].as_f64() {
                 let copied = self.watch().copied.get(&id.run_dir) == Some(&mtime);
                 if !copied || !local_dir.join("metrics.db").exists() {
@@ -520,6 +526,37 @@ mod tests {
             }
         }
         assert_eq!(asked_at, [1000, 1015, 1045, 1105, 1225, 1465, 1765]);
+    }
+
+    fn local_host(root: &Path) -> SshHost {
+        let host = Host {
+            alias: "h".into(),
+            workdir: "/w".into(),
+            gpus: None,
+            cuda_arch: None,
+            last_seen: None,
+            last_status: None,
+            build_env: BTreeMap::new(),
+        };
+        let p = root.to_path_buf();
+        let local = LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
+        SshHost::new(&host, Transport::Local { root: p }, local)
+    }
+
+    /// A log that grew by more than one chunk since the last sync comes whole, its end included
+    #[tokio::test]
+    async fn the_log_is_synced_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.log");
+        let text = "line one\nline two\nTraceback: the end\n";
+        std::fs::write(&remote, text).unwrap();
+        let local = dir.path().join("run");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(crate::app::run_log(&local), &text[..5]).unwrap();
+        let x = local_host(dir.path());
+        // `Local` runs in its root: the log by its name there
+        x.sync_log("remote.log", text.len() as u64, &local, 4).await.unwrap();
+        assert_eq!(std::fs::read_to_string(crate::app::run_log(&local)).unwrap(), text);
     }
 
     #[test]
