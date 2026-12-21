@@ -192,9 +192,14 @@ impl App {
             return Ok(self.listing(e).await.entries()?.into_iter().map(|c| (c, "local")).collect());
         }
         let local = self.local_entries(e).await;
-        // The host removed, or not listed yet: the pulled copies alone
-        let remote = match self.run_of(e) {
-            Ok(_) => self.listing(e).await.entries().unwrap_or_default(),
+        // The host removed or not answering: the pulled copies alone, or why there is nothing when none is here
+        let listed = match self.run_of(e) {
+            Ok(_) => self.listing(e).await.entries(),
+            Err(err) => Err(err),
+        };
+        let remote = match listed {
+            Ok(remote) => remote,
+            Err(err) if local.is_empty() => return Err(err),
             Err(_) => vec![],
         };
         let mut places: Vec<(Ckpt, &str)> = remote
