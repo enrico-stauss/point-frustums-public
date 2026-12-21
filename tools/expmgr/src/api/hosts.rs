@@ -1,4 +1,4 @@
-//! Hosts: list, add, change, remove, check
+//! Hosts: list, add, change, remove, check; start and stop a colab host's runtime
 
 use std::collections::BTreeMap;
 
@@ -80,12 +80,30 @@ pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>) 
     }
 }
 
+/// Start a colab host's runtime (billed) and mount its Drive folder
+pub(super) async fn host_start(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.host_start(&alias).await?))
+}
+
+/// Stop a colab host's runtime, its Drive token and credentials deleted first
+pub(super) async fn host_stop(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.host_stop(&alias).await?))
+}
+
 /// Probe the host over ssh and record what it offers; an unreachable host keeps the error as its status
 pub(super) async fn host_check(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Host>> {
     let (app2, a) = (app.clone(), alias.clone());
     let host = blocking(move || app2.db().host(&a)).await?.ok_or_else(|| no_host(&alias))?;
     let transport = crate::executor::ssh_host::transport_for(&alias, &app.settings);
-    let result = hosts::probe(&transport, &host.workdir).await;
+    // A colab host is probed only while its session runs: a new connection to a missing one would create a runtime
+    let session = crate::executor::ssh_host::colab_of(&host, &app.settings);
+    let result = match session {
+        Some(c) if !transport.connected().await => match c.guard().await {
+            Ok(()) => hosts::probe(&transport, &host.workdir).await,
+            Err(e) => Err(e),
+        },
+        _ => hosts::probe(&transport, &host.workdir).await,
+    };
     let (app2, a) = (app.clone(), alias.clone());
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     let host = blocking(move || {

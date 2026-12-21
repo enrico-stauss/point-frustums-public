@@ -91,6 +91,9 @@ impl App {
             v["idle_since"] = json!(if running.is_empty() { last_ended } else { None });
             v["answered_at"] = json!(answer.as_ref().map(|(at, _)| at));
             v["gpus_now"] = answer.map_or(Value::Null, |(_, a)| a["gpus"].clone());
+            if h.kind == crate::hosts::Kind::Colab {
+                v["colab"] = self.colab_view(&h);
+            }
             out.push(v);
         }
         Ok(out)

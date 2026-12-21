@@ -806,7 +806,7 @@ mod tests {
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
             "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
-            "host add", "host set", "host check", "host rm", "host ls",
+            "host add", "host set", "host check", "host rm", "host ls", "host start", "host stop",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
         let has = |action: &str| {

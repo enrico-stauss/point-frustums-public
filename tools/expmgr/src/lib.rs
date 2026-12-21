@@ -18,5 +18,6 @@ pub mod locks;
 pub mod manifest;
 pub mod metrics;
 pub mod procs;
+pub mod r2;
 pub mod settings;
 pub mod ssh;

@@ -61,6 +61,31 @@ pub struct LaunchSpec {
     pub uv_groups: Vec<String>,
     /// The extension to build where the training runs (None: none, or the server built it in the worktree)
     pub build: Option<BuildSpec>,
+    /// The checkpoint a resume starts from, in the server's run directory: a host that lacks it gets this copy
+    pub resume: Option<PathBuf>,
+    /// The config keys of the data stream (the adapter's): its root, for credentials scoped to it, and its cache
+    pub stream: Option<crate::adapter::StreamKeys>,
+}
+
+/// A sync that kept the local store: the host's lacks steps of the run's history (a new machine's store). The run goes
+/// on; the reason shows on the experiment
+#[derive(Debug)]
+pub struct StoreKept(pub String);
+
+impl std::fmt::Display for StoreKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreKept {}
+
+/// Why an executor cannot prepare a training now
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub reason: String,
+    /// Its machine is not running, and `start_runtime` would start it
+    pub startable: bool,
 }
 
 /// The project's compiled extension (`[build]` of the manifest) at the launch's commit
@@ -259,6 +284,35 @@ pub trait Executor: Send + Sync {
     /// The hardware its trainings get, which the adapter passes on (`Adapter::hardware`); None: the config's own
     fn placement(&self) -> Option<crate::adapter::Placement> {
         None
+    }
+
+    /// Why a training cannot be prepared there now, if it cannot (a colab host whose Drive is not mounted): the core
+    /// waits, shows the reason and asks again, instead of failing the training
+    fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
+        Box::pin(async { None })
+    }
+
+    /// Start the machine of a `Waiting::startable` executor (a colab runtime, which is billed: only when a recovery
+    /// the user opted into needs it). Whether it started one
+    fn start_runtime(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Keep complete checkpoint entries (`rels`, of the run directory `local_dir` mirrors) where they outlive the
+    /// machine (a colab runtime's Drive), once each; the caller runs it beside the poll. Elsewhere nothing
+    fn keep<'a>(&'a self, _local_dir: &'a Path, _rels: Vec<String>, _rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Remove what the server put on the machine for its trainings' access (a colab runtime's Drive mount and
+    /// secrets), before the machine stops
+    fn release(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The checkpoint entries kept that way, by the adapter's rule (none where nothing is kept)
+    fn kept<'a>(&'a self, _local_dir: &'a Path, _rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
+        Box::pin(async { Ok(vec![]) })
     }
 
     /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging

@@ -120,6 +120,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/hosts", get(hosts_list).post(host_add))
         .route("/hosts/{alias}", axum::routing::patch(host_patch).delete(host_delete))
         .route("/hosts/{alias}/check", post(host_check))
+        .route("/hosts/{alias}/start", post(host_start))
+        .route("/hosts/{alias}/stop", post(host_stop))
         .route("/import", post(import))
         .route("/system", get(system))
         .route("/events", get(events_feed))

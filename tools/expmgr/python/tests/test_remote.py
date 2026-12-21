@@ -460,3 +460,16 @@ def test_the_watchdog_loop_runs_once_and_stops_when_turned_off(tmp_path, monkeyp
     finally:
         if remote._pid_alive(pid):
             os.kill(pid, 9)
+
+
+def test_status_reports_the_scopes_of_minted_credentials_and_never_reads_them(tmp_path):
+    """Ensure that status names each minted scope with its expiry and never the credentials beside it."""
+    secrets = tmp_path / ".secrets"
+    secrets.mkdir()
+    (secrets / "r2-ab12.scope").write_text(json.dumps({"bucket": "b", "prefix": "stream/", "expires": 1000.0}))
+    (secrets / "r2-ab12.json").write_text(json.dumps({"SecretAccessKey": "SECRET-VALUE"}))
+    (secrets / "broken.scope").write_text("{")
+    s = agent("status", "--disk", str(tmp_path), "--scopes", str(secrets))
+    assert s["scopes"] == [{"key": "r2-ab12", "bucket": "b", "prefix": "stream/", "expires": 1000.0}]
+    assert "SECRET-VALUE" not in json.dumps(s)
+    assert agent("status", "--disk", str(tmp_path))["scopes"] == []

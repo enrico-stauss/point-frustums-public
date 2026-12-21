@@ -81,13 +81,17 @@ pub enum HostCommand {
     Check { alias: String },
     /// Remove a host
     Rm { alias: String },
+    /// Start a colab host's runtime (`colab new`, billed: compute units per hour) and mount its Drive folder
+    Start { alias: String },
+    /// Stop a colab host's runtime (`colab stop`): Drive unmounted and its token and credentials deleted there first
+    Stop { alias: String },
 }
 
 /// How the host's trainings read data; with `host set`, "" clears one
 #[derive(Args)]
 pub struct DataArgs {
-    /// The stream cache directory on the host, sized to keep every chunk (colab default: <workdir>/cache; below
-    /// /content/drive it is on Drive, which `host start` mounts)
+    /// The stream cache directory on the host, sized to keep every chunk (colab default: /content/drive/cache with a
+    /// Drive folder, else <workdir>/cache)
     #[arg(long)]
     stream_cache: Option<String>,
     /// A colab host's Drive folder as an rclone remote of this machine, e.g. expmgr-drive:expmgr (README: Colab)
@@ -179,6 +183,8 @@ impl HostCommand {
             HostCommand::Ls => print(&c.get("/api/hosts")?),
             HostCommand::Check { alias } => print(&c.send("POST", &format!("/api/hosts/{}/check", enc(&alias)), None)?),
             HostCommand::Rm { alias } => print(&c.send("DELETE", &format!("/api/hosts/{}", enc(&alias)), None)?),
+            HostCommand::Start { alias } => print(&c.send("POST", &format!("/api/hosts/{}/start", enc(&alias)), None)?),
+            HostCommand::Stop { alias } => print(&c.send("POST", &format!("/api/hosts/{}/stop", enc(&alias)), None)?),
         }
         Ok(())
     }

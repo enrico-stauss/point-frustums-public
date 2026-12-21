@@ -231,22 +231,25 @@ impl App {
         Ok(places)
     }
 
-    /// Policy `new`, after a running run's listing: each complete entry (the adapter says so, a file: unchanged since
-    /// the last listing) that is not the rolling one and not here yet
-    pub(super) async fn pull_new(self: &Arc<Self>, e: &Experiment, remote: &[Ckpt]) {
-        if PullPolicy::of(&e.options).unwrap_or_default() != PullPolicy::New || !self.runs_elsewhere(e) {
-            return;
-        }
+    /// After a run's listing (running, or just ended): its complete entries (the adapter says so, a file: unchanged since the last
+    /// listing) other than the rolling one are kept where they outlive the machine (`Executor::keep`, beside the poll),
+    /// and under policy `new` those not here yet are pulled
+    pub(super) async fn pull_new(self: &Arc<Self>, e: &Experiment, remote: &[Ckpt], ended: bool) {
         let rule = self.manifest().adapter.checkpoints.clone();
         let before = self.pulls.seen.lock().unwrap().insert(e.name.clone(), remote.to_vec()).unwrap_or_default();
+        // A run that ended writes no more: each complete entry is final
+        let ready = |c: &&Ckpt| c.complete && (ended || rule.complete.is_some() || before.iter().any(|b| same(b, c)));
+        let ready: Vec<&Ckpt> = remote.iter().filter(ready).filter(|c| !rolling(&rule, c)).collect();
+        if let (Ok(x), Some(dir)) = (self.executors.get(&e.executor), e.run_dir.clone()) {
+            let (rels, rule) = (ready.iter().map(|c| c.rel.clone()).collect(), rule.clone());
+            tokio::spawn(async move { x.keep(Path::new(&dir), rels, &rule).await });
+        }
+        // The pull at the end is finalize's (`pulling_at_end`)
+        if ended || PullPolicy::of(&e.options).unwrap_or_default() != PullPolicy::New || !self.runs_elsewhere(e) {
+            return;
+        }
         let local = self.local_entries(e).await;
-        let ready = |c: &&Ckpt| c.complete && (rule.complete.is_some() || before.iter().any(|b| same(b, c)));
-        let items: Vec<String> = remote
-            .iter()
-            .filter(ready)
-            .filter(|c| !rolling(&rule, c) && !local.iter().any(|l| same(l, c)))
-            .map(|c| c.rel.clone())
-            .collect();
+        let items: Vec<String> = ready.into_iter().filter(|c| !local.iter().any(|l| same(l, c))).map(|c| c.rel.clone()).collect();
         if let Err(err) = self.queue_pull(&e.name, &items) {
             tracing::error!("{}: pull of new checkpoints: {err:#}", e.name);
         }

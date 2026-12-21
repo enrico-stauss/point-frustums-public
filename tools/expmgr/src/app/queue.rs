@@ -48,6 +48,7 @@ impl App {
                 _ => {}
             }
         }
+        self.colab_tick();
         // The queue hold stops every placement; else each starts what its free slots allow
         let held = self.db().state(QUEUE_HOLD)?.is_some();
         let waiting = if held { None } else { self.start_queued()? };
@@ -167,8 +168,7 @@ impl App {
                 let state = app.poll(&e).await;
                 if matches!(state, RunState::Alive | RunState::Gone { .. }) {
                     match app.checkpoints(&e).await {
-                        Ok(listed) if state == RunState::Alive => app.pull_new(&e, &listed).await,
-                        Ok(_) => {}
+                        Ok(listed) => app.pull_new(&e, &listed, state != RunState::Alive).await,
                         Err(err) => tracing::warn!("{}: checkpoints: {err:#}", e.name),
                     }
                 }

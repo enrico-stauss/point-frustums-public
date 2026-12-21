@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use super::SshHost;
 use crate::executor::LaunchSpec;
@@ -24,6 +24,10 @@ const RUN_DIR: &str = r#"if [ "$2" = 1 ] && [ -e "$1/.expmgr-launch.json" ]; the
   mv "$1" "$old"; echo "kept the earlier run as $old"
 fi
 mkdir -p "$1""#;
+
+/// The size limit of a host's stream cache: above any stream, so that no chunk is evicted and a later run reads all of
+/// them from the cache
+const WHOLE_STREAM: &str = "100TB";
 
 /// Where an experiment's training lives on the host
 pub(super) struct Layout {
@@ -186,11 +190,12 @@ impl SshHost {
         result
     }
 
-    /// The idle watchdog as the host's row says (turned off without `idle_shutdown_min`), at every prepare
+    /// The idle watchdog as the host's row says (turned off without `idle_shutdown_min`), at every prepare. A colab
+    /// runtime cannot end its own billing: the server stops it with the Colab CLI (`App::stop_idle_runtimes`)
     async fn install_watchdog(&self, log: &mut BuildLog) -> Result<()> {
         let c = &self.costs;
         let mut args = vec!["watchdog-install".to_string(), "--workdir".into(), self.workdir.clone()];
-        if let Some(min) = c.idle_shutdown_min {
+        if let Some(min) = c.idle_shutdown_min.filter(|_| self.colab.is_none()) {
             args.extend(["--idle-min".into(), min.to_string(), "--poll-hours".into(), c.idle_poll_hours.unwrap_or(2.0).to_string()]);
             let command = c.shutdown_cmd.clone().unwrap_or_else(|| ["sudo", "shutdown", "-h", "now"].map(String::from).to_vec());
             args.extend(["--command-json".into(), serde_json::to_string(&command)?]);
@@ -257,15 +262,27 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             self.build_extension(log, &l, build, &map).await?;
         }
 
-        // The config names the server's paths: the host's in its copy
+        // The config names the server's paths: the host's in its copy, and the host's stream cache
+        let cache = self.stream_cache().zip(s.stream.as_ref());
+        if let Some((dir, keys)) = &cache {
+            log.note(&format!("stream cache: {dir} ({} and {} of the config), keeping every chunk", keys.cache_dir, keys.cache_size));
+        }
         for config in &s.configs {
             let rel = config.strip_prefix(&s.proc.cwd).context("the config is not in the worktree")?;
-            let text = std::fs::read_to_string(config).with_context(|| format!("{}", config.display()))?;
+            let text = map.apply(&std::fs::read_to_string(config).with_context(|| format!("{}", config.display()))?);
+            let text = match &cache {
+                Some((dir, keys)) => crate::adapter::set_keys(&text, &[(&keys.cache_dir, dir), (&keys.cache_size, WHOLE_STREAM)]),
+                None => text,
+            };
             let target = format!("{}/{}", l.code, crate::files::rel_slash(rel, Path::new("")));
-            self.write_file(log, &target, &map.apply(&text)).await?;
+            self.write_file(log, &target, &text).await?;
         }
         // A new run starts in an empty run directory: an earlier one's is kept next to it
         self.step(log, "run directory", RUN_DIR, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
+        self.upload_resume(log, s, &l.run).await?;
+        if let Some(note) = self.provide_credentials(s).await? {
+            log.note(&note);
+        }
         for (name, text) in &s.files {
             self.write_file(log, &format!("{}/{name}", l.run), &map.apply(text)).await?;
         }
@@ -278,6 +295,30 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         }
         log.note("prepared");
         Ok(())
+    }
+
+    /// A resume on a host that lacks its checkpoint (a new runtime after a recovery): the copy kept on Drive, else the
+    /// one pulled to the server; and the run's store, so that the resumed run continues its records
+    async fn upload_resume(&self, log: &mut BuildLog, s: &LaunchSpec, run: &str) -> Result<()> {
+        let Some(ckpt) = s.resume.as_ref() else { return Ok(()) };
+        let rel = ckpt.strip_prefix(&s.run_dir).context("the checkpoint is not in the run directory")?;
+        let rel = crate::files::rel_slash(rel, Path::new(""));
+        let has = |path: String| async move { Ok::<_, anyhow::Error>(self.host().await?.run(&["test".into(), "-e".into(), path], STEP_TIMEOUT).await?.ok) };
+        let store = s.run_dir.join("metrics.db");
+        if !has(format!("{run}/metrics.db")).await? && store.is_file() {
+            log.note("== upload the run's store (the host has none)");
+            self.host().await?.push_file(&store, &format!("{run}/metrics.db")).await?;
+        }
+        if has(format!("{run}/{rel}")).await? {
+            return Ok(());
+        }
+        if self.restore_from_drive(&s.run_dir, &rel, run).await? {
+            log.note(&format!("== the checkpoint {rel} from Drive"));
+            return Ok(());
+        }
+        ensure!(ckpt.is_file(), "the checkpoint {rel} to resume from is neither on {}, on its Drive nor here", self.alias);
+        log.note(&format!("== upload the checkpoint {rel}"));
+        self.host().await?.push_file(ckpt, &format!("{run}/{rel}")).await
     }
 
     /// The extension from the host's cache of its sources, GPU architecture and environment (a new uv.lock may bring

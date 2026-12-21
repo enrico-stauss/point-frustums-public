@@ -4,8 +4,8 @@ use super::storage::only_empty_dirs;
 use super::*;
 
 /// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
-pub const SERVER_OPTIONS: [&str; 7] =
-    ["resume_from", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
+pub const SERVER_OPTIONS: [&str; 9] =
+    ["resume_from", "recover", "recoveries", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {

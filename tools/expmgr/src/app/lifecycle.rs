@@ -130,8 +130,11 @@ impl App {
         let worktree = e.worktree_dir()?;
         let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
+        // A recovery (restart policy `restart-from-checkpoint`) resumes from a checkpoint chosen once its executor is ready
+        let recovering = e.options.get("recover").is_some();
         // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
-        if let (Some(_), Some(previous)) = (e.options.get("resume_from"), e.snapshot_commit.as_deref()) {
+        let resuming = e.options.get("resume_from").is_some() || recovering;
+        if let (true, Some(previous)) = (resuming, e.snapshot_commit.as_deref()) {
             let now_tree = git::worktree_tree(&worktree).await?;
             let run_tree = git::git_ok(&worktree, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
             ensure!(
@@ -162,8 +165,15 @@ impl App {
             }
         }
 
+        if !self.wait_until_ready(name, x.as_ref(), recovering).await? {
+            return Ok(());
+        }
         // A resume: the checkpoint (relative to the run directory) for the launcher, used once
-        let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
+        let resume = match e.options.get("resume_from").and_then(Value::as_str) {
+            Some(c) => Some(run_dir.join(c)),
+            None if recovering => Some(run_dir.join(self.recovery_checkpoint(&e, x.as_ref(), &run_dir).await?)),
+            None => None,
+        };
         let spec = self.launch_spec(x.as_ref(), &e, &worktree, &run_dir, &commit, resume.as_deref(), build)?;
         x.prepare(&spec, &run_dir.join("build.log")).await?;
         let handle = x.launch(&e, &spec).await?;
@@ -192,6 +202,7 @@ impl App {
                 let mut options = current.options;
                 if let Some(o) = options.as_object_mut() {
                     o.remove("resume_from");
+                    o.remove("recover");
                 }
                 fields.push(("options", options.to_string().into()));
             }
@@ -285,6 +296,8 @@ impl App {
             links: self.manifest().worktree.link.clone(),
             uv_groups: self.manifest().train.uv_groups.clone(),
             build,
+            resume: resume.map(Path::to_path_buf),
+            stream: adapter.stream.clone(),
         })
     }
 
@@ -332,10 +345,8 @@ impl App {
         } else if (run_status == "finished" && code.unwrap_or(0) == 0) || (run_status.is_empty() && code == Some(0)) {
             Status::Finished
         } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
-            // Lost: the restart policy decides (`none`: interrupted, resumed by hand)
-            match RestartPolicy::of(&e.options).unwrap_or_default() {
-                RestartPolicy::None => Status::Interrupted,
-            }
+            // Lost: the restart policy decides (`none`: interrupted, resumed by hand; a recovery is queued below)
+            Status::Interrupted
         } else {
             Status::Failed
         };
@@ -378,6 +389,9 @@ impl App {
         self.run_states.lock().unwrap().remove(name);
         self.stop_sent.lock().unwrap().remove(name);
         tracing::info!("{name} ended: {} ({code:?})", status.as_str());
+        if status == Status::Interrupted {
+            self.recover_if_asked(&e)?;
+        }
         Ok(())
     }
 
