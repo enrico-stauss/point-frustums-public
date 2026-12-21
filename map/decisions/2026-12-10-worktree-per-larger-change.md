@@ -28,8 +28,9 @@ a patch (`training_logs/insertion-effect/insertion-marking.patch`) to keep it ou
 
 ## Consequences
 
-Committing, opening PRs, merging and deleting worktrees still need the user's go (hard rules in
-[AGENTS.md](../../AGENTS.md)). Only creating the worktree and branch is automatic.
+Merging and deleting worktrees still need the user's go (hard rules in [AGENTS.md](../../AGENTS.md)). Creating the
+worktree and branch is automatic; since 2026-12-21 so are a finished feature's commits and PR
+([2026-12-21](2026-12-21-finished-feature-opens-its-pr.md)).
 
 ## Reopen when
 
