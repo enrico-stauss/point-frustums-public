@@ -83,6 +83,14 @@ function idleLine(h) {
   return h.idle_since ? `idle for ${dur(now() - h.idle_since)}` : `<span class="faint">no training yet</span>`;
 }
 
+/* #160's cost keys, where set: the bandwidth of a pull and the idle watchdog */
+function limits(h) {
+  const parts = [];
+  if (h.bwlimit_kbps) parts.push(`pulls at most ${esc(h.bwlimit_kbps)} KiB/s`);
+  if (h.idle_shutdown_min) parts.push(`shuts down after ${esc(h.idle_shutdown_min)} min idle and ${esc(h.idle_poll_hours ?? 2)} h without a poll`);
+  return parts.length ? `<dt>Limits</dt><dd>${parts.join(" · ")}</dd>` : "";
+}
+
 function hostCard(h) {
   const a = esc(h.alias);
   const env = Object.entries(h.build_env || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(" ");
@@ -95,16 +103,16 @@ function hostCard(h) {
       <dt>Slots</dt><dd>${esc(h.slots)} <span class="faint small">(trainings at once)</span> · GPUs per training ${h.gpus ? esc(h.gpus) : `<span class="faint">config's own</span>`}</dd>
       <dt>Workdir</dt><dd class="mono small">${esc(h.workdir)}</dd>
       ${env ? `<dt>Build env</dt><dd class="mono small">${env}</dd>` : ""}
+      ${limits(h)}
       <dt>Last check</dt><dd>${lastCheck(h)}</dd></dl>
     <div class="row host-actions">
       <button class="icon" data-host-act="check" data-alias="${a}" title="Probe the host over ssh: GPUs, CUDA, tools, free disk">Check</button>
-      <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables">Edit</button>
+      <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables, pull limit, idle shutdown">Edit</button>
       <button class="icon" data-host-act="${h.enabled ? "disable" : "enable"}" data-alias="${a}" title="${h.enabled ? "Take no new trainings (the running ones go on)" : "Take new trainings again"}">${h.enabled ? "Disable" : "Enable"}</button>
       <span class="grow"></span>
       <button class="icon danger" data-host-act="remove" data-alias="${a}" title="Remove the host (refused while trainings are queued for it or run there)">Remove</button></div></div>`;
 }
 
-/* Add (no `h`) or change a host: only the fields that changed are sent */
 /** A whole number of at least 1 from a field, else an error that names the field (Number("abc") would be sent as null) */
 function count(text, label) {
   const n = Number(text);
@@ -112,6 +120,7 @@ function count(text, label) {
   return n;
 }
 
+/* Add (no `h`) or change a host: only the fields that changed are sent */
 function hostDialog(h, after) {
   const d = document.createElement("dialog");
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
@@ -122,6 +131,9 @@ function hostDialog(h, after) {
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
       <div class="row"><label class="field">GPUs per training <input id="hf-gpus" inputmode="numeric" value="${esc(h && h.gpus ? h.gpus : "")}" placeholder="config's own"></label>
         <label class="field">Slots <input id="hf-slots" inputmode="numeric" value="${esc(h ? h.slots : 1)}"></label></div>
+      <div class="row"><label class="field">Pull limit, KiB/s <input id="hf-bwlimit" inputmode="numeric" value="${esc(h?.bwlimit_kbps ?? "")}" placeholder="unlimited"></label>
+        <label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
+      <div class="small faint">Idle shutdown: the host shuts itself down after this many minutes without a training of expmgr and without a poll of this server (<span class="mono">expmgr host set</span> changes the poll hours and the command).</div>
       <label class="field">Build env <textarea id="hf-env" rows="2" placeholder="FORCE_CUDA=1">${esc(env)}</textarea></label>
       <div class="small faint">One NAME=value per line, for the build of the extension there.</div>
       <div id="hf-msg"></div></form>
@@ -134,10 +146,13 @@ function hostDialog(h, after) {
     const val = (id) => $(id, d).value.trim();
     const build_env = Object.fromEntries(val("#hf-env").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => [l.split("=")[0], l.split("=").slice(1).join("=")]));
     try {
-      const gpus = val("#hf-gpus") === "" ? null : count(val("#hf-gpus"), "GPUs per training");
-      const body = { workdir: val("#hf-workdir"), gpus, slots: count(val("#hf-slots") || "1", "Slots"), build_env };
+      const opt = (id, label) => (val(id) === "" ? null : count(val(id), label));
+      const body = {
+        workdir: val("#hf-workdir"), gpus: opt("#hf-gpus", "GPUs per training"), slots: count(val("#hf-slots") || "1", "Slots"), build_env,
+        bwlimit_kbps: opt("#hf-bwlimit", "Pull limit"), idle_shutdown_min: opt("#hf-idle", "Idle shutdown"),
+      };
       if (h) {
-        const changed = Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(k === "gpus" ? h.gpus ?? null : h[k])));
+        const changed = Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(h[k] ?? null)));
         await api(`/hosts/${encodeURIComponent(h.alias)}`, { method: "PATCH", json: changed });
       } else {
         await api("/hosts", { method: "POST", json: { alias: val("#hf-alias"), ...body } });
