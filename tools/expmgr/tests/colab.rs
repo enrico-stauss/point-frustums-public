@@ -529,6 +529,7 @@ async fn a_recovery_without_a_checkpoint_starts_no_runtime_and_a_restart_starts_
     lose_runtime(&s, "g/f");
     let e = h.wait_status("g/f", &["failed"], 60).await;
     assert!(e["error"].as_str().unwrap().contains("no complete checkpoint to recover from"), "{e}");
+    assert!(e["options"].get("recover").is_none(), "a later resume by hand is no recovery (it starts no runtime): {e}");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(colab_calls(&s, "new -s s1"), 1, "no runtime for a recovery without a checkpoint: {}", s.calls("colab"));
     h.send(Method::POST, "/api/experiments/g/f/restart", json!({})).await;
@@ -586,4 +587,33 @@ async fn nothing_is_placed_on_a_runtime_being_stopped() {
     assert_eq!(stopped["stopped"], true, "{stopped}");
     assert_eq!(e["status"], "queued", "{e}");
     h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
+}
+
+/// A start and a stop show in the answer right after them, not only once the CLI was asked again: the page's button
+/// and `any-remote` go by it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_and_a_stop_are_seen_at_once() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    let running = async || h.get("/api/hosts").await[0]["colab"]["session_running"].clone();
+    wait_until("the session asked", async || running().await == false).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    assert_eq!(running().await, true);
+    h.send(Method::POST, "/api/hosts/cb/stop", json!({})).await;
+    assert_eq!(running().await, false);
+}
+
+/// A host's GPU is cleared with null and kept when it is not named
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gpu_of_a_colab_host_can_be_cleared() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::PATCH, "/api/hosts/cb", json!({"colab_session": "s2"})).await;
+    let host = h.get("/api/hosts").await[0].clone();
+    assert_eq!((&host["colab_session"], &host["colab_gpu"]), (&json!("s2"), &json!("T4")), "{host}");
+    h.send(Method::PATCH, "/api/hosts/cb", json!({"colab_gpu": null})).await;
+    let host = h.get("/api/hosts").await[0].clone();
+    assert_eq!((&host["colab_session"], &host["colab_gpu"]), (&json!("s2"), &Value::Null), "{host}");
 }

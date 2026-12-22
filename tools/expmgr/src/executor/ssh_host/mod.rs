@@ -742,6 +742,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(crate::app::run_log(&local)).unwrap(), text);
     }
 
+    /// The new log of a machine may have lines already (the start before this one): they come too, after the marker
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_log_on_the_host_is_synced_from_its_first_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, local) = (dir.path().join("w/run"), dir.path().join("run"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(crate::app::run_log(&local), "the first machine's log, cut her").unwrap();
+        let new = "second\nlog\n";
+        std::fs::write(run.join("run.log"), new).unwrap();
+        let (x, run) = (local_host(dir.path()), run.display().to_string());
+        x.continue_log(&local, &run).await.unwrap();
+        x.sync_log(&format!("{run}/run.log"), new.len() as u64, &local, 4).await.unwrap();
+        let text = std::fs::read_to_string(crate::app::run_log(&local)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((lines[0], &lines[2..]), ("the first machine's log, cut her", &["second", "log"][..]), "{text}");
+        assert!(lines[1].contains("the run goes on in a new log"), "{text}");
+    }
+
+    /// A checkpoint that is a directory is uploaded whole for a resume, also after an upload that broke off
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_checkpoint_is_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, ckpt) = (dir.path().join("w/run"), dir.path().join("run/ckpt/step=3"));
+        std::fs::create_dir_all(ckpt.join("shards")).unwrap();
+        std::fs::create_dir_all(run.join(".expmgr-upload")).unwrap();
+        std::fs::write(ckpt.join("meta"), "m").unwrap();
+        std::fs::write(ckpt.join("shards/0"), "s0").unwrap();
+        local_host(dir.path()).upload_checkpoint(&ckpt, &run.display().to_string(), "ckpt/step=3").await.unwrap();
+        let there = run.join("ckpt/step=3");
+        assert_eq!(std::fs::read_to_string(there.join("meta")).unwrap(), "m");
+        assert_eq!(std::fs::read_to_string(there.join("shards/0")).unwrap(), "s0");
+        assert!(!run.join(".expmgr-upload").exists());
+    }
+
     #[test]
     fn boot_ids_of_linux_and_of_a_mac() {
         assert!(same_boot("3c8f1d2a-uuid", "3c8f1d2a-uuid"));
