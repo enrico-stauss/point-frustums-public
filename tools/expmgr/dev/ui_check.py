@@ -97,6 +97,9 @@ CHART_TOUCH = """(async () => {
   send('pointerdown', 0, 0); expect(false, 'as the next finger lands');
   send('pointerup', 0, 0);
   const chart = el.closest('.chart-card')._chart;
+  // A held finger would select the text around the chart
+  if (matchMedia('(pointer: coarse)').matches && getComputedStyle(el.closest('.chart-card')).userSelect !== 'none')
+    throw new Error('the text around a chart can be selected on a touch screen');
   const swipe = (dx, dy) => { send('pointerdown', 0, 0); send('pointermove', dx, dy); send('pointerup', dx, dy); };
   const pinch = () => { send('pointerdown', 0, 0); send('pointerdown', 40, 0, 78); send('pointerup', 40, 0, 78); send('pointerup', 0, 0); };
   const tap = () => swipe(0, 0);

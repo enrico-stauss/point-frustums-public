@@ -184,7 +184,11 @@ pre.diff .file { color: var(--ink); font-weight: 700; }
 .chart-tools { margin-left: auto; display: flex; gap: 4px; }
 .chart-tools button { font-size: 11px; padding: 1px 7px; min-height: 0; line-height: 18px; border-radius: 5px; }
 .chart-tools button.on { background: var(--ink); color: var(--surface); border-color: var(--ink); }
-.chart { cursor: crosshair; user-select: none; }
+.chart { cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+/* A finger held on a chart shows its values: iOS would select the nearest text instead (Safari needs the prefix) */
+@media (pointer: coarse) {
+  .chart-card, details.group > summary { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+}
 .tooltip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12); z-index: 3; white-space: nowrap; color: var(--ink); }
 .tooltip .t { color: var(--ink-2); margin-bottom: 2px; }
 .tooltip .r { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
