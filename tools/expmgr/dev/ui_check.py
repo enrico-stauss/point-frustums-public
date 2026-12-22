@@ -69,6 +69,31 @@ EDIT_COLAB = """(() => {
   return 'colab edit: ' + d.querySelector('#hf-session').value;
 })()"""
 
+# Touches the first chart: a scroll that starts on it must not open the tooltip, a held or sideways finger opens it, and
+# pointercancel alone closes it (iOS may send no pointerleave after it); throws otherwise
+CHART_TOUCH = """(async () => {
+  const el = [...document.querySelectorAll('.chart')].find((c) => c.clientWidth && c.querySelector('.tooltip'));
+  if (!el) return 'chart touch: no chart';
+  const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const send = (type, dx, dy) => el.dispatchEvent(new PointerEvent(type, {
+    pointerType: 'touch', pointerId: 77, isPrimary: true, bubbles: true, clientX: x + dx, clientY: y + dy }));
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const expect = (open, what) => {
+    if (el.querySelector('.tooltip').hidden === open) throw new Error('chart tooltip ' + (open ? 'closed' : 'open') + ' ' + what);
+  };
+  send('pointerdown', 0, 0); expect(false, 'as a finger lands');
+  send('pointermove', 2, 20); expect(false, 'on a vertical move');
+  await wait(300); expect(false, 'later in a vertical move');
+  send('pointercancel', 2, 20);
+  await wait(300);
+  send('pointerdown', 0, 0); await wait(300); expect(true, 'under a held finger');
+  send('pointercancel', 0, 0); expect(false, 'after a held finger scrolled');
+  await wait(300);
+  send('pointerdown', 0, 0); send('pointermove', 20, 2); expect(true, 'on a sideways move');
+  send('pointerup', 20, 2); expect(false, 'after the finger lifted');
+  return 'chart touch: ok';
+})()"""
+
 
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
@@ -159,6 +184,8 @@ def main() -> int:
                     }
                 )
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
+            if label == "metrics":
+                steps.append({"eval": CHART_TOUCH, "settle": 0.3})
             if label == "hosts":
                 # The dialog that adds a host: open, shoot, close
                 steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 1.5})

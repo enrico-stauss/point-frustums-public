@@ -69,20 +69,65 @@
       this.set(opts);
       this.ro = new ResizeObserver(() => this.draw());
       this.ro.observe(el);
-      const move = (e) => {
-        const r = this.canvas.getBoundingClientRect();
-        this.hoverX = e.clientX - r.left;
+      this.bindMouse();
+      this.bindTouch();
+    }
+
+    /* The crosshair and tooltip at a client x (null: none) */
+    hover(clientX) {
+      this.hoverX = clientX === null ? null : clientX - this.canvas.getBoundingClientRect().left;
+      this.draw();
+    }
+
+    /* Mouse (and pen): hover shows the tooltip, a drag zooms into an x range, a double click resets */
+    bindMouse() {
+      const el = this.el;
+      const on = (type, handler) => el.addEventListener(type, (e) => { if (e.pointerType !== "touch") handler(e); });
+      on("pointermove", (e) => {
+        this.hover(e.clientX);
+        if (this.drag) this.drag.x1 = this.hoverX;
+      });
+      on("pointerdown", (e) => {
+        this.hover(e.clientX);
+        if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
+          this.drag = { x0: this.hoverX, x1: this.hoverX };
+          el.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        }
+      });
+      on("pointerup", () => {
+        const d = this.drag;
+        this.drag = null;
+        if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
+          const { left, pw, dom } = this.plot;
+          const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
+          this.setView([toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))], false);
+        }
         this.draw();
-      };
-      // Touch: pinch with two fingers to zoom (and move) the x range, double-tap to reset; one finger shows the tooltip
-      const touches = new Map();
+      });
+      on("pointerleave", () => { if (!this.drag) this.hover(null); });
+      el.addEventListener("dblclick", () => this.reset());
+    }
+
+    /* Touch: one finger held still or moved sideways shows the tooltip until it lifts; a vertical move is the page's
+       scroll and shows nothing. Two fingers pinch to zoom (and move) the x range, a double tap resets it */
+    bindTouch() {
+      const el = this.el;
+      const HOLD_MS = 200, SLOP = 8; // px a finger may move before the gesture has a direction
+      const touches = new Map(); // pointer id -> x in the chart
+      let start = null; // the first finger's {x, y} while its gesture is undecided
+      let scrub = false; // the finger moves the tooltip
+      let hold = 0, lastTap = 0;
+      const undecide = () => { clearTimeout(hold); start = null; };
       const pinchStart = () => {
+        undecide();
+        scrub = false;
+        this.hover(null);
         const [a, b] = [...touches.values()].sort((p, q) => p - q);
         if (!this.plot || b - a < 10) return;
         const { left, pw, dom } = this.plot;
         const toX = (px) => dom.x0 + ((px - left) / pw) * (dom.x1 - dom.x0);
         this.pinch = { da: toX(a), db: toX(b) };
-        this.hoverX = null;
       };
       const pinchMove = () => {
         const [a, b] = [...touches.values()].sort((p, q) => p - q);
@@ -95,49 +140,44 @@
         const x1 = x0 + pw * scale;
         this.setView(x1 - x0 >= (f1 - f0) * 0.999 ? null : [x0, x1]);
       };
-      let lastTap = 0;
-      el.addEventListener("pointermove", (e) => {
-        if (e.pointerType === "touch" && touches.has(e.pointerId)) {
-          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
-          if (touches.size === 2) { pinchMove(); return; }
-        }
-        move(e);
-        if (this.drag) { this.drag.x1 = this.hoverX; }
+      const on = (type, handler) => el.addEventListener(type, (e) => { if (e.pointerType === "touch") handler(e); });
+      const chartX = (e) => e.clientX - this.canvas.getBoundingClientRect().left;
+      on("pointerdown", (e) => {
+        // The first finger of a new gesture: forget fingers whose end was never reported (see viewer.js)
+        if (e.isPrimary) { touches.clear(); this.pinch = null; }
+        touches.set(e.pointerId, chartX(e));
+        if (touches.size === 2) { pinchStart(); return; }
+        if (touches.size > 2) return;
+        const now = performance.now();
+        if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
+        lastTap = now;
+        const at = start = { x: e.clientX, y: e.clientY };
+        clearTimeout(hold);
+        hold = setTimeout(() => { undecide(); scrub = true; this.hover(at.x); }, HOLD_MS);
       });
-      const touchEnd = (e) => {
-        if (e.pointerType !== "touch" || !touches.delete(e.pointerId)) return;
-        if (touches.size < 2 && this.pinch) { this.pinch = null; this.hoverX = null; this.draw(); }
+      on("pointermove", (e) => {
+        if (!touches.has(e.pointerId)) return;
+        touches.set(e.pointerId, chartX(e));
+        if (touches.size === 2) { pinchMove(); return; }
+        if (start) {
+          const dx = Math.abs(e.clientX - start.x), dy = Math.abs(e.clientY - start.y);
+          if (Math.max(dx, dy) < SLOP) return;
+          undecide();
+          scrub = dx > dy;
+        }
+        if (scrub) this.hover(e.clientX);
+      });
+      // Every way a touch can end closes the tooltip: when the browser takes the finger for scrolling it sends
+      // pointercancel, and not every browser a pointerleave after it
+      const end = (e) => {
+        if (!touches.delete(e.pointerId)) return;
+        undecide();
+        scrub = false;
+        if (touches.size < 2) this.pinch = null;
+        if (e.type === "pointercancel") lastTap = 0; // a scroll is no tap: two quick flicks must not reset the zoom
+        this.hover(null);
       };
-      el.addEventListener("pointercancel", touchEnd);
-      el.addEventListener("pointerdown", (e) => {
-        if (e.pointerType === "touch") {
-          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
-          if (touches.size === 2) { pinchStart(); return; }
-          const now = performance.now();
-          if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
-          lastTap = now;
-        }
-        move(e);
-        // Mouse: drag to zoom into an x range (touch keeps dragging for the tooltip)
-        if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
-          this.drag = { x0: this.hoverX, x1: this.hoverX };
-          el.setPointerCapture(e.pointerId);
-          e.preventDefault();
-        }
-      });
-      el.addEventListener("pointerup", (e) => {
-        touchEnd(e);
-        const d = this.drag;
-        this.drag = null;
-        if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
-          const { left, pw, dom } = this.plot;
-          const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
-          this.setView([toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))], false);
-        }
-        this.draw();
-      });
-      el.addEventListener("dblclick", () => this.reset());
-      el.addEventListener("pointerleave", (e) => { touchEnd(e); if (!this.drag) { this.hoverX = null; this.draw(); } });
+      for (const type of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) on(type, end);
     }
 
     /* Zoom and log scale survive re-creating the chart (periodic refresh) through opts.stateKey */
