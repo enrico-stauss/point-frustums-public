@@ -184,16 +184,10 @@ function idleHelp(kind) {
     : `Idle shutdown: the host shuts itself down after this many minutes without a training of expmgr and without a poll of this server (<span class="mono">expmgr host set</span> changes the poll hours and the command).`;
 }
 
-/* Add (no `h`) or change a host: only the fields that changed are sent. The kind is chosen when it is added */
-async function hostDialog(h, after) {
-  // The names in the server's ~/.ssh/config that are no host here yet (none if that fails: a name can be typed)
-  const [ssh, hosts] = h ? [{}, []] : await Promise.all([api("/ssh-entries"), api("/hosts")]).catch(() => [{}, []]);
-  const entries = (ssh.entries || []).filter((e) => !hosts.some((x) => x.alias === e.alias));
-  let key = NO_KEY;
-  const d = document.createElement("dialog");
+/** The dialog's HTML: to add a host (no `h`; `entries` of ~/.ssh/config to choose from, `keys` Colab accepts) or to change one */
+function hostForm(h, kind, entries, keys) {
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
-  const kind = h ? h.kind || "ssh" : "ssh";
-  d.innerHTML = `<div class="dlg-head"><b>${h ? `Host ${esc(h.alias)}${kind === "colab" ? " (colab)" : ""}` : "Add a host"}</b></div>
+  return `<div class="dlg-head"><b>${h ? `Host ${esc(h.alias)}${kind === "colab" ? " (colab)" : ""}` : "Add a host"}</b></div>
     <form class="dlg-body" id="hf">
       ${h || !entries.length ? "" : `<label class="field">From ~/.ssh/config <select id="hf-entry"><option value="">choose, or type a new one below</option>
         ${entries.map((e) => `<option value="${esc(e.alias)}">${esc(e.alias)}${e.colab_session ? ` (Colab session ${esc(e.colab_session)})` : ""}</option>`).join("")}</select></label>`}
@@ -205,7 +199,7 @@ async function hostDialog(h, after) {
         <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
       <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
       <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><div id="hf-ssh-entry">${copyBlock("", "log")}</div>
-        <div class="small faint" id="hf-ssh-help">${sshHelp("ssh")}</div><div class="small faint" id="hf-key-help">${sshHelp("colab", ssh.colab_keys || [])}</div></details>
+        <div class="small faint" id="hf-ssh-help">${sshHelp("ssh")}</div><div class="small faint" id="hf-key-help">${sshHelp("colab", keys)}</div></details>
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
       <div class="small faint" id="hf-workdir-help">${pathHelp(kind).workdir}</div>
       <div class="row"><label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
@@ -221,6 +215,63 @@ async function hostDialog(h, after) {
       <div class="small faint">Usually empty. One NAME=value per line, for the build of the extension there.</div></details>
       <div id="hf-msg"></div></form>
     <div class="dlg-foot"><button type="button" id="hf-close">Cancel</button><button class="primary" type="submit" form="hf">${h ? "Save" : "Add"}</button></div>`;
+}
+
+/** What only adding a host has: the usual values of a colab host, the choice of an entry and of a key (`setKey`) */
+function bindAdd(d, entries, setKey) {
+  // The usual values of a colab host, in fields still empty (and the session after the alias until it is typed)
+  const COLAB = { "#hf-workdir": "/content/expmgr", "#hf-gpu": "T4", "#hf-gpus": "1", "#hf-idle": "20" };
+  let named = false;
+  $("#hf-session", d).oninput = () => { named = true; };
+  $("#hf-alias", d).oninput = () => { if (!named) $("#hf-session", d).value = $("#hf-alias", d).value.trim(); };
+  $("#hf-kind", d).onchange = () => {
+    const colab = $("#hf-kind", d).value === "colab";
+    for (const [id, value] of Object.entries(COLAB)) {
+      const el = $(id, d);
+      if (colab && !el.value) el.value = value;
+      else if (!colab && el.value === value) el.value = "";
+    }
+    $("#hf-ssh", d).open = colab;
+  };
+  // A second click takes the key out again
+  d.querySelectorAll("[data-key]").forEach((b) => { b.onclick = () => setKey(b.dataset.key); });
+  const pick = $("#hf-entry", d);
+  if (pick) pick.onchange = () => {
+    const e = entries.find((x) => x.alias === pick.value);
+    $("#hf-alias", d).value = e ? e.alias : "";
+    $("#hf-kind", d).value = e?.colab_session ? "colab" : "ssh";
+    $("#hf-session", d).value = e?.colab_session ?? "";
+    named = Boolean(e?.colab_session);
+    $("#hf-kind", d).onchange();
+  };
+}
+
+/** The fields as the API takes them; throws what is wrong with a number */
+function hostValues(d, kind) {
+  const val = (id) => $(id, d).value.trim();
+  const build_env = Object.fromEntries(val("#hf-env").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => [l.split("=")[0], l.split("=").slice(1).join("=")]));
+  const opt = (id, label) => (val(id) === "" ? null : count(val(id), label));
+  const body = {
+    workdir: val("#hf-workdir"), gpus: opt("#hf-gpus", "GPUs per training"), slots: count(val("#hf-slots") || "1", "Slots"), build_env,
+    bwlimit_kbps: opt("#hf-bwlimit", "Pull limit"), idle_shutdown_min: opt("#hf-idle", "Idle shutdown"),
+    stream_cache: val("#hf-cache") || null,
+  };
+  if (kind === "colab") {
+    body.colab_session = val("#hf-session");
+    body.colab_gpu = val("#hf-gpu") || null;
+  }
+  return body;
+}
+
+/* Add (no `h`) or change a host: only the fields that changed are sent. The kind is chosen when it is added */
+async function hostDialog(h, after) {
+  // The names in the server's ~/.ssh/config that are no host here yet (none if that fails: a name can be typed)
+  const [ssh, hosts] = h ? [{}, []] : await Promise.all([api("/ssh-entries"), api("/hosts")]).catch(() => [{}, []]);
+  const entries = (ssh.entries || []).filter((e) => !hosts.some((x) => x.alias === e.alias));
+  let key = NO_KEY;
+  const d = document.createElement("dialog");
+  const kind = h ? h.kind || "ssh" : "ssh";
+  d.innerHTML = hostForm(h, kind, entries, ssh.colab_keys || []);
   document.body.append(d);
   d.addEventListener("close", () => d.remove());
   $("#hf-close", d).onclick = () => d.close();
@@ -242,60 +293,24 @@ async function hostDialog(h, after) {
     // An alias that has its entry needs none
     $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());
   };
-  if (!h) {
-    // The usual values of a colab host, in fields still empty (and the session after the alias until it is typed)
-    const COLAB = { "#hf-workdir": "/content/expmgr", "#hf-gpu": "T4", "#hf-gpus": "1", "#hf-idle": "20" };
-    let named = false;
-    $("#hf-session", d).oninput = () => { named = true; };
-    $("#hf-alias", d).oninput = () => { if (!named) $("#hf-session", d).value = $("#hf-alias", d).value.trim(); };
-    $("#hf-kind", d).onchange = () => {
-      const colab = kindOf() === "colab";
-      for (const [id, value] of Object.entries(COLAB)) {
-        const el = $(id, d);
-        if (colab && !el.value) el.value = value;
-        else if (!colab && el.value === value) el.value = "";
-      }
-      $("#hf-ssh", d).open = colab;
-    };
-    // A second click takes the key out again
-    d.querySelectorAll("[data-key]").forEach((b) => { b.onclick = () => { key = key === b.dataset.key ? NO_KEY : b.dataset.key; hints(); }; });
-    const pick = $("#hf-entry", d);
-    if (pick) pick.onchange = () => {
-      const e = entries.find((x) => x.alias === pick.value);
-      $("#hf-alias", d).value = e ? e.alias : "";
-      $("#hf-kind", d).value = e?.colab_session ? "colab" : "ssh";
-      $("#hf-session", d).value = e?.colab_session ?? "";
-      named = Boolean(e?.colab_session);
-      $("#hf-kind", d).onchange();
-    };
-  }
+  if (!h) bindAdd(d, entries, (k) => { key = key === k ? NO_KEY : k; hints(); });
   // They bubble up to the form after the fields' own handlers
   $("#hf", d).addEventListener("input", hints);
   $("#hf", d).addEventListener("change", hints);
   hints();
   $("#hf", d).onsubmit = async (ev) => {
     ev.preventDefault();
-    const val = (id) => $(id, d).value.trim();
-    const build_env = Object.fromEntries(val("#hf-env").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => [l.split("=")[0], l.split("=").slice(1).join("=")]));
     try {
-      const opt = (id, label) => (val(id) === "" ? null : count(val(id), label));
-      const body = {
-        workdir: val("#hf-workdir"), gpus: opt("#hf-gpus", "GPUs per training"), slots: count(val("#hf-slots") || "1", "Slots"), build_env,
-        bwlimit_kbps: opt("#hf-bwlimit", "Pull limit"), idle_shutdown_min: opt("#hf-idle", "Idle shutdown"),
-        stream_cache: val("#hf-cache") || null,
-      };
-      if (kindOf() === "colab") {
-        body.colab_session = val("#hf-session");
-        body.colab_gpu = val("#hf-gpu") || null;
-      }
+      const alias = h ? h.alias : $("#hf-alias", d).value.trim();
+      const body = hostValues(d, kindOf());
       if (h) {
         const changed = Object.fromEntries(Object.entries(body).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(h[k] ?? null)));
         await api(`/hosts/${encodeURIComponent(h.alias)}`, { method: "PATCH", json: changed });
       } else {
-        await api("/hosts", { method: "POST", json: { alias: val("#hf-alias"), kind: kindOf(), ...body } });
+        await api("/hosts", { method: "POST", json: { alias, kind: kindOf(), ...body } });
       }
       d.close();
-      toast(h ? `${h.alias} changed` : `${val("#hf-alias")} added; ${kindOf() === "colab" ? "start its runtime, then check it" : "check it to see what it offers"}`);
+      toast(h ? `${h.alias} changed` : `${alias} added; ${kindOf() === "colab" ? "start its runtime, then check it" : "check it to see what it offers"}`);
       after();
     } catch (err) {
       $("#hf-msg", d).innerHTML = `<div class="msg err">${esc(err.message)}</div>`;

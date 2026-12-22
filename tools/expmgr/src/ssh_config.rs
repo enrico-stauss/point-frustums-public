@@ -25,12 +25,14 @@ fn parse(text: &str) -> Vec<Entry> {
     let mut found: Vec<Entry> = vec![];
     // The entries of the block being read
     let mut block: Vec<usize> = vec![];
+    let mut proxied = false;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (key, value) = line.split_once(|c: char| c.is_whitespace() || c == '=').unwrap_or((line, ""));
         let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
         match key.to_ascii_lowercase().as_str() {
             "host" => {
                 block.clear();
+                proxied = false;
                 for alias in value.split_whitespace().map(|a| a.trim_matches('"')).filter(|a| crate::hosts::validate_alias(a).is_ok()) {
                     if !found.iter().any(|e| e.alias == alias) {
                         block.push(found.len());
@@ -40,9 +42,13 @@ fn parse(text: &str) -> Vec<Entry> {
             }
             "match" => block.clear(),
             "proxycommand" => {
-                for i in &block {
-                    found[*i].colab_session = colab_session(value);
+                // The first one counts, as in ssh
+                if !proxied {
+                    for i in &block {
+                        found[*i].colab_session = colab_session(value);
+                    }
                 }
+                proxied = true;
             }
             _ => {}
         }
@@ -99,7 +105,7 @@ mod tests {
     #[test]
     fn entries_with_their_colab_session() {
         let text = "# mine\nHost *\n  ServerAliveInterval 30\nHost gpu1 gpu2\n  HostName 192.0.2.1\n  User me\n\
-                    host=c1\n\tProxyCommand ~/.local/bin/colab ssh --proxy-mode -s pf1 -i ~/.ssh/k.pub\n\
+                    host=c1\n\tProxyCommand ~/.local/bin/colab ssh --proxy-mode -s pf1 -i ~/.ssh/k.pub\n  ProxyCommand colab ssh -s second\n\
                     Host c2\n  proxycommand /x/colab-proxy-guard pf2 ~/.ssh/k.pub\nHost !no jump?\n\
                     Host via\n  ProxyCommand ssh -W %h:%p gpu1\nMatch host gpu1\n  ProxyCommand colab ssh -s no\nHost c1\n  User root\n";
         let e = |alias: &str, s: Option<&str>| Entry { alias: alias.into(), colab_session: s.map(str::to_string) };

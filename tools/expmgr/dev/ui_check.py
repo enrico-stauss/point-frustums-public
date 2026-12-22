@@ -45,6 +45,9 @@ COLAB_KIND = """(() => {
   const cache = d.querySelector('#hf-cache').placeholder;
   if (cache !== '/content/expmgr/cache') throw new Error('the default stream cache is not shown: ' + cache);
   if (!d.querySelector('#hf-ssh-entry [data-copy]')) throw new Error('no copy button at the ssh entry');
+  // Enter in a field clicks the form's first submit button
+  const enter = [...d.querySelector('#hf').elements].find((e) => e.type === 'submit');
+  if (enter.innerText !== 'Add') throw new Error('Enter presses ' + enter.innerText);
   const entry = () => d.querySelector('#hf-ssh-entry pre').textContent;
   if (!entry().includes('IdentityFile <SSH_KEY_FILE>')) throw new Error('no placeholder for the key: ' + entry());
   const key = d.querySelector('[data-key]');

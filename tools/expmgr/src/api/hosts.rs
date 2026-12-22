@@ -18,8 +18,11 @@ pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
 
 /// The entries of the user's ssh configuration, by name, and the keys a new Colab entry can name (`ssh_config.rs`)
 pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Value>> {
-    let path = &app.settings.ssh_config;
-    Ok(Json(json!({"entries": crate::ssh_config::entries(path), "colab_keys": crate::ssh_config::colab_keys(path)})))
+    let answer = blocking(move || {
+        let path = &app.settings.ssh_config;
+        Ok(json!({"entries": crate::ssh_config::entries(path), "colab_keys": crate::ssh_config::colab_keys(path)}))
+    });
+    Ok(Json(answer.await?))
 }
 
 #[derive(Deserialize)]
@@ -66,7 +69,7 @@ pub(super) async fn host_patch(
     Json(b): Json<HostChange>,
 ) -> ApiResult<Json<Host>> {
     if let Some(session) = &b.colab_session {
-        crate::ssh_config::check_session(&app.settings.ssh_config, &alias, session)?;
+        app.check_entry(&alias, session).await?;
         app.session_may_change(&alias, session).await?;
     }
     let a = alias.clone();

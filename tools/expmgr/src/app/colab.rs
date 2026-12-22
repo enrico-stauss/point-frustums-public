@@ -45,7 +45,7 @@ impl App {
     /// Start a colab host's runtime (`colab new`, billed): what happened
     pub async fn host_start(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
-        crate::ssh_config::check_session(&self.settings.ssh_config, alias, &c.session)?;
+        self.check_entry(alias, &c.session).await?;
         let started = c.start().await?;
         self.session_changed(alias, &c.session, true);
         self.refresh_host(alias, true)?;
@@ -113,6 +113,12 @@ impl App {
             ensure!(!c.running().await?, "the runtime of {alias} (session {}) is running and billed: stop it first (`expmgr host stop {alias}`), then change the session", c.session);
         }
         Ok(())
+    }
+
+    /// Refuses a session other than the one that the host's ssh entry names (read off the async threads)
+    pub async fn check_entry(&self, alias: &str, session: &str) -> Result<()> {
+        let (path, alias, session) = (self.settings.ssh_config.clone(), alias.to_string(), session.to_string());
+        tokio::task::spawn_blocking(move || crate::ssh_config::check_session(&path, &alias, &session)).await?
     }
 
     /// Ask the CLI at the next tick (a host was added or changed: whether its session runs shows soon)

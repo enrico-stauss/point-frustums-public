@@ -303,7 +303,7 @@ export async function deleteDialog(name) {
 /* Text with a Copy button (error messages, job logs). Over plain http (phone in the LAN) the Clipboard API is not
    available: then a selected textarea is copied with execCommand. */
 export const copyBlock = (text, cls = "", style = "") =>
-  `<div class="copyable"><button class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
+  `<div class="copyable"><button type="button" class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
 export async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(text); return; } catch (err) { /* denied: the fallback below */ }
