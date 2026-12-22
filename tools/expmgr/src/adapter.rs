@@ -90,8 +90,8 @@ pub struct Checkpoints {
     /// Among entries of the same time (within 1 s), the one of this name is the newest (Lightning's `last.ckpt`)
     #[serde(default)]
     pub prefer: Option<String>,
-    /// The name of an entry overwritten in place every few minutes: no pull policy copies it (a pull that names it
-    /// does), and it is neither `last` nor `best` of a pull
+    /// The name of an entry overwritten in place every few minutes: a pull policy copies it only for a run that recovers
+    /// by itself (`restart_policy`), else only a pull that names it does; it is neither `last` nor `best` of a pull
     #[serde(default)]
     pub rolling: Option<String>,
 }

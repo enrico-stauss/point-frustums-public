@@ -26,7 +26,8 @@ pub const MAX_RECOVERIES: u64 = 3;
 
 impl RestartPolicy {
     pub fn of(options: &Value) -> Result<Self> {
-        let Some(v) = options.get("restart_policy") else { return Ok(Self::None) };
+        // null: a PATCH that removes the option
+        let Some(v) = options.get("restart_policy").filter(|v| !v.is_null()) else { return Ok(Self::None) };
         serde_json::from_value(v.clone())
             .with_context(|| format!("restart_policy {v}: give \"none\" (resume by hand) or \"restart-from-checkpoint\""))
     }
@@ -174,6 +175,8 @@ mod tests {
     fn restart_policies() {
         assert_eq!(RestartPolicy::of(&json!({})).unwrap(), RestartPolicy::None);
         assert_eq!(RestartPolicy::of(&json!({"restart_policy": "none"})).unwrap(), RestartPolicy::None);
+        // A PATCH that removes both policies
+        super::super::check_client_options(&json!({"restart_policy": null, "ckpt_pull": null})).unwrap();
         let recover = json!({"restart_policy": "restart-from-checkpoint"});
         assert_eq!(RestartPolicy::of(&recover).unwrap(), RestartPolicy::RestartFromCheckpoint);
         let err = format!("{:#}", super::super::check_client_options(&json!({"restart_policy": "always"})).unwrap_err());

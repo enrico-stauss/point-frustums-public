@@ -11,7 +11,7 @@ superseded_by:
 
 ## Decision
 
-The user wants (2026-12-14) the expmgr server to obtain the checkpoints of remote trainings, either during training or by a UI button per checkpoint. A remote run mirrors into the experiment's existing local `training_logs/experiments/<group>/<name>/run/` (created at creation), at the same relative paths as a local run. A per-experiment pull policy: `none`, `end` (last and best when the run ends) or `new` (the default: each new complete checkpoint during training, as a background transfer job with a bandwidth limit, one transfer per run at a time; the rolling checkpoint excluded unless asked). The checkpoint list shows where each one is (remote, local, both) with a Download button and `expmgr pull`.
+The user wants (2026-12-14) the expmgr server to obtain the checkpoints of remote trainings, either during training or by a UI button per checkpoint. A remote run mirrors into the experiment's existing local `training_logs/experiments/<group>/<name>/run/` (created at creation), at the same relative paths as a local run. A per-experiment pull policy: `none`, `end` (last and best when the run ends) or `new` (the default: each new complete checkpoint during training, as a background transfer job with a bandwidth limit, one transfer per run at a time; the rolling checkpoint excluded unless asked, or, since 2026-12-22, unless the run recovers by itself with `restart_policy`: until the first validation it is the only one). The checkpoint list shows where each one is (remote, local, both) with a Download button and `expmgr pull`.
 
 ## Why
 

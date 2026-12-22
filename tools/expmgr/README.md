@@ -437,7 +437,8 @@ shared/<name>                    what the links point to: put the host's .data-r
   or `POST .../pull`. One pull per run at a time, in the background, rsync with `--partial-dir` at the host's
   `--bwlimit-kbps`; a file appears only whole. The intent is stored first, so a server restart finishes it. `last` is the
   newest complete entry other than the rolling one, `best` the other complete ones (Lightning's top-1). The option
-  `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run, `end` only at the end,
+  `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run (the rolling one
+  only with `restart_policy=restart-from-checkpoint`, which resumes from what is here), `end` only at the end,
   `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
   best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
 - **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
@@ -498,9 +499,11 @@ billed and unseen). An alias whose entry names another session than the host is 
   and come here by the pull policy (`ckpt_pull`, default `new`).
 - **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`, which needs `ckpt_pull`
   `new`): a lost run is queued first (with its end, in one transaction), and it resumes from the newest checkpoint
-  pulled here, uploaded to the new runtime. That checkpoint is chosen first: without one the run fails and no runtime
+  pulled here (the rolling one included), uploaded to the new runtime. That checkpoint is chosen first: without one the run fails and no runtime
   is started. Then a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per
   run); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
+  **Pause**: `expmgr stop NAME`, then `expmgr host stop ALIAS`; later `expmgr host start ALIAS` and `expmgr resume NAME`,
+  which uploads the newest checkpoint pulled here (a resume by hand starts no runtime, and is not one of the 3).
   Stop on a queued recovery leaves it interrupted; Restart drops the recovery and its count. The store
   here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
   after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
@@ -539,6 +542,7 @@ the host's own AWS configuration applies (said in the build log).
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
 expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME

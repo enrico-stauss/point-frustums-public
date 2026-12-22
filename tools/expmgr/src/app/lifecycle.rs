@@ -528,7 +528,7 @@ impl App {
         }
         let newest = match moved {
             Some(_) => Ok(adapter.checkpoints.newest(self.local_entries(&e).await)),
-            None => self.newest_checkpoint(&e).await,
+            None => self.newest_to_resume(&e).await,
         };
         let newest = newest.with_context(|| format!("{name}: its checkpoints; to resume here from a pulled one: `expmgr resume {name} --on local`"))?;
         let ckpt = newest.with_context(|| format!("{name} has no complete checkpoint to resume from; restart it to train from the beginning"))?;

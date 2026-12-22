@@ -421,6 +421,32 @@ async fn policy_new_pulls_checkpoints_during_the_run() {
     assert_eq!(place_of(&at_end, "ckpt/rolling.ckpt"), "remote", "the rolling one stays on the host");
 }
 
+/// A run that recovers by itself brings the rolling checkpoint too, again each time it is rewritten: a lost machine
+/// takes all steps since the newest checkpoint here with it. The option can be set after the creation, and removed
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_recovers_pulls_the_rolling_checkpoint() {
+    let s = setup(json!({"steps": 100000, "every": 100000, "sleep": 0.1, "rolling": 40}));
+    let h = server(&s).await;
+    create(&h, "g/r").await;
+    let edit = async |options: Value| h.send(Method::PATCH, "/api/experiments/g/r", json!({"options": options})).await;
+    edit(json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": "new"})).await;
+    edit(json!({"ckpt_pull": null})).await;
+    let options = h.get("/api/experiments/g/r").await["options"].clone();
+    assert_eq!((options["restart_policy"].as_str(), options.get("ckpt_pull")), (Some("restart-from-checkpoint"), None), "{options}");
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0&on=gpu1", json!({})).await;
+    let e = h.wait_status("g/r", &["running"], 120).await;
+    let rolling = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/rolling.ckpt");
+    let step = || std::fs::read_to_string(&rolling).ok().and_then(|t| t.parse::<u64>().ok());
+    wait_until("the rolling checkpoint here", async || step().is_some()).await;
+    let first = step().unwrap();
+    wait_until("a newer one here", async || step().is_some_and(|n| n > first)).await;
+    assert_eq!(h.get("/api/experiments/g/r").await["status"], "running");
+    h.send(Method::POST, "/api/experiments/g/r/stop", json!({})).await;
+    h.wait_status("g/r", &["stopped", "interrupted", "failed"], 60).await;
+    assert_eq!(place_of(&places(&h, "g/r").await, "ckpt/rolling.ckpt"), "both", "the last one is here at the end");
+}
+
 /// Policy `end`: finalize waits for the pull of last and best. A pull that cannot write holds the run in `running`
 /// ("finishing: pulling ..."); once it can, the files come and the run finishes
 #[cfg(unix)]
