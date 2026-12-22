@@ -45,7 +45,7 @@ header.top .brand img { width: 22px; height: 22px; }
 header.top nav { display: flex; gap: 4px; }
 header.top nav a { padding: 6px 10px; border-radius: 6px; color: var(--ink-2); font-weight: 550; }
 header.top nav a.active { color: var(--ink); background: var(--surface-2); text-decoration: none; }
-header.top .sched { margin-left: auto; font-size: 12.5px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+header.top .sched { margin-left: auto; font-size: 12.5px; color: var(--ink-2); display: flex; align-items: center; gap: 2px 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
 main { padding: 18px 20px 40px; max-width: 1400px; margin: 0 auto; }
 
 /* --- building blocks ---------------------------------------------------------------------------------------------- */
