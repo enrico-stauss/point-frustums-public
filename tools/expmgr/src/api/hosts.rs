@@ -16,9 +16,10 @@ pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
     Ok(Json(blocking(move || app.hosts_view()).await?))
 }
 
-/// The entries of the user's ssh configuration, by name (`ssh_config.rs`)
-pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Vec<crate::ssh_config::Entry>>> {
-    Ok(Json(blocking(move || Ok(crate::ssh_config::entries(&app.settings.ssh_config))).await?))
+/// The entries of the user's ssh configuration, by name, and the key a new Colab entry can name (`ssh_config.rs`)
+pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Value>> {
+    let path = &app.settings.ssh_config;
+    Ok(Json(json!({"entries": crate::ssh_config::entries(path), "colab_key": crate::ssh_config::colab_key(path)})))
 }
 
 #[derive(Deserialize)]

@@ -150,15 +150,24 @@ function pathHelp(kind) {
 }
 
 /** The ~/.ssh/config entry of a host by its kind, with the names typed so far */
-function sshEntry(kind, alias, session) {
+function sshEntry(kind, alias, session, key) {
   const a = alias || (kind === "colab" ? "colab1" : "gpu1");
   if (kind !== "colab") return `Host ${a}\n    HostName 192.0.2.10\n    User me`;
   return `Host ${a}
     User root
-    ProxyCommand ~/.local/bin/colab ssh --proxy-mode -s ${session || a} -i ~/.ssh/id_ed25519.pub
-    IdentityFile ~/.ssh/id_ed25519
+    ProxyCommand ~/.local/bin/colab ssh --proxy-mode -s ${session || a} -i ${key}.pub
+    IdentityFile ${key}
+    IdentitiesOnly yes
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null`;
+}
+
+/** What to do with that entry; for colab also how to make the key it names, if this machine has none */
+function sshHelp(kind, key) {
+  const put = `Put it into <span class="mono">~/.ssh/config</span> of the machine expmgr runs on, which expmgr does not write`;
+  if (kind !== "colab") return `${put}, with your address and user.`;
+  return key ? `${put}. The key it names exists.`
+    : `${put}. No key was found there: make one first with <span class="mono">ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519</span>, or name yours.`;
 }
 
 /** The idle shutdown's meaning by the host's kind: a colab runtime is stopped from this machine */
@@ -171,7 +180,9 @@ function idleHelp(kind) {
 /* Add (no `h`) or change a host: only the fields that changed are sent. The kind is chosen when it is added */
 async function hostDialog(h, after) {
   // The names in the server's ~/.ssh/config that are no host here yet (none if that fails: a name can be typed)
-  const entries = h ? [] : await Promise.all([api("/ssh-entries"), api("/hosts")]).then(([all, hosts]) => all.filter((e) => !hosts.some((x) => x.alias === e.alias))).catch(() => []);
+  const [ssh, hosts] = h ? [{}, []] : await Promise.all([api("/ssh-entries"), api("/hosts")]).catch(() => [{}, []]);
+  const entries = (ssh.entries || []).filter((e) => !hosts.some((x) => x.alias === e.alias));
+  const key = ssh.colab_key || "~/.ssh/id_ed25519";
   const d = document.createElement("dialog");
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
   const kind = h ? h.kind || "ssh" : "ssh";
@@ -187,7 +198,7 @@ async function hostDialog(h, after) {
         <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
       <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
       <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><div id="hf-ssh-entry">${copyBlock("", "log")}</div>
-        <div class="small faint">Put it into <span class="mono">~/.ssh/config</span> if it is not there yet, with your own key<span id="hf-ssh-own"> and address</span>. expmgr does not write that file.</div></details>
+        <div class="small faint" id="hf-ssh-help"></div></details>
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
       <div class="small faint" id="hf-workdir-help">${pathHelp(kind).workdir}</div>
       <div class="row"><label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
@@ -217,8 +228,8 @@ async function hostDialog(h, after) {
     $("#hf-idle-help", d).innerHTML = idleHelp(k);
     $("#hf-cache", d).placeholder = k === "colab" ? `${dir || "/content/expmgr"}/cache` : "the config's own";
     if (h) return;
-    $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim());
-    $("#hf-ssh-own", d).hidden = k === "colab";
+    $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim(), key);
+    $("#hf-ssh-help", d).innerHTML = sshHelp(k, ssh.colab_key);
     // An alias that has its entry needs none
     $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());
   };
