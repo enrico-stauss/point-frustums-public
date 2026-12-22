@@ -46,13 +46,7 @@ impl App {
     pub async fn host_start(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
         let started = c.start().await?;
-        {
-            let mut seen = self.colab.seen.lock().unwrap();
-            seen.running_since.entry(alias.to_string()).or_insert_with(now);
-            // The page shows the new session at the next tick
-            seen.asked_at = 0.0;
-            self.colab.changes.fetch_add(1, Ordering::AcqRel);
-        }
+        self.session_changed(alias, &c.session, true);
         self.refresh_host(alias, true)?;
         tracing::info!("host {alias}: session {} {}", c.session, if started { "started" } else { "already runs" });
         self.wake.notify_one();
@@ -64,7 +58,7 @@ impl App {
     /// that `launch_queued` takes too)
     pub async fn host_stop(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
-        let _stopping = {
+        let stopping = {
             let db = self.db();
             let busy: Vec<String> = db.list(true)?.into_iter().filter(|e| e.status.active() && e.executor == alias).map(|e| e.name).collect();
             if let Some(first) = busy.first() {
@@ -83,13 +77,30 @@ impl App {
         if let Ok(x) = self.executors.get(alias) {
             x.disconnect().await;
         }
-        {
-            let mut seen = self.colab.seen.lock().unwrap();
-            seen.running_since.remove(alias);
-            seen.asked_at = 0.0;
-            self.colab.changes.fetch_add(1, Ordering::AcqRel);
-        }
+        self.session_changed(alias, &c.session, false);
+        // Only now may the scheduler look at the host again: it sees the runtime off
+        drop(stopping);
+        self.wake.notify_one();
         Ok(json!({"stopped": stopped, "session": c.session}))
+    }
+
+    /// A start or stop here is seen at once (the Hosts page, the choice of `any-remote`), and the CLI is asked at the
+    /// next tick; an answer asked before is dropped
+    fn session_changed(&self, alias: &str, session: &str, running: bool) {
+        let mut seen = self.colab.seen.lock().unwrap();
+        if let Some(names) = seen.sessions.as_mut() {
+            names.retain(|n| n != session);
+            if running {
+                names.push(session.to_string());
+            }
+        }
+        if running {
+            seen.running_since.entry(alias.to_string()).or_insert_with(now);
+        } else {
+            seen.running_since.remove(alias);
+        }
+        seen.asked_at = 0.0;
+        self.colab.changes.fetch_add(1, Ordering::AcqRel);
     }
 
     fn colab_host(&self, alias: &str) -> Result<(Host, colab::Colab)> {
@@ -164,12 +175,12 @@ impl App {
         Ok(idle_beyond(since, ended, used, t, h.costs.idle_shutdown_min))
     }
 
-    /// What the Hosts page shows of a colab host: whether its session runs, the account's units
     /// Whether the host's runtime is being stopped (`host_stop`)
     pub(super) fn colab_stopping(&self, alias: &str) -> bool {
         self.colab.stopping.lock().unwrap().contains(alias)
     }
 
+    /// What the Hosts page shows of a colab host: whether its session runs, the account's units
     pub(super) fn colab_view(&self, h: &Host) -> Value {
         let seen = self.colab.seen.lock().unwrap();
         let running = seen.sessions.as_ref().map(|names| h.colab_session.as_ref().is_some_and(|s| names.contains(s)));
