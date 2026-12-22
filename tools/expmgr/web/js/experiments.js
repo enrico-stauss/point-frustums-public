@@ -1,5 +1,5 @@
 /* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
-import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, leftPage, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { refreshSched } from "./main.js";
 import { newExperimentDialog } from "./newexp.js";
@@ -7,9 +7,11 @@ import { newExperimentDialog } from "./newexp.js";
 // --- experiments overview ---------------------------------------------------------------------------------------------
 export async function experimentsPage(main) {
   main.innerHTML = `<div class="empty">Loading…</div>`;
+  const left = leftPage();
   const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
   const draw = async () => {
     const [list, sys, groups, hosts] = await Promise.all([api("/experiments"), api("/system"), api("/groups"), api("/hosts")]);
+    if (left()) return;
     const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
     const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
     const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));

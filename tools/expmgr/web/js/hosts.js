@@ -1,7 +1,7 @@
 /* expmgr web UI: The Hosts page (machines reached over ssh by their ~/.ssh/config alias: add, check, change, remove; a
    colab host's runtime started and stopped),
    and what other pages show of hosts: the host badge, the unreachable state and the placement picker */
-import { $, ago, api, badge, clock, dur, esc, every, morph, now, toast } from "./core.js";
+import { $, ago, api, badge, clock, dur, esc, every, leftPage, morph, now, toast } from "./core.js";
 import { showError } from "./experiments.js";
 
 // --- shared: badge, unreachable state, placement picker --------------------------------------------------------------
@@ -250,8 +250,10 @@ export async function hostsPage(main) {
     <div class="small muted section">Trainings placed on a host run there over ssh; each host runs as many at once as it has slots.
       Place an experiment with the picker next to Queue, or <span class="mono">expmgr start --on &lt;alias&gt;</span>.</div>
     <div class="grid2" id="hosts"></div>`;
+  const left = leftPage();
   const draw = async () => {
     const hosts = await api("/hosts");
+    if (left()) return;
     const root = $("#hosts");
     morph(root, hosts.map(hostCard).join("") || `<div class="empty">No hosts. Add one by its ~/.ssh/config alias.</div>`);
     root.querySelectorAll("[data-host-act]").forEach((b) => (b.onclick = () => hostAction(b.dataset.hostAct, b.dataset.alias, hosts, draw)));

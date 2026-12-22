@@ -211,6 +211,14 @@ export function morphChildren(a, b) {
 export let cleanups = [];
 export let dirtyCheck = null;
 export const onCleanup = (f) => cleanups.push(f);
+/* For a page: a check that is true once the route left it (its cleanups ran), so that an answer arriving late (a
+   refresh in flight at the navigation) does not draw the old page over the new one */
+export function leftPage() {
+  let left = false;
+  onCleanup(() => { left = true; });
+  return () => left;
+}
+
 export function every(ms, f) {
   const id = setInterval(() => { if (document.visibilityState === "visible") f(); }, ms);
   onCleanup(() => clearInterval(id));
