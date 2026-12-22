@@ -30,6 +30,27 @@ BAD_SLOTS = """(async () => {
   return msg;
 })()"""
 
+# Switches the add-host dialog to the kind colab; throws unless its session field shows and the idle text is colab's
+COLAB_KIND = """(() => {
+  const d = document.querySelector('dialog[open]');
+  const kind = d.querySelector('#hf-kind');
+  kind.value = 'colab';
+  kind.dispatchEvent(new Event('change'));
+  const help = d.querySelector('#hf-idle-help').innerText;
+  if (d.querySelector('#hf-colab').hidden || !help.includes('colab stop')) throw new Error('no colab fields: ' + help);
+  return 'colab kind: ' + help;
+})()"""
+
+# Opens the edit dialog of the first colab host (the one with a runtime button)
+EDIT_COLAB = """(() => {
+  const card = [...document.querySelectorAll('.host-actions')].find((c) => c.querySelector('[data-host-act=start],[data-host-act=stop]'));
+  if (!card) return 'no colab host';
+  card.querySelector('[data-host-act=edit]').click();
+  const d = document.querySelector('dialog[open]');
+  if (d.querySelector('#hf-colab').hidden || !d.querySelector('#hf-session').value) throw new Error('edit dialog without the session');
+  return 'colab edit: ' + d.querySelector('#hf-session').value;
+})()"""
+
 
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
@@ -127,7 +148,14 @@ def main() -> int:
                 # A count that is no whole number is refused in the dialog, not sent (as null)
                 steps.append({"eval": BAD_SLOTS, "settle": 0.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add-error.png")})
+                # The kind colab: its session and GPU fields and the idle text of a runtime stopped from here
+                steps.append({"eval": COLAB_KIND, "settle": 0.3})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add-colab.png")})
                 steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
+                # The edit dialog of a colab host, if there is one
+                steps.append({"eval": EDIT_COLAB, "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-edit-colab.png")})
+                steps.append({"eval": "document.querySelector('#hf-close')?.click(); 1", "settle": 0.3})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})
