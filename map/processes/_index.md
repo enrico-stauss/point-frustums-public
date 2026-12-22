@@ -5,4 +5,5 @@
 - [run-experiment](run-experiment.md) - Run an experiment through expmgr - fork, edit in its worktree, validate, queue, read results (verified)
 - [start-a-change](start-a-change.md) - Start a larger code change in its own worktree and branch, without asking - one topic per worktree (verified)
 - [test-and-build](test-and-build.md) - Build the extension and run the tests on CPU from a worktree, without touching the GPU; the same checks in GitHub Actions CI (verified)
+- [token-efficiency](token-efficiency.md) - Keep a long agent session cheap - fewer turns by batching calls, and small tool results (verified)
 - [training-step](training-step.md) - One training step - points to frustums to featuremap to FPN and head, assignment, losses (verified)

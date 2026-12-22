@@ -17,6 +17,7 @@
 | If you are | Go to | Then stop at |
 |---|---|---|
 | starting a code change | [start-a-change](map/processes/start-a-change.md) | its worktree |
+| starting a task of more than a few tool calls, or briefing a subagent | [token-efficiency](map/processes/token-efficiency.md) | its two steps |
 | about to commit or open a PR | [code-quality](map/processes/code-quality.md) | its checklist |
 | asked to review a PR or give feedback on one | [code-quality](map/processes/code-quality.md), Reviewing a PR | the review posted on the PR |
 | orienting, or changing code | [map/AGENTS.md](map/AGENTS.md) | the card for the thing you change |
