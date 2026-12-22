@@ -85,4 +85,5 @@ Citations: `tools/expmgr/src/app/queue.rs::tick`, `start_queued`, `slots`, `tool
 
 ## See
 
+- Processes: [setup-r2-mint](../../processes/setup-r2-mint.md)
 - Decisions: [expmgr for all experiments](../../decisions/2026-12-05-experiments-through-expmgr.md), [architecture](../../decisions/2026-12-13-expmgr-architecture.md), [framework-agnostic](../../decisions/2026-12-14-expmgr-framework-agnostic.md), [remote checkpoints](../../decisions/2026-12-14-expmgr-remote-checkpoints-come-home.md), [media types](../../decisions/2026-12-15-media-types-and-canonical-sample.md)

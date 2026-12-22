@@ -510,13 +510,12 @@ minute). Each run directory names its scope (`.expmgr-r2-scope`, the key only), 
 are renewed; the host deletes the files of a scope an hour after it expired. The parent token never leaves this machine:
 
 ```sh
-# 1. In the Cloudflare dashboard: an R2 API token with Object Read on the bucket; note its Access Key ID (the parent)
-# 2. A Cloudflare API token (My Profile > API Tokens > Custom) with Account > Workers R2 Storage > Edit, for the account
+# 1. In Cloudflare (R2 > Manage R2 API Tokens): an Account R2 API token with Object Read on the bucket; note its Access Key ID (the parent)
+# 2. An Account API token (Start from scratch > Start with an Account policy) with Workers R2 Storage > Edit, for the account
 security add-generic-password -s expmgr-r2-mint -a <account_id>:<parent_access_key_id> -w   # prompts for token 2
 ```
 
-Cloudflare's docs do not name the permission the minting token needs; Workers R2 Storage > Edit is the best guess,
-checked at the first setup (map/temporary.md).
+Verified on 2026-12-22 against `temp-access-credentials` with `Account > Workers R2 Storage > Edit` (step-by-step: `map/processes/setup-r2-mint.md`).
 
 On the host the credentials go on stdin into `<workdir>/.expmgr-secrets/r2-<hash>.json` (0600), read through an AWS
 profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the training gets only `AWS_CONFIG_FILE` and
