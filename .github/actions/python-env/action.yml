@@ -24,3 +24,9 @@ runs:
           uv sync --frozen --no-install-project --group dev --group ndk
         fi
         python -c "import torch; print('torch', torch.__version__, 'CUDA', torch.version.cuda)"
+    # TEMPORARY: see map/temporary.md. Some of GitHub's Windows machines announce Intel AMX but cannot run it, and
+    #   oneDNN's bfloat16 products then die with an illegal instruction: everything up to AVX-512, but no AMX
+    - name: No AMX on Windows
+      if: runner.os == 'Windows'
+      shell: bash
+      run: echo "ONEDNN_MAX_CPU_ISA=AVX512_CORE_FP16" >> "$GITHUB_ENV"
