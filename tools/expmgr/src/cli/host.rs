@@ -79,8 +79,13 @@ pub enum HostCommand {
     Ls,
     /// Probe a host over ssh (GPUs, CUDA, git, uv, python3, rsync, free disk) and record the result
     Check { alias: String },
-    /// Remove a host
-    Rm { alias: String },
+    /// Remove a host; a colab host's runtime is stopped first
+    Rm {
+        alias: String,
+        /// Do not stop the runtime (it stays billed until `colab stop`)
+        #[arg(long)]
+        leave_runtime: bool,
+    },
     /// Start a colab host's runtime (`colab new`, billed: compute units per hour)
     Start { alias: String },
     /// Stop a colab host's runtime (`colab stop`): its R2 credentials deleted there first
@@ -177,7 +182,7 @@ impl HostCommand {
             }
             HostCommand::Ls => print(&c.get("/api/hosts")?),
             HostCommand::Check { alias } => print(&c.send("POST", &format!("/api/hosts/{}/check", enc(&alias)), None)?),
-            HostCommand::Rm { alias } => print(&c.send("DELETE", &format!("/api/hosts/{}", enc(&alias)), None)?),
+            HostCommand::Rm { alias, leave_runtime } => print(&c.send("DELETE", &format!("/api/hosts/{}?leave_runtime={leave_runtime}", enc(&alias)), None)?),
             HostCommand::Start { alias } => print(&c.send("POST", &format!("/api/hosts/{}/start", enc(&alias)), None)?),
             HostCommand::Stop { alias } => print(&c.send("POST", &format!("/api/hosts/{}/stop", enc(&alias)), None)?),
         }

@@ -473,6 +473,10 @@ Host colab1
     UserKnownHostsFile /dev/null
 ```
 
+The alias is this entry's name, and its `-s` names the session of the host: a session is any name you choose. It cannot
+change while its runtime runs, no two hosts share one, and removing a host stops its runtime first (it would go on,
+billed and unseen). An alias whose entry names another session than the host is refused.
+
 - **No runtime unasked.** The ProxyCommand creates a runtime for a missing session (billed). So expmgr asks the CLI
   (`colab sessions`, afresh) before every new connection to a colab host and opens none to a session that is not
   running; an open shared connection needs no check. A small window remains: a runtime that ends between that answer
@@ -557,7 +561,7 @@ expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
-expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr   # set takes --session and --gpu too; --gpu "" forgets the GPU
 expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime (start is billed)
 ```
@@ -655,7 +659,8 @@ All under `/api`, JSON unless noted:
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
 | GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}` / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there) |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops a colab runtime first (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
+| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `[{alias, colab_session}]`, nothing else of the file (not those of an `Include`) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed); `{started, session}` |
 | POST | `/hosts/{alias}/stop` | a colab host: delete its secrets there (the R2 credentials), stop the runtime (`colab stop`); refused while trainings run on it |

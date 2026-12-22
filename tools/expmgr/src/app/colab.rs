@@ -45,6 +45,7 @@ impl App {
     /// Start a colab host's runtime (`colab new`, billed): what happened
     pub async fn host_start(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
+        crate::ssh_config::check_session(&self.settings.ssh_config, alias, &c.session)?;
         let started = c.start().await?;
         self.session_changed(alias, &c.session, true);
         self.refresh_host(alias, true)?;
@@ -101,6 +102,22 @@ impl App {
         }
         seen.asked_at = 0.0;
         self.colab.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Before a colab host gets another session: refused while the runtime of its old one runs, which nothing here would
+    /// stop any more
+    pub async fn session_may_change(&self, alias: &str, session: &str) -> Result<()> {
+        let host = self.db().host(alias)?;
+        let old = host.and_then(|h| colab_of(&h, &self.settings)).filter(|c| c.session != session);
+        if let Some(c) = old {
+            ensure!(!c.running().await?, "the runtime of {alias} (session {}) is running and billed: stop it first (`expmgr host stop {alias}`), then change the session", c.session);
+        }
+        Ok(())
+    }
+
+    /// Ask the CLI at the next tick (a host was added or changed: whether its session runs shows soon)
+    pub fn ask_colab_soon(&self) {
+        self.colab.seen.lock().unwrap().asked_at = 0.0;
     }
 
     fn colab_host(&self, alias: &str) -> Result<(Host, colab::Colab)> {

@@ -76,7 +76,8 @@ impl Colab {
 
     /// Start the session's runtime (`colab new -s NAME --gpu GPU`); nothing if it runs. Whether it started one
     pub async fn start(&self) -> Result<bool> {
-        if self.running().await? {
+        let sessions = ask_sessions(&self.cli).await?;
+        if sessions.contains(&self.session) {
             return Ok(false);
         }
         let mut args = vec!["new", "-s", &self.session];
@@ -84,7 +85,14 @@ impl Colab {
             args.extend(["--gpu", gpu]);
         }
         forget_sessions();
-        run(self.command(&args), "colab new").await?;
+        run(self.command(&args), "colab new").await.with_context(|| match sessions.is_empty() {
+            true => format!("session {} did not start", self.session),
+            false => format!(
+                "session {} did not start; the account runs {} already, and Colab may allow no more (`colab stop -s NAME` ends one)",
+                self.session,
+                sessions.join(", ")
+            ),
+        })?;
         forget_sessions();
         tracing::info!("colab session {} started ({})", self.session, self.gpu.as_deref().unwrap_or("CPU"));
         Ok(true)

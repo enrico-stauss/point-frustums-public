@@ -49,6 +49,8 @@ pub struct Settings {
     /// The Colab CLI that starts, stops and checks colab hosts' runtimes (default: ~/.local/bin/colab, where `uv tool
     /// install` puts it, else `colab` on PATH; tests: a fake)
     pub colab_cli: PathBuf,
+    /// The user's ssh configuration, whose entries are offered as hosts
+    pub ssh_config: PathBuf,
     /// How R2 credentials for hosts are minted: the Keychain (`security`) and Cloudflare's API (tests: fakes)
     pub r2_minter: crate::r2::Minter,
     /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
@@ -100,6 +102,7 @@ impl Settings {
             caffeinate: cfg!(target_os = "macos"),
             read_only: false,
             hosts_local_root: None,
+            ssh_config: crate::files::home_dir().unwrap_or_default().join(".ssh/config"),
             colab_cli: crate::files::home_dir().map(|h| h.join(".local/bin/colab")).filter(|p| p.exists()).unwrap_or_else(|| "colab".into()),
             r2_minter: crate::r2::Minter::default(),
             manifest,

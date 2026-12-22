@@ -16,6 +16,11 @@ pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
     Ok(Json(blocking(move || app.hosts_view()).await?))
 }
 
+/// The entries of the user's ssh configuration, by name (`ssh_config.rs`)
+pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Vec<crate::ssh_config::Entry>>> {
+    Ok(Json(blocking(move || Ok(crate::ssh_config::entries(&app.settings.ssh_config))).await?))
+}
+
 #[derive(Deserialize)]
 pub(super) struct HostBody {
     alias: String,
@@ -34,6 +39,9 @@ pub(super) struct HostBody {
 
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
     Ok(Json(blocking(move || {
+        if let Some(session) = &b.colab_session {
+            crate::ssh_config::check_session(&app.settings.ssh_config, &b.alias, session)?;
+        }
         // One transaction: a refused slots value or cost key adds no host
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
@@ -44,6 +52,7 @@ pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResul
         tx.commit()?;
         drop(db);
         app.refresh_host(&b.alias, false)?;
+        app.ask_colab_soon();
         app.db().host(&b.alias)
     })
     .await?))
@@ -55,6 +64,10 @@ pub(super) async fn host_patch(
     UrlPath(alias): UrlPath<String>,
     Json(b): Json<HostChange>,
 ) -> ApiResult<Json<Host>> {
+    if let Some(session) = &b.colab_session {
+        crate::ssh_config::check_session(&app.settings.ssh_config, &alias, session)?;
+        app.session_may_change(&alias, session).await?;
+    }
     let a = alias.clone();
     let host = blocking(move || {
         let db = app.db();
@@ -66,17 +79,25 @@ pub(super) async fn host_patch(
         tx.commit()?;
         drop(db);
         app.refresh_host(&a, false)?;
+        app.ask_colab_soon();
         app.db().host(&a)
     })
     .await?;
     host.map(Json).ok_or_else(|| no_host(&alias))
 }
 
-pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
-    let a = alias.clone();
-    match blocking(move || app.remove_host(&a)).await? {
-        true => Ok(Json(json!({"ok": true}))),
-        false => Err(no_host(&alias)),
+#[derive(Deserialize)]
+pub(super) struct DeleteQuery {
+    /// Remove a colab host without stopping its runtime
+    #[serde(default)]
+    leave_runtime: bool,
+}
+
+/// Remove a host; a colab host's runtime is stopped first
+pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+    match app.host_remove(&alias, q.leave_runtime).await? {
+        Some(stopped) => Ok(Json(json!({"ok": true, "runtime_stopped": stopped}))),
+        None => Err(no_host(&alias)),
     }
 }
 

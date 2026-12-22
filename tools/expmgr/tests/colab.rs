@@ -45,7 +45,7 @@ cache_dir = "cache_dir"
 cache_size = "cache_size"
 "#;
 
-/// The Colab CLI: sessions in `sessions`, each call in `colab.argv`. `new` fails once per file `new.fail`, `stop` waits
+/// The Colab CLI: sessions in `sessions` (it fails while a file `sessions.fail` exists), each call in `colab.argv`. `new` fails once per file `new.fail`, `stop` waits
 /// while a file `stop.slow` exists
 const FAKE_COLAB: &str = r#"#!/usr/bin/env python3
 import os, sys, time
@@ -56,6 +56,8 @@ state = os.path.join(here, "sessions")
 names = open(state).read().split() if os.path.exists(state) else []
 cmd, args = sys.argv[1], sys.argv[2:]
 if cmd == "sessions":
+    if os.path.exists(os.path.join(here, "sessions.fail")):
+        sys.exit("not signed in")
     print("\n".join(f"[{n}] gpu-t4-x | Hardware: T4 | Variant: GPU" for n in names) or "[colab] No active sessions found on server.")
 elif cmd in ("new", "stop"):
     if cmd == "new" and os.path.exists(os.path.join(here, "new.fail")):
@@ -196,6 +198,7 @@ async fn server(s: &Setup, api: &str) -> Harness {
         st.hosts_local_root = Some(root);
         st.stop_grace = [Duration::from_secs(1), Duration::from_secs(1)];
         st.colab_cli = fakes.join("colab");
+        st.ssh_config = fakes.join("ssh_config");
         st.r2_minter = expmgr::r2::Minter { security: fakes.join("security"), api };
     })
     .await;
@@ -616,4 +619,73 @@ async fn the_gpu_of_a_colab_host_can_be_cleared() {
     h.send(Method::PATCH, "/api/hosts/cb", json!({"colab_gpu": null})).await;
     let host = h.get("/api/hosts").await[0].clone();
     assert_eq!((&host["colab_session"], &host["colab_gpu"]), (&json!("s2"), &Value::Null), "{host}");
+}
+
+/// Removing a colab host stops its runtime first, as nothing here would end its billing afterwards; if the CLI cannot say
+/// whether it runs, the host stays, unless its runtime is left on purpose
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_host_stops_its_runtime() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    std::fs::write(s.fakes.join("sessions.fail"), "").unwrap();
+    let (status, v) = h.call(Method::DELETE, "/api/hosts/cb", None, true).await;
+    assert!(!status.is_success() && v["error"].as_str().unwrap().contains("--leave-runtime"), "{v}");
+    std::fs::remove_file(s.fakes.join("sessions.fail")).unwrap();
+    assert_eq!(h.send(Method::DELETE, "/api/hosts/cb", json!({})).await["runtime_stopped"], true);
+    assert_eq!(colab_calls(&s, "stop -s s1"), 1, "{}", s.calls("colab"));
+    assert!(h.get("/api/hosts").await.as_array().unwrap().is_empty());
+}
+
+/// The session of a host is not changed while its runtime runs (it would go on, billed and unseen), and no two hosts
+/// share one
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_session_of_a_running_host_stays() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    let (status, v) = h.call(Method::PATCH, "/api/hosts/cb", Some(json!({"colab_session": "s2"})), true).await;
+    assert!(!status.is_success() && v["error"].as_str().unwrap().contains("stop it first"), "{v}");
+    h.send(Method::PATCH, "/api/hosts/cb", json!({"colab_session": "s1", "slots": 2})).await;
+    let twin = json!({"alias": "cc", "workdir": "/content/x", "kind": "colab", "colab_session": "s1"});
+    let (status, v) = h.call(Method::POST, "/api/hosts", Some(twin), true).await;
+    assert!(!status.is_success() && v["error"].as_str().unwrap().contains("host cb's"), "{v}");
+    h.send(Method::POST, "/api/hosts/cb/stop", json!({})).await;
+    h.send(Method::PATCH, "/api/hosts/cb", json!({"colab_session": "s2"})).await;
+    let hosts = h.get("/api/hosts").await;
+    assert_eq!((hosts.as_array().unwrap().len(), &hosts[0]["colab_session"]), (1, &json!("s2")), "{hosts}");
+}
+
+/// While the CLI has not said whether the session runs, a failed check does not make the host unreachable
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_whose_session_is_not_known_is_not_unreachable() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    std::fs::write(s.fakes.join("sessions.fail"), "").unwrap();
+    let h = server(&s, &api).await;
+    let (status, _) = h.call(Method::POST, "/api/hosts/cb/check", None, true).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let host = h.get("/api/hosts").await[0].clone();
+    assert!(host["last_status"]["error"].is_string() && host["colab"]["session_running"].is_null(), "{host}");
+    assert!(host["unreachable_since"].is_null(), "{host}");
+}
+
+/// The entries of the ssh configuration are offered by name, and a host whose entry is for another session is refused:
+/// expmgr would watch one runtime while ssh connects to the other
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ssh_entry_and_the_host_name_the_same_session() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let config = "Host cb\n  HostName 192.0.2.7\n  ProxyCommand colab ssh --proxy-mode -s s1\nHost c2\n  ProxyCommand colab ssh --proxy-mode -s s2\n";
+    std::fs::write(s.fakes.join("ssh_config"), config).unwrap();
+    let h = server(&s, &api).await;
+    assert_eq!(h.get("/api/ssh-entries").await, json!([{"alias": "cb", "colab_session": "s1"}, {"alias": "c2", "colab_session": "s2"}]));
+    let (status, v) = h.call(Method::PATCH, "/api/hosts/cb", Some(json!({"colab_session": "s3"})), true).await;
+    assert!(!status.is_success() && v["error"].as_str().unwrap().contains("session s1, not s3"), "{v}");
+    std::fs::write(s.fakes.join("ssh_config"), config.replace("s1", "s9")).unwrap();
+    let (status, v) = h.call(Method::POST, "/api/hosts/cb/start", None, true).await;
+    assert!(!status.is_success() && v["error"].as_str().unwrap().contains("session s9, not s1"), "{v}");
+    assert_eq!(colab_calls(&s, "new"), 0, "{}", s.calls("colab"));
 }

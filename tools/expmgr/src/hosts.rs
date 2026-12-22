@@ -280,6 +280,10 @@ impl Db {
     /// Make a host a colab host of `session` (and `gpu`), or keep it an ssh host
     pub fn set_kind(&self, alias: &str, kind: Kind, session: Option<&str>, gpu: Option<&str>) -> Result<()> {
         validate_colab(kind, session, gpu)?;
+        let taken = self.hosts()?.into_iter().find(|h| h.alias != alias && session.is_some() && h.colab_session.as_deref() == session);
+        if let Some(h) = taken {
+            bail!("the colab session {} is host {}'s: a stop of one would end the other's trainings; give another name", session.unwrap_or_default(), h.alias);
+        }
         let kind = if kind == Kind::Colab { "colab" } else { "ssh" };
         self.conn.execute("UPDATE hosts SET kind = ?2, colab_session = ?3, colab_gpu = ?4 WHERE alias = ?1", params![alias, kind, session, gpu])?;
         Ok(())
