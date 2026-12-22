@@ -203,12 +203,12 @@ def test_a_lasting_error_ends_the_sync(tmp_path, bucket, monkeypatch, error, tri
     attempts = _break_uploads(monkeypatch, dict.fromkeys(names, 99), error)
     with pytest.raises(type(error)):
         stream_sync.sync(str(src), bucket, splits=["train"], workers=1)
-    # One more chunk may have started before the error reached the others
-    assert attempts.count(names[0]) == tries and len(set(attempts)) <= 2
+    assert attempts == names[:1] * tries
 
 
-def test_uploads_use_fewer_connections_than_downloads(tmp_path, bucket, monkeypatch):
-    """Ensure that the default number of workers depends on the direction, and that requests are retried more often."""
+def test_workers_and_request_attempts_reach_the_client(tmp_path, bucket, monkeypatch):
+    """Ensure that the default number of workers depends on the direction, that workers and --workers override it, and
+    that only the sync raises the attempts per request."""
     clients, s3_client = [], storage.s3_client
 
     def spy(**kwargs):
@@ -219,9 +219,12 @@ def test_uploads_use_fewer_connections_than_downloads(tmp_path, bucket, monkeypa
     src = make_stream(tmp_path / "src", big=False)
     stream_sync.sync(str(src), bucket)
     stream_sync.sync(bucket, str(tmp_path / "dst"))
-    up, down = (client.meta.config for client in clients)
-    assert (up.max_pool_connections, down.max_pool_connections) == (4 * 4 + 4, 16 * 4 + 4)
-    assert up.retries["total_max_attempts"] == stream_sync.REQUEST_ATTEMPTS
+    stream_sync.sync(str(src), bucket, workers=2)
+    assert stream_sync.main([bucket, str(tmp_path / "dst"), "--workers", "3"]) == stream_sync.EXIT_DONE
+    configs = [client.meta.config for client in clients]
+    assert [config.max_pool_connections for config in configs] == [workers * 4 + 4 for workers in (4, 16, 2, 3)]
+    assert {config.retries["total_max_attempts"] for config in configs} == {stream_sync.REQUEST_ATTEMPTS}
+    assert "total_max_attempts" not in (s3_client().meta.config.retries or {})
 
 
 def test_a_corrupt_chunk_is_not_kept(tmp_path, bucket):

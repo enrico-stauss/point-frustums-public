@@ -346,11 +346,19 @@ def sync(
             try:
                 _transfer(source, target, posixpath.join(split, name), selected[split][name]["sha256"])
                 return True
-            except CONNECTION_ERRORS as err:
-                if attempt == CHUNK_ATTEMPTS:
-                    raise
-                log.warning("%s/%s: %s, attempt %d of %d", split, name, type(err).__name__, attempt, CHUNK_ATTEMPTS)
-                stop.wait(CHUNK_RETRY_PAUSE_S)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                if isinstance(err, CONNECTION_ERRORS):
+                    if stop.is_set():
+                        return False
+                    if attempt < CHUNK_ATTEMPTS:
+                        log.warning(
+                            "%s/%s: %s, attempt %d of %d", split, name, type(err).__name__, attempt, CHUNK_ATTEMPTS
+                        )
+                        stop.wait(CHUNK_RETRY_PAUSE_S)
+                        continue
+                # Set here and not by the main thread, or this worker could start the next chunk before
+                stop.set()
+                raise
         return False
 
     errors = []
@@ -365,7 +373,6 @@ def sync(
                     copied = future.result()
                 except Exception as err:  # pylint: disable=broad-exception-caught
                     errors.append(err)
-                    stop.set()
                     continue
                 if not copied:
                     continue
