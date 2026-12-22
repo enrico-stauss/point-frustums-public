@@ -7,6 +7,7 @@ import threading
 
 import pytest
 import torch
+from botocore.exceptions import ConnectionClosedError, NoCredentialsError
 from litdata import StreamingDataset
 
 from point_frustums.utils import catalog, storage, stream_sync
@@ -157,6 +158,70 @@ def test_resume_after_cancel(tmp_path, bucket):
     assert stats["files"] == (6 - len(copied)) + 1 + 2 * 2
     assert chunks(read_tree(dst)) == chunks(read_tree(src))
     assert_loads(dst, "train")
+
+
+def _break_uploads(monkeypatch, failures: dict[str, int], error: Exception) -> list[str]:
+    """Let the first uploads of the chunks named in failures raise error; returns the log of all attempts."""
+    upload, attempts = storage.upload_file, []
+
+    def flaky(local_path, url, *args, **kwargs):
+        name = url.rsplit("/", 1)[1]
+        attempts.append(name)
+        if attempts.count(name) <= failures.get(name, 0):
+            raise error
+        return upload(local_path, url, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "upload_file", flaky)
+    monkeypatch.setattr(stream_sync, "CHUNK_RETRY_PAUSE_S", 0.0)
+    return attempts
+
+
+def test_a_broken_connection_is_retried(tmp_path, bucket, monkeypatch):
+    """Ensure that a chunk whose connection breaks is copied again and the sync completes."""
+    src = make_stream(tmp_path / "src", big=False)
+    name = sorted(chunks(read_tree(src)))[0].split("/")[1]
+    closed = ConnectionClosedError(endpoint_url="https://r2.test")
+    attempts = _break_uploads(monkeypatch, {name: stream_sync.CHUNK_ATTEMPTS - 1}, closed)
+    stream_sync.sync(str(src), bucket, splits=["train"])
+    assert attempts.count(name) == stream_sync.CHUNK_ATTEMPTS
+    dst = tmp_path / "dst"
+    stream_sync.sync(bucket, str(dst))
+    assert_loads(dst, "train")
+
+
+@pytest.mark.parametrize(
+    "error, tries",
+    [
+        (ConnectionClosedError(endpoint_url="https://r2.test"), stream_sync.CHUNK_ATTEMPTS),
+        (NoCredentialsError(), 1),
+    ],
+)
+def test_a_lasting_error_ends_the_sync(tmp_path, bucket, monkeypatch, error, tries):
+    """Ensure that a connection that stays broken ends the sync after its attempts, and another error at once."""
+    src = make_stream(tmp_path / "src", big=False)
+    names = [rel.split("/")[1] for rel in sorted(chunks(read_tree(src))) if rel.startswith("train/")]
+    attempts = _break_uploads(monkeypatch, dict.fromkeys(names, 99), error)
+    with pytest.raises(type(error)):
+        stream_sync.sync(str(src), bucket, splits=["train"], workers=1)
+    # One more chunk may have started before the error reached the others
+    assert attempts.count(names[0]) == tries and len(set(attempts)) <= 2
+
+
+def test_uploads_use_fewer_connections_than_downloads(tmp_path, bucket, monkeypatch):
+    """Ensure that the default number of workers depends on the direction, and that requests are retried more often."""
+    clients, s3_client = [], storage.s3_client
+
+    def spy(**kwargs):
+        clients.append(s3_client(**kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(storage, "s3_client", spy)
+    src = make_stream(tmp_path / "src", big=False)
+    stream_sync.sync(str(src), bucket)
+    stream_sync.sync(bucket, str(tmp_path / "dst"))
+    up, down = (client.meta.config for client in clients)
+    assert (up.max_pool_connections, down.max_pool_connections) == (4 * 4 + 4, 16 * 4 + 4)
+    assert up.retries["total_max_attempts"] == stream_sync.REQUEST_ATTEMPTS
 
 
 def test_a_corrupt_chunk_is_not_kept(tmp_path, bucket):
