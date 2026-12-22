@@ -114,17 +114,19 @@ impl App {
         Ok(waiting)
     }
 
-    /// One slot per executor; a host has its `slots` while it is enabled and answers, else none. The active trainings
-    /// take theirs
+    /// One slot per executor; a host has its `slots` while it is enabled, answers and is not being stopped, else none.
+    /// A colab host is a choice of `any-remote` only while its session runs (an explicit placement waits for it). The
+    /// active trainings take theirs
     fn slots(&self, active: &[Experiment]) -> Result<Slots> {
         let mut free: HashMap<String, i64> = self.executors.all().iter().map(|x| (x.id().to_string(), 1)).collect();
         let mut remote = vec![];
         let hosts = self.db().hosts()?;
         for h in hosts {
             let Some(n) = free.get_mut(&h.alias) else { continue };
-            let takes = h.enabled && self.host_unreachable_since(&h).is_none();
+            let takes = h.enabled && self.host_unreachable_since(&h).is_none() && !self.colab_stopping(&h.alias);
             *n = if takes { h.slots } else { 0 };
-            if takes {
+            let off = h.kind == crate::hosts::Kind::Colab && self.colab_view(&h)["session_running"] != true;
+            if takes && !off {
                 remote.push(h.alias);
             }
         }
@@ -140,7 +142,7 @@ impl App {
         let Ok(busy) = self.mark_busy_for_task(name) else { return Ok(false) };
         {
             let db = self.db();
-            if !db.get(name)?.is_some_and(|e| e.status == Status::Queued) {
+            if !db.get(name)?.is_some_and(|e| e.status == Status::Queued) || self.colab_stopping(target) {
                 return Ok(false);
             }
             // Where it runs, with the status: a restart finds a preparation with its executor

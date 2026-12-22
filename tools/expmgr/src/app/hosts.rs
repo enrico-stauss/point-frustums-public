@@ -56,7 +56,7 @@ impl App {
     /// Since when a host does not answer: its runs' polls fail, or its last check failed and nothing answered since. A
     /// colab host whose session does not run is off, not unreachable (it is never connected to then)
     pub fn host_unreachable_since(&self, h: &Host) -> Option<f64> {
-        if self.colab_view(h)["session_running"] == false {
+        if h.kind == crate::hosts::Kind::Colab && self.colab_view(h)["session_running"] == false {
             return None;
         }
         let state = self.host_states.lock().unwrap_or_else(|e| e.into_inner()).get(&h.alias).cloned();

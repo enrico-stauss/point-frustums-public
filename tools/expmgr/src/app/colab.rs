@@ -18,6 +18,17 @@ pub(super) struct ColabView {
     asking: AtomicBool,
     /// Counts the starts and stops here: an answer of the CLI asked before one is stale
     changes: std::sync::atomic::AtomicU64,
+    /// The hosts whose runtime is being stopped: no training is placed there meanwhile
+    stopping: Mutex<HashSet<String>>,
+}
+
+/// Marks a host as stopping while it lives
+struct Stopping<'a>(&'a ColabView, String);
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        self.0.stopping.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
 }
 
 #[derive(Default)]
@@ -49,13 +60,19 @@ impl App {
     }
 
     /// Stop a colab host's runtime (`colab stop`), which ends its billing, after deleting the secrets there (the R2
-    /// credentials). Refused while trainings run on it
+    /// credentials). Refused while trainings run on it; none is placed there until it ended (checked under the DB lock
+    /// that `launch_queued` takes too)
     pub async fn host_stop(&self, alias: &str) -> Result<Value> {
         let (_, c) = self.colab_host(alias)?;
-        let busy: Vec<String> = self.db().list(true)?.into_iter().filter(|e| e.status.active() && e.executor == alias).map(|e| e.name).collect();
-        if let Some(first) = busy.first() {
-            bail!("host {alias} runs {}; stop them first (`expmgr stop {first}`), then the host", busy.join(", "));
-        }
+        let _stopping = {
+            let db = self.db();
+            let busy: Vec<String> = db.list(true)?.into_iter().filter(|e| e.status.active() && e.executor == alias).map(|e| e.name).collect();
+            if let Some(first) = busy.first() {
+                bail!("host {alias} runs {}; stop them first (`expmgr stop {first}`), then the host", busy.join(", "));
+            }
+            ensure!(self.colab.stopping.lock().unwrap().insert(alias.to_string()), "host {alias} is being stopped already");
+            Stopping(&self.colab, alias.to_string())
+        };
         if c.running().await? {
             if let Err(e) = self.executors.get(alias)?.release().await {
                 tracing::warn!("host {alias}: before the stop: {e:#}");
@@ -144,6 +161,11 @@ impl App {
     }
 
     /// What the Hosts page shows of a colab host: whether its session runs, the account's units
+    /// Whether the host's runtime is being stopped (`host_stop`)
+    pub(super) fn colab_stopping(&self, alias: &str) -> bool {
+        self.colab.stopping.lock().unwrap().contains(alias)
+    }
+
     pub(super) fn colab_view(&self, h: &Host) -> Value {
         let seen = self.colab.seen.lock().unwrap();
         let running = seen.sessions.as_ref().map(|names| h.colab_session.as_ref().is_some_and(|s| names.contains(s)));
