@@ -185,6 +185,20 @@ async fn ensure_master(_alias: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the master process may take to answer: a stuck one counts as none
+#[cfg(unix)]
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Ask the shared connection to `alias` for `op` (`ssh -O check`, `-O exit`): whether it did it
+#[cfg(unix)]
+async fn control(alias: &str, op: &str) -> bool {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(ssh_program());
+    cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", op, alias]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    matches!(tokio::time::timeout(CONTROL_TIMEOUT, cmd.status()).await, Ok(Ok(status)) if status.success())
+}
+
 /// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
 /// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
 fn plain_remote_path(path: &str) -> Result<&str> {
@@ -244,10 +258,7 @@ impl Transport {
         match self {
             #[cfg(unix)]
             Transport::Ssh { alias } => {
-                let mut cmd = tokio::process::Command::new(ssh_program());
-                cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", "check", alias.as_str()]);
-                cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-                cmd.output().await.is_ok_and(|o| o.status.success())
+                control(alias, "check").await
             }
             _ => false,
         }
@@ -257,10 +268,7 @@ impl Transport {
     pub async fn disconnect(&self) {
         #[cfg(unix)]
         if let Transport::Ssh { alias } = self {
-            let mut cmd = tokio::process::Command::new(ssh_program());
-            cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", "exit", alias.as_str()]);
-            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await;
+            control(alias, "exit").await;
         }
     }
 
@@ -570,5 +578,20 @@ exit 255
         argv.extend(TRICKY.map(String::from));
         let out = ssh.run(&argv, Duration::from_secs(30)).await.unwrap();
         assert_eq!(out.stdout.split('\0').collect::<Vec<_>>()[..TRICKY.len()], TRICKY[..]);
+    }
+
+    /// A shared connection whose process hangs counts as not open, soon: a host check must not hang with it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_master_is_not_connected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE_SSH.with(|f| *f.borrow_mut() = Some(ssh));
+        let asked = std::time::Instant::now();
+        assert!(!Transport::Ssh { alias: "h".into() }.connected().await);
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
     }
 }
