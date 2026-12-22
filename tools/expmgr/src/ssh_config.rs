@@ -1,6 +1,7 @@
 //! The host entries of the user's `~/.ssh/config`, for the choice when a host is added: their names, and the Colab
-//! session an entry's ProxyCommand is for; and the path of a key that an entry for a new Colab host can name. Nothing else
-//! of the file is answered (addresses and users stay ssh's), and no key is read. Entries of an `Include` are not listed; their names can be typed.
+//! session an entry's ProxyCommand is for; and the paths of the keys an entry for a new Colab host can name. Nothing else
+//! of the file is answered (addresses and users stay ssh's), and no private key is read. Entries of an `Include` are not
+//! listed; their names can be typed.
 
 use std::path::Path;
 
@@ -49,32 +50,21 @@ fn parse(text: &str) -> Vec<Entry> {
     found
 }
 
-/// The path of a key pair for a new Colab entry, `~/.ssh/...`: the one an existing Colab entry names, else a usual name;
-/// only one whose private and public file exist beside the configuration. None if there is none
-pub fn colab_key(path: &Path) -> Option<String> {
-    let dir = path.parent()?;
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let named = parse(&text).into_iter().filter(|e| e.colab_session.is_some()).filter_map(|e| identity(&text, &e.alias));
-    let usual = ["id_ed25519", "id_ecdsa", "id_rsa"].map(str::to_string);
-    let pair = |name: &String| dir.join(name).is_file() && dir.join(format!("{name}.pub")).is_file();
-    named.chain(usual).find(pair).map(|name| format!("~/.ssh/{name}"))
-}
-
-/// The file name of the `IdentityFile ~/.ssh/NAME` in the block of `alias`
-fn identity(text: &str, alias: &str) -> Option<String> {
-    let mut within = false;
-    for line in text.lines().map(str::trim) {
-        let mut words = line.split(|c: char| c.is_whitespace() || c == '=').filter(|w| !w.is_empty()).map(|w| w.trim_matches('"'));
-        match words.next().unwrap_or_default().to_ascii_lowercase().as_str() {
-            "host" => within = words.any(|w| w == alias),
-            "match" => within = false,
-            "identityfile" if within => {
-                return words.next()?.rsplit_once("/.ssh/").map(|(_, name)| name.to_string()).filter(|n| !n.contains('/') && crate::ssh::is_plain_path(n));
-            }
-            _ => {}
-        }
-    }
-    None
+/// The key pairs beside the configuration that Colab accepts (Ed25519 and ECDSA; its server refuses RSA), as
+/// `~/.ssh/NAME` by name: a `NAME.pub` of such a type with its private file. Only the type in the public file is read
+pub fn colab_keys(path: &Path) -> Vec<String> {
+    let Some(files) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return vec![] };
+    let accepted = |public: &Path| {
+        std::fs::read_to_string(public).is_ok_and(|t| t.starts_with("ssh-ed25519 ") || t.starts_with("ecdsa-sha2-nistp"))
+    };
+    let mut keys: Vec<String> = files
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "pub") && p.with_extension("").is_file() && accepted(p))
+        .filter_map(|p| p.file_stem()?.to_str().filter(|name| crate::ssh::is_plain_path(name)).map(|name| format!("~/.ssh/{name}")))
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// The session of a ProxyCommand that runs the Colab CLI (`colab ssh --proxy-mode -s NAME ...`) or a wrapper of it with
@@ -116,25 +106,18 @@ mod tests {
         assert_eq!(parse(text), [e("gpu1", None), e("gpu2", None), e("c1", Some("pf1")), e("c2", Some("pf2")), e("via", None)]);
     }
 
-    /// The key suggested exists: that of a Colab entry first, else a usual one with both files
     #[test]
-    fn the_suggested_key_exists() {
+    fn the_keys_listed_are_pairs_colab_accepts() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config");
-        let key = |name: &str| {
-            std::fs::write(dir.path().join(name), "").unwrap();
-            std::fs::write(dir.path().join(format!("{name}.pub")), "").unwrap();
-        };
-        std::fs::write(dir.path().join("id_ed25519"), "").unwrap();
-        assert_eq!(colab_key(&path), None, "no public file");
-        key("id_rsa");
-        assert_eq!(colab_key(&path).as_deref(), Some("~/.ssh/id_rsa"));
-        let text = "Host g\n  IdentityFile ~/.ssh/other\nHost c0\n  ProxyCommand colab ssh -s a\n  IdentityFile ~/.ssh/gone\n\
-                    Host c1\n  ProxyCommand colab ssh -s b\n  IdentityFile ~/.ssh/mine\n";
-        std::fs::write(&path, text).unwrap();
-        key("other");
-        key("mine");
-        assert_eq!(colab_key(&path).as_deref(), Some("~/.ssh/mine"));
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        for (name, kind) in [("work", "ssh-ed25519"), ("curve", "ecdsa-sha2-nistp256"), ("id_rsa", "ssh-rsa")] {
+            write(name, "");
+            write(&format!("{name}.pub"), &format!("{kind} AAAA me@mac"));
+        }
+        write("public-only.pub", "ssh-ed25519 AAAA me@mac");
+        write("private-only", "");
+        assert_eq!(colab_keys(&dir.path().join("config")), ["~/.ssh/curve", "~/.ssh/work"]);
+        assert!(colab_keys(&dir.path().join("none/config")).is_empty());
     }
 
     #[test]

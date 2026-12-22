@@ -76,6 +76,7 @@ button.primary { background: var(--accent); color: var(--accent-ink); border-col
 button.danger { color: var(--critical); }
 button:disabled { opacity: .45; cursor: default; }
 button.icon { padding: 4px 8px; min-height: 28px; }
+button[data-key][aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 input, select, textarea {
   font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
   border-radius: 6px; padding: 6px 8px; min-height: 32px;

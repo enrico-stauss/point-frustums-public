@@ -149,6 +149,9 @@ function pathHelp(kind) {
       cache: "Leave it empty to use the directory the config names. Else an absolute path on the host, sized to keep every chunk." };
 }
 
+/** Stands in the entry until the user names their key */
+const NO_KEY = "<SSH_KEY_FILE>";
+
 /** The ~/.ssh/config entry of a host by its kind, with the names typed so far */
 function sshEntry(kind, alias, session, key) {
   const a = alias || (kind === "colab" ? "colab1" : "gpu1");
@@ -162,12 +165,16 @@ function sshEntry(kind, alias, session, key) {
     UserKnownHostsFile /dev/null`;
 }
 
-/** What to do with that entry; for colab also how to make the key it names, if this machine has none */
-function sshHelp(kind, key) {
+/** What to do with that entry; for colab also which key it can name: the ones this machine has, or a new one */
+function sshHelp(kind, keys) {
   const put = `Put it into <span class="mono">~/.ssh/config</span> of the machine expmgr runs on, which expmgr does not write`;
   if (kind !== "colab") return `${put}, with your address and user.`;
-  return key ? `${put}. The key it names exists.`
-    : `${put}. No key was found there: make one first with <span class="mono">ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519</span>, or name yours.`;
+  return `${put}, with your key file for <span class="mono">${esc(NO_KEY)}</span>.
+    <details id="hf-key"><summary>Which key?</summary>
+      <div>Colab takes Ed25519 and ECDSA keys, not RSA. The <span class="mono">.pub</span> file lies beside the private one. A passphrase works only if your ssh-agent holds the key: expmgr cannot type it.</div>
+      ${keys.length ? `<div>You have these; a click puts one into the entry:</div><div class="row">${keys.map((k) => `<button type="button" class="icon mono" data-key="${esc(k)}">${esc(k)}</button>`).join("")}</div>`
+        : `<div>No such key was found in <span class="mono">~/.ssh</span>.</div>`}
+      <div>To make a new one: <span class="mono">ssh-keygen -t ed25519 -f ~/.ssh/colab</span> (<a href="https://docs.github.com/en/authentication/connecting-to-github-with-ssh/generating-a-new-ssh-key-and-adding-it-to-the-ssh-agent" target="_blank" rel="noopener">a guide by GitHub</a>; skip its steps for GitHub itself).</div></details>`;
 }
 
 /** The idle shutdown's meaning by the host's kind: a colab runtime is stopped from this machine */
@@ -182,7 +189,7 @@ async function hostDialog(h, after) {
   // The names in the server's ~/.ssh/config that are no host here yet (none if that fails: a name can be typed)
   const [ssh, hosts] = h ? [{}, []] : await Promise.all([api("/ssh-entries"), api("/hosts")]).catch(() => [{}, []]);
   const entries = (ssh.entries || []).filter((e) => !hosts.some((x) => x.alias === e.alias));
-  const key = ssh.colab_key || "~/.ssh/id_ed25519";
+  let key = NO_KEY;
   const d = document.createElement("dialog");
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
   const kind = h ? h.kind || "ssh" : "ssh";
@@ -198,7 +205,7 @@ async function hostDialog(h, after) {
         <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
       <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
       <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><div id="hf-ssh-entry">${copyBlock("", "log")}</div>
-        <div class="small faint" id="hf-ssh-help"></div></details>
+        <div class="small faint" id="hf-ssh-help">${sshHelp("ssh")}</div><div class="small faint" id="hf-key-help">${sshHelp("colab", ssh.colab_keys || [])}</div></details>
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
       <div class="small faint" id="hf-workdir-help">${pathHelp(kind).workdir}</div>
       <div class="row"><label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
@@ -229,7 +236,9 @@ async function hostDialog(h, after) {
     $("#hf-cache", d).placeholder = k === "colab" ? `${dir || "/content/expmgr"}/cache` : "the config's own";
     if (h) return;
     $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim(), key);
-    $("#hf-ssh-help", d).innerHTML = sshHelp(k, ssh.colab_key);
+    $("#hf-ssh-help", d).hidden = k !== "ssh";
+    $("#hf-key-help", d).hidden = k !== "colab";
+    d.querySelectorAll("[data-key]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.key === key));
     // An alias that has its entry needs none
     $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());
   };
@@ -248,6 +257,8 @@ async function hostDialog(h, after) {
       }
       $("#hf-ssh", d).open = colab;
     };
+    // A second click takes the key out again
+    d.querySelectorAll("[data-key]").forEach((b) => { b.onclick = () => { key = key === b.dataset.key ? NO_KEY : b.dataset.key; hints(); }; });
     const pick = $("#hf-entry", d);
     if (pick) pick.onchange = () => {
       const e = entries.find((x) => x.alias === pick.value);

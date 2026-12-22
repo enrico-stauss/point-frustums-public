@@ -681,7 +681,7 @@ async fn the_ssh_entry_and_the_host_name_the_same_session() {
     let config = "Host cb\n  HostName 192.0.2.7\n  ProxyCommand colab ssh --proxy-mode -s s1\nHost c2\n  ProxyCommand colab ssh --proxy-mode -s s2\n";
     std::fs::write(s.fakes.join("ssh_config"), config).unwrap();
     let h = server(&s, &api).await;
-    assert_eq!(h.get("/api/ssh-entries").await, json!({"entries": [{"alias": "cb", "colab_session": "s1"}, {"alias": "c2", "colab_session": "s2"}], "colab_key": null}));
+    assert_eq!(h.get("/api/ssh-entries").await, json!({"entries": [{"alias": "cb", "colab_session": "s1"}, {"alias": "c2", "colab_session": "s2"}], "colab_keys": []}));
     let (status, v) = h.call(Method::PATCH, "/api/hosts/cb", Some(json!({"colab_session": "s3"})), true).await;
     assert!(!status.is_success() && v["error"].as_str().unwrap().contains("session s1, not s3"), "{v}");
     std::fs::write(s.fakes.join("ssh_config"), config.replace("s1", "s9")).unwrap();
