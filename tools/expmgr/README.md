@@ -376,7 +376,7 @@ The server runs on Linux or macOS for this (a Windows server refuses `start --on
 A host of `expmgr host` runs trainings. **Placement**: `expmgr start NAME --on ALIAS` (or the picker next to Queue on
 the Experiments and the experiment page, or `expmgr place NAME ALIAS` for a draft or a queued one, which keeps its place
 in the queue) stores where it runs in `options.placement`: `local`, a host's alias, or `any-remote` (the first free host,
-in alias order, that is enabled and answers). Without one it runs where it ran before (`experiments.executor`, which the
+in alias order, that is enabled and answers; a colab host only while its runtime runs). Without one it runs where it ran before (`experiments.executor`, which the
 scheduler sets when it starts it). A resume continues on the host of its run and checkpoint; it cannot be placed
 elsewhere. Jobs still run on this machine.
 
@@ -474,17 +474,22 @@ Host colab1
 ```
 
 - **No runtime unasked.** The ProxyCommand creates a runtime for a missing session (billed). So expmgr asks the CLI
-  (`colab sessions`, cached 15 s) before every new connection to a colab host and opens none to a session that is not
-  running; an open shared connection needs no check. A missing session means its runs are lost (not unreachable).
-  Runtimes start only by `host start` (also the Hosts page) or by a recovery under the restart policy below.
+  (`colab sessions`, afresh) before every new connection to a colab host and opens none to a session that is not
+  running; an open shared connection needs no check. A small window remains: a runtime that ends between that answer
+  and the connect is created anew by it. A missing session means its runs are lost (not unreachable); an answer of the
+  CLI that is not understood is an error, not "no sessions". Runtimes start only by `host start` (also the Hosts page)
+  or by a recovery under the restart policy below. While `host stop` runs, no training is placed on the host.
 - **Everything on the runtime**: the environment and the extension are built per runtime (cold prepare about 8 min, then
   cached in /content until the runtime ends). The stream cache is `<workdir>/cache` (or `--stream-cache`): the
   adapter's `[adapter.stream]` keys (`streaming_cache_dir`, `streaming_cache_size`) are set in the host's config copy,
   sized to keep every chunk; each new runtime downloads the stream again. Checkpoints stay in the run directory there
   and come here by the pull policy (`ckpt_pull`, default `new`).
-- **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`): a lost run is queued first,
-  a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per run), and it
-  resumes from the newest checkpoint pulled here, uploaded to the new runtime (so keep `ckpt_pull` at `new`). The store
+- **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`, which needs `ckpt_pull`
+  `new`): a lost run is queued first (with its end, in one transaction), and it resumes from the newest checkpoint
+  pulled here, uploaded to the new runtime. That checkpoint is chosen first: without one the run fails and no runtime
+  is started. Then a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per
+  run); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
+  Stop on a queued recovery leaves it interrupted; Restart drops the recovery and its count. The store
   here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
   after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
   on the experiment.
@@ -499,7 +504,9 @@ Host colab1
 
 A training whose stream root (`[adapter.stream] root`, e.g. `streaming_data_root: s3://bucket/prefix`) is in R2 gets
 read-only credentials for that prefix only, minted on this machine per prepare (Cloudflare's temporary access
-credentials, 6 h, renewed at half their life while the run goes on). The parent token never leaves this machine:
+credentials, 6 h, renewed at half their life while a run of that scope goes on; a failed renewal is tried again after a
+minute). Each run directory names its scope (`.expmgr-r2-scope`, the key only), so only the scopes of runs that go on
+are renewed; the host deletes the files of a scope an hour after it expired. The parent token never leaves this machine:
 
 ```sh
 # 1. In the Cloudflare dashboard: an R2 API token with Object Read on the bucket; note its Access Key ID (the parent)
@@ -512,7 +519,8 @@ checked at the first setup (map/temporary.md).
 
 On the host the credentials go on stdin into `<workdir>/.expmgr-secrets/r2-<hash>.json` (0600), read through an AWS
 profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the training gets only `AWS_CONFIG_FILE` and
-`AWS_PROFILE=expmgr-r2`. Without the Keychain item the host's own AWS configuration applies (said in the build log).
+`AWS_PROFILE=expmgr-r2`. Without the Keychain item nothing is minted, the training gets none of these variables, and
+the host's own AWS configuration applies (said in the build log).
 
 ## CLI (JSON output; for scripts and agents)
 
@@ -526,7 +534,7 @@ expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NA
 expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local|any-remote]   # --on: where it runs (kept)
 expmgr place NAME ALIAS|local|any-remote     # draft/queued: change where it runs (a queued one keeps its place)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
-expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
+expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft (a queued resume or recovery: interrupted)
 expmgr resume NAME [--on local]             # interrupted/failed/stopped: continue from the newest checkpoint (--on local: a pulled one, host gone)
 expmgr pull NAME [--ckpt last|best|all|PATH] [--tb]   # a host's run: copy checkpoints (and event files) here in the background
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
