@@ -801,7 +801,8 @@ impl ClientCommand {
 /// The `--option KEY=VALUE` arguments as a JSON object
 fn parse_options(options: &[String]) -> Result<serde_json::Map<String, Value>> {
     let pair = |o: &String| {
-        let (k, v) = o.split_once('=').with_context(|| format!("{o}: options are KEY=VALUE"))?;
+        let pair = o.split_once('=').filter(|(k, _)| !k.is_empty());
+        let (k, v) = pair.with_context(|| format!("{o}: options are KEY=VALUE"))?;
         Ok((k.to_string(), Value::String(v.to_string())))
     };
     options.iter().map(pair).collect()
@@ -815,7 +816,9 @@ mod tests {
     fn options_are_pairs() {
         let of = |o: &[&str]| super::parse_options(&o.iter().map(|o| o.to_string()).collect::<Vec<_>>());
         assert_eq!(serde_json::Value::Object(of(&["a=1", "b=x=y", "c="]).unwrap()), serde_json::json!({"a": "1", "b": "x=y", "c": ""}));
-        assert!(of(&["a"]).unwrap_err().to_string().contains("KEY=VALUE"));
+        for wrong in ["a", "=1", "="] {
+            assert!(of(&[wrong]).unwrap_err().to_string().contains("KEY=VALUE"), "{wrong}");
+        }
     }
 
     /// Every action of the web UI has a CLI command (agents work through the CLI and the API, A7). A new UI action

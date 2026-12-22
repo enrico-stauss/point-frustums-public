@@ -32,7 +32,8 @@ cache_dir = "streaming_cache_dir"
 cache_size = "streaming_cache_size"
 
 [adapter.checkpoints]
-# The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: no pull policy copies it
+# The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: pulled only for a run with
+# restart_policy=restart-from-checkpoint, or by name
 rolling = "rolling.ckpt"
 
 [worktree]

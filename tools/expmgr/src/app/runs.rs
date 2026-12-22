@@ -175,6 +175,8 @@ mod tests {
     fn restart_policies() {
         assert_eq!(RestartPolicy::of(&json!({})).unwrap(), RestartPolicy::None);
         assert_eq!(RestartPolicy::of(&json!({"restart_policy": "none"})).unwrap(), RestartPolicy::None);
+        // A PATCH that removes both policies
+        super::super::check_client_options(&json!({"restart_policy": null, "ckpt_pull": null})).unwrap();
         let recover = json!({"restart_policy": "restart-from-checkpoint"});
         assert_eq!(RestartPolicy::of(&recover).unwrap(), RestartPolicy::RestartFromCheckpoint);
         let err = format!("{:#}", super::super::check_client_options(&json!({"restart_policy": "always"})).unwrap_err());

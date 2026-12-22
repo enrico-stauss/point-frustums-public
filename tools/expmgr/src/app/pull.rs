@@ -260,7 +260,8 @@ impl App {
         }
     }
 
-    /// A run that ended: whether finalize waits for its pull of `last` and `best` (queued here). It does not under
+    /// A run that ended: whether finalize waits for its pull of `last` and `best`, of a run that recovers by itself
+    /// all complete ones with the rolling one (queued here). It does not under
     /// policy `none`, once they are here, or after its transfers failed for `FINAL_SYNC_BOUND` in a row
     pub(super) async fn pulling_at_end(self: &Arc<Self>, e: &Experiment) -> bool {
         self.pulls.seen.lock().unwrap().remove(&e.name);
@@ -268,7 +269,7 @@ impl App {
             return false;
         }
         let rule = self.manifest().adapter.checkpoints.clone();
-        // What last and best are needs this tick's listing (`poll_all` lists an ended run): none or a failed one (a
+        // What there is to pull needs this tick's listing (`poll_all` lists an ended run): none or a failed one (a
         // host that does not answer, a server just started) holds the run until one succeeds, at most the bound
         let listing = self.cached_listing(&e.name);
         if listing.listed_at.is_none() || listing.error.is_some() {
@@ -297,7 +298,7 @@ impl App {
         }
         let failing = self.pull_state(&e.name).and_then(|i| i["failing_since"].as_f64());
         if failing.is_some_and(|t| now() - t >= super::runs::FINAL_SYNC_BOUND) {
-            tracing::warn!("{}: its pull of last and best failed for {:.0} s; finished without them", e.name, super::runs::FINAL_SYNC_BOUND);
+            tracing::warn!("{}: its pull of {} failed for {:.0} s; finished without", e.name, missing.join(", "), super::runs::FINAL_SYNC_BOUND);
             return false;
         }
         let note = format!("finishing: pulling {}", missing.join(", "));
