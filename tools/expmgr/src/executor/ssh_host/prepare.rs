@@ -318,9 +318,24 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         if has(format!("{run}/{rel}")).await? {
             return Ok(());
         }
-        ensure!(ckpt.is_file(), "the checkpoint {rel} to resume from is neither on {} nor here", self.alias);
         log.note(&format!("== upload the checkpoint {rel}"));
-        self.host().await?.push_file(ckpt, &format!("{run}/{rel}")).await
+        self.upload_checkpoint(ckpt, run, &rel).await
+    }
+
+    /// Upload a checkpoint (a file or a directory) to `rel` of the host's run directory, there whole or not at all: a
+    /// directory goes to a place of its own first and is then renamed, so that a dropped transfer never passes for it
+    pub(super) async fn upload_checkpoint(&self, ckpt: &Path, run: &str, rel: &str) -> Result<()> {
+        ensure!(ckpt.exists(), "the checkpoint {rel} to resume from is neither on {} nor here", self.alias);
+        let (host, target) = (self.host().await?, format!("{run}/{rel}"));
+        if !ckpt.is_dir() {
+            return host.push_file(ckpt, &target).await;
+        }
+        let part = format!("{run}/.expmgr-upload");
+        host.push_dir(ckpt, &part, &[]).await?;
+        let script = r#"mkdir -p "$(dirname "$2")" && mv "$1" "$2""#;
+        let argv: Vec<String> = ["sh", "-c", script, "sh", &part, &target].map(String::from).to_vec();
+        host.run(&argv, STEP_TIMEOUT).await?.check("moving the uploaded checkpoint into place")?;
+        Ok(())
     }
 
     /// The extension from the host's cache of its sources, GPU architecture and environment (a new uv.lock may bring
