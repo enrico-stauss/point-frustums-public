@@ -153,10 +153,22 @@ impl App {
             let _busy = busy;
             if let Err(e) = app.clone().launch(&name).await {
                 tracing::error!("launch {name}: {e:#}");
-                let _ = app.db().update(&name, &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))]);
+                if let Err(err) = app.launch_failed(&name, &e) {
+                    tracing::error!("{name}: recording its failed launch: {err:#}");
+                }
             }
         });
         Ok(true)
+    }
+
+    /// A launch that failed: with its error, and without its pending resume or recovery (a later resume by hand must not
+    /// start a billed machine; it chooses its checkpoint anew)
+    fn launch_failed(&self, name: &str, error: &anyhow::Error) -> Result<()> {
+        let db = self.db();
+        let mut options = db.must_get(name)?.options;
+        super::recovery::drop_pending_resume(&mut options, false);
+        let fields = [("status", s("failed")), ("error", s(format!("{error:#}"))), ("ended", f(now())), ("options", options.to_string().into())];
+        db.update(name, &fields)
     }
 
     /// Poll (and sync) the started trainings at once, so that a slow host delays only its own runs, and list the

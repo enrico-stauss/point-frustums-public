@@ -539,6 +539,7 @@ impl App {
         );
         let ckpt = ckpt.rel;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        super::recovery::drop_pending_resume(&mut options, false);
         options["resume_from"] = json!(ckpt);
         if let Some(o) = moved {
             // It stays there: a later restart or resume does not go back to the old host
