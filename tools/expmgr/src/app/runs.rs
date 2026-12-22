@@ -26,7 +26,8 @@ pub const MAX_RECOVERIES: u64 = 3;
 
 impl RestartPolicy {
     pub fn of(options: &Value) -> Result<Self> {
-        let Some(v) = options.get("restart_policy") else { return Ok(Self::None) };
+        // null: a PATCH that removes the option
+        let Some(v) = options.get("restart_policy").filter(|v| !v.is_null()) else { return Ok(Self::None) };
         serde_json::from_value(v.clone())
             .with_context(|| format!("restart_policy {v}: give \"none\" (resume by hand) or \"restart-from-checkpoint\""))
     }

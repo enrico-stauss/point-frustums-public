@@ -129,6 +129,20 @@ impl App {
         Ok(self.manifest().adapter.checkpoints.newest(self.checkpoints(e).await?))
     }
 
+    /// The checkpoint a resume continues on the run's executor: the newest there. A machine that lost the run directory
+    /// (a colab runtime that was stopped, or a new one) gets the newest one pulled here, which prepare uploads
+    pub(super) async fn newest_to_resume(&self, e: &Experiment) -> Result<Option<Ckpt>> {
+        let gone = match self.run_of(e)? {
+            Some((x, _)) => x.waiting().await.is_some_and(|w| w.startable),
+            None => false,
+        };
+        let there = if gone { None } else { self.newest_checkpoint(e).await? };
+        match there {
+            Some(c) => Ok(Some(c)),
+            None => Ok(self.manifest().adapter.checkpoints.newest(self.local_entries(e).await)),
+        }
+    }
+
     /// A complete checkpoint entry of the run as a local path (fetched by its executor if it lies elsewhere). `rel` is
     /// checked before anything is fetched: a relative path without `..`, inside the run directory
     pub async fn fetch_checkpoint(&self, e: &Experiment, rel: &str) -> Result<PathBuf> {

@@ -149,11 +149,14 @@ pub enum ClientCommand {
     },
     /// List the checkpoints of a run
     Checkpoints { name: String },
-    /// Set description / archived flag
+    /// Set description, options or archived flag
     Edit {
         name: String,
         #[arg(long)]
         description: Option<String>,
+        /// Set an option KEY=VALUE, or remove it with KEY= (not while it runs); the others are kept
+        #[arg(long = "option")]
+        options: Vec<String>,
         #[arg(long)]
         archive: bool,
         #[arg(long)]
@@ -556,11 +559,7 @@ impl ClientCommand {
                     Some((g, n)) => (Some(g.to_string()), n.to_string()),
                     None => (group, name),
                 };
-                let mut opts = serde_json::Map::new();
-                for o in options {
-                    let (k, v) = o.split_once('=').context("options are KEY=VALUE")?;
-                    opts.insert(k.to_string(), Value::String(v.to_string()));
-                }
+                let opts = parse_options(&options)?;
                 let r = c.send(
                     "POST",
                     "/api/experiments",
@@ -678,10 +677,16 @@ impl ClientCommand {
                 print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
             }
             ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", id_path(&name)))?),
-            ClientCommand::Edit { name, description, archive, unarchive } => {
+            ClientCommand::Edit { name, description, options, archive, unarchive } => {
                 let mut body = serde_json::Map::new();
                 if let Some(d) = description {
                     body.insert("description".into(), json!(d));
+                }
+                if !options.is_empty() {
+                    let mut opts = parse_options(&options)?;
+                    // An empty value removes the option (null in the PATCH)
+                    opts.values_mut().filter(|v| *v == "").for_each(|v| *v = Value::Null);
+                    body.insert("options".into(), Value::Object(opts));
                 }
                 if archive || unarchive {
                     body.insert("archived".into(), json!(archive));
@@ -793,9 +798,25 @@ impl ClientCommand {
     }
 }
 
+/// The `--option KEY=VALUE` arguments as a JSON object
+fn parse_options(options: &[String]) -> Result<serde_json::Map<String, Value>> {
+    let pair = |o: &String| {
+        let (k, v) = o.split_once('=').with_context(|| format!("{o}: options are KEY=VALUE"))?;
+        Ok((k.to_string(), Value::String(v.to_string())))
+    };
+    options.iter().map(pair).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Subcommand;
+
+    #[test]
+    fn options_are_pairs() {
+        let of = |o: &[&str]| super::parse_options(&o.iter().map(|o| o.to_string()).collect::<Vec<_>>());
+        assert_eq!(serde_json::Value::Object(of(&["a=1", "b=x=y", "c="]).unwrap()), serde_json::json!({"a": "1", "b": "x=y", "c": ""}));
+        assert!(of(&["a"]).unwrap_err().to_string().contains("KEY=VALUE"));
+    }
 
     /// Every action of the web UI has a CLI command (agents work through the CLI and the API, A7). A new UI action
     /// adds its command here and in `ClientCommand`

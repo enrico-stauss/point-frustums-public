@@ -3,7 +3,8 @@
 //! the scheduler state lists what is to come (written before a transfer, an entry removed after it), and one worker per
 //! run works it off; at startup `resume_pulls` starts a worker for each intent a previous server left, and rsync goes on
 //! from the part a dropped transfer left. A run's `options.ckpt_pull` adds to it: `new` each new complete checkpoint
-//! while it runs, and at the end (finalize waits) `last` and `best` under every policy but `none`
+//! while it runs, and at the end (finalize waits) `last` and `best` under every policy but `none`. The rolling one comes
+//! only on request or if the run recovers by itself (`options.restart_policy`), which resumes from what is here
 
 use super::*;
 use crate::adapter::Checkpoints;
@@ -21,7 +22,7 @@ pub enum PullPolicy {
 
 impl PullPolicy {
     pub fn of(options: &Value) -> Result<Self> {
-        let Some(v) = options.get("ckpt_pull") else { return Ok(Self::New) };
+        let Some(v) = options.get("ckpt_pull").filter(|v| !v.is_null()) else { return Ok(Self::New) };
         serde_json::from_value(v.clone()).with_context(|| format!("ckpt_pull {v}: give \"none\", \"end\" or \"new\""))
     }
 }
@@ -46,6 +47,11 @@ fn same(a: &Ckpt, b: &Ckpt) -> bool {
 
 fn rolling(rule: &Checkpoints, c: &Ckpt) -> bool {
     rule.rolling.as_deref().is_some_and(|r| Path::new(&c.rel).file_name().is_some_and(|n| n == r))
+}
+
+/// Whether the run recovers by itself, from the newest checkpoint here
+fn recovers(e: &Experiment) -> bool {
+    RestartPolicy::of(&e.options).unwrap_or_default() == RestartPolicy::RestartFromCheckpoint
 }
 
 /// The entries `which` names: `last` (the newest complete one but the rolling one), `best` (the other complete ones
@@ -232,7 +238,8 @@ impl App {
     }
 
     /// Policy `new`, after a running run's listing: each complete entry (the adapter says so, a file: unchanged since
-    /// the last listing) that is not the rolling one and not here yet
+    /// the last listing) that is not here yet. The rolling one only for a run that recovers by itself: a lost machine
+    /// takes everything since the newest checkpoint here with it
     pub(super) async fn pull_new(self: &Arc<Self>, e: &Experiment, remote: &[Ckpt]) {
         if PullPolicy::of(&e.options).unwrap_or_default() != PullPolicy::New || !self.runs_elsewhere(e) {
             return;
@@ -240,11 +247,12 @@ impl App {
         let rule = self.manifest().adapter.checkpoints.clone();
         let before = self.pulls.seen.lock().unwrap().insert(e.name.clone(), remote.to_vec()).unwrap_or_default();
         let local = self.local_entries(e).await;
+        let recovers = recovers(e);
         let ready = |c: &&Ckpt| c.complete && (rule.complete.is_some() || before.iter().any(|b| same(b, c)));
         let items: Vec<String> = remote
             .iter()
             .filter(ready)
-            .filter(|c| !rolling(&rule, c) && !local.iter().any(|l| same(l, c)))
+            .filter(|c| (recovers || !rolling(&rule, c)) && !local.iter().any(|l| same(l, c)))
             .map(|c| c.rel.clone())
             .collect();
         if let Err(err) = self.queue_pull(&e.name, &items) {
@@ -280,7 +288,9 @@ impl App {
         self.pulls.unlisted.lock().unwrap().remove(&e.name);
         let remote = listing.entries;
         let local = self.local_entries(e).await;
-        let wanted = ["last", "best"].iter().flat_map(|w| select(&rule, &remote, w).unwrap_or_default());
+        // With the rolling one a run stopped by hand resumes where it ended, also after its machine is gone
+        let which: &[&str] = if recovers(e) { &["all"] } else { &["last", "best"] };
+        let wanted = which.iter().flat_map(|w| select(&rule, &remote, w).unwrap_or_default());
         let missing: Vec<String> = wanted.filter(|rel| !local.iter().any(|l| remote.iter().any(|r| r.rel == *rel && same(l, r)))).collect();
         if missing.is_empty() {
             return false;

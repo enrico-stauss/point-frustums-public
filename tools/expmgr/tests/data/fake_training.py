@@ -3,8 +3,8 @@ The training of the ssh-host executor's tests (tests/ssh_host.rs), run by the `a
 the `Local` transport: it logs a loss per step into the run's store (expmgr's own, from the server's Python package
 copied to the host), writes `ckpt/step=N.ckpt` every `every` steps and exits 0 after `steps`. It prints where it runs
 and the text of the file `probe` names (a path of the server's repository in its config). `ignore` lists signals it
-survives (a hung teardown); FAKE_RESUME names the checkpoint it continues from. With `rolling` it overwrites
-`ckpt/rolling.ckpt` at every step; it writes one TensorBoard event file, `tb/events.out.tfevents.fake`.
+survives (a hung teardown); FAKE_RESUME names the checkpoint it continues from. With `rolling` N it overwrites
+`ckpt/rolling.ckpt` every N steps (true: at each); it writes one TensorBoard event file, `tb/events.out.tfevents.fake`.
 
 A config of `key: value` lines (YAML's flat form, each value JSON or a plain string) stands for a stream's: the fake
 prints its `cache_dir` and `cache_size`, and, under an AWS profile (tests/colab.rs), runs the profile's
@@ -82,7 +82,7 @@ def main() -> int:
     while step < config["steps"]:
         step += 1
         store.add_scalars({"loss": 1.0 / step}, step)
-        if config.get("rolling"):
+        if config.get("rolling") and step % config["rolling"] == 0:
             with open(os.path.join(run, "ckpt", "rolling.ckpt"), "w", encoding="utf-8") as fp:
                 fp.write(str(step))
         if step % config["every"] == 0:

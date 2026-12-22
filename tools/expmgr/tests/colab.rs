@@ -518,6 +518,37 @@ async fn stopping_a_queued_recovery_leaves_it_interrupted() {
     assert!(e["options"].get("recover").is_none(), "{e}");
 }
 
+/// A pause: the training stopped, then its runtime. A resume continues on the host from the checkpoint pulled here: it
+/// waits for a runtime (it starts none), and the new one gets the checkpoint and the store
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_training_resumes_on_a_new_runtime() {
+    let s = setup(80, 10);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/p", json!({})).await;
+    h.send(Method::POST, "/api/experiments/g/p/start?validate=0&on=cb", json!({})).await;
+    let e = h.wait_status("g/p", &["running"], 120).await;
+    let kept = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/step=10.ckpt");
+    wait_until("a checkpoint pulled here", async || kept.exists()).await;
+    h.send(Method::POST, "/api/experiments/g/p/stop", json!({})).await;
+    h.wait_status("g/p", &["stopped"], 60).await;
+    lose_runtime(&s, "g/p");
+    let r = h.send(Method::POST, "/api/experiments/g/p/resume", json!({})).await;
+    assert!(r["checkpoint"].as_str().unwrap().starts_with("ckpt/step="), "{r}");
+    let waits = async || h.get("/api/experiments/g/p").await["error"].as_str().is_some_and(|e| e.contains("expmgr host start cb"));
+    wait_until("the resume waits for a runtime", waits).await;
+    assert_eq!(colab_calls(&s, "new -s s1"), 1, "a resume by hand starts no runtime: {}", s.calls("colab"));
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    let e = h.wait_status("g/p", &["finished", "failed", "interrupted", "stopped"], 120).await;
+    let log = log_of(&h, "g/p").await;
+    assert_eq!(e["status"], "finished", "{e}\n{log}");
+    assert!(log.contains("resumed from "), "{log}");
+    let losses = h.get("/api/experiments/g/p/scalars?tags=loss").await["loss"].clone();
+    let steps: std::collections::BTreeSet<i64> = losses.as_array().unwrap().iter().filter_map(|p| p["step"].as_i64().or(p[0].as_i64())).collect();
+    assert_eq!(steps, (1..=80).collect(), "the whole history here");
+}
+
 /// A runtime lost before its first checkpoint was pulled: the recovery fails before it starts a runtime (finding 6),
 /// and a Restart drops the recovery and its count, so the run starts from the beginning (finding 3)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
