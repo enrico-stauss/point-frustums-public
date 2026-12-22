@@ -54,6 +54,24 @@ pub fn store_regresses(here: &Path, new: &Path) -> Result<Option<String>> {
     }))
 }
 
+/// End the local log with a marker line, after which the host's new log goes on from its first byte: that place (the base)
+fn mark_new_log(local_dir: &Path, alias: &str) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).append(true).open(crate::app::run_log(local_dir))?;
+    let mut last = [b'\n'];
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let lead = if last == *b"\n" { "" } else { "\n" };
+    let note = "the machine's earlier log is gone; above: all of it that was synced";
+    writeln!(file, "{lead}=== expmgr: the run goes on in a new log on {alias} ({note}) ===")?;
+    let base = file.metadata()?.len();
+    std::fs::create_dir_all(local_dir.join(".remote"))?;
+    std::fs::write(base_file(local_dir), base.to_string())?;
+    Ok(base)
+}
+
 impl SshHost {
     /// Before a launch into the host run directory `run`: if the host's `run.log` is shorter than what the local one
     /// mirrored of it (a new machine), a marker line ends the local log and the sync restarts at 0 of the host's
@@ -70,15 +88,8 @@ impl SshHost {
         if there >= mirrored {
             return Ok(());
         }
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&local)?;
-        let lead = if std::fs::read(&local)?.ends_with(b"\n") { "" } else { "\n" };
-        let note = "the machine's earlier log is gone; above: all of it that was synced";
-        writeln!(file, "{lead}=== expmgr: the run goes on in a new log on {} ({note}) ===", self.alias)?;
-        drop(file);
-        let base = std::fs::metadata(&local)?.len() - there;
-        std::fs::create_dir_all(local_dir.join(".remote"))?;
-        std::fs::write(base_file(local_dir), base.to_string())?;
+        let (dir, alias) = (local_dir.to_path_buf(), self.alias.clone());
+        let base = tokio::task::spawn_blocking(move || mark_new_log(&dir, &alias)).await??;
         tracing::info!("host {}: the run's log continues after byte {base} of the local one", self.alias);
         Ok(())
     }
