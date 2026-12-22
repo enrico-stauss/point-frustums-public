@@ -268,7 +268,8 @@ e.g. to look at a UI change of a branch on the phone before it is merged (run th
 web UI is compiled in). It takes a snapshot of the real state's database into `<state>/preview` at start (without
 the logins; `--state DIR` uses that directory as it is, e.g. one with mock data) and shows the real experiments,
 metrics and datasets. It starts nothing (no scheduler, queue, jobs, import, no caffeinate) and refuses every request
-that changes something (403 "read-only preview") but logging in, pairing and ending a session; every page says
+that changes something (403 "read-only preview") but logging in, pairing and ending a session (the config tree, a POST
+that only reads, works); every page says
 "read-only preview". Pair its devices with a code of its own: `EXPMGR_TOKEN=$(cat <state>/preview/cli-key) expmgr
 pair --url http://127.0.0.1:8771`.
 

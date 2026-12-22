@@ -36,12 +36,14 @@ pub(super) async fn network(State(app): S, mut request: Request, next: Next) -> 
 }
 
 /// A read-only preview (`serve --read-only`) answers what reads and refuses what changes: every method but GET and
-/// HEAD, except logging in, pairing and ending a session (they touch only the preview's own state)
+/// HEAD, except logging in, pairing and ending a session (they touch only the preview's own state) and the config tree,
+/// a read whose text is too long for a query
 pub(super) async fn read_only(State(app): S, request: Request, next: Next) -> Response {
     if app.settings.read_only && !matches!(*request.method(), Method::GET | Method::HEAD) {
         let path = request.uri().path();
         let login = path == "/login" || path == "/api/pair" || path.starts_with("/api/sessions/");
-        if !login {
+        let reads = path == "/api/config-tree" && *request.method() == Method::POST;
+        if !login && !reads {
             return ApiError(StatusCode::FORBIDDEN, "read-only preview: changes are made on the real server".into()).into_response();
         }
     }

@@ -471,6 +471,9 @@ async fn read_only_preview_refuses_changes() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {v}");
         assert!(v.to_string().contains("read-only preview"), "{v}");
     }
+    // The config tree only reads, though it is a POST
+    let tree = h.send(Method::POST, "/api/config-tree", json!({"text": "a: 1"})).await;
+    assert!(tree["tree"].is_object() || tree["tree"].is_array(), "{tree}");
     // Logging in works: a pairing code, redeemed by the login form, sets a cookie named after the port
     let code = h.send(Method::POST, "/api/pair", json!({"label": "phone"})).await["code"].as_str().unwrap().to_string();
     let req = Request::builder()
