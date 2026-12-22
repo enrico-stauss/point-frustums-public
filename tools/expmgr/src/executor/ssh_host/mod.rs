@@ -470,7 +470,7 @@ impl Executor for SshHost {
         Box::pin(async move {
             let colab = self.colab.as_ref()?;
             let (alias, session) = (&self.alias, &colab.session);
-            let reason = match colab.running().await {
+            let reason = match colab.listed().await {
                 Ok(true) => return None,
                 Ok(false) => format!("waiting for the colab session {session} of {alias}: start it with `expmgr host start {alias}`"),
                 Err(e) => return Some(Waiting { reason: format!("waiting for the Colab CLI: {e:#}"), startable: false }),

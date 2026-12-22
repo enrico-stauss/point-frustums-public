@@ -2,8 +2,9 @@
 //! stop, and the account's compute units.
 //!
 //! The ProxyCommand of a colab alias (`colab ssh --proxy-mode -s NAME`) creates a runtime when the session is missing,
-//! which spends compute units. So no connection is opened to a colab host without asking the CLI first that its session
-//! runs (`SshHost::host`); runtimes start only by `host start` or a recovery. The CLI runs with `BROWSER=true`, so it
+//! which spends compute units. So no connection is opened to a colab host without asking the CLI first, fresh, that its
+//! session runs (`SshHost::host`); runtimes start only by `host start` or a recovery. A small window remains: a runtime
+//! that ends between that answer and the connect is created anew by it. The CLI runs with `BROWSER=true`, so it
 //! never opens a browser tab on this machine.
 
 use std::path::PathBuf;
@@ -53,12 +54,19 @@ impl Colab {
         command(&self.cli, args)
     }
 
-    /// Whether the session runs: `colab sessions` lists it. An error if the CLI could not tell
+    /// Whether the session runs: `colab sessions` lists it (asked now, not the list the views reuse). An error if the
+    /// CLI could not tell
     pub async fn running(&self) -> Result<bool> {
+        Ok(ask_sessions(&self.cli).await?.contains(&self.session))
+    }
+
+    /// Whether the session runs by the list the views reuse (at most `SESSIONS_FOR` old): for waiting, never before a
+    /// connection
+    pub async fn listed(&self) -> Result<bool> {
         Ok(sessions(&self.cli).await?.contains(&self.session))
     }
 
-    /// Before a new connection: an error (`SessionMissing`) unless the session runs
+    /// Before a new connection: an error (`SessionMissing`) unless the session runs, by a fresh answer of the CLI
     pub async fn guard(&self) -> Result<()> {
         if !self.running().await? {
             return Err(SessionMissing(self.session.clone()).into());
@@ -139,11 +147,16 @@ pub async fn sessions(cli: &std::path::Path) -> Result<Vec<String>> {
         let cache = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         cache.iter().find(|(c, at, _)| c == cli && at.elapsed() < SESSIONS_FOR).map(|x| x.2.clone())
     };
-    if let Some(names) = cached {
-        return Ok(names);
+    match cached {
+        Some(names) => Ok(names),
+        None => ask_sessions(cli).await,
     }
+}
+
+/// The running sessions of the account, asked now (the guard, start and stop): the answer is kept for `sessions`
+async fn ask_sessions(cli: &std::path::Path) -> Result<Vec<String>> {
     let asked = FORGOTTEN.load(std::sync::atomic::Ordering::Acquire);
-    let names = parse_sessions(&run(command(cli, &["sessions"]), "colab sessions").await?);
+    let names = parse_sessions(&run(command(cli, &["sessions"]), "colab sessions").await?)?;
     let mut cache = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     // A start or stop since it was asked: the answer may be from before it
     if FORGOTTEN.load(std::sync::atomic::Ordering::Acquire) == asked {
@@ -153,8 +166,15 @@ pub async fn sessions(cli: &std::path::Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn parse_sessions(stdout: &str) -> Vec<String> {
-    stdout.lines().filter_map(|l| l.strip_prefix('[')?.split_once("] ").map(|(name, _)| name.to_string())).filter(|n| n != "colab").collect()
+/// The session names in the CLI's answer; none only with its "No active sessions" line, else output not understood is an
+/// error (an empty list would declare every run on the account's hosts lost)
+fn parse_sessions(stdout: &str) -> Result<Vec<String>> {
+    let names: Vec<String> =
+        stdout.lines().filter_map(|l| l.strip_prefix('[')?.split_once("] ").map(|(name, _)| name.to_string())).filter(|n| n != "colab").collect();
+    if names.is_empty() && !stdout.contains("No active sessions") {
+        bail!("colab sessions: answer not understood: {:?}", crate::procs::tail(stdout.trim(), 200));
+    }
+    Ok(names)
 }
 
 /// The account's compute units (`colab usage`): `{balance, rate_per_hour, assignments}`
@@ -178,8 +198,11 @@ mod tests {
     #[test]
     fn sessions_and_usage_parse() {
         let listed = "[pf-test] gpu-t4-s-usc1f2-1ftx | Hardware: T4 | Shape: Standard | Variant: GPU\n[other] cpu-x | Hardware: None\n";
-        assert_eq!(parse_sessions(listed), ["pf-test", "other"]);
-        assert!(parse_sessions("[colab] No active sessions found on server.\n").is_empty());
+        assert_eq!(parse_sessions(listed).unwrap(), ["pf-test", "other"]);
+        assert!(parse_sessions("[colab] No active sessions found on server.\n").unwrap().is_empty());
+        for not_understood in ["", "\n", "Warning: a new version is available\n", "name | endpoint\npf-test | gpu-t4\n"] {
+            assert!(parse_sessions(not_understood).is_err(), "{not_understood:?}");
+        }
         let usage = "Current balance: 195.06 compute units\nUsage rate: 1.32/hr\nActive assignments: 1\n";
         assert_eq!(parse_usage(usage), json!({"balance": 195.06, "rate_per_hour": 1.32, "assignments": 1.0}));
         assert_eq!(parse_usage("nothing")["balance"], Value::Null);
