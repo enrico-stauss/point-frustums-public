@@ -67,7 +67,7 @@ pub enum HostCommand {
         /// A colab host's session
         #[arg(long)]
         session: Option<String>,
-        /// A colab host's GPU for `host start`
+        /// A colab host's GPU for `host start`; "" forgets it
         #[arg(long)]
         gpu: Option<String>,
         #[command(flatten)]
@@ -151,10 +151,11 @@ impl HostCommand {
                 let mut body = Map::new();
                 costs.into_body(&mut body);
                 data.into_body(&mut body);
-                for (k, v) in [("colab_session", session), ("colab_gpu", gpu)] {
-                    if let Some(v) = v {
-                        body.insert(k.into(), json!(v));
-                    }
+                if let Some(v) = session {
+                    body.insert("colab_session".into(), json!(v));
+                }
+                if let Some(v) = gpu {
+                    body.insert("colab_gpu".into(), json!((!v.is_empty()).then_some(v)));
                 }
                 if let Some(w) = workdir {
                     body.insert("workdir".into(), json!(w));

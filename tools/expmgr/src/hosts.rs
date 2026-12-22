@@ -200,17 +200,19 @@ pub struct HostChange {
     pub build_env: Option<BTreeMap<String, String>>,
     pub slots: Option<i64>,
     pub enabled: Option<bool>,
-    /// A colab host's session and GPU
+    /// A colab host's session
     pub colab_session: Option<String>,
-    pub colab_gpu: Option<String>,
+    /// ... and its GPU. Omitted: keep; null: clear (Colab's default runtime)
+    #[serde(default, deserialize_with = "present")]
+    pub colab_gpu: Option<Option<String>>,
     /// The cost keys (`Costs`) and data keys (`DataAccess`) it names
     #[serde(flatten)]
     pub costs: Map<String, Value>,
 }
 
 /// A key that is present, also as null, is Some (serde's `default` makes an omitted one None)
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
-    Option::<i64>::deserialize(d).map(Some)
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// A host runs at least one training at a time; one that should run none is disabled
@@ -295,7 +297,8 @@ impl Db {
         if change.colab_session.is_some() || change.colab_gpu.is_some() {
             let Some(h) = self.host(alias)? else { return Ok(false) };
             let session = change.colab_session.as_deref().or(h.colab_session.as_deref());
-            self.set_kind(alias, h.kind, session, change.colab_gpu.as_deref().or(h.colab_gpu.as_deref()))?;
+            let gpu = change.colab_gpu.as_ref().unwrap_or(&h.colab_gpu);
+            self.set_kind(alias, h.kind, session, gpu.as_deref())?;
         }
         let sql = "UPDATE hosts SET workdir = COALESCE(?2, workdir), gpus = IIF(?3, ?4, gpus), build_env = COALESCE(?5, build_env), \
                    slots = COALESCE(?6, slots), enabled = COALESCE(?7, enabled) WHERE alias = ?1";
@@ -548,7 +551,7 @@ mod tests {
         assert!(db.set_kind("c", Kind::Ssh, Some("s"), None).is_err(), "a session only for colab");
         assert!(db.set_kind("c", Kind::Colab, Some("-x"), None).is_err());
         db.set_kind("c", Kind::Colab, Some("pf-train"), Some("T4")).unwrap();
-        db.update_host("c", &HostChange { colab_gpu: Some("A100".into()), ..Default::default() }).unwrap();
+        db.update_host("c", &HostChange { colab_gpu: Some(Some("A100".into())), ..Default::default() }).unwrap();
         let patch = |v: Value| db.patch_host_costs("c", v.as_object().unwrap());
         patch(json!({"stream_cache": "/content/cache"})).unwrap();
         patch(json!({"bwlimit_kbps": 9})).unwrap();

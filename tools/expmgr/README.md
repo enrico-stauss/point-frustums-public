@@ -558,7 +558,7 @@ expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NA
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
 expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
-expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr
+expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr   # set takes --session and --gpu too; --gpu "" forgets the GPU
 expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime (start is billed)
 ```
 
