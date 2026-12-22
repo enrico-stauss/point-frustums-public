@@ -45,9 +45,10 @@ cache_dir = "cache_dir"
 cache_size = "cache_size"
 "#;
 
-/// The Colab CLI: sessions in `sessions`, each call in `colab.argv`
+/// The Colab CLI: sessions in `sessions`, each call in `colab.argv`. `new` fails once per file `new.fail`, `stop` waits
+/// while a file `stop.slow` exists
 const FAKE_COLAB: &str = r#"#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "colab.argv"), "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
@@ -57,6 +58,11 @@ cmd, args = sys.argv[1], sys.argv[2:]
 if cmd == "sessions":
     print("\n".join(f"[{n}] gpu-t4-x | Hardware: T4 | Variant: GPU" for n in names) or "[colab] No active sessions found on server.")
 elif cmd in ("new", "stop"):
+    if cmd == "new" and os.path.exists(os.path.join(here, "new.fail")):
+        os.remove(os.path.join(here, "new.fail"))
+        sys.exit("no T4 available")
+    while cmd == "stop" and os.path.exists(os.path.join(here, "stop.slow")):
+        time.sleep(0.1)
     name = args[args.index("-s") + 1]
     names = [n for n in names if n != name] + ([name] if cmd == "new" else [])
     open(state, "w").write("\n".join(names))
@@ -64,8 +70,10 @@ elif cmd == "usage":
     print(f"Current balance: 194.5 compute units\nUsage rate: {1.18 * len(names):.2f}/hr\nActive assignments: {len(names)}")
 "#;
 
+/// macOS' `security`: no Keychain item while a file `security.fail` exists
 const FAKE_SECURITY: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/security.argv"
+[ -e "$(dirname "$0")/security.fail" ] && { echo "security: The specified item could not be found in the keychain." >&2; exit 44; }
 case "$*" in
   *-w*) echo "CF-API-TOKEN-SECRET" ;;
   *) echo 'keychain: "/x/login.keychain-db"'; echo '    "acct"<blob>="acc123:PARENTKEY"' ;;
@@ -398,4 +406,184 @@ async fn without_the_policy_a_lost_runtime_stays_lost() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(h.get("/api/experiments/g/n").await["status"], "interrupted");
     assert_eq!(s.calls("colab").matches("new -s s1").count(), 1, "{}", s.calls("colab"));
+}
+
+/// An ssh host beside the colab host, reached through `Local` as well (its own workdir)
+async fn add_ssh_host(h: &Harness, s: &Setup, alias: &str) {
+    let workdir = s.workdir.with_file_name(alias);
+    std::fs::create_dir_all(workdir.join("shared")).unwrap();
+    std::fs::write(workdir.join("shared/data-root.txt"), "on the host").unwrap();
+    h.send(Method::POST, "/api/hosts", json!({"alias": alias, "workdir": workdir.display().to_string()})).await;
+}
+
+fn colab_calls(s: &Setup, what: &str) -> usize {
+    s.calls("colab").matches(what).count()
+}
+
+/// Without the Keychain item nothing is minted, and the training runs with the host's own AWS configuration: its launch
+/// names no profile of expmgr (review of #162, finding 1)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_keychain_item_the_host_own_aws_configuration_applies() {
+    let s = setup(10, 5);
+    let (api, mints) = cloudflare().await;
+    std::fs::write(s.fakes.join("security.fail"), "").unwrap();
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/k", json!({"ckpt_pull": "none"})).await;
+    h.send(Method::POST, "/api/experiments/g/k/start?validate=0&on=cb", json!({})).await;
+    let e = h.wait_status("g/k", &["finished", "failed", "interrupted"], 120).await;
+    let log = log_of(&h, "g/k").await;
+    assert_eq!(e["status"], "finished", "{e}\n{log}");
+    assert!(log.contains("aws env []"), "no AWS_* variable of expmgr:\n{log}");
+    let build = std::fs::read_to_string(PathBuf::from(e["run_dir"].as_str().unwrap()).join("build.log")).unwrap();
+    assert!(build.contains("the host's own AWS configuration applies"), "{build}");
+    assert!(mints.lock().unwrap().is_empty());
+    h.send(Method::POST, "/api/hosts/cb/stop", json!({})).await;
+}
+
+/// A colab host whose runtime is off does not hide an ssh host that does not answer (finding 2)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_ssh_host_stays_unreachable_beside_a_colab_host() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    add_ssh_host(&h, &s, "zz").await;
+    h.app.db().host_checked("zz", &Err(anyhow::anyhow!("ssh: connect to host zz: Connection timed out"))).unwrap();
+    wait_until("the session asked", async || h.get("/api/hosts").await[0]["colab"]["session_running"] == false).await;
+    let hosts = h.get("/api/hosts").await;
+    let row = |alias: &str| hosts.as_array().unwrap().iter().find(|x| x["alias"] == alias).unwrap().clone();
+    assert!(row("zz")["unreachable_since"].is_f64(), "{hosts}");
+    assert!(row("cb")["unreachable_since"].is_null(), "{hosts}");
+}
+
+/// `any-remote` does not wait for a colab runtime that is off while another host is free and answers (finding 5); an
+/// explicit placement still waits for it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_remote_does_not_wait_for_a_colab_runtime_that_is_off() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    add_ssh_host(&h, &s, "zz").await;
+    create(&h, "g/x", json!({"ckpt_pull": "none"})).await;
+    h.send(Method::POST, "/api/experiments/g/x/start?validate=0&on=any-remote", json!({})).await;
+    let e = h.wait_status("g/x", &["finished", "failed", "interrupted"], 120).await;
+    assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("finished"), Some("zz")), "{e}");
+    assert_eq!(colab_calls(&s, "new -s"), 0, "{}", s.calls("colab"));
+}
+
+/// The guard before a connection asks the CLI, not the list the views reuse: a session gone a moment ago is not
+/// connected to (finding 4). Without `forget_sessions`, as when a runtime dies by itself
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guard_asks_the_cli_each_time() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    let (status, v) = h.call(Method::POST, "/api/hosts/cb/check", None, true).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let commands = || std::fs::read_to_string(s.root.join(expmgr::ssh::LOCAL_COMMANDS)).unwrap_or_default().lines().count();
+    let before = commands();
+    assert!(before > 0);
+    std::fs::write(s.fakes.join("sessions"), "").unwrap();
+    let (status, v) = h.call(Method::POST, "/api/hosts/cb/check", None, true).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("colab session s1 is not running"), "{v}");
+    assert_eq!(commands(), before, "no command ran on the host");
+    // `host start` asks afresh as well: it starts one, not "already runs"
+    assert_eq!(h.send(Method::POST, "/api/hosts/cb/start", json!({})).await["started"], true);
+    h.send(Method::POST, "/api/hosts/cb/stop", json!({})).await;
+}
+
+/// A recovery queued after a lost runtime: Stop leaves it interrupted without the pending recovery, so a later Start
+/// does not recover and start a billed runtime by itself (finding 3)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_queued_recovery_leaves_it_interrupted() {
+    let s = setup(100000, 1000);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/q", json!({"ckpt_pull": "new", "restart_policy": "restart-from-checkpoint"})).await;
+    h.send(Method::POST, "/api/experiments/g/q/start?validate=0&on=cb", json!({})).await;
+    h.wait_status("g/q", &["running"], 120).await;
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    lose_runtime(&s, "g/q");
+    let e = h.wait_status("g/q", &["queued", "interrupted", "failed"], 60).await;
+    assert_eq!((e["status"].as_str(), &e["options"]["recover"]), (Some("queued"), &json!(true)), "{e}");
+    h.send(Method::POST, "/api/experiments/g/q/stop", json!({})).await;
+    let e = h.get("/api/experiments/g/q").await;
+    assert_eq!(e["status"], "interrupted", "{e}");
+    assert!(e["options"].get("recover").is_none(), "{e}");
+}
+
+/// A runtime lost before its first checkpoint was pulled: the recovery fails before it starts a runtime (finding 6),
+/// and a Restart drops the recovery and its count, so the run starts from the beginning (finding 3)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_without_a_checkpoint_starts_no_runtime_and_a_restart_starts_fresh() {
+    let s = setup(100000, 100000);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/f", json!({"ckpt_pull": "new", "restart_policy": "restart-from-checkpoint"})).await;
+    h.send(Method::POST, "/api/experiments/g/f/start?validate=0&on=cb", json!({})).await;
+    h.wait_status("g/f", &["running"], 120).await;
+    lose_runtime(&s, "g/f");
+    let e = h.wait_status("g/f", &["failed"], 60).await;
+    assert!(e["error"].as_str().unwrap().contains("no complete checkpoint to recover from"), "{e}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(colab_calls(&s, "new -s s1"), 1, "no runtime for a recovery without a checkpoint: {}", s.calls("colab"));
+    h.send(Method::POST, "/api/experiments/g/f/restart", json!({})).await;
+    let e = h.get("/api/experiments/g/f").await;
+    assert_eq!(e["status"], "draft", "{e}");
+    assert!(e["options"].get("recover").is_none() && e["options"].get("recoveries").is_none(), "{e}");
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    h.send(Method::POST, "/api/experiments/g/f/start?validate=0&on=cb", json!({})).await;
+    let e = h.wait_status("g/f", &["running", "failed"], 120).await;
+    assert_eq!(e["status"], "running", "{e}");
+    h.send(Method::POST, "/api/experiments/g/f/stop", json!({})).await;
+    h.wait_status("g/f", &["stopped"], 60).await;
+}
+
+/// A recovery whose `colab new` fails tries again after a pause, says why meanwhile, and goes on (finding 7)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_runtime_start_of_a_recovery_is_tried_again() {
+    let s = setup(80, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/t", json!({"ckpt_pull": "new", "restart_policy": "restart-from-checkpoint"})).await;
+    h.send(Method::POST, "/api/experiments/g/t/start?validate=0&on=cb", json!({})).await;
+    let e = h.wait_status("g/t", &["running"], 120).await;
+    let pulled = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/step=10.ckpt");
+    wait_until("a checkpoint pulled here", async || pulled.exists()).await;
+    std::fs::write(s.fakes.join("new.fail"), "").unwrap();
+    lose_runtime(&s, "g/t");
+    let said = async || h.get("/api/experiments/g/t").await["error"].as_str().is_some_and(|x| x.contains("attempt 1 of 3") && x.contains("no T4 available"));
+    wait_until("the failed start said", said).await;
+    let e = h.wait_status("g/t", &["finished", "failed", "interrupted"], 120).await;
+    assert_eq!(e["status"], "finished", "{e}");
+    assert_eq!(colab_calls(&s, "new -s s1"), 3, "the first, the failed and the second try: {}", s.calls("colab"));
+    h.send(Method::POST, "/api/hosts/cb/stop", json!({})).await;
+}
+
+/// No training is placed on a runtime while `host stop` stops it (finding 8)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_placed_on_a_runtime_being_stopped() {
+    let s = setup(10, 5);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/s", json!({"ckpt_pull": "none"})).await;
+    std::fs::write(s.fakes.join("stop.slow"), "").unwrap();
+    let meanwhile = async {
+        wait_until("colab stop called", async || s.calls("colab").contains("stop -s s1")).await;
+        h.send(Method::POST, "/api/experiments/g/s/start?validate=0&on=cb", json!({})).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let e = h.get("/api/experiments/g/s").await;
+        std::fs::remove_file(s.fakes.join("stop.slow")).unwrap();
+        e
+    };
+    let (stopped, e) = tokio::join!(h.send(Method::POST, "/api/hosts/cb/stop", json!({})), meanwhile);
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert_eq!(e["status"], "queued", "{e}");
+    h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
 }
