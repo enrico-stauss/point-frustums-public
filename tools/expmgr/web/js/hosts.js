@@ -2,7 +2,7 @@
    colab host's runtime started and stopped),
    and what other pages show of hosts: the host badge, the unreachable state and the placement picker */
 import { $, ago, api, badge, clock, dur, esc, every, leftPage, morph, now, toast } from "./core.js";
-import { showError } from "./experiments.js";
+import { copyBlock, showError } from "./experiments.js";
 
 // --- shared: badge, unreachable state, placement picker --------------------------------------------------------------
 const STARTED = ["preparing", "running", "stopping", "finished", "failed", "stopped", "interrupted"];
@@ -186,7 +186,7 @@ async function hostDialog(h, after) {
         <label class="field">GPU <input id="hf-gpu" value="${esc(h?.colab_gpu ?? "")}" placeholder="none (CPU only)" list="hf-gpus-known" autocomplete="off"></label>
         <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
       <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
-      <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><pre class="log" id="hf-ssh-entry"></pre>
+      <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><div id="hf-ssh-entry">${copyBlock("", "log")}</div>
         <div class="small faint">Put it into <span class="mono">~/.ssh/config</span> if it is not there yet, with your own key<span id="hf-ssh-own"> and address</span>. expmgr does not write that file.</div></details>
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
       <div class="small faint" id="hf-workdir-help">${pathHelp(kind).workdir}</div>
@@ -217,7 +217,7 @@ async function hostDialog(h, after) {
     $("#hf-idle-help", d).innerHTML = idleHelp(k);
     $("#hf-cache", d).placeholder = k === "colab" ? `${dir || "/content/expmgr"}/cache` : "the config's own";
     if (h) return;
-    $("#hf-ssh-entry", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim());
+    $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim());
     $("#hf-ssh-own", d).hidden = k === "colab";
     // An alias that has its entry needs none
     $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());

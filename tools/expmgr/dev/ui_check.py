@@ -44,6 +44,7 @@ COLAB_KIND = """(() => {
   if (d.querySelector('#hf-colab').hidden || !help.includes('colab stop')) throw new Error('no colab fields: ' + help);
   const cache = d.querySelector('#hf-cache').placeholder;
   if (cache !== '/content/expmgr/cache') throw new Error('the default stream cache is not shown: ' + cache);
+  if (!d.querySelector('#hf-ssh-entry [data-copy]')) throw new Error('no copy button at the ssh entry');
   return 'colab kind: ' + help;
 })()"""
 
