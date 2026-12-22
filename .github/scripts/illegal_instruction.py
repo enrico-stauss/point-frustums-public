@@ -36,21 +36,6 @@ def report(pointers):
     return 0  # EXCEPTION_CONTINUE_SEARCH
 
 
-def cpuid(leaf: int, subleaf: int = 0) -> tuple[int, ...]:
-    """eax, ebx, ecx, edx of the CPUID instruction, by a few bytes of machine code"""
-    # push rbx; mov eax,ecx; mov ecx,edx; cpuid; mov [r8],eax;
-    #   mov [r8+4],ebx; mov [r8+8],ecx; mov [r8+12],edx; pop rbx; ret
-    code = bytes.fromhex("5389c889d10fa241890041895804418948084189500c5bc3")
-    kernel32 = ctypes.WinDLL("kernel32")
-    kernel32.VirtualAlloc.restype = ctypes.c_void_p
-    address = kernel32.VirtualAlloc(None, 4096, 0x3000, 0x40)
-    ctypes.memmove(address, code, len(code))
-    out = (ctypes.c_uint32 * 4)()
-    call = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)(address)
-    call(leaf, subleaf, ctypes.addressof(out))
-    return tuple(out)
-
-
 def run(case: str):
     import torch
 
@@ -77,12 +62,16 @@ def main():
     get = "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"
     print("CPU", subprocess.run(["powershell", "-Command", get], capture_output=True, text=True).stdout.strip())
     print("torch", torch.__version__, torch.backends.cpu.get_cpu_capability())
-    amx, palettes = bool(cpuid(7)[3] >> 24 & 1), cpuid(0x1D)[0]
-    print(f"CPUID amx_tile {amx}, tile palettes {palettes}")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"faulty={'yes' if amx and not palettes else 'no'}\n")
-    environments = [{}, {"ONEDNN_MAX_CPU_ISA": "AVX512_CORE_FP16"}]
-    cases = ["matmul-bfloat16-32", "addmm-bfloat16-32", "matmul-float16-32", "muon-float32-32"]
+    has = [n for n in dir(torch.cpu) if n.startswith("_is_") or n.startswith("is_")]
+    for name in has:
+        try:
+            print(" ", name, getattr(torch.cpu, name)())
+        except Exception as error:
+            print(" ", name, type(error).__name__)
+    environments = [{}, {"ONEDNN_MAX_CPU_ISA": "AVX512_CORE_BF16"}, {"ONEDNN_MAX_CPU_ISA": "AVX512_CORE"},
+                    {"ONEDNN_MAX_CPU_ISA": "AVX2"}, {"ATEN_CPU_CAPABILITY": "avx2"},
+                    {"ATEN_CPU_CAPABILITY": "default"}]  # fmt: skip
+    cases = ["matmul-float32-32", "matmul-bfloat16-32", "addmm-bfloat16-32", "matmul-float16-32", "muon-float32-32"]
     for env in environments:
         for case in cases:
             result = subprocess.run([sys.executable, __file__, case], capture_output=True, text=True,
