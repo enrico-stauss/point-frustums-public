@@ -79,6 +79,10 @@ impl App {
             }
         }
         let stopped = c.stop().await?;
+        // The master to the stopped runtime would pass for open a while: the next connection asks the CLI first
+        if let Ok(x) = self.executors.get(alias) {
+            x.disconnect().await;
+        }
         {
             let mut seen = self.colab.seen.lock().unwrap();
             seen.running_since.remove(alias);

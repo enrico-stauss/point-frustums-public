@@ -304,6 +304,12 @@ pub trait Executor: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// After the machine stopped: close a shared connection to it, so that the next one is checked first (a colab
+    /// runtime's master would otherwise pass for open until it noticed)
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging
     /// into `log`; before `launch`. Local: nothing to do, the worktree is here and the server built the extension
     fn prepare<'a>(&'a self, _s: &'a LaunchSpec, _log: &'a Path) -> BoxFuture<'a, Result<()>> {

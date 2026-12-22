@@ -497,6 +497,10 @@ impl Executor for SshHost {
         })
     }
 
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.transport.disconnect())
+    }
+
     fn prepare<'a>(&'a self, s: &'a LaunchSpec, log: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.prepare_run(s, log))
     }

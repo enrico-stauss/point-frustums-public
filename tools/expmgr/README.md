@@ -478,7 +478,8 @@ Host colab1
   running; an open shared connection needs no check. A small window remains: a runtime that ends between that answer
   and the connect is created anew by it. A missing session means its runs are lost (not unreachable); an answer of the
   CLI that is not understood is an error, not "no sessions". Runtimes start only by `host start` (also the Hosts page)
-  or by a recovery under the restart policy below. While `host stop` runs, no training is placed on the host.
+  or by a recovery under the restart policy below. While `host stop` runs, no training is placed on the host, and it
+  closes the shared connection after `colab stop`, so the next connection is checked again.
 - **Everything on the runtime**: the environment and the extension are built per runtime (cold prepare about 8 min, then
   cached in /content until the runtime ends). The stream cache is `<workdir>/cache` (or `--stream-cache`): the
   adapter's `[adapter.stream]` keys (`streaming_cache_dir`, `streaming_cache_size`) are set in the host's config copy,

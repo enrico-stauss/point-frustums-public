@@ -253,6 +253,17 @@ impl Transport {
         }
     }
 
+    /// Close the shared connection to the host, if one is open (`ssh -O exit`)
+    pub async fn disconnect(&self) {
+        #[cfg(unix)]
+        if let Transport::Ssh { alias } = self {
+            let mut cmd = tokio::process::Command::new(ssh_program());
+            cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", "exit", alias.as_str()]);
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await;
+        }
+    }
+
     /// Run `argv` on the host and wait for it, at most `timeout` (then it is killed). A failed connection is an
     /// error; a command that ran and failed is an `Output` with its exit code
     pub async fn run(&self, argv: &[String], timeout: Duration) -> Result<Output> {
