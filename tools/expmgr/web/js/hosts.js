@@ -54,6 +54,7 @@ export function bindPlacement(root, after) {
 function hostState(h) {
   const off = h.enabled ? "" : badge("disabled");
   if (h.colab && h.colab.session_running === false) return `${off}<span class="badge draft" title="Its Colab session is not running: start it to train there">runtime off</span>`;
+  if (h.colab && !h.unreachable_since && typeof h.colab.session_running !== "boolean") return `${off}<span class="badge draft" title="The Colab CLI has not said yet whether the session runs (a read-only preview never asks)">runtime not known</span>`;
   if (h.unreachable_since) return `${off}<span class="badge stalled" title="Since ${esc(clock(h.unreachable_since))}">unreachable</span>`;
   if (off) return off;
   if (h.running.length) return `<span class="badge running">busy ${h.running.length}/${h.slots}</span>`;
@@ -129,7 +130,7 @@ function hostCard(h) {
       <button class="icon" data-host-act="edit" data-alias="${a}" title="Change its workdir, GPUs, slots, build variables, pull limit, idle shutdown, stream cache${h.colab ? ", session and GPU" : ""}">Edit</button>
       <button class="icon" data-host-act="${h.enabled ? "disable" : "enable"}" data-alias="${a}" title="${h.enabled ? "Take no new trainings (the running ones go on)" : "Take new trainings again"}">${h.enabled ? "Disable" : "Enable"}</button>
       <span class="grow"></span>
-      <button class="icon danger" data-host-act="remove" data-alias="${a}" title="Remove the host (refused while trainings are queued for it or run there)">Remove</button></div></div>`;
+      <button class="icon danger" data-host-act="remove" data-alias="${a}" title="Remove the host${h.colab ? ", its runtime stopped first" : ""} (refused while trainings are queued for it or run there)">Remove</button></div></div>`;
 }
 
 /** A whole number of at least 1 from a field, else an error that names the field (Number("abc") would be sent as null) */
@@ -137,6 +138,27 @@ function count(text, label) {
   const n = Number(text);
   if (!Number.isInteger(n) || n < 1) throw new Error(`${label} must be a whole number of at least 1, not "${text}"`);
   return n;
+}
+
+/** What the workdir and the stream cache are, by the host's kind */
+function pathHelp(kind) {
+  return kind === "colab"
+    ? { workdir: `Where expmgr keeps the code, environment, runs and cache. <span class="mono">/content</span> is the runtime's own disk: it is empty at every start and gone after a stop.`,
+      cache: "Leave it empty: the streamed data is kept under the workdir and downloaded again for each new runtime." }
+    : { workdir: "A directory for expmgr alone, on the host's largest fast disk: the code, environments, runs and checkpoints go there. An absolute path; the check says how much is free.",
+      cache: "Leave it empty to use the directory the config names. Else an absolute path on the host, sized to keep every chunk." };
+}
+
+/** The ~/.ssh/config entry of a host by its kind, with the names typed so far */
+function sshEntry(kind, alias, session) {
+  const a = alias || (kind === "colab" ? "colab1" : "gpu1");
+  if (kind !== "colab") return `Host ${a}\n    HostName 192.0.2.10\n    User me`;
+  return `Host ${a}
+    User root
+    ProxyCommand ~/.local/bin/colab ssh --proxy-mode -s ${session || a} -i ~/.ssh/id_ed25519.pub
+    IdentityFile ~/.ssh/id_ed25519
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null`;
 }
 
 /** The idle shutdown's meaning by the host's kind: a colab runtime is stopped from this machine */
@@ -147,45 +169,88 @@ function idleHelp(kind) {
 }
 
 /* Add (no `h`) or change a host: only the fields that changed are sent. The kind is chosen when it is added */
-function hostDialog(h, after) {
+async function hostDialog(h, after) {
+  // The names in the server's ~/.ssh/config that are no host here yet (none if that fails: a name can be typed)
+  const entries = h ? [] : await Promise.all([api("/ssh-entries"), api("/hosts")]).then(([all, hosts]) => all.filter((e) => !hosts.some((x) => x.alias === e.alias))).catch(() => []);
   const d = document.createElement("dialog");
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
   const kind = h ? h.kind || "ssh" : "ssh";
   d.innerHTML = `<div class="dlg-head"><b>${h ? `Host ${esc(h.alias)}${kind === "colab" ? " (colab)" : ""}` : "Add a host"}</b></div>
     <form class="dlg-body" id="hf">
-      ${h ? "" : `<div class="row"><label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" required></label>
-        <label class="field">Kind <select id="hf-kind"><option value="ssh">ssh</option><option value="colab">colab</option></select></label></div>
-        <div class="small faint">The name of a <span class="mono">Host</span> entry in ~/.ssh/config of this machine (user, key and port stay there; for colab its ProxyCommand is <span class="mono">colab ssh --proxy-mode -s SESSION</span>).</div>`}
-      <div class="row" id="hf-colab"${kind === "colab" ? "" : " hidden"}><label class="field">Colab session <input id="hf-session" value="${esc(h?.colab_session ?? "")}" placeholder="pf1" autocomplete="off"></label>
-        <label class="field">GPU <input id="hf-gpu" value="${esc(h?.colab_gpu ?? "")}" placeholder="T4" autocomplete="off"></label></div>
+      ${h || !entries.length ? "" : `<label class="field">From ~/.ssh/config <select id="hf-entry"><option value="">choose, or type a new one below</option>
+        ${entries.map((e) => `<option value="${esc(e.alias)}">${esc(e.alias)}${e.colab_session ? ` (Colab session ${esc(e.colab_session)})` : ""}</option>`).join("")}</select></label>`}
+      ${h ? "" : `<div class="row"><label class="field">Kind <select id="hf-kind"><option value="ssh">ssh: a machine you reach over ssh</option><option value="colab">colab: a Colab runtime</option></select></label>
+        <label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" required></label></div>
+        <div class="small faint">The name of this host's entry in <span class="mono">~/.ssh/config</span> of the machine expmgr runs on.</div>`}
+      <div class="row" id="hf-colab"${kind === "colab" ? "" : " hidden"}><label class="field">Colab session <input id="hf-session" value="${esc(h?.colab_session ?? "")}" autocomplete="off"></label>
+        <label class="field">GPU <input id="hf-gpu" value="${esc(h?.colab_gpu ?? "")}" placeholder="none (CPU only)" list="hf-gpus-known" autocomplete="off"></label>
+        <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
+      <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
+      <details id="hf-ssh"${h ? " hidden" : ""}><summary class="small">The ssh entry it needs</summary><pre class="log" id="hf-ssh-entry"></pre>
+        <div class="small faint">Put it into <span class="mono">~/.ssh/config</span> if it is not there yet, with your own key<span id="hf-ssh-own"> and address</span>. expmgr does not write that file.</div></details>
       <label class="field">Workdir <input id="hf-workdir" value="${esc(h ? h.workdir : "")}" placeholder="/nvme/expmgr" required></label>
-      <div class="row"><label class="field">GPUs per training <input id="hf-gpus" inputmode="numeric" value="${esc(h && h.gpus ? h.gpus : "")}" placeholder="config's own"></label>
-        <label class="field">Slots <input id="hf-slots" inputmode="numeric" value="${esc(h ? h.slots : 1)}"></label></div>
-      <div class="row"><label class="field">Pull limit, KiB/s <input id="hf-bwlimit" inputmode="numeric" value="${esc(h?.bwlimit_kbps ?? "")}" placeholder="unlimited"></label>
-        <label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
+      <div class="small faint" id="hf-workdir-help">${pathHelp(kind).workdir}</div>
+      <div class="row"><label class="field">Idle shutdown, min <input id="hf-idle" inputmode="numeric" value="${esc(h?.idle_shutdown_min ?? "")}" placeholder="off"></label></div>
       <div class="small faint" id="hf-idle-help">${idleHelp(kind)}</div>
-      <label class="field">Stream cache <input id="hf-cache" value="${esc(h?.stream_cache ?? "")}" placeholder="${kind === "colab" ? "workdir/cache" : "the config's own"}" autocomplete="off"></label>
-      <div class="small faint">An absolute path on the host for the stream's chunk cache, sized to keep every chunk.</div>
+      <details id="hf-more"${h ? " open" : ""}><summary class="small">More settings (the defaults are fine to start)</summary>
+      <div class="row"><label class="field">GPUs per training <input id="hf-gpus" inputmode="numeric" value="${esc(h && h.gpus ? h.gpus : "")}" placeholder="config's own"></label>
+        <label class="field">Slots <input id="hf-slots" inputmode="numeric" value="${esc(h ? h.slots : 1)}"></label>
+        <label class="field">Pull limit, KiB/s <input id="hf-bwlimit" inputmode="numeric" value="${esc(h?.bwlimit_kbps ?? "")}" placeholder="unlimited"></label></div>
+      <div class="small faint">Slots: how many trainings run there at once. Pull limit: the bandwidth for bringing checkpoints here.</div>
+      <label class="field">Stream cache <input id="hf-cache" value="${esc(h?.stream_cache ?? "")}" autocomplete="off"></label>
+      <div class="small faint" id="hf-cache-help">${pathHelp(kind).cache}</div>
       <label class="field">Build env <textarea id="hf-env" rows="2" placeholder="FORCE_CUDA=1">${esc(env)}</textarea></label>
-      <div class="small faint">One NAME=value per line, for the build of the extension there.</div>
+      <div class="small faint">Usually empty. One NAME=value per line, for the build of the extension there.</div></details>
       <div id="hf-msg"></div></form>
     <div class="dlg-foot"><button type="button" id="hf-close">Cancel</button><button class="primary" type="submit" form="hf">${h ? "Save" : "Add"}</button></div>`;
   document.body.append(d);
   d.addEventListener("close", () => d.remove());
   $("#hf-close", d).onclick = () => d.close();
   const kindOf = () => (h ? kind : $("#hf-kind", d).value);
+  // What depends on the kind and on the names typed so far: hints, the ssh entry, the default cache
+  const hints = () => {
+    const k = kindOf(), help = pathHelp(k), dir = $("#hf-workdir", d).value.trim().replace(/\/+$/, "");
+    $("#hf-colab", d).hidden = $("#hf-colab-help", d).hidden = k !== "colab";
+    $("#hf-session", d).required = k === "colab";
+    $("#hf-workdir-help", d).innerHTML = help.workdir;
+    $("#hf-cache-help", d).innerHTML = help.cache;
+    $("#hf-idle-help", d).innerHTML = idleHelp(k);
+    $("#hf-cache", d).placeholder = k === "colab" ? `${dir || "/content/expmgr"}/cache` : "the config's own";
+    if (h) return;
+    $("#hf-ssh-entry", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim());
+    $("#hf-ssh-own", d).hidden = k === "colab";
+    // An alias that has its entry needs none
+    $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());
+  };
   if (!h) {
+    // The usual values of a colab host, in fields still empty (and the session after the alias until it is typed)
+    const COLAB = { "#hf-workdir": "/content/expmgr", "#hf-gpu": "T4", "#hf-gpus": "1", "#hf-idle": "20" };
+    let named = false;
+    $("#hf-session", d).oninput = () => { named = true; };
+    $("#hf-alias", d).oninput = () => { if (!named) $("#hf-session", d).value = $("#hf-alias", d).value.trim(); };
     $("#hf-kind", d).onchange = () => {
       const colab = kindOf() === "colab";
-      $("#hf-colab", d).hidden = !colab;
-      $("#hf-session", d).required = colab;
-      $("#hf-idle-help", d).innerHTML = idleHelp(kindOf());
-      $("#hf-cache", d).placeholder = colab ? "workdir/cache" : "the config's own";
-      if (colab && !$("#hf-workdir", d).value) $("#hf-workdir", d).value = "/content/expmgr";
+      for (const [id, value] of Object.entries(COLAB)) {
+        const el = $(id, d);
+        if (colab && !el.value) el.value = value;
+        else if (!colab && el.value === value) el.value = "";
+      }
+      $("#hf-ssh", d).open = colab;
     };
-  } else if (kind === "colab") {
-    $("#hf-session", d).required = true;
+    const pick = $("#hf-entry", d);
+    if (pick) pick.onchange = () => {
+      const e = entries.find((x) => x.alias === pick.value);
+      $("#hf-alias", d).value = e ? e.alias : "";
+      $("#hf-kind", d).value = e?.colab_session ? "colab" : "ssh";
+      $("#hf-session", d).value = e?.colab_session ?? "";
+      named = Boolean(e?.colab_session);
+      $("#hf-kind", d).onchange();
+    };
   }
+  // They bubble up to the form after the fields' own handlers
+  $("#hf", d).addEventListener("input", hints);
+  $("#hf", d).addEventListener("change", hints);
+  hints();
   $("#hf", d).onsubmit = async (ev) => {
     ev.preventDefault();
     const val = (id) => $(id, d).value.trim();
@@ -208,9 +273,13 @@ function hostDialog(h, after) {
         await api("/hosts", { method: "POST", json: { alias: val("#hf-alias"), kind: kindOf(), ...body } });
       }
       d.close();
-      toast(h ? `${h.alias} changed` : `${val("#hf-alias")} added; check it to see what it offers`);
+      toast(h ? `${h.alias} changed` : `${val("#hf-alias")} added; ${kindOf() === "colab" ? "start its runtime, then check it" : "check it to see what it offers"}`);
       after();
-    } catch (err) { $("#hf-msg", d).innerHTML = `<div class="msg err">${esc(err.message)}</div>`; }
+    } catch (err) {
+      $("#hf-msg", d).innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+      $("#hf-more", d).open = true;
+      $("#hf-msg", d).scrollIntoView({ block: "nearest" });
+    }
   };
   d.showModal();
 }
@@ -236,9 +305,13 @@ async function hostAction(act, alias, hosts, after) {
       await api(`/hosts/${encodeURIComponent(alias)}`, { method: "PATCH", json: { enabled: act === "enable" } });
       toast(act === "enable" ? `${alias} takes trainings again` : `${alias} takes no new trainings`);
     } else if (act === "remove") {
-      if (!confirm(`Remove host ${alias}? Its files on the host stay.`)) return;
-      await api(`/hosts/${encodeURIComponent(alias)}`, { method: "DELETE" });
-      toast(`${alias} removed`);
+      const on = h.colab && h.colab.session_running !== false;
+      const ask = !h.colab ? `Remove host ${alias}? Its files on the host stay.`
+        : `Remove host ${alias}?${on ? " Its Colab runtime is stopped first: its disk is gone then (the stream cache, checkpoints not pulled here)." : ""}`;
+      if (!confirm(ask)) return;
+      if (on) toast(`Stopping the runtime of ${alias}…`);
+      const r = await api(`/hosts/${encodeURIComponent(alias)}`, { method: "DELETE" });
+      toast(r.runtime_stopped ? `${alias}: runtime stopped, host removed` : `${alias} removed`);
     }
   } catch (err) { showError(err.message); }
   after();

@@ -22,6 +22,7 @@ BAD_SLOTS = """(async () => {
   const d = document.querySelector('dialog[open]');
   d.querySelector('#hf-alias').value = 'ui-check-host';
   d.querySelector('#hf-workdir').value = '/nonexistent';
+  d.querySelector('#hf-more').open = true;
   d.querySelector('#hf-slots').value = 'abc';
   d.querySelector('#hf').requestSubmit();
   await new Promise((r) => setTimeout(r, 300));
@@ -34,10 +35,15 @@ BAD_SLOTS = """(async () => {
 COLAB_KIND = """(() => {
   const d = document.querySelector('dialog[open]');
   const kind = d.querySelector('#hf-kind');
+  d.querySelector('#hf-msg').innerHTML = '';
+  d.querySelector('#hf-more').open = false;
+  d.querySelector('#hf-workdir').value = '';
   kind.value = 'colab';
-  kind.dispatchEvent(new Event('change'));
+  kind.dispatchEvent(new Event('change', { bubbles: true }));
   const help = d.querySelector('#hf-idle-help').innerText;
   if (d.querySelector('#hf-colab').hidden || !help.includes('colab stop')) throw new Error('no colab fields: ' + help);
+  const cache = d.querySelector('#hf-cache').placeholder;
+  if (cache !== '/content/expmgr/cache') throw new Error('the default stream cache is not shown: ' + cache);
   return 'colab kind: ' + help;
 })()"""
 
@@ -143,7 +149,7 @@ def main() -> int:
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
             if label == "hosts":
                 # The dialog that adds a host: open, shoot, close
-                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 0.5})
+                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 1.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add.png")})
                 # A count that is no whole number is refused in the dialog, not sent (as null)
                 steps.append({"eval": BAD_SLOTS, "settle": 0.5})
