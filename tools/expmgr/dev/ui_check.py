@@ -70,13 +70,14 @@ EDIT_COLAB = """(() => {
 })()"""
 
 # Touches the first chart: a scroll that starts on it must not open the tooltip, a held or sideways finger opens it, and
-# pointercancel alone closes it (iOS may send no pointerleave after it); throws otherwise
+# pointercancel alone closes it (iOS may send no pointerleave after it). A new touch closes what a touch without an end
+# left open, and only two taps reset the zoom, not flicks, sideways moves or a pinch; throws otherwise
 CHART_TOUCH = """(async () => {
   const el = [...document.querySelectorAll('.chart')].find((c) => c.clientWidth && c.querySelector('.tooltip'));
   if (!el) return 'chart touch: no chart';
   const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
-  const send = (type, dx, dy) => el.dispatchEvent(new PointerEvent(type, {
-    pointerType: 'touch', pointerId: 77, isPrimary: true, bubbles: true, clientX: x + dx, clientY: y + dy }));
+  const send = (type, dx, dy, id = 77) => el.dispatchEvent(new PointerEvent(type, {
+    pointerType: 'touch', pointerId: id, isPrimary: id === 77, bubbles: true, clientX: x + dx, clientY: y + dy }));
   const wait = (ms) => new Promise((done) => setTimeout(done, ms));
   const expect = (open, what) => {
     if (el.querySelector('.tooltip').hidden === open) throw new Error('chart tooltip ' + (open ? 'closed' : 'open') + ' ' + what);
@@ -91,6 +92,21 @@ CHART_TOUCH = """(async () => {
   await wait(300);
   send('pointerdown', 0, 0); send('pointermove', 20, 2); expect(true, 'on a sideways move');
   send('pointerup', 20, 2); expect(false, 'after the finger lifted');
+  await wait(300);
+  send('pointerdown', 0, 0); await wait(300); expect(true, 'under a finger whose end gets lost');
+  send('pointerdown', 0, 0); expect(false, 'as the next finger lands');
+  send('pointerup', 0, 0);
+  const chart = el.closest('.chart-card')._chart;
+  const swipe = (dx, dy) => { send('pointerdown', 0, 0); send('pointermove', dx, dy); send('pointerup', dx, dy); };
+  const pinch = () => { send('pointerdown', 0, 0); send('pointerdown', 40, 0, 78); send('pointerup', 40, 0, 78); send('pointerup', 0, 0); };
+  const tap = () => swipe(0, 0);
+  for (const [what, first, resets] of [['flick', () => swipe(0, 20), false], ['sideways move', () => swipe(20, 0), false],
+                                       ['pinch', pinch, false], ['tap', tap, true]]) {
+    await wait(350);
+    chart.setView([0, 1]);
+    first(); tap();
+    if (!chart.state.view !== resets) throw new Error('a ' + what + ' and a tap: zoom reset is ' + !chart.state.view);
+  }
   return 'chart touch: ok';
 })()"""
 

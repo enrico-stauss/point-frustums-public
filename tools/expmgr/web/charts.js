@@ -117,12 +117,17 @@
       const touches = new Map(); // pointer id -> x in the chart
       let start = null; // the first finger's {x, y} while its gesture is undecided
       let scrub = false; // the finger moves the tooltip
-      let hold = 0, lastTap = 0;
+      let hold = 0;
+      let lastTap = 0; // when a finger landed that may be the first tap of a double tap; any other gesture sets it to 0
       const undecide = () => { clearTimeout(hold); start = null; };
-      const pinchStart = () => {
+      const close = () => {
         undecide();
         scrub = false;
-        this.hover(null);
+        if (this.hoverX !== null) this.hover(null);
+      };
+      const pinchStart = () => {
+        close();
+        lastTap = 0;
         const [a, b] = [...touches.values()].sort((p, q) => p - q);
         if (!this.plot || b - a < 10) return;
         const { left, pw, dom } = this.plot;
@@ -144,7 +149,7 @@
       const chartX = (e) => e.clientX - this.canvas.getBoundingClientRect().left;
       on("pointerdown", (e) => {
         // The first finger of a new gesture: forget fingers whose end was never reported (see viewer.js)
-        if (e.isPrimary) { touches.clear(); this.pinch = null; }
+        if (e.isPrimary) { touches.clear(); this.pinch = null; close(); }
         touches.set(e.pointerId, chartX(e));
         if (touches.size === 2) { pinchStart(); return; }
         if (touches.size > 2) return;
@@ -152,8 +157,7 @@
         if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
         lastTap = now;
         const at = start = { x: e.clientX, y: e.clientY };
-        clearTimeout(hold);
-        hold = setTimeout(() => { undecide(); scrub = true; this.hover(at.x); }, HOLD_MS);
+        hold = setTimeout(() => { undecide(); lastTap = 0; scrub = true; this.hover(at.x); }, HOLD_MS);
       });
       on("pointermove", (e) => {
         if (!touches.has(e.pointerId)) return;
@@ -163,6 +167,7 @@
           const dx = Math.abs(e.clientX - start.x), dy = Math.abs(e.clientY - start.y);
           if (Math.max(dx, dy) < SLOP) return;
           undecide();
+          lastTap = 0;
           scrub = dx > dy;
         }
         if (scrub) this.hover(e.clientX);
@@ -171,11 +176,9 @@
       // pointercancel, and not every browser a pointerleave after it
       const end = (e) => {
         if (!touches.delete(e.pointerId)) return;
-        undecide();
-        scrub = false;
+        close();
         if (touches.size < 2) this.pinch = null;
-        if (e.type === "pointercancel") lastTap = 0; // a scroll is no tap: two quick flicks must not reset the zoom
-        this.hover(null);
+        if (e.type === "pointercancel") lastTap = 0; // the browser may take a scroll before any pointermove
       };
       for (const type of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) on(type, end);
     }
