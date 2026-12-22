@@ -1,7 +1,7 @@
 //! Short-lived, read-only R2 credentials for one bucket prefix, minted on this machine for a training on a host
 //! (Cloudflare's temporary access credentials). The parent API token and access key id stay in this machine's Keychain
 //! (one item, `KEYCHAIN_SERVICE`); expmgr reads them per mint and never writes, logs or sends them anywhere but to
-//! Cloudflare's API. The minted credentials go to the host on stdin (`ssh_host/secrets.rs`).
+//! Cloudflare's API. The minted credentials go to the host on stdin (`ssh_host/credentials.rs`).
 //!
 //! Setup (once): an R2 API token with read access to the bucket (its Access Key ID is the parent), and a Cloudflare
 //! API token that may create temporary credentials; then

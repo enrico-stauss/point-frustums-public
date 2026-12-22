@@ -197,7 +197,7 @@ impl SshHost {
     }
 
     /// The idle watchdog as the host's row says (turned off without `idle_shutdown_min`), at every prepare. A colab
-    /// runtime cannot end its own billing: the server stops it with the Colab CLI (`App::stop_idle_runtimes`)
+    /// runtime cannot end its own billing: the server stops it with the Colab CLI (`App::ask_colab`)
     async fn install_watchdog(&self, log: &mut BuildLog) -> Result<()> {
         let c = &self.costs;
         let mut args = vec!["watchdog-install".to_string(), "--workdir".into(), self.workdir.clone()];
