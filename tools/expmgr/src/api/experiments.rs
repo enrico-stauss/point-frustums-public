@@ -135,7 +135,9 @@ pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
             return Err(ApiError(StatusCode::BAD_REQUEST, "options cannot change while running".into()));
         }
         crate::app::check_client_options(&o).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-        set.push(("options", merge_options(&e.options, &o).to_string().into()));
+        let merged = merge_options(&e.options, &o);
+        crate::app::check_policies(&merged).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        set.push(("options", merged.to_string().into()));
     }
     app.db().update(&name, &set)?;
     let mut id = name.clone();

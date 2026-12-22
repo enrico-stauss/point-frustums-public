@@ -33,7 +33,7 @@ mod colab;
 mod recovery;
 pub use hosts::{ANY_REMOTE, placement_of};
 
-pub use create::{CreateRequest, check_client_options};
+pub use create::{CreateRequest, check_client_options, check_policies};
 pub use legacy::IGNORED_RUNS;
 pub use lifecycle::run_record;
 pub use runs::RestartPolicy;

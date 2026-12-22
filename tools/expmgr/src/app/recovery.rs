@@ -5,18 +5,64 @@
 use super::*;
 use crate::executor::Executor;
 
+/// How often a recovery tries to start its executor's machine before the run fails
+const START_ATTEMPTS: u32 = 3;
+
+/// Drop a pending resume from the options: the checkpoint to resume from and a pending recovery; `fresh` (a run from
+/// the beginning) also the recoveries used. True if one was pending
+pub(super) fn drop_pending_resume(options: &mut Value, fresh: bool) -> bool {
+    let Some(o) = options.as_object_mut() else { return false };
+    let resume = o.remove("resume_from").is_some();
+    let recover = o.remove("recover").is_some();
+    if fresh {
+        o.remove("recoveries");
+    }
+    resume || recover
+}
+
+/// What the restart policy asks of a lost run
+#[derive(Debug, PartialEq)]
+pub(super) enum Recovery {
+    /// Nothing: no policy
+    None,
+    /// Queue it first with these options (`recover`, one more of `recoveries`)
+    Queue(Value, u64),
+    /// No recovery left: this note is its error
+    Exhausted(String),
+}
+
+/// The recovery a lost run gets under its restart policy `restart-from-checkpoint`, at most `MAX_RECOVERIES` times
+pub(super) fn recovery_of(options: &Value) -> Recovery {
+    if RestartPolicy::of(options).unwrap_or_default() != RestartPolicy::RestartFromCheckpoint {
+        return Recovery::None;
+    }
+    let used = options.get("recoveries").and_then(Value::as_u64).unwrap_or(0);
+    if used >= super::runs::MAX_RECOVERIES {
+        return Recovery::Exhausted(format!("interrupted again after {used} recoveries (restart_policy): resume it by hand"));
+    }
+    let mut options = options.clone();
+    options["recover"] = json!(true);
+    options["recoveries"] = json!(used + 1);
+    Recovery::Queue(options, used + 1)
+}
+
 impl App {
     /// Wait while the executor cannot prepare the training (`Executor::waiting`, e.g. a colab host whose session
     /// does not run): the reason is the experiment's `error` meanwhile, so it shows where it waits. A recovery starts the
-    /// executor's machine (once) if it is down. False if it was stopped meanwhile (then it is stopped). A server restart
-    /// puts it back into the queue (`recover`), and it waits again
+    /// executor's machine if it is down, again after a growing pause if that fails, and fails after `START_ATTEMPTS`.
+    /// False if it was stopped meanwhile (then it is stopped, without its pending resume). A server restart puts it back
+    /// into the queue (`recover`), and it waits again
     pub(super) async fn wait_until_ready(&self, name: &str, x: &dyn Executor, recovering: bool) -> Result<bool> {
-        let (mut said, mut started) = (None, false);
+        let tick = self.settings.tick.max(std::time::Duration::from_secs(1)) * 5;
+        let (mut said, mut attempts, mut next_start) = (None, 0, std::time::Instant::now());
         while let Some(w) = x.waiting().await {
             let why = w.reason;
             {
                 let db = self.db();
-                if db.must_get(name)?.stop_requested {
+                let current = db.must_get(name)?;
+                if current.stop_requested {
+                    let mut options = current.options;
+                    drop_pending_resume(&mut options, false);
                     let stopped = [
                         ("status", s("stopped")),
                         ("ended", f(now())),
@@ -24,6 +70,7 @@ impl App {
                         ("stop_requested_at", null()),
                         ("stop_stage", 0.into()),
                         ("error", null()),
+                        ("options", options.to_string().into()),
                     ];
                     db.update(name, &stopped)?;
                     return Ok(false);
@@ -34,16 +81,26 @@ impl App {
                     said = Some(why);
                 }
             }
-            if w.startable && recovering && !started {
+            if w.startable && recovering && std::time::Instant::now() >= next_start {
                 // The user opted into this with the restart policy: the only start of a billed machine not asked for
-                started = true;
+                attempts += 1;
                 tracing::warn!("{name}: starting the machine of {} to recover (restart_policy restart-from-checkpoint)", x.id());
                 match x.start_runtime().await {
                     Ok(_) => continue,
-                    Err(err) => tracing::error!("{name}: starting {}: {err:#}", x.id()),
+                    Err(err) if attempts >= START_ATTEMPTS => {
+                        return Err(err.context(format!("starting the machine of {} to recover ({attempts} attempts)", x.id())));
+                    }
+                    Err(err) => {
+                        let pause = tick * 2u32.pow(attempts - 1);
+                        let note = format!("starting the machine of {} to recover failed (attempt {attempts} of {START_ATTEMPTS}, again in {} s): {err:#}", x.id(), pause.as_secs());
+                        tracing::error!("{name}: {note}");
+                        self.db().update(name, &[("error", s(note.clone()))])?;
+                        said = Some(note);
+                        next_start = std::time::Instant::now() + pause;
+                    }
                 }
             }
-            tokio::time::sleep(self.settings.tick.max(std::time::Duration::from_secs(1)) * 5).await;
+            tokio::time::sleep(tick).await;
         }
         if said.is_some() {
             self.db().update(name, &[("error", null())])?;
@@ -51,33 +108,16 @@ impl App {
         Ok(true)
     }
 
-    /// A lost run under restart policy `restart-from-checkpoint`: queued first to resume from its newest checkpoint
-    /// (pulled here), at most `MAX_RECOVERIES` times
-    pub(super) fn recover_if_asked(&self, e: &Experiment) -> Result<()> {
-        if RestartPolicy::of(&e.options).unwrap_or_default() != RestartPolicy::RestartFromCheckpoint {
-            return Ok(());
-        }
-        let mut options = e.options.clone();
-        let used = options.get("recoveries").and_then(Value::as_u64).unwrap_or(0);
-        if used >= super::runs::MAX_RECOVERIES {
-            let note = format!("interrupted again after {used} recoveries (restart_policy): resume it by hand");
-            self.db().update(&e.name, &[("error", s(note))])?;
-            return Ok(());
-        }
-        options["recover"] = json!(true);
-        options["recoveries"] = json!(used + 1);
-        let db = self.db();
-        db.update(&e.name, &[("options", options.to_string().into())])?;
-        db.enqueue_front(&e.name)?;
-        drop(db);
-        self.forget_checkpoints(&e.name);
+    /// A lost run queued for its recovery (in `finalize`'s transaction): its checkpoints are listed anew, and the
+    /// scheduler is woken
+    pub(super) fn recovery_queued(&self, name: &str, n: u64) {
+        self.forget_checkpoints(name);
         self.wake.notify_one();
-        tracing::warn!("{}: lost; recovering from its newest checkpoint (restart_policy, recovery {})", e.name, used + 1);
-        Ok(())
+        tracing::warn!("{name}: lost; recovering from its newest checkpoint (restart_policy, recovery {n})");
     }
 
     /// The checkpoint a recovery resumes from: the newest complete one pulled into the run directory here (prepare
-    /// uploads it to the new machine)
+    /// uploads it to the new machine). Chosen before the machine is started, so that a recovery without one starts none
     pub(super) async fn recovery_checkpoint(&self, e: &Experiment) -> Result<String> {
         let rule = self.manifest().adapter.checkpoints.clone();
         let ckpt = rule
@@ -85,5 +125,31 @@ impl App {
             .with_context(|| format!("{}: no complete checkpoint to recover from (none pulled here)", e.name))?;
         tracing::info!("{}: recovers from {} (pulled here)", e.name, ckpt.rel);
         Ok(ckpt.rel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A restart drops the recovery with the resume, and starts the count of recoveries anew
+    #[test]
+    fn dropping_a_pending_resume() {
+        let mut o = json!({"resume_from": "a.ckpt", "recover": true, "recoveries": 2, "restart_policy": "restart-from-checkpoint"});
+        assert!(drop_pending_resume(&mut o, false));
+        assert_eq!(o, json!({"recoveries": 2, "restart_policy": "restart-from-checkpoint"}));
+        assert!(!drop_pending_resume(&mut o, true));
+        assert_eq!(o, json!({"restart_policy": "restart-from-checkpoint"}));
+        assert!(drop_pending_resume(&mut json!({"recover": true}), false));
+    }
+
+    #[test]
+    fn a_recovery_under_the_policy_and_its_bound() {
+        assert_eq!(recovery_of(&json!({})), Recovery::None);
+        let policy = json!({"restart_policy": "restart-from-checkpoint"});
+        let Recovery::Queue(o, 1) = recovery_of(&policy) else { panic!() };
+        assert_eq!((o["recover"].clone(), o["recoveries"].clone()), (json!(true), json!(1)));
+        let used = json!({"restart_policy": "restart-from-checkpoint", "recoveries": super::super::runs::MAX_RECOVERIES});
+        assert!(matches!(recovery_of(&used), Recovery::Exhausted(_)));
     }
 }

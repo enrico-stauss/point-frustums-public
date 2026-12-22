@@ -178,6 +178,12 @@ mod tests {
         assert_eq!(RestartPolicy::of(&recover).unwrap(), RestartPolicy::RestartFromCheckpoint);
         let err = format!("{:#}", super::super::check_client_options(&json!({"restart_policy": "always"})).unwrap_err());
         assert!(err.contains("restart-from-checkpoint"), "{err}");
+        for pull in ["none", "end"] {
+            let o = json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": pull});
+            let err = format!("{:#}", super::super::check_client_options(&o).unwrap_err());
+            assert!(err.contains("ckpt_pull"), "{err}");
+        }
+        super::super::check_client_options(&json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": "new"})).unwrap();
         for own in ["recover", "recoveries"] {
             assert!(super::super::check_client_options(&json!({own: true})).is_err(), "{own} is the server's");
         }
