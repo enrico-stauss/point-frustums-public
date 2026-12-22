@@ -23,8 +23,19 @@ pub enum HostCommand {
         /// How many trainings it runs at once (one N-GPU DDP run takes one; default 1)
         #[arg(long)]
         slots: Option<i64>,
+        /// ssh (default), or colab: a Colab runtime started and stopped with the Colab CLI (`host start`, `host stop`)
+        #[arg(long, default_value = "ssh", value_parser = ["ssh", "colab"])]
+        kind: String,
+        /// A colab host's session (`colab new -s NAME`; the ProxyCommand of the alias names the same)
+        #[arg(long)]
+        session: Option<String>,
+        /// A colab host's GPU for `host start` (T4, L4, A100, ...)
+        #[arg(long)]
+        gpu: Option<String>,
         #[command(flatten)]
         costs: CostArgs,
+        #[command(flatten)]
+        data: DataArgs,
     },
     /// Change a host: only the options given change
     Set {
@@ -53,15 +64,48 @@ pub enum HostCommand {
         /// Take no new trainings (the running ones go on): a hold of this host only
         #[arg(long)]
         disable: bool,
+        /// A colab host's session
+        #[arg(long)]
+        session: Option<String>,
+        /// A colab host's GPU for `host start`; "" forgets it
+        #[arg(long)]
+        gpu: Option<String>,
         #[command(flatten)]
         costs: CostArgs,
+        #[command(flatten)]
+        data: DataArgs,
     },
     /// The hosts with what their last check found
     Ls,
     /// Probe a host over ssh (GPUs, CUDA, git, uv, python3, rsync, free disk) and record the result
     Check { alias: String },
-    /// Remove a host
-    Rm { alias: String },
+    /// Remove a host; a colab host's runtime is stopped first
+    Rm {
+        alias: String,
+        /// Do not stop the runtime (it stays billed until `colab stop`)
+        #[arg(long)]
+        leave_runtime: bool,
+    },
+    /// Start a colab host's runtime (`colab new`, billed: compute units per hour)
+    Start { alias: String },
+    /// Stop a colab host's runtime (`colab stop`): its R2 credentials deleted there first
+    Stop { alias: String },
+}
+
+/// How the host's trainings read data; with `host set`, "" clears one
+#[derive(Args)]
+pub struct DataArgs {
+    /// The stream cache directory on the host, sized to keep every chunk (colab default: <workdir>/cache)
+    #[arg(long)]
+    stream_cache: Option<String>,
+}
+
+impl DataArgs {
+    fn into_body(self, body: &mut Map<String, Value>) {
+        if let Some(v) = self.stream_cache {
+            body.insert("stream_cache".into(), if v.is_empty() { Value::Null } else { json!(v) });
+        }
+    }
 }
 
 /// The bandwidth of pulls and the idle watchdog; with `host set`, 0 (or an empty command) goes back to the default
@@ -100,15 +144,24 @@ impl CostArgs {
 impl HostCommand {
     pub(super) fn run(self, c: &Client) -> Result<()> {
         match self {
-            HostCommand::Add { alias, workdir, gpus, build_env, slots, costs } => {
+            HostCommand::Add { alias, workdir, gpus, build_env, slots, kind, session, gpu, costs, data } => {
                 let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
-                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots});
+                let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots, "kind": kind,
+                                      "colab_session": session, "colab_gpu": gpu});
                 costs.into_body(body.as_object_mut().expect("an object"));
+                data.into_body(body.as_object_mut().expect("an object"));
                 print(&c.send("POST", "/api/hosts", Some(body))?)
             }
-            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, costs } => {
+            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, session, gpu, costs, data } => {
                 let mut body = Map::new();
                 costs.into_body(&mut body);
+                data.into_body(&mut body);
+                if let Some(v) = session {
+                    body.insert("colab_session".into(), json!(v));
+                }
+                if let Some(v) = gpu {
+                    body.insert("colab_gpu".into(), json!((!v.is_empty()).then_some(v)));
+                }
                 if let Some(w) = workdir {
                     body.insert("workdir".into(), json!(w));
                 }
@@ -129,7 +182,9 @@ impl HostCommand {
             }
             HostCommand::Ls => print(&c.get("/api/hosts")?),
             HostCommand::Check { alias } => print(&c.send("POST", &format!("/api/hosts/{}/check", enc(&alias)), None)?),
-            HostCommand::Rm { alias } => print(&c.send("DELETE", &format!("/api/hosts/{}", enc(&alias)), None)?),
+            HostCommand::Rm { alias, leave_runtime } => print(&c.send("DELETE", &format!("/api/hosts/{}?leave_runtime={leave_runtime}", enc(&alias)), None)?),
+            HostCommand::Start { alias } => print(&c.send("POST", &format!("/api/hosts/{}/start", enc(&alias)), None)?),
+            HostCommand::Stop { alias } => print(&c.send("POST", &format!("/api/hosts/{}/stop", enc(&alias)), None)?),
         }
         Ok(())
     }

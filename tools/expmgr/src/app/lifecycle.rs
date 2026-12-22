@@ -99,9 +99,7 @@ impl App {
         let Some(handle) = x.adopt(&run_log(Path::new(run_dir)), e.queued_at.unwrap_or(f64::INFINITY)).await else { return Ok(false) };
         // A resume's checkpoint was used by this launch (launch removes it after the spawn)
         let mut options = e.options.clone();
-        if let Some(o) = options.as_object_mut() {
-            o.remove("resume_from");
-        }
+        super::recovery::drop_pending_resume(&mut options, false);
         let status = if e.stop_requested { "stopping" } else { "running" };
         let stop_at = e.stop_requested.then(|| e.stop_requested_at.unwrap_or_else(now)).map_or(null(), f);
         self.db().update(
@@ -130,8 +128,11 @@ impl App {
         let worktree = e.worktree_dir()?;
         let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
+        // A recovery (restart policy `restart-from-checkpoint`) resumes from a checkpoint chosen once its executor is ready
+        let recovering = e.options.get("recover").is_some();
         // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
-        if let (Some(_), Some(previous)) = (e.options.get("resume_from"), e.snapshot_commit.as_deref()) {
+        let resuming = e.options.get("resume_from").is_some() || recovering;
+        if let (true, Some(previous)) = (resuming, e.snapshot_commit.as_deref()) {
             let now_tree = git::worktree_tree(&worktree).await?;
             let run_tree = git::git_ok(&worktree, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
             ensure!(
@@ -147,7 +148,10 @@ impl App {
         let build = self.extension(x.as_ref(), &worktree, &commit, &run_dir).await?;
         {
             let db = self.db();
-            if db.must_get(name)?.stop_requested {
+            let current = db.must_get(name)?;
+            if current.stop_requested {
+                let mut options = current.options;
+                super::recovery::drop_pending_resume(&mut options, false);
                 db.update(
                     name,
                     &[
@@ -156,14 +160,23 @@ impl App {
                         ("stop_requested", 0.into()),
                         ("stop_requested_at", null()),
                         ("stop_stage", 0.into()),
+                        ("options", options.to_string().into()),
                     ],
                 )?;
                 return Ok(());
             }
         }
 
-        // A resume: the checkpoint (relative to the run directory) for the launcher, used once
-        let resume = e.options.get("resume_from").and_then(Value::as_str).map(|c| run_dir.join(c));
+        // A resume: the checkpoint (relative to the run directory) for the launcher, used once. A recovery's is chosen
+        // before its executor's machine is started: without one it starts none
+        let resume = match e.options.get("resume_from").and_then(Value::as_str) {
+            Some(c) => Some(run_dir.join(c)),
+            None if recovering => Some(run_dir.join(self.recovery_checkpoint(&e).await?)),
+            None => None,
+        };
+        if !self.wait_until_ready(name, x.as_ref(), recovering).await? {
+            return Ok(());
+        }
         let spec = self.launch_spec(x.as_ref(), &e, &worktree, &run_dir, &commit, resume.as_deref(), build)?;
         x.prepare(&spec, &run_dir.join("build.log")).await?;
         let handle = x.launch(&e, &spec).await?;
@@ -190,9 +203,7 @@ impl App {
             ];
             if resume.is_some() {
                 let mut options = current.options;
-                if let Some(o) = options.as_object_mut() {
-                    o.remove("resume_from");
-                }
+                super::recovery::drop_pending_resume(&mut options, false);
                 fields.push(("options", options.to_string().into()));
             }
             db.update(name, &fields)?;
@@ -285,6 +296,8 @@ impl App {
             links: self.manifest().worktree.link.clone(),
             uv_groups: self.manifest().train.uv_groups.clone(),
             build,
+            resume: resume.map(Path::to_path_buf),
+            stream: adapter.stream.clone(),
         })
     }
 
@@ -332,10 +345,8 @@ impl App {
         } else if (run_status == "finished" && code.unwrap_or(0) == 0) || (run_status.is_empty() && code == Some(0)) {
             Status::Finished
         } else if ended_unexpectedly(&e) && stopped_from_outside(code) && e.status != Status::Preparing {
-            // Lost: the restart policy decides (`none`: interrupted, resumed by hand)
-            match RestartPolicy::of(&e.options).unwrap_or_default() {
-                RestartPolicy::None => Status::Interrupted,
-            }
+            // Lost: the restart policy decides (`none`: interrupted, resumed by hand; a recovery is queued below)
+            Status::Interrupted
         } else {
             Status::Failed
         };
@@ -363,21 +374,40 @@ impl App {
             (Some(err), Some(note)) => Some(format!("{err}; {note}")),
             (err, note) => err.or(note),
         };
-        self.db().update(
-            name,
-            &[
-                ("status", s(status.as_str())),
-                ("ended", f(now())),
-                ("exit_code", code.map_or(null(), |c| c.into())),
-                ("error", error.map_or(null(), s)),
-                ("stop_requested", 0.into()),
-                ("stop_requested_at", null()),
-                ("stop_stage", 0.into()),
-            ],
-        )?;
+        // A lost run's recovery (restart policy) is written with its end, in one transaction: a server that ends in
+        // between leaves it either running (found lost again) or queued for its recovery
+        let recovery = if status == Status::Interrupted { super::recovery::recovery_of(&e.options) } else { super::recovery::Recovery::None };
+        let error = match &recovery {
+            super::recovery::Recovery::Exhausted(note) => Some(note.clone()),
+            _ => error,
+        };
+        {
+            let db = self.db();
+            let tx = db.conn.unchecked_transaction()?;
+            db.update(
+                name,
+                &[
+                    ("status", s(status.as_str())),
+                    ("ended", f(now())),
+                    ("exit_code", code.map_or(null(), |c| c.into())),
+                    ("error", error.map_or(null(), s)),
+                    ("stop_requested", 0.into()),
+                    ("stop_requested_at", null()),
+                    ("stop_stage", 0.into()),
+                ],
+            )?;
+            if let super::recovery::Recovery::Queue(options, _) = &recovery {
+                db.update(name, &[("options", options.to_string().into())])?;
+                db.enqueue_front(name)?;
+            }
+            tx.commit()?;
+        }
         self.run_states.lock().unwrap().remove(name);
         self.stop_sent.lock().unwrap().remove(name);
         tracing::info!("{name} ended: {} ({code:?})", status.as_str());
+        if let super::recovery::Recovery::Queue(_, n) = recovery {
+            self.recovery_queued(name, n);
+        }
         Ok(())
     }
 
@@ -390,7 +420,7 @@ impl App {
                 Status::Queued => {
                     let mut options = e.options.clone();
                     // An unqueued resume is not resumed by a later Start
-                    let resumed = options.as_object_mut().and_then(|o| o.remove("resume_from")).is_some();
+                    let resumed = super::recovery::drop_pending_resume(&mut options, false);
                     let status = if resumed { "interrupted" } else { "draft" };
                     db.update(name, &[("status", s(status)), ("queue_pos", null()), ("options", options.to_string().into())])?;
                     (if resumed { "resume cancelled".into() } else { "unqueued".into() }, false)
@@ -456,9 +486,7 @@ impl App {
             None
         };
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
-        if let Some(o) = options.as_object_mut() {
-            o.remove("resume_from");
-        }
+        super::recovery::drop_pending_resume(&mut options, true);
         self.db().update(
             name,
             &[
@@ -511,6 +539,7 @@ impl App {
         );
         let ckpt = ckpt.rel;
         let mut options = if e.options.is_object() { e.options.clone() } else { json!({}) };
+        super::recovery::drop_pending_resume(&mut options, false);
         options["resume_from"] = json!(ckpt);
         if let Some(o) = moved {
             // It stays there: a later restart or resume does not go back to the old host

@@ -32,9 +32,34 @@ impl App {
         Ok(())
     }
 
-    /// Remove a host; refused while an experiment is queued for it or runs there (its runs would have no executor)
-    pub fn remove_host(&self, alias: &str) -> Result<bool> {
+    /// Remove a host; refused while an experiment is queued for it or runs there. A colab host's runtime is stopped
+    /// first (nothing here would end its billing afterwards), unless `leave_runtime`. None if there is no such host, else
+    /// whether a runtime was stopped
+    pub async fn host_remove(&self, alias: &str, leave_runtime: bool) -> Result<Option<bool>> {
+        let host = {
+            let db = self.db();
+            let Some(h) = db.host(alias)? else { return Ok(None) };
+            self.ensure_unused(&db, alias)?;
+            h
+        };
+        let mut stopped = false;
+        if let Some(c) = crate::executor::ssh_host::colab_of(&host, &self.settings).filter(|_| !leave_runtime) {
+            let fix = || format!("whether the runtime of {alias} still runs is not known, so it stays; `expmgr host rm {alias} --leave-runtime` removes only the host");
+            if c.running().await.with_context(fix)? {
+                stopped = self.host_stop(alias).await?["stopped"] == true;
+            }
+        }
         let db = self.db();
+        // Queued for it while its runtime was stopped?
+        self.ensure_unused(&db, alias)?;
+        db.delete_host(alias)?;
+        self.executors.remove(alias);
+        self.host_states.lock().unwrap_or_else(|e| e.into_inner()).remove(alias);
+        Ok(Some(stopped))
+    }
+
+    /// An error if an experiment is queued for the host or runs there (its runs would have no executor)
+    fn ensure_unused(&self, db: &crate::db::Db, alias: &str) -> Result<()> {
         let uses = |e: &Experiment| match e.status {
             Status::Queued => placement_of(e) == alias,
             _ => e.status.active() && e.executor == alias,
@@ -47,17 +72,24 @@ impl App {
                 using.join(", ")
             );
         }
-        let removed = db.delete_host(alias)?;
-        self.executors.remove(alias);
-        self.host_states.lock().unwrap_or_else(|e| e.into_inner()).remove(alias);
-        Ok(removed)
+        Ok(())
     }
 
-    /// Since when a host does not answer: its runs' polls fail, or its last check failed and nothing answered since
+    /// Since when a host does not answer: its runs' polls fail, or its last check failed and nothing answered since. A
+    /// colab host whose session does not run is off, not unreachable (it is never connected to then); while that is not
+    /// known, its last check says nothing (it may be from before the runtime ended)
     pub fn host_unreachable_since(&self, h: &Host) -> Option<f64> {
+        let colab = h.kind == crate::hosts::Kind::Colab;
+        let session = self.colab_view(h)["session_running"].as_bool();
+        if colab && session == Some(false) {
+            return None;
+        }
         let state = self.host_states.lock().unwrap_or_else(|e| e.into_inner()).get(&h.alias).cloned();
         if let Some(since) = state.as_ref().and_then(|s| s.unreachable_since()) {
             return Some(since);
+        }
+        if colab && session.is_none() {
+            return None;
         }
         let failed_at = h.last_status.as_ref().filter(|s| s.get("error").is_some()).map(|s| s["at"].as_f64().unwrap_or(0.0))?;
         let answered_at = state.and_then(|s| s.last_answer()).map(|(at, _)| at);
@@ -91,6 +123,9 @@ impl App {
             v["idle_since"] = json!(if running.is_empty() { last_ended } else { None });
             v["answered_at"] = json!(answer.as_ref().map(|(at, _)| at));
             v["gpus_now"] = answer.map_or(Value::Null, |(_, a)| a["gpus"].clone());
+            if h.kind == crate::hosts::Kind::Colab {
+                v["colab"] = self.colab_view(&h);
+            }
             out.push(v);
         }
         Ok(out)

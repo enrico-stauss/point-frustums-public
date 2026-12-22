@@ -185,6 +185,20 @@ async fn ensure_master(_alias: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the master process may take to answer: a stuck one counts as none
+#[cfg(unix)]
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Ask the shared connection to `alias` for `op` (`ssh -O check`, `-O exit`): whether it did it
+#[cfg(unix)]
+async fn control(alias: &str, op: &str) -> bool {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(ssh_program());
+    cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", op, alias]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    matches!(tokio::time::timeout(CONTROL_TIMEOUT, cmd.status()).await, Ok(Ok(status)) if status.success())
+}
+
 /// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
 /// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
 fn plain_remote_path(path: &str) -> Result<&str> {
@@ -200,6 +214,9 @@ pub fn is_plain_path(path: &str) -> bool {
     path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b))
 }
 
+/// The file in `Local`'s root where it records each command line it runs (tests and rehearsals)
+pub const LOCAL_COMMANDS: &str = ".expmgr-commands";
+
 /// How long a file transfer may take (a checkpoint of a few GB over a slow link)
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 
@@ -213,6 +230,11 @@ impl Transport {
                 cmd
             }
             Transport::Local { root } => {
+                // What `ps` on a host would show of the command, for the tests that no secret is in it
+                if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(root.join(LOCAL_COMMANDS)) {
+                    use std::io::Write;
+                    let _ = writeln!(log, "{line}");
+                }
                 // `sh` from PATH: /bin/sh does not exist on Windows, where Git for Windows provides it
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.args(["-c", &line]).current_dir(root);
@@ -227,6 +249,26 @@ impl Transport {
         match self {
             Transport::Ssh { alias } => alias.clone(),
             Transport::Local { root } => format!("local:{}", root.display()),
+        }
+    }
+
+    /// Whether a shared connection to the host is open, so that a command runs without a new connection (and without
+    /// the ProxyCommand). `Local` and Windows have none
+    pub async fn connected(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Transport::Ssh { alias } => {
+                control(alias, "check").await
+            }
+            _ => false,
+        }
+    }
+
+    /// Close the shared connection to the host, if one is open (`ssh -O exit`)
+    pub async fn disconnect(&self) {
+        #[cfg(unix)]
+        if let Transport::Ssh { alias } = self {
+            control(alias, "exit").await;
         }
     }
 
@@ -305,6 +347,30 @@ impl Transport {
                 // All of it: what rsync leaves out (caches) does no harm in a copy
                 let (src, dst) = (src.to_path_buf(), std::path::PathBuf::from(dst));
                 tokio::task::spawn_blocking(move || crate::files::copy_tree(&src, &dst)).await?.context("copying to the host")
+            }
+        }
+    }
+
+    /// Copy the local file `src` to `dst` on the host (its directory made), whole or not at all: a dropped transfer
+    /// leaves its part in `PARTIAL_DIR`, where the next one goes on; rsync skips a file the host has already
+    pub async fn push_file(&self, src: &std::path::Path, dst: &str) -> Result<()> {
+        match self {
+            Transport::Ssh { alias } => {
+                let dst = plain_remote_path(dst)?;
+                let dir = dst.rsplit_once('/').map_or("/", |(d, _)| d).to_string();
+                self.run(&["mkdir".into(), "-p".into(), dir], Duration::from_secs(60)).await?.check("mkdir on the host")?;
+                let mut args = vec!["-a".to_string(), format!("--partial-dir={PARTIAL_DIR}")];
+                args.extend(rsync_shell());
+                args.extend([src.display().to_string(), format!("{alias}:{dst}")]);
+                ensure_master(alias).await?;
+                rsync(&args).await
+            }
+            Transport::Local { root } => {
+                let (src, dst) = (src.to_path_buf(), root.join(dst));
+                if let Some(parent) = dst.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::task::spawn_blocking(move || copy_like_rsync(&src, &dst)).await?.context("copying to the host")
             }
         }
     }
@@ -512,5 +578,20 @@ exit 255
         argv.extend(TRICKY.map(String::from));
         let out = ssh.run(&argv, Duration::from_secs(30)).await.unwrap();
         assert_eq!(out.stdout.split('\0').collect::<Vec<_>>()[..TRICKY.len()], TRICKY[..]);
+    }
+
+    /// A shared connection whose process hangs counts as not open, soon: a host check must not hang with it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_master_is_not_connected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE_SSH.with(|f| *f.borrow_mut() = Some(ssh));
+        let asked = std::time::Instant::now();
+        assert!(!Transport::Ssh { alias: "h".into() }.connected().await);
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
     }
 }

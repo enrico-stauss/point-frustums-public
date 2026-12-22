@@ -183,10 +183,11 @@ class Page:
 
 
 def main(steps: list) -> int:
-    port = 9333
     profile = tempfile.mkdtemp(prefix="expmgr-chrome-")
+    # Port 0: Chrome picks a free one and names it in DevToolsActivePort. A fixed port let two checks at once (e.g.
+    # web_pages beside a manual ui_check) drive one Chrome, and the first to end closed it under the other
     chrome = subprocess.Popen(
-        [CHROME, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+        [CHROME, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
          "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--hide-scrollbars",
          # Linux runners restrict the user namespaces Chrome's sandbox needs; the pages are our own
          *(["--no-sandbox"] if sys.platform.startswith("linux") else []), "about:blank"],
@@ -197,15 +198,17 @@ def main(steps: list) -> int:
         page_target, deadline = None, time.monotonic() + 30
         while page_target is None:
             try:
+                with open(os.path.join(profile, "DevToolsActivePort"), encoding="utf-8") as fp:
+                    port = int(fp.readline())
                 targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
                 page_target = next(t for t in targets if t["type"] == "page")
-            except (OSError, StopIteration):
+            except (OSError, ValueError, StopIteration):
                 if chrome.poll() is not None:
                     raise RuntimeError(
                         f"Chrome ({CHROME}) exited with code {chrome.returncode} before it served a page"
                     )
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"Chrome ({CHROME}) served no page on port {port} within 30 s")
+                    raise RuntimeError(f"Chrome ({CHROME}) served no page within 30 s")
                 time.sleep(0.1)
         page = Page(WebSocket(page_target["webSocketDebuggerUrl"]))
         for domain in ("Page", "Runtime", "Log"):

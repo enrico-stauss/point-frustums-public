@@ -4,8 +4,8 @@ use super::storage::only_empty_dirs;
 use super::*;
 
 /// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
-pub const SERVER_OPTIONS: [&str; 7] =
-    ["resume_from", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
+pub const SERVER_OPTIONS: [&str; 9] =
+    ["resume_from", "recover", "recoveries", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {
@@ -16,8 +16,18 @@ pub fn check_client_options(options: &Value) -> Result<()> {
         };
         ensure!(!SERVER_OPTIONS.contains(&key.as_str()), "the option {key} is set by expmgr itself; {how}");
     }
-    super::RestartPolicy::of(options)?;
-    super::PullPolicy::of(options)?;
+    check_policies(options)
+}
+
+/// The restart and pull policies of the options, and that they go together: a recovery resumes from a checkpoint pulled
+/// here, so `restart-from-checkpoint` needs `ckpt_pull: new`
+pub fn check_policies(options: &Value) -> Result<()> {
+    let restart = super::RestartPolicy::of(options)?;
+    let pull = super::PullPolicy::of(options)?;
+    ensure!(
+        restart != super::RestartPolicy::RestartFromCheckpoint || pull == super::PullPolicy::New,
+        "restart_policy restart-from-checkpoint resumes from the newest checkpoint pulled here while it trains: it needs ckpt_pull \"new\""
+    );
     Ok(())
 }
 

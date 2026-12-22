@@ -22,12 +22,51 @@ BAD_SLOTS = """(async () => {
   const d = document.querySelector('dialog[open]');
   d.querySelector('#hf-alias').value = 'ui-check-host';
   d.querySelector('#hf-workdir').value = '/nonexistent';
+  d.querySelector('#hf-more').open = true;
   d.querySelector('#hf-slots').value = 'abc';
   d.querySelector('#hf').requestSubmit();
   await new Promise((r) => setTimeout(r, 300));
   const msg = d.querySelector('#hf-msg').innerText;
   if (!msg.includes('Slots must be a whole number')) throw new Error('no dialog error for Slots abc: ' + msg);
   return msg;
+})()"""
+
+# Switches the add-host dialog to the kind colab; throws unless its session field shows and the idle text is colab's
+COLAB_KIND = """(() => {
+  const d = document.querySelector('dialog[open]');
+  const kind = d.querySelector('#hf-kind');
+  d.querySelector('#hf-msg').innerHTML = '';
+  d.querySelector('#hf-more').open = false;
+  d.querySelector('#hf-workdir').value = '';
+  kind.value = 'colab';
+  kind.dispatchEvent(new Event('change', { bubbles: true }));
+  const help = d.querySelector('#hf-idle-help').innerText;
+  if (d.querySelector('#hf-colab').hidden || !help.includes('colab stop')) throw new Error('no colab fields: ' + help);
+  const cache = d.querySelector('#hf-cache').placeholder;
+  if (cache !== '/content/expmgr/cache') throw new Error('the default stream cache is not shown: ' + cache);
+  if (!d.querySelector('#hf-ssh-entry [data-copy]')) throw new Error('no copy button at the ssh entry');
+  // Enter in a field clicks the form's first submit button
+  const enter = [...d.querySelector('#hf').elements].find((e) => e.type === 'submit');
+  if (enter.innerText !== 'Add') throw new Error('Enter presses ' + enter.innerText);
+  const entry = () => d.querySelector('#hf-ssh-entry pre').textContent;
+  if (!entry().includes('IdentityFile <SSH_KEY_FILE>')) throw new Error('no placeholder for the key: ' + entry());
+  const key = d.querySelector('[data-key]');
+  if (key) {
+    key.click();
+    if (!entry().includes('IdentityFile ' + key.dataset.key)) throw new Error('the key was not put in: ' + entry());
+    key.click();
+  }
+  return 'colab kind: ' + help;
+})()"""
+
+# Opens the edit dialog of the first colab host (the one with a runtime button)
+EDIT_COLAB = """(() => {
+  const card = [...document.querySelectorAll('.host-actions')].find((c) => c.querySelector('[data-host-act=start],[data-host-act=stop]'));
+  if (!card) return 'no colab host';
+  card.querySelector('[data-host-act=edit]').click();
+  const d = document.querySelector('dialog[open]');
+  if (d.querySelector('#hf-colab').hidden || !d.querySelector('#hf-session').value) throw new Error('edit dialog without the session');
+  return 'colab edit: ' + d.querySelector('#hf-session').value;
 })()"""
 
 
@@ -122,12 +161,19 @@ def main() -> int:
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
             if label == "hosts":
                 # The dialog that adds a host: open, shoot, close
-                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 0.5})
+                steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 1.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add.png")})
                 # A count that is no whole number is refused in the dialog, not sent (as null)
                 steps.append({"eval": BAD_SLOTS, "settle": 0.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add-error.png")})
+                # The kind colab: its session and GPU fields and the idle text of a runtime stopped from here
+                steps.append({"eval": COLAB_KIND, "settle": 0.3})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add-colab.png")})
                 steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
+                # The edit dialog of a colab host, if there is one
+                steps.append({"eval": EDIT_COLAB, "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-edit-colab.png")})
+                steps.append({"eval": "document.querySelector('#hf-close')?.click(); 1", "settle": 0.3})
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})

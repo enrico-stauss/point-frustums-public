@@ -14,8 +14,8 @@
 //! shared/<name>                    what the manifest's `worktree.link` entries point to (data roots)
 //! ```
 //!
-//! Every command and transfer goes through `host`, so a guard that must run before any connection (a Colab session
-//! check) has one place to go; the workdir is the host's own.
+//! Every command and transfer goes through `host`, where a colab host's session is checked before a new connection
+//! (`colab.rs`); the workdir is the host's own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,12 +26,15 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BoxFuture, Ckpt, Executor, Handle, LaunchSpec, Poll, ProcSpec, RunState, Signal};
+use super::{BoxFuture, Ckpt, Executor, Handle, LaunchSpec, Poll, ProcSpec, RunState, Signal, Waiting};
 use crate::db::{Experiment, now};
 use crate::hosts::Host;
 use crate::ssh::Transport;
 
 mod backoff;
+pub mod colab;
+mod continuity;
+mod credentials;
 mod prepare;
 
 /// How long a call of the agent may take
@@ -88,6 +91,7 @@ impl HostState {
     pub fn last_answer(&self) -> Option<(f64, Value)> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
     }
+
 }
 
 #[derive(Default)]
@@ -105,6 +109,10 @@ struct Watch {
     /// One prepare at a time per shared directory of the host (an environment, a cached extension): trainings of
     /// several slots may be prepared at once
     shared: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// The scope key of the credentials each experiment's last prepare minted (its launch names their profile)
+    minted: HashMap<String, String>,
+    /// When the renewal of a scope (its key) failed last
+    renew_failed: HashMap<String, f64>,
 }
 
 pub struct SshHost {
@@ -130,6 +138,14 @@ pub struct SshHost {
     clock: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>,
     /// major.minor of the server's interpreter (the host's environment gets the same), None if it could not be read
     python_version: tokio::sync::OnceCell<Option<String>>,
+    /// A colab host's session (None: an ssh host)
+    colab: Option<colab::Colab>,
+    /// Where the host's trainings read data: the stream cache
+    data: crate::hosts::DataAccess,
+    /// Mints the R2 credentials of a training's stream
+    minter: crate::r2::Minter,
+    /// One renewal of credentials at a time
+    renewing: tokio::sync::Mutex<()>,
 }
 
 /// How the server reaches a host: ssh to its alias, or `Local` where the settings say so (tests, rehearsals)
@@ -144,7 +160,16 @@ pub fn transport_for(alias: &str, s: &crate::settings::Settings) -> Transport {
 pub fn for_host(h: &Host, s: &crate::settings::Settings, state: std::sync::Arc<HostState>) -> std::sync::Arc<dyn Executor> {
     let transport = transport_for(&h.alias, s);
     let local = LocalPaths { repo: s.repo.clone(), python: s.python.clone(), pylib: s.pylib.clone(), experiments: s.experiments.clone() };
-    std::sync::Arc::new(SshHost::new(h, transport, local, state))
+    let mut x = SshHost::new(h, transport, local, state);
+    x.colab = colab_of(h, s);
+    x.minter = s.r2_minter.clone();
+    std::sync::Arc::new(x)
+}
+
+/// A colab host's session, as the Colab CLI of the settings reaches it
+pub fn colab_of(h: &Host, s: &crate::settings::Settings) -> Option<colab::Colab> {
+    let session = h.colab_session.as_deref().filter(|_| h.kind == crate::hosts::Kind::Colab)?;
+    Some(colab::Colab::new(s, session, h.colab_gpu.as_deref()))
 }
 
 /// A training's variables on the host: what `[env].pass` lets through from here, then the launch's own and the run
@@ -203,13 +228,24 @@ impl SshHost {
             agent_ready: tokio::sync::Mutex::new(false),
             python_version: tokio::sync::OnceCell::new(),
             clock: std::sync::Arc::new(now),
+            colab: None,
+            data: h.data.clone(),
+            minter: crate::r2::Minter::default(),
+            renewing: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// The way to the host: every command and transfer of this executor goes through here, so that a check before
-    /// any connection has one place (a Colab runtime must not be started by a routine poll: P9's session guard)
-    /// An unreachable host is asked again only when its backoff allows (by the status of a poll, which records it)
+    /// The way to the host: every command and transfer of this executor goes through here. An unreachable host is
+    /// asked again only when its backoff allows (by the status of a poll, which records it). A colab host's session is
+    /// checked with the Colab CLI before a new connection, whose ProxyCommand would create a missing one (billed); an
+    /// open shared connection needs no check, so polls of a running session do not call the CLI
     async fn host(&self) -> Result<&Transport> {
+        // A session that is gone is known also while the backoff waits: its runs are lost, not unreachable
+        if let Some(colab) = &self.colab {
+            if !self.transport.connected().await {
+                colab.guard().await?;
+            }
+        }
         self.due(self.now())?;
         Ok(&self.transport)
     }
@@ -302,10 +338,11 @@ impl SshHost {
             dirs
         };
         let polled = format!("{}/.expmgr-polled", self.workdir);
-        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone(), "--polled".into(), polled];
+        let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone(), "--polled".into(), polled, "--scopes".into(), self.secrets_dir()];
         args.extend(dirs.into_iter().flat_map(|d| ["--dir".to_string(), d]));
         let asked = self.now();
-        self.due(asked)?;
+        // The backoff's wait, and a colab session that is gone (no attempt: nothing is unreachable)
+        self.host().await?;
         self.watch().attempts += 1;
         let answer = self.agent(&args).await;
         let mut w = self.watch();
@@ -316,6 +353,8 @@ impl SshHost {
                     tracing::info!("host {} answers again (after {:.0} s)", self.alias, asked - since);
                 }
             }
+            // The session went away between the check above and the command: lost, not unreachable
+            Err(err) if colab::session_missing(err) => {}
             Err(err) => {
                 if w.backoff.failed(asked) {
                     tracing::warn!("host {} does not answer: {err:#} (asked again in {:.0} s, then less often)", self.alias, w.backoff.wait(asked));
@@ -350,11 +389,13 @@ impl SshHost {
         use tokio::io::AsyncWriteExt;
         let local = crate::app::run_log(local_dir);
         let mut have = std::fs::metadata(&local).map_or(0, |m| m.len());
-        while have < remote_bytes {
-            let n = (remote_bytes - have).min(chunk);
+        // The host's log starts at `base` of the local one (a new machine's: `continuity`)
+        let base = continuity::log_base(local_dir);
+        while have < base + remote_bytes {
+            let n = (base + remote_bytes - have).min(chunk);
             let script = r#"tail -c "+$2" "$1" | head -c "$3""#;
             let argv: Vec<String> =
-                ["sh", "-c", script, "sh", remote_log].iter().map(|s| s.to_string()).chain([(have + 1).to_string(), n.to_string()]).collect();
+                ["sh", "-c", script, "sh", remote_log].iter().map(|s| s.to_string()).chain([(have.saturating_sub(base) + 1).to_string(), n.to_string()]).collect();
             let (out, bytes) = self.host().await?.run_raw(&argv, AGENT_TIMEOUT).await?;
             out.check("reading the run's log on the host")?;
             if bytes.is_empty() {
@@ -378,13 +419,20 @@ impl SshHost {
         let mirror = local_dir.join(".remote").join("metrics.db");
         self.host().await?.pull(&snapshot, &mirror, None).await?;
         let (tmp, target) = (local_dir.join(".metrics.db.tmp"), local_dir.join("metrics.db"));
-        // A store of some hundred MB: off the async threads
-        tokio::task::spawn_blocking(move || {
+        // A store of some hundred MB: off the async threads. One without the run's history stays out
+        let kept = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            if let Some(why) = continuity::store_regresses(&target, &mirror)? {
+                return Ok(Some(why));
+            }
             std::fs::copy(&mirror, &tmp)?;
-            crate::files::rename_retrying(&tmp, &target)
+            crate::files::rename_retrying(&tmp, &target)?;
+            Ok(None)
         })
         .await??;
-        Ok(())
+        match kept {
+            Some(why) => Err(super::StoreKept(why).into()),
+            None => Ok(()),
+        }
     }
 
     /// The variables the launcher records as the run meta `executor` (A11), as far as the last check knows them
@@ -417,6 +465,42 @@ impl Executor for SshHost {
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })
     }
 
+    /// A colab host waits for its runtime (a session that does not run is never connected to)
+    fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
+        Box::pin(async move {
+            let colab = self.colab.as_ref()?;
+            let (alias, session) = (&self.alias, &colab.session);
+            let reason = match colab.listed().await {
+                Ok(true) => return None,
+                Ok(false) => format!("waiting for the colab session {session} of {alias}: start it with `expmgr host start {alias}`"),
+                Err(e) => return Some(Waiting { reason: format!("waiting for the Colab CLI: {e:#}"), startable: false }),
+            };
+            Some(Waiting { reason, startable: true })
+        })
+    }
+
+    fn start_runtime(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            match &self.colab {
+                Some(colab) => colab.start().await,
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn release(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match &self.colab {
+                Some(_) => self.forget_secrets().await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.transport.disconnect())
+    }
+
     fn prepare<'a>(&'a self, s: &'a LaunchSpec, log: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.prepare_run(s, log))
     }
@@ -434,9 +518,10 @@ impl Executor for SshHost {
             // (PATH, HOME, ...) is the base there
             let passed = s.proc.pass.iter().flatten().filter(|n| !crate::manifest::BASE_ENV.contains(&n.as_str()));
             let passed = passed.filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v))).collect();
-            let explicit = s.proc.env.iter().map(|(k, v)| (k.clone(), map.apply(v))).collect();
+            let explicit = s.proc.env.iter().map(|(k, v)| (k.clone(), map.apply(v))).chain(self.credentials_env(s)).collect();
             let env = launch_env(passed, explicit, self.meta_env());
             let run = &layout.run;
+            self.continue_log(&s.run_dir, run).await?;
             // The variables on stdin: their values (tokens of [env].pass) never on the host's command lines
             let mut args = vec!["launch".to_string(), "--cwd".into(), layout.code.clone(), "--log".into(), format!("{run}/run.log"), "--env-stdin".into(), "--".into()];
             args.extend(s.proc.argv.iter().map(|a| map.apply(a)));
@@ -477,6 +562,8 @@ impl Executor for SshHost {
                 // Every watched directory is in the status; one that is not is never taken for a lost run
                 Ok(status) if status["dirs"].get(&id.run_dir).is_some() => Self::state_of(&id, &status),
                 Ok(_) => RunState::Unreachable { since: asked },
+                // The colab session is gone, and with its runtime the training
+                Err(e) if colab::session_missing(&e) => RunState::Gone { exit: None },
                 Err(_) => RunState::Unreachable { since: self.watch().backoff.since().unwrap_or(asked) },
             })
         })
@@ -490,46 +577,22 @@ impl Executor for SshHost {
         Box::pin(self.send_signal(h, sig, false))
     }
 
-    /// The log by byte offset, and the store when its mtime changed (by the status of the poll just before)
     fn sync<'a>(&'a self, h: &'a Handle, local_dir: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let id = h.id::<HostId>()?;
-            let known = self.watch().last.as_ref().map(|(_, v)| v["dirs"][&id.run_dir].clone()).filter(|d| d.is_object());
-            let d = match known {
-                Some(d) => d,
-                None => self.status(self.now()).await?["dirs"][&id.run_dir].clone(),
-            };
-            self.sync_log(&format!("{}/run.log", id.run_dir), d["log_bytes"].as_u64().unwrap_or(0), local_dir, LOG_CHUNK).await?;
-            if let Some(mtime) = d["db_mtime"].as_f64() {
-                let copied = self.watch().copied.get(&id.run_dir) == Some(&mtime);
-                if !copied || !local_dir.join("metrics.db").exists() {
-                    self.sync_db(&id.run_dir, local_dir).await?;
-                    self.watch().copied.insert(id.run_dir.clone(), mtime);
-                }
+            match self.sync_run(h, local_dir).await {
+                // The runtime is gone with its files: what came last is all there is
+                Err(e) if colab::session_missing(&e) => Ok(()),
+                other => other,
             }
-            Ok(())
         })
     }
 
     fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
         Box::pin(async move {
-            if rule.pattern.is_empty() {
-                return Ok(vec![]);
+            match self.list_checkpoints(h, rule).await {
+                Err(e) if colab::session_missing(&e) => Ok(vec![]),
+                other => other,
             }
-            let id = h.id::<HostId>()?;
-            let mut args = vec!["ckpts".to_string(), "--dir".into(), id.run_dir, "--pattern".into(), rule.pattern.clone()];
-            if rule.directory {
-                args.push("--directories".into());
-            }
-            let listed = self.agent(&args).await?;
-            let files: Vec<(String, u64, f64)> = listed["ckpts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| Some((c["rel"].as_str()?.to_string(), c["bytes"].as_u64()?, c["mtime"].as_f64()?)))
-                .collect();
-            let names: HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
-            Ok(rule.entries(files, |entry, marker| names.contains(&format!("{entry}/{marker}"))))
         })
     }
 
@@ -549,6 +612,58 @@ impl Executor for SshHost {
 }
 
 impl SshHost {
+    /// The log by byte offset, and the store when its mtime changed (by the status of the poll just before)
+    async fn sync_run(&self, h: &Handle, local_dir: &Path) -> Result<()> {
+        let id = h.id::<HostId>()?;
+        let known = self.watch().last.as_ref().map(|(_, v)| v["dirs"][&id.run_dir].clone()).filter(|d| d.is_object());
+        let d = match known {
+            Some(d) => d,
+            None => self.status(self.now()).await?["dirs"][&id.run_dir].clone(),
+        };
+        self.sync_log(&format!("{}/run.log", id.run_dir), d["log_bytes"].as_u64().unwrap_or(0), local_dir, LOG_CHUNK).await?;
+        let mut store = Ok(());
+        if let Some(mtime) = d["db_mtime"].as_f64() {
+            let copied = self.watch().copied.get(&id.run_dir) == Some(&mtime);
+            if !copied || !local_dir.join("metrics.db").exists() {
+                store = self.sync_db(&id.run_dir, local_dir).await;
+                // A store kept here (`StoreKept`) is compared again only when the host's changes
+                if store.as_ref().err().is_none_or(|e| e.is::<super::StoreKept>()) {
+                    self.watch().copied.insert(id.run_dir.clone(), mtime);
+                }
+            }
+        }
+        let last = self.watch().last.clone();
+        if let Some((_, status)) = last {
+            self.renew_credentials(&status).await;
+        }
+        store
+    }
+
+    /// The run's checkpoint entries by the adapter's rule, listed on the host
+    async fn list_checkpoints(&self, h: &Handle, rule: &crate::adapter::Checkpoints) -> Result<Vec<Ckpt>> {
+        self.list_entries(&h.id::<HostId>()?.run_dir, rule).await
+    }
+
+    /// The checkpoint entries below `dir` on the host by the adapter's rule
+    async fn list_entries(&self, dir: &str, rule: &crate::adapter::Checkpoints) -> Result<Vec<Ckpt>> {
+        if rule.pattern.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut args = vec!["ckpts".to_string(), "--dir".into(), dir.to_string(), "--pattern".into(), rule.pattern.clone()];
+        if rule.directory {
+            args.push("--directories".into());
+        }
+        let listed = self.agent(&args).await?;
+        let files: Vec<(String, u64, f64)> = listed["ckpts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| Some((c["rel"].as_str()?.to_string(), c["bytes"].as_u64()?, c["mtime"].as_f64()?)))
+            .collect();
+        let names: HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
+        Ok(rule.entries(files, |entry, marker| names.contains(&format!("{entry}/{marker}"))))
+    }
+
     /// A signal to the training's process group (with the supervisor, which records how it ended) or to it alone
     async fn send_signal(&self, h: &Handle, sig: Signal, group: bool) -> Result<bool> {
         let id = h.id::<HostId>()?;
@@ -625,6 +740,43 @@ mod tests {
         // `Local` runs in its root: the log by its name there
         x.sync_log("remote.log", text.len() as u64, &local, 4).await.unwrap();
         assert_eq!(std::fs::read_to_string(crate::app::run_log(&local)).unwrap(), text);
+    }
+
+    /// The new log of a machine may have lines already (the start before this one): they come too, after the marker
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_log_on_the_host_is_synced_from_its_first_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, local) = (dir.path().join("w/run"), dir.path().join("run"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(crate::app::run_log(&local), "the first machine's log, cut her").unwrap();
+        let new = "second\nlog\n";
+        std::fs::write(run.join("run.log"), new).unwrap();
+        let (x, run) = (local_host(dir.path()), run.display().to_string());
+        x.continue_log(&local, &run).await.unwrap();
+        x.sync_log(&format!("{run}/run.log"), new.len() as u64, &local, 4).await.unwrap();
+        let text = std::fs::read_to_string(crate::app::run_log(&local)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((lines[0], &lines[2..]), ("the first machine's log, cut her", &["second", "log"][..]), "{text}");
+        assert!(lines[1].contains("the run goes on in a new log"), "{text}");
+    }
+
+    /// A checkpoint that is a directory is uploaded whole for a resume, also after an upload that broke off
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_checkpoint_is_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, ckpt) = (dir.path().join("w/run"), dir.path().join("run/ckpt/step=3"));
+        std::fs::create_dir_all(ckpt.join("shards")).unwrap();
+        std::fs::create_dir_all(run.join(".expmgr-upload")).unwrap();
+        std::fs::write(ckpt.join("meta"), "m").unwrap();
+        std::fs::write(ckpt.join("shards/0"), "s0").unwrap();
+        local_host(dir.path()).upload_checkpoint(&ckpt, &run.display().to_string(), "ckpt/step=3").await.unwrap();
+        let there = run.join("ckpt/step=3");
+        assert_eq!(std::fs::read_to_string(there.join("meta")).unwrap(), "m");
+        assert_eq!(std::fs::read_to_string(there.join("shards/0")).unwrap(), "s0");
+        assert!(!run.join(".expmgr-upload").exists());
     }
 
     #[test]

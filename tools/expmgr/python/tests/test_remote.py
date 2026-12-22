@@ -118,7 +118,7 @@ def test_lost_process_and_reboot_are_not_alive(tmp_path):
     assert d["launched"] and not d["alive"] and d["exit_code"] is None
     assert remote.dir_status(str(tmp_path / "never"), remote.boot_id()) == {
         "launched": False, "alive": False, "pid": None, "exit_code": None, "status": None, "meta_exit_code": None,
-        "log_bytes": 0, "db_mtime": None,
+        "log_bytes": 0, "db_mtime": None, "r2_scope": None,
     }  # fmt: skip
 
 
@@ -460,3 +460,35 @@ def test_the_watchdog_loop_runs_once_and_stops_when_turned_off(tmp_path, monkeyp
     finally:
         if remote._pid_alive(pid):
             os.kill(pid, 9)
+
+
+def test_status_reports_the_scopes_of_minted_credentials_and_never_reads_them(tmp_path):
+    """Ensure that status names each minted scope with its expiry and never the credentials beside it."""
+    secrets = tmp_path / ".secrets"
+    secrets.mkdir()
+    expires = time.time() + 3000.0
+    (secrets / "r2-ab12.scope").write_text(json.dumps({"bucket": "b", "prefix": "stream/", "expires": expires}))
+    (secrets / "r2-ab12.json").write_text(json.dumps({"SecretAccessKey": "SECRET-VALUE"}))
+    (secrets / "broken.scope").write_text("{")
+    s = agent("status", "--disk", str(tmp_path), "--scopes", str(secrets))
+    assert s["scopes"] == [{"key": "r2-ab12", "bucket": "b", "prefix": "stream/", "expires": expires}]
+    assert "SECRET-VALUE" not in json.dumps(s)
+    assert agent("status", "--disk", str(tmp_path))["scopes"] == []
+
+
+def test_status_names_the_scope_of_each_run_and_drops_long_expired_scopes(tmp_path):
+    """Ensure that a run's scope key is reported and that a scope expired over an hour ago is deleted, not reported."""
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / remote.R2_SCOPE).write_text("r2-ab12")
+    assert remote.dir_status(str(run), None)["r2_scope"] == "r2-ab12"
+    assert remote.dir_status(str(tmp_path), None)["r2_scope"] is None
+    secrets = tmp_path / ".secrets"
+    secrets.mkdir()
+    for key, expires in (("r2-old", 1000.0), ("r2-recent", 1000.0 + 4000.0)):
+        (secrets / f"{key}.scope").write_text(json.dumps({"bucket": "b", "prefix": "p/", "expires": expires}))
+        (secrets / f"{key}.json").write_text("{}")
+        (secrets / f"{key}.config").write_text("")
+    found = remote.scopes(str(secrets), now=1000.0 + remote.SCOPE_KEEP + 1.0)
+    assert [s["key"] for s in found] == ["r2-recent"]
+    assert sorted(p.name for p in secrets.iterdir()) == ["r2-recent.config", "r2-recent.json", "r2-recent.scope"]

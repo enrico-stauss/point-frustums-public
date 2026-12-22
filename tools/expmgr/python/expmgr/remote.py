@@ -4,7 +4,7 @@ Standard library only, so it runs with the host's `python3` before any venv exis
 object on stdout.
 
     python3 remote.py launch --cwd C --log D/run.log [--env-stdin] -- argv...   {pid, pgid, boot_id, started}
-    python3 remote.py status [--disk W] [--polled F] --dir D...    {boot_id, disk_free, gpus[], dirs{D: {...}}}
+    python3 remote.py status [--disk W] [--polled F] [--scopes S] --dir D...  {boot_id, disk_free, gpus[], dirs{D: {...}}, scopes[]}
     python3 remote.py snapshot --db SRC --out DST                  {bytes}
     python3 remote.py stop --pid P --signal TERM [--group]         {sent}
     python3 remote.py ckpts --dir D [--pattern P] [--directories]  {ckpts[{rel, bytes, mtime}]}
@@ -26,7 +26,9 @@ providers bill a stopped machine's disk, and some the machine itself: shutdown i
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
+import glob
 import json
 import math
 import os
@@ -39,6 +41,10 @@ import time
 
 RECORD = ".expmgr-launch.json"
 EXIT = ".exit"
+# Names the scope (its key) of the R2 credentials a run uses, so that the server renews only those
+R2_SCOPE = ".expmgr-r2-scope"
+# How long the files of an expired scope stay before they are deleted
+SCOPE_KEEP = 3600.0
 
 
 # macOS derives kern.boottime from wall clock minus uptime, so sleep/clock adjustments can shift it slightly
@@ -252,7 +258,16 @@ def dir_status(directory: str, boot: str | None) -> dict:
         "meta_exit_code": meta.get("exit_code"),
         "log_bytes": _size(log) if log else 0,
         "db_mtime": max(mtimes) if mtimes else None,
+        "r2_scope": _read_text(os.path.join(directory, R2_SCOPE)),
     }
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
 
 
 def gpus() -> list[dict]:
@@ -286,7 +301,30 @@ def parse_nvidia_smi(text: str) -> list[dict]:
     return result
 
 
-def status(dirs: list[str], disk: str | None, polled: str | None = None) -> dict:
+def scopes(directory: str | None, now: float | None = None) -> list[dict]:
+    """The scopes of the credentials the server minted for this host (`<key>.scope`: bucket, prefix, expiry), so that
+    it renews them in time also after a restart. Only these files are read: never the credentials next to them. The
+    files of a scope that expired more than `SCOPE_KEEP` seconds ago are deleted (no run renews it any more)"""
+    now = time.time() if now is None else now
+    found = []
+    for path in sorted(glob.glob(os.path.join(directory, "*.scope"))) if directory else []:
+        try:
+            with open(path) as f:
+                scope = json.load(f)
+        except (OSError, ValueError):
+            continue
+        expires = scope.get("expires")
+        if isinstance(expires, (int, float)) and now - expires > SCOPE_KEEP:
+            stem = path[: -len(".scope")]
+            for suffix in (".json", ".config", ".scope"):
+                with contextlib.suppress(OSError):
+                    os.remove(stem + suffix)
+            continue
+        found.append({"key": os.path.basename(path)[: -len(".scope")], **scope})
+    return found
+
+
+def status(dirs: list[str], disk: str | None, polled: str | None = None, scope_dir: str | None = None) -> dict:
     boot = boot_id()
     if polled:
         _touch(polled)
@@ -295,6 +333,7 @@ def status(dirs: list[str], disk: str | None, polled: str | None = None) -> dict
         "disk_free": shutil.disk_usage(disk or (dirs[0] if dirs and os.path.isdir(dirs[0]) else ".")).free,
         "gpus": gpus(),
         "dirs": {d: dir_status(d, boot) for d in dirs},
+        "scopes": scopes(scope_dir),
     }
 
 
@@ -495,6 +534,7 @@ def main(args: list[str] | None = None) -> int:
     p.add_argument("--dir", action="append", default=[], dest="dirs")
     p.add_argument("--disk", help="the directory whose file system's free space is reported (default the first --dir)")
     p.add_argument("--polled", help="a file whose mtime marks this poll (the idle watchdog reads it)")
+    p.add_argument("--scopes", help="the directory of the minted credentials: report their scopes and expiry")
     p = sub.add_parser("snapshot")
     p.add_argument("--db", required=True)
     p.add_argument("--out", required=True)
@@ -529,7 +569,7 @@ def main(args: list[str] | None = None) -> int:
             parser.error("--env-stdin: a JSON object of strings on stdin")
         result = launch(ns.cwd, ns.log, argv, env)
     elif ns.command == "status":
-        result = status(ns.dirs, ns.disk, ns.polled)
+        result = status(ns.dirs, ns.disk, ns.polled, ns.scopes)
     elif ns.command == "watchdog":
         result = watchdog(ns.workdir)
         while ns.loop and result["configured"] and not result["shutdown"]:

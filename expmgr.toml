@@ -24,6 +24,13 @@ uv_groups = ["ndk"]
 [adapter]
 path_keys = ["streaming_data_root", "data_root", "streaming_cache_dir"]
 
+[adapter.stream]
+# The stream a training reads: a host reads an s3:// root with read-only credentials that expmgr mints for its prefix,
+# and a host's stream cache (`expmgr host set --stream-cache`) goes into the cache keys, sized to keep every chunk
+root = "streaming_data_root"
+cache_dir = "streaming_cache_dir"
+cache_size = "streaming_cache_size"
+
 [adapter.checkpoints]
 # The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: no pull policy copies it
 rolling = "rolling.ckpt"
