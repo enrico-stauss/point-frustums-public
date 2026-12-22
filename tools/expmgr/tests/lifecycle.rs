@@ -2316,6 +2316,8 @@ async fn web_pages_have_no_errors() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "ui_check failed:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
+    // On both devices a scroll that starts on a chart leaves its tooltip closed, a held or sideways finger opens it
+    assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
     // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
     // (either ledger may be A)
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
