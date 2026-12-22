@@ -59,6 +59,7 @@ def main() -> int:
     config = load(sys.argv[1])
     if "cache_dir" in config:
         print(f"stream cache {config['cache_dir']} size {config.get('cache_size')}", flush=True)
+    print(f"aws env {sorted(k for k in os.environ if k.startswith('AWS_'))}", flush=True)
     if os.environ.get("AWS_PROFILE"):
         credentials()
     for name in config.get("ignore", []):

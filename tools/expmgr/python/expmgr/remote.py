@@ -26,6 +26,7 @@ providers bill a stopped machine's disk, and some the machine itself: shutdown i
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import glob
 import json
@@ -40,6 +41,10 @@ import time
 
 RECORD = ".expmgr-launch.json"
 EXIT = ".exit"
+# Names the scope (its key) of the R2 credentials a run uses, so that the server renews only those
+R2_SCOPE = ".expmgr-r2-scope"
+# How long the files of an expired scope stay before they are deleted
+SCOPE_KEEP = 3600.0
 
 
 # macOS derives kern.boottime from wall clock minus uptime, so sleep/clock adjustments can shift it slightly
@@ -253,7 +258,16 @@ def dir_status(directory: str, boot: str | None) -> dict:
         "meta_exit_code": meta.get("exit_code"),
         "log_bytes": _size(log) if log else 0,
         "db_mtime": max(mtimes) if mtimes else None,
+        "r2_scope": _read_text(os.path.join(directory, R2_SCOPE)),
     }
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
 
 
 def gpus() -> list[dict]:
@@ -287,15 +301,24 @@ def parse_nvidia_smi(text: str) -> list[dict]:
     return result
 
 
-def scopes(directory: str | None) -> list[dict]:
+def scopes(directory: str | None, now: float | None = None) -> list[dict]:
     """The scopes of the credentials the server minted for this host (`<key>.scope`: bucket, prefix, expiry), so that
-    it renews them in time also after a restart. Only these files are read: never the credentials next to them"""
+    it renews them in time also after a restart. Only these files are read: never the credentials next to them. The
+    files of a scope that expired more than `SCOPE_KEEP` seconds ago are deleted (no run renews it any more)"""
+    now = time.time() if now is None else now
     found = []
     for path in sorted(glob.glob(os.path.join(directory, "*.scope"))) if directory else []:
         try:
             with open(path) as f:
                 scope = json.load(f)
         except (OSError, ValueError):
+            continue
+        expires = scope.get("expires")
+        if isinstance(expires, (int, float)) and now - expires > SCOPE_KEEP:
+            stem = path[: -len(".scope")]
+            for suffix in (".json", ".config", ".scope"):
+                with contextlib.suppress(OSError):
+                    os.remove(stem + suffix)
             continue
         found.append({"key": os.path.basename(path)[: -len(".scope")], **scope})
     return found

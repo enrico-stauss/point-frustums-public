@@ -1,10 +1,13 @@
 //! Credentials of a training's stream on a host: read-only R2 keys for the stream root's prefix, minted on this
 //! machine (`crate::r2`) and written into the host's secrets directory on stdin. The training reads them through an
 //! AWS profile whose `credential_process` prints that file; botocore renews them by its `Expiration`, and the server
-//! writes new ones there at half their life (the host's status names the scopes it holds: also after a restart).
+//! writes new ones there at half their life while a run of that scope goes on: each run directory names its scope
+//! (`.expmgr-r2-scope`, the key only), and the host's status reports the scopes and the runs' keys, also after a
+//! restart. The agent deletes the files of a scope an hour after it expired.
 //!
 //! The files per scope (`r2-<hash>`): `.json` the credentials (0600), `.config` the profile (no secret), `.scope` the
-//! bucket, prefix and expiry. The launch's environment names the profile and its file only.
+//! bucket, prefix and expiry. The launch's environment names the profile and its file only, and only if this prepare
+//! minted them: else the host's own AWS configuration applies.
 
 use std::time::Duration;
 
@@ -17,6 +20,12 @@ use crate::r2::{Scope, TTL_SECONDS};
 
 /// The profile of the minted credentials in their config file
 const PROFILE: &str = "expmgr-r2";
+
+/// The file in a run directory that names the scope of its credentials (its key: no secret)
+const RUN_SCOPE: &str = ".expmgr-r2-scope";
+
+/// How long a scope whose renewal failed waits before the next try
+const RENEW_RETRY: f64 = 60.0;
 
 /// The directory of the host's secrets, in its workdir (on a colab runtime under /content)
 const SECRETS: &str = ".expmgr-secrets";
@@ -53,15 +62,20 @@ impl SshHost {
         format!("{}/{}.{ext}", self.secrets_dir(), scope.key())
     }
 
-    /// Credentials for the launch's stream on the host, unless it has none or reads no bucket; without the Keychain
-    /// item the host's own AWS configuration applies (said in the build log)
-    pub(super) async fn provide_credentials(&self, s: &LaunchSpec) -> Result<Option<String>> {
+    /// Credentials for the launch's stream on the host (run directory `run`), unless it has none or reads no bucket;
+    /// without the Keychain item the host's own AWS configuration applies (said in the build log), and the launch
+    /// names no profile (`credentials_env`)
+    pub(super) async fn provide_credentials(&self, s: &LaunchSpec, run: &str) -> Result<Option<String>> {
+        self.watch().minted.remove(&s.experiment);
         let Some(scope) = scope_of(s) else { return Ok(None) };
         if !self.minter.available().await {
             let item = crate::r2::KEYCHAIN_SERVICE;
             return Ok(Some(format!("R2: no Keychain item {item} here to mint credentials: the host's own AWS configuration applies")));
         }
         let expires = self.mint_into(&scope).await?;
+        let mark = ["sh", "-c", r#"printf %s "$2" > "$1""#, "sh", &format!("{run}/{RUN_SCOPE}"), &scope.key()].map(String::from);
+        self.host().await?.run(&mark.to_vec(), super::AGENT_TIMEOUT).await?.check("naming the run's credentials")?;
+        self.watch().minted.insert(s.experiment.clone(), scope.key());
         Ok(Some(format!("R2: read-only credentials for s3://{}/{} (profile {PROFILE}, renewed before {expires:.0})", scope.bucket, scope.prefix)))
     }
 
@@ -80,9 +94,10 @@ impl SshHost {
         Ok(minted.expires)
     }
 
-    /// The training's variables for its stream's credentials (paths and a profile name, no secret)
+    /// The training's variables for the credentials its prepare minted (paths and a profile name, no secret); none
+    /// if it minted none
     pub(super) fn credentials_env(&self, s: &LaunchSpec) -> Vec<(String, String)> {
-        let Some(scope) = scope_of(s) else { return vec![] };
+        let Some(scope) = scope_of(s).filter(|sc| self.watch().minted.get(&s.experiment) == Some(&sc.key())) else { return vec![] };
         vec![
             ("AWS_CONFIG_FILE".into(), self.scope_file(&scope, "config")),
             ("AWS_PROFILE".into(), PROFILE.into()),
@@ -91,21 +106,53 @@ impl SshHost {
         ]
     }
 
-    /// Renew the credentials whose life is half gone, by the scopes of the host's status. One renewal at a time; a
-    /// failure is logged and tried again at the next sync
+    /// Renew the credentials whose life is half gone, of the scopes the host's polled runs name (the host's status).
+    /// One renewal at a time; a failed one is tried again after `RENEW_RETRY`
     pub(super) async fn renew_credentials(&self, status: &Value) {
         let Ok(_one) = self.renewing.try_lock() else { return };
         let now = self.now();
+        let used: std::collections::HashSet<&str> = status["dirs"].as_object().into_iter().flatten().filter_map(|(_, d)| d["r2_scope"].as_str()).collect();
         for s in status["scopes"].as_array().into_iter().flatten() {
-            let (Some(bucket), Some(prefix), Some(expires)) = (s["bucket"].as_str(), s["prefix"].as_str(), s["expires"].as_f64()) else { continue };
-            if expires - now > TTL_SECONDS as f64 / 2.0 {
+            let (Some(key), Some(bucket), Some(prefix), Some(expires)) = (s["key"].as_str(), s["bucket"].as_str(), s["prefix"].as_str(), s["expires"].as_f64()) else {
+                continue;
+            };
+            let failed = self.watch().renew_failed.get(key).copied();
+            if !renewal_due(used.contains(key), expires, failed, now) {
                 continue;
             }
             let scope = Scope { bucket: bucket.into(), prefix: prefix.into() };
             match self.mint_into(&scope).await {
-                Ok(_) => tracing::info!("host {}: R2 credentials for s3://{bucket}/{prefix} renewed", self.alias),
-                Err(e) => tracing::warn!("host {}: renewing the R2 credentials for s3://{bucket}/{prefix}: {e:#}", self.alias),
+                Ok(_) => {
+                    self.watch().renew_failed.remove(key);
+                    tracing::info!("host {}: R2 credentials for s3://{bucket}/{prefix} renewed", self.alias);
+                }
+                Err(e) => {
+                    self.watch().renew_failed.insert(key.to_string(), now);
+                    tracing::warn!("host {}: renewing the R2 credentials for s3://{bucket}/{prefix}: {e:#}", self.alias);
+                }
             }
         }
+    }
+}
+
+/// Whether a scope's credentials are renewed now: a polled run uses it, half their life is gone, and no renewal failed
+/// within `RENEW_RETRY`
+fn renewal_due(used: bool, expires: f64, failed_at: Option<f64>, now: f64) -> bool {
+    used && expires - now <= TTL_SECONDS as f64 / 2.0 && failed_at.is_none_or(|t| now - t >= RENEW_RETRY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the scopes of runs that go on, at half their life, and not again right after a failure
+    #[test]
+    fn renewal_is_due_for_used_scopes_at_half_life_after_a_pause_on_failure() {
+        let half = TTL_SECONDS as f64 / 2.0;
+        assert!(renewal_due(true, 1000.0 + half, None, 1000.0));
+        assert!(!renewal_due(true, 1000.0 + half + 1.0, None, 1000.0), "more than half left");
+        assert!(!renewal_due(false, 1000.0, None, 1000.0), "no run uses it");
+        assert!(!renewal_due(true, 1000.0, Some(990.0), 1000.0), "failed 10 s ago");
+        assert!(renewal_due(true, 1000.0, Some(1000.0 - RENEW_RETRY), 1000.0));
     }
 }

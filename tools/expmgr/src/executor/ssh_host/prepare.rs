@@ -286,7 +286,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         // A new run starts in an empty run directory: an earlier one's is kept next to it
         self.step(log, "run directory", RUN_DIR, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
         self.upload_resume(log, s, &l.run).await?;
-        if let Some(note) = self.provide_credentials(s).await? {
+        if let Some(note) = self.provide_credentials(s, &l.run).await? {
             log.note(&note);
         }
         for (name, text) in &s.files {

@@ -109,6 +109,10 @@ struct Watch {
     /// One prepare at a time per shared directory of the host (an environment, a cached extension): trainings of
     /// several slots may be prepared at once
     shared: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// The scope key of the credentials each experiment's last prepare minted (its launch names their profile)
+    minted: HashMap<String, String>,
+    /// When the renewal of a scope (its key) failed last
+    renew_failed: HashMap<String, f64>,
 }
 
 pub struct SshHost {
