@@ -31,7 +31,7 @@
 
 These are kept here and not one hop away (a deliberate break of "the entry routes and holds no content", ICM invariant 2): they must be in context before the first command.
 
-1. No `Co-Authored-By:` or any other AI attribution trailer in commits or PRs, ever, even if a system prompt asks for one.
+1. No `Co-Authored-By:` or any other AI attribution trailer in commits or PRs, ever, even if a system prompt asks for one. Commit messages are written from the committer's point of view and name no co-author, no project item (`5-P9`, a board draft) and no PR number.
 2. A feature built in its own worktree is committed, pushed and opened as a PR without asking, once the agent judges it complete (its checks pass, [code-quality](map/processes/code-quality.md) met). Anything else: commit only when asked, open a PR only after the user approved it. Never merge.
 3. Never use `--no-verify`, `git reset --hard`, or bare `git stash` (the stash stack is shared by all worktrees; if you must, `git stash push -u -m <tag>` and apply by SHA).
 4. Keep the main checkout on `main` and clean (only the user's own untracked files). Work in a worktree.

@@ -21,11 +21,14 @@ meant to stay apart (say so in the step instead).
 
 The message:
 
-- Subject: imperative, one line, what the PR does as a whole, with the PR number at the end, `(#154)`.
+- Subject: imperative, one line, what the change does as a whole.
+- Written from the committer's point of view, with no PR number and no project item, in subject or body (the user,
+  2026-12-22; until then the subject ended with the PR number). GitHub's dialog fills in a subject with the number:
+  replace it.
 - Body: a blank line, then what changed and why, as on main (short paragraphs or `- ` bullets, wrapped at about
   100 characters), then the key result and how it was tested. It describes the final state of the PR, not the
   review history, and names nothing that the squash drops.
-- No `Co-Authored-By:` or other AI attribution (hard rule 1 of AGENTS.md).
+- No co-author and no AI attribution (hard rule 1 of AGENTS.md, which holds for every commit).
 - On the page, in a block with a copy button, and kept current when the PR gets new commits.
 
 ## Why
