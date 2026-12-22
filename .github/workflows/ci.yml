@@ -20,6 +20,7 @@ env:
 jobs:
   lint:
     name: Lint (pre-commit)
+    if: false  # TEMPORARY
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -43,27 +44,26 @@ jobs:
           uvx pre-commit run --show-diff-on-failure --color always --from-ref "$BASE" --to-ref HEAD
 
   test:
-    name: CPU tests (${{ matrix.os }})
+    name: CPU tests (${{ matrix.os }}, ${{ matrix.n }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [windows-latest]  # TEMPORARY: many runners, since only some have the CPU that crashes
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-env
-      - name: Build the C++ extension
-        run: python setup.py build_ext --inplace
-      # No .data-root.yaml here: the cases that need nuScenes v1.0-mini skip
-      - name: Run the tests on CPU
-        run: python -m pytest test -k "$PYTEST_DESELECT" -rs
+      - name: Find the illegal instruction (TEMPORARY)
+        run: python .github/scripts/illegal_instruction.py
 
   cuda-build:
     name: CUDA extension build (compile only)
+    if: false  # TEMPORARY
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # The CUDA version of torch's PyPI build in uv.lock (cuda-toolkit 13.2)
@@ -95,6 +95,7 @@ jobs:
 
   expmgr:
     name: expmgr (${{ matrix.os }})
+    if: false  # TEMPORARY
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
