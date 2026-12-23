@@ -410,7 +410,13 @@ own points suffice), *void* without any points (the learned prior).
 - **Storage** (System page, measured on demand): disk use per experiment, largest first (checkpoints, ledgers, code),
   with Archive and Delete. Deleting an imported TensorBoard run removes it from expmgr (not imported again; "Import
   again" restores it) and, if ticked, its files (`training_logs/<run>`: logs, checkpoints, ledgers).
-- **Groups**: "Archive group" in the history hides all finished runs of a group; an empty group can be deleted.
+- **Groups**: "Archive group" in the history hides all finished runs of a group. "Delete group…" (System page, the
+  group's slice of the disk use; `expmgr group-delete`) deletes all its experiments, archived ones included, each as a
+  single Delete does, then the group. It lists them first with their checkpoints and sizes, and deletes only what was
+  listed, after the group's name was typed (the CLI: after the listing's code was given). It is refused as a whole while
+  one of them is queued, active, busy, pulled from its host or used by a job, its code included (a single Delete is
+  refused then too). It runs in the background and goes on after a server restart; an experiment that fails to delete,
+  or came into the group meanwhile, stays with the group.
 - **Point clouds**: delete a frame, or all frames of a tag. **Ledgers**: delete them in the duel's build panel.
 
 ## Crash, reboot and resume
@@ -634,7 +640,8 @@ expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indi
                                             # indices, sample tokens or random (default: one random sample); --code: run in that worktree
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
 expmgr watch [--until KINDS] [--kinds KINDS] [--experiment ID] [--after ID] [--timeout S]   # events as JSON lines
-expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME ; expmgr group-delete NAME
+expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME
+expmgr group-delete NAME [--with-run] [--yes CODE [--wait]]   # an empty group; else lists its experiments and the CODE that deletes exactly these
 expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
@@ -728,6 +735,7 @@ All under `/api`, JSON unless noted:
 | GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
 | GET, POST | `/groups` | groups / `{name, description?}` |
 | PATCH, DELETE | `/groups/{group}` | `{baseline?: ID or "", description?}` / delete an empty group |
+| GET, POST | `/groups/{group}/deletion` | what deleting the group with its experiments takes: `{experiments, frees, frees_with_run, refusals, affected, confirm, deleting}` (`deleting`: the job that does it now) / `{confirm, with_run?}`: delete exactly what `confirm` was given for → `{job}`, whose `result` is `{group_deleted, deleted, failed, left}` |
 | POST | `/groups/{group}/rebase` | rebase the group's drafts and queued experiments |
 | GET | `/storage` | sizes per experiment, ignored legacy runs, free disk |
 | DELETE | `/ignored-runs/{run}` | import a removed legacy run again |
@@ -766,7 +774,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
@@ -790,4 +798,5 @@ cargo test                                               # unit tests + end-to-e
 ../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
 python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors and on cards or tables cut off or squeezed
 cargo test --test lifecycle -- --ignored web_pages       # the same against a test server with a finished toy run (needs Chrome; CI)
+cargo test --test group_delete -- --ignored web_pages    # the dialog that deletes a group (needs Chrome; CI)
 ```

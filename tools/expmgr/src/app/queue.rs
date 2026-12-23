@@ -14,6 +14,10 @@ impl App {
     pub async fn scheduler(self: Arc<Self>) {
         // Detached jobs: adopted from a previous server process, and started as their slots free up
         tokio::spawn(self.clone().job_runner());
+        // Before anything else can use their experiments
+        if let Err(e) = self.resume_group_deletions() {
+            tracing::error!("recover: group deletions: {e:#}");
+        }
         if let Err(e) = self.recover().await {
             tracing::error!("recover: {e:#}");
         }
