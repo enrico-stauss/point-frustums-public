@@ -113,6 +113,13 @@ CHART_TOUCH = """(async () => {
   return 'chart touch: ok';
 })()"""
 
+# What the Log tab shows: the log's name in the switch (none without the switch), the note and the text
+LOG_TAB = """(() => {
+  const files = document.querySelector('#log-file');
+  const shown = files.hidden ? 'no switch' : files.querySelector('.on').innerText;
+  return '%s: ' + [shown, document.querySelector('#log-note').innerText, document.querySelector('#log').innerText.slice(-200)].join(' | ');
+})()"""
+
 
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
@@ -144,6 +151,9 @@ def main() -> int:
         pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
     if pc:
         pages += [("pointclouds", f"#/exp/{pc}/pointclouds"), ("code", f"#/exp/{pc}/code")]
+    # The Log tab of a preparation that goes on and of one that failed
+    for status in ("preparing", "failed"):
+        pages += [(f"log-{status}", f"#/exp/{e['name']}/log") for e in experiments if e["status"] == status][:1]
     ledgers = call("/ledgers")
     if len(ledgers) >= 2:
         a, b = (urllib.parse.quote(f"{led['experiment']}|{led['file']}", safe="") for led in ledgers[:2])
@@ -177,6 +187,13 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+            if label.startswith("log"):
+                steps.append({"eval": LOG_TAB % label})
+            if label == "log-preparing":
+                # The other log, chosen by hand, stays over a refresh (every 4 s)
+                steps.append({"eval": "document.querySelector('#log-file [data-f=run]').click(); 1", "settle": 5})
+                steps.append({"eval": LOG_TAB % "log-chosen"})
+                steps.append({"shot": os.path.join(out, f"{device}-log-chosen.png")})
             if label.startswith("data-"):
                 # The groups of the catalog: per group the parts it covers and per copy what it holds
                 steps.append(

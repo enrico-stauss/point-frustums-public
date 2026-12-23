@@ -64,6 +64,7 @@ impl App {
             if e.status == Status::Preparing {
                 if !self.adopt_launch(&e).await? {
                     if !self.stop_before_spawn(&e.name)? {
+                        self.note_preparation(&e, "interrupted: the server went down; the experiment is queued again");
                         self.db().set_status(&e.name, Status::Queued)?;
                     }
                     continue;
@@ -224,7 +225,7 @@ impl App {
             let argv = step_argv(&python, &agent.to_string_lossy(), &[&lock.to_string_lossy()], &outputs, build_argv);
             let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
             let env = self.python_env(worktree, None);
-            let log = run_dir.join("build.log");
+            let log = build_log(run_dir);
             let heading = "== build the extension\n";
             std::fs::write(&log, heading)?;
             let out = procs::run_held(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await?;
