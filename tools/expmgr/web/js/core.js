@@ -176,6 +176,13 @@ export function phaseOf(e) {
   if (e.status === "running" && e.progress) return e.progress.phase === "starting" ? "running" : e.progress.phase;
   return e.status;
 }
+/* A value of a config, as HTML */
+export function fmtVal(v) {
+  if (v === undefined) return "";
+  if (v === null) return `<span class="faint">null</span>`;
+  if (typeof v === "string") return esc(v === "" ? "''" : v);
+  return esc(JSON.stringify(v));
+}
 export const badge = (state) => `<span class="badge ${esc(state)}">${esc(state)}</span>`;
 
 /* Update the content of `target` to `html` in place (periodic refreshes): unchanged nodes stay, so nothing flashes and

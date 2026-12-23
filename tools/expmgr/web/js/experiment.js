@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -372,12 +372,6 @@ export async function configTab(el, e) {
   const msg = (cls, html) => ($("#cfg-msg").innerHTML = html ? `<div class="msg ${cls}">${html}</div>` : "");
 
   // --- tree ---
-  const fmtVal = (v) => {
-    if (v === undefined) return "";
-    if (v === null) return `<span class="faint">null</span>`;
-    if (typeof v === "string") return esc(v === "" ? "''" : v);
-    return esc(JSON.stringify(v));
-  };
   const glyph = { changed: "~", added: "+", removed: "−" };
   const nodeHtml = (n, depth) => {
     if (st.onlyDiff && st.against && n.n === 0) return "";

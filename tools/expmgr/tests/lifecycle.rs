@@ -2345,8 +2345,14 @@ async fn web_pages_have_no_errors() {
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
-    // A preparation that goes on and one that failed, each with the log of an earlier run
-    for (name, status, build) in [("p", "preparing", "== build the extension"), ("f", "failed", "== push\nfailed: no route to the host")] {
+    // Preparations that go on, with more names than fit into the header, and one that failed, each with the log of an
+    // earlier run
+    for (name, status, build) in [
+        ("p", "preparing", "== build the extension"),
+        ("f", "failed", "== push\nfailed: no route to the host"),
+        ("decoder-6-layers-focal-heatmap-warmup-20ep", "preparing", "== build the extension"),
+        ("decoder-6-layers-gaussian-heatmap-warmup-20ep", "preparing", "== build the extension"),
+    ] {
         let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name, "from": "g/a"})).await;
         h.wait_done(r["job"].as_i64().unwrap()).await;
         let run = h.app.settings.experiment_dir(&format!("g/{name}")).join("run");
@@ -2394,6 +2400,8 @@ async fn web_pages_have_no_errors() {
         conn.execute("DELETE FROM meta WHERE key = 'environment'", []).unwrap();
         if let Some(env) = env {
             conn.execute("INSERT INTO meta VALUES ('environment', ?)", [env.to_string()]).unwrap();
+            let edited = conn.execute("UPDATE meta SET value = replace(value, 'max_epochs: 2', 'max_epochs: <b>7</b>') WHERE key = 'config'", []);
+            assert_eq!(edited.unwrap(), 1);
         }
         let id = h.app.db().upsert_imported(name, &dir.display().to_string(), &store.display().to_string()).unwrap();
         h.app.db().update(&id, &[("created", (a["created"].as_f64().unwrap() - 1e-6 * (i + 1) as f64).into())]).unwrap();
@@ -2449,6 +2457,15 @@ async fn web_pages_have_no_errors() {
         for l in lines {
             assert!(shown.iter().all(|s| l.contains(s)), "{shown:?}: {l}");
         }
+    }
+    // The header names every active experiment and moves (with reduced motion it scrolls); the click's target shows them
+    // and takes another run. The Config tab has the key that differs, its values escaped, and none that all share
+    assert_eq!(stdout.matches("ticker: moves").count() + stdout.matches("ticker: scrolls").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("running view: Overview, 3 running").count(), 2, "{stdout}");
+    let configs: Vec<&str> = stdout.lines().filter(|l| l.contains("config table: ")).collect();
+    assert_eq!(configs.len(), 2, "{stdout}");
+    for l in configs {
+        assert!(l.contains("trainer.max_epochs") && l.contains("<b>7</b>") && !l.contains("seed_everything"), "{l}");
     }
     // The Log tab: the preparation's log while it goes on and after it failed, a log chosen by hand over a refresh, and
     // a finished run's own log (built from the cache: no switch)
