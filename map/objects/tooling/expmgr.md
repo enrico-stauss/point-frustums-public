@@ -25,7 +25,7 @@ The experiment manager: one git worktree and branch per experiment, one queue th
 
 ## Conventions
 
-- Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree; one baseline per group.
+- Ids `<group>/<name>`; branch `exp/<group>/<name>`; `training_logs/experiments/<group>/<name>/{code,run}`; config at `experiments/<group>/<name>/config.yaml` inside the worktree; one baseline per group, compared with at the last epoch both runs have a value for (`src/summary.rs`).
 - Port 8770; state in `training_logs/expmgr/` (central DB, extension cache, imported legacy runs). Agents use the CLI with JSON output.
 - Statuses: `creating, draft, queued, preparing, running, stopping, finished, failed, stopped, interrupted, error`, and `imported` for read-only TensorBoard rows. Editable: draft, queued, error; active: preparing, running, stopping.
 - Every status change of an experiment or job, and the queue's hold, is a row of `events` (SQLite triggers); agents wait on `expmgr watch --until KINDS` through a watcher subagent ([agents in the loop](../../decisions/2026-12-14-expmgr-agents-in-the-loop.md)).

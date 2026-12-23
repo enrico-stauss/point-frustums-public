@@ -1,7 +1,7 @@
 //! Reading a run's metrics store (written by the Python side, see python/expmgr/store.py): scalars, progress and the
 //! ETA, point clouds and images.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -111,6 +111,19 @@ pub fn scalars(conn: &Connection, tag: &str) -> Result<Series> {
         }
     }
     Ok(out)
+}
+
+/// The epoch (0-based) of each step at which `tag` was logged. Lightning adds the scalar `epoch` to every write of
+/// metrics, so runs imported from TensorBoard have it too; empty for a training that does not log it
+pub fn epochs_of(conn: &Connection, tag: &str) -> Result<HashMap<i64, i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.step, e.value FROM scalars s JOIN scalars e ON e.step = s.step \
+         WHERE s.tag_id = (SELECT id FROM tags WHERE name = ?) AND e.tag_id = (SELECT id FROM tags WHERE name = 'epoch') \
+         AND e.value IS NOT NULL ORDER BY e.rowid",
+    )?;
+    // A step logged twice (a restarted epoch): the last one stays
+    let rows = stmt.query_map([tag], |r| Ok((r.get(0)?, r.get::<_, f64>(1)? as i64)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Reduce a series to at most `max_points` by averaging consecutive buckets (step and wall time of a bucket: its last

@@ -11,7 +11,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   started; at start, everything in the worktree (tracked changes and new files that git does not ignore) is committed
   onto its branch, so the branch records exactly what ran.
 - **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
-  metric differences to it, and the config viewer compares with it by default.
+  metric differences to it, taken at the last epoch both runs have a value for (`@ep`; of several values in an epoch
+  the last one counts), and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One training runs at a time on this
   machine, and on each host as many as it has slots (see Trainings on a host).
@@ -635,7 +636,7 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`metrics_error`: why they are missing, else null; `?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, or `{reason}` without one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
@@ -710,7 +711,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 ```
 tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
-              progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),

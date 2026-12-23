@@ -753,6 +753,33 @@ async fn view_settings_per_experiment() {
     assert_eq!(h.get(&view(&b)).await, json!({"x": "epoch"}));
 }
 
+/// The API compares a run with its group's baseline at the last epoch both have a value for, in the list and alone, and
+/// keeps the run's own last value; an archived baseline is still the baseline
+#[tokio::test]
+async fn runs_are_compared_with_the_baseline_at_a_common_epoch() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let base = imported_run(&h, "cmp", "base", 10, &[(0, 0.1), (1, 0.2), (2, 0.3), (3, 0.4)]);
+    let short = imported_run(&h, "cmp", "short", 5, &[(0, 0.15), (1, 0.25)]);
+    let apart = imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    let score = |e: &Value| e["summary"]["score"].clone();
+    assert_eq!(score(&h.get(&format!("/api/experiments/{short}")).await), json!({"last": 0.25, "best": 0.25, "n": 2}), "no baseline yet");
+
+    h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
+    for archived in [false, true] {
+        h.send(Method::PATCH, &format!("/api/experiments/{base}"), json!({"archived": archived})).await;
+        let list = h.get("/api/experiments").await;
+        let listed = |id: &str| list.as_array().unwrap().iter().find(|e| e["name"] == id).cloned();
+        let shown = score(&listed(&short).unwrap());
+        assert_eq!(shown["vs_baseline"], json!({"epoch": 1, "value": 0.25, "baseline": 0.2}));
+        assert_eq!(score(&h.get(&format!("/api/experiments/{short}")).await), shown);
+        let reason = score(&listed(&apart).unwrap())["vs_baseline"]["reason"].clone();
+        assert_eq!(reason, "there is no epoch in which both runs have a value");
+        assert_eq!(listed(&base).is_none(), archived);
+        assert!(score(&h.get(&format!("/api/experiments/{base}")).await).get("vs_baseline").is_none());
+    }
+}
+
 /// Jobs of the toy project: inline scripts (literal braces doubled), a check that replaces the command, a slot of one
 const TOY_JOBS: &str = r#"
 [[jobs]]
@@ -2272,6 +2299,12 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
 async fn web_pages_have_no_errors() {
     let repo = project();
     let h = harness(repo.path()).await;
+    // A group with a baseline of 3 epochs: a run stopped early, a longer one and one without a common epoch
+    let base = imported_run(&h, "cmp", "base", 10, &[(0, 0.1), (1, 0.2), (2, 0.3)]);
+    imported_run(&h, "cmp", "short", 10, &[(0, 0.15)]);
+    imported_run(&h, "cmp", "long", 10, &[(0, 0.1), (1, 0.2), (2, 0.25), (3, 0.5)]);
+    imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
@@ -2321,6 +2354,15 @@ async fn web_pages_have_no_errors() {
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
     // On both devices a scroll that starts on a chart leaves its tooltip closed, a held or sideways finger opens it
     assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
+    // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
+    // arrows are escaped)
+    let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();
+    assert_eq!(differences.len(), 2, "{stdout}");
+    for l in differences {
+        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "n/a"] {
+            assert!(l.contains(shown), "{shown} missing: {l}");
+        }
+    }
     // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
     // (either ledger may be A)
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();

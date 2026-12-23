@@ -22,3 +22,4 @@ pub mod r2;
 pub mod settings;
 pub mod ssh;
 pub mod ssh_config;
+pub mod summary;
