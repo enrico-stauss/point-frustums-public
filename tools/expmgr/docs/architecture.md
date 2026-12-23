@@ -106,6 +106,7 @@ effect, and startup (`recover`) finishes or undoes it:
 | stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
 | rebase: git steps half done | old and new base | abort the rebase, turn the temporary commit back into changes |
+| deletion of a group: some experiments gone | `delete_group:<group>`: the confirmed experiments, how far it is | go on with the next one under the same job; one that changed since stays |
 | training ended while down | the waiter's `.exit` file | finalize with it; vanished ones hold the queue until the user decides |
 
 One server per state directory (`server.lock`); a second refuses to start.
