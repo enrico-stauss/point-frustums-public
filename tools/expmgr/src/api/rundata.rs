@@ -62,6 +62,30 @@ pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> Api
     Ok(Json(out.await?))
 }
 
+#[derive(Deserialize)]
+pub(super) struct EnvironmentsQuery {
+    names: String,
+}
+
+/// The environments of runs, each with what it differs in from the first recorded one; null: not recorded
+pub(super) async fn environments(State(app): S, Query(q): Query<EnvironmentsQuery>) -> ApiResult<Json<Value>> {
+    let out = blocking(move || {
+        let mut runs = vec![];
+        for name in q.names.split(',').filter(|n| !n.is_empty()).take(16) {
+            // One that was deleted meanwhile does not keep the others from being compared
+            let Ok(e) = app.get(name) else { continue };
+            runs.push((name, environment::of(&e)));
+        }
+        let first = runs.iter().find_map(|(name, env)| Some((*name, env.as_ref()?)));
+        let view = |name: &str, env: &environment::Environment| {
+            environment::view(env, first.filter(|(f, _)| *f != name).map(|(f, env)| (f, Some(env))))
+        };
+        let views = runs.iter().map(|(name, env)| (name.to_string(), env.as_ref().map_or(Value::Null, |env| view(name, env))));
+        Ok(Value::Object(views.collect()))
+    });
+    Ok(Json(out.await?))
+}
+
 pub(super) async fn events(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let events = blocking(move || metrics::events(&store(&app, &format!("{g}/{n}"))?)).await?;
     Ok(Json(events.into_iter().map(|e| json!({"wall_time": e.wall_time, "kind": e.kind, "step": e.step, "data": e.data})).collect()))
