@@ -179,7 +179,7 @@ map.
 | Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
 | Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs/mod.rs` (specs, checks, submit), `src/jobs/runner.rs` (runner), `src/locks.rs`, `src/datasets.rs` |
-| Central DB and migrations | `src/db.rs` |
+| Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`; writer `python/expmgr/store.py` |
 | Training side | `python/expmgr/launch.py`, `python/expmgr/lightning.py` |

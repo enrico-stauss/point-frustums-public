@@ -1,6 +1,6 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
 import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
-import { action, copyBlock, metricLine, progressBlock, showError } from "./experiments.js";
+import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
@@ -21,6 +21,7 @@ export async function experimentPage(main, name, tab) {
       ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
       <div class="actions" id="actions"></div></div>
     ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
+    ${metricsErrorNote(e)}
     <nav class="tabs">${tabs.map(([t, l]) => `<a href="#/exp/${ep(name)}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</nav>
     <div id="tab"></div>`;
   const actions = $("#actions");
@@ -64,6 +65,7 @@ export async function experimentPage(main, name, tab) {
   };
   const arch = $("#archive");
   if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
+  if (e.metrics_error && ["metrics", "pointclouds", "images"].includes(tab)) return; // the note above says why
   const el = $("#tab");
   const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
   await (pages[tab] || overviewTab)(el, e);

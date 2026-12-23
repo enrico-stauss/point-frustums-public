@@ -356,7 +356,7 @@ impl App {
             (status == Status::Failed).then(|| {
             e.metrics_db
                 .as_deref()
-                .and_then(|p| metrics::open(Path::new(p)).ok())
+                .and_then(|p| metrics::open_known(Path::new(p)).ok())
                 .and_then(|c| metrics::events(&c).ok())
                 .and_then(|ev| ev.into_iter().rev().find(|x| x.kind == "exception"))
                 .and_then(|x| x.data.and_then(|d| d.get("message").and_then(Value::as_str).map(String::from)))
@@ -590,7 +590,8 @@ impl App {
         self.progress_at(e, alive, now())
     }
 
-    /// From the run's `metrics.db` in its local mirror (synced by its executor), for every executor
+    /// From the run's `metrics.db` in its local mirror (synced by its executor), for every executor. None without a
+    /// store or for one of a newer expmgr (the reason is the experiment's `metrics_error`); no status follows from it
     pub(super) fn progress_at(&self, e: &Experiment, alive: Option<bool>, at: f64) -> Option<metrics::Progress> {
         let path = e.metrics_db.as_deref()?;
         let mtime = |p: &str| {
@@ -616,7 +617,7 @@ impl App {
                 }
             }
         }
-        let conn = metrics::open(Path::new(path)).ok()?;
+        let conn = metrics::open_known(Path::new(path)).ok()?;
         let p = metrics::progress(&conn, alive, at).ok()?;
         self.progress_cache
             .lock()
@@ -706,6 +707,33 @@ mod tests {
         assert_eq!(app.progress_at(&e, Some(false), t0 + 1.0).unwrap().phase, "unknown");
         assert_eq!(app.progress_at(&e, Some(false), t0 + 1000.0).unwrap().phase, "unknown");
         assert_eq!(app.progress_cache.lock().unwrap()[e.metrics_db.as_deref().unwrap()].cached_at, t0 + 1.0);
+    }
+
+    /// After a rollback, a run that a newer expmgr started ends as its own record and exit code say, though its store
+    /// is of a version this server does not show
+    #[test]
+    fn a_newer_store_does_not_change_how_a_run_ends() {
+        let (_dir, app) = test_app();
+        for (name, recorded, code, status, error) in [
+            ("g/finished", "finished", Some(0), Status::Finished, None),
+            ("g/failed", "failed", Some(1), Status::Failed, Some("the last line")),
+            ("g/killed", "running", None, Status::Interrupted, Some("interrupted")),
+        ] {
+            let run_dir = app.settings.experiment_dir(name).join("run");
+            write_metrics_db(&run_dir.join("metrics.db"), recorded, now());
+            let store = rusqlite::Connection::open(run_dir.join("metrics.db")).unwrap();
+            // Its events are not the ones this server knows
+            store.execute_batch("INSERT INTO meta VALUES ('schema_version', '99');
+                INSERT INTO events VALUES (1, 'exception', NULL, NULL, '{\"message\": \"misread\"}');").unwrap();
+            std::fs::write(run_log(&run_dir), "the last line\n").unwrap();
+            app.db().insert_managed(name, "c.yaml", "", None, "main", "exp/x", "/w", run_dir.to_str().unwrap(), &json!({})).unwrap();
+            app.db().set_status(name, Status::Running).unwrap();
+            assert!(app.progress(&app.get(name).unwrap(), Some(true)).is_none(), "{name}");
+            app.finalize(name, code).unwrap();
+            let e = app.get(name).unwrap();
+            assert_eq!(e.status, status, "{name}");
+            assert!(e.error.as_deref().unwrap_or("").contains(error.unwrap_or("")) && e.error.is_some() == error.is_some(), "{name}: {:?}", e.error);
+        }
     }
 
     #[test]

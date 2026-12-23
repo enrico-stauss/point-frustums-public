@@ -2,13 +2,14 @@
 
 use super::*;
 
-fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
+/// The metrics store of an experiment, None if it has none yet
+fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
     let e = app.get(name)?;
-    let path = e.metrics_db.ok_or_else(|| anyhow::anyhow!("no metrics store"))?;
-    if !Path::new(&path).exists() {
-        anyhow::bail!("no metrics yet");
-    }
-    metrics::open(Path::new(&path))
+    e.metrics_db.as_deref().map(Path::new).filter(|p| p.exists()).map(metrics::open_known).transpose()
+}
+
+fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
+    store_if_any(app, name)?.ok_or_else(|| anyhow::anyhow!("no metrics yet"))
 }
 
 pub(super) async fn tags(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
@@ -68,9 +69,7 @@ pub(super) async fn events(State(app): S, UrlPath((g, n)): UrlPath<(String, Stri
 
 pub(super) async fn pointclouds(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let list = blocking(move || {
-        let name = format!("{g}/{n}");
-        app.get(&name)?; // an unknown experiment is a 404; one without a store yet has none
-        let Ok(conn) = store(&app, &name) else { return Ok(json!([])) };
+        let Some(conn) = store_if_any(&app, &format!("{g}/{n}"))? else { return Ok(json!([])) };
         Ok(serde_json::to_value(metrics::pointclouds(&conn)?)?)
     });
     Ok(Json(list.await?))
@@ -98,9 +97,7 @@ pub(super) async fn pointcloud_boxes(State(app): S, UrlPath((g, n, id)): UrlPath
 
 pub(super) async fn images(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
     let list = blocking(move || {
-        let name = format!("{g}/{n}");
-        app.get(&name)?; // an unknown experiment is a 404; one without a store yet has none
-        let Ok(conn) = store(&app, &name) else { return Ok(json!([])) };
+        let Some(conn) = store_if_any(&app, &format!("{g}/{n}"))? else { return Ok(json!([])) };
         Ok(serde_json::to_value(metrics::images(&conn)?)?)
     });
     Ok(Json(list.await?))
@@ -117,19 +114,13 @@ pub(super) struct PointcloudsDelete {
     tag: String,
 }
 
-/// The metrics store of an experiment, writable
-fn metrics_rw(app: &App, g: &str, n: &str) -> anyhow::Result<rusqlite::Connection> {
-    let e = app.get(&format!("{g}/{n}"))?;
-    metrics::open(Path::new(e.metrics_db.as_deref().ok_or_else(|| anyhow::anyhow!("no metrics store"))?))
-}
-
 pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
-    let deleted = blocking(move || metrics::delete_pointclouds(&metrics_rw(&app, &g, &n)?, Some(id), None)).await?;
+    let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, Some(id), None)).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
 
 pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
-    let deleted = blocking(move || metrics::delete_pointclouds(&metrics_rw(&app, &g, &n)?, None, Some(&q.tag))).await?;
+    let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, None, Some(&q.tag))).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
 

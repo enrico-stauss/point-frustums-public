@@ -113,6 +113,7 @@ pub fn device_label(user_agent: &str) -> String {
 }
 
 impl Auth {
+    /// A second connection to the central database, after `Db::open` checked its version and migrated it
     pub fn open(db_path: &Path) -> Result<Self> {
         let conn = Connection::open(db_path).with_context(|| format!("open {db_path:?}"))?;
         conn.pragma_update(None, "busy_timeout", 10000)?;

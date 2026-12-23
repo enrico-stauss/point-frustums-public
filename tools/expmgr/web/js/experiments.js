@@ -113,6 +113,11 @@ export function progressBlock(e) {
     </div>`;
 }
 
+/* Why a run with a metrics store shows no progress and metrics (the store of a newer expmgr, an unreadable file) */
+export function metricsErrorNote(e) {
+  return e.metrics_error ? `<div class="msg warn small"><b>Metrics not shown:</b> ${esc(e.metrics_error)}</div>` : "";
+}
+
 export function metricLine(e) {
   const s = e.summary || {};
   const parts = summaryDefs().filter((d) => s[d.key]).map((d) => `${esc(summaryLabel(d))} <b class="num">${num(s[d.key].last, d.digits)}</b>`);
@@ -124,7 +129,7 @@ export function runningCard(e) {
   return `<div class="card exp-card">
     <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
     ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
-    ${unreachableNote(e)}${progressBlock(e)}${metricLine(e)}</div>`;
+    ${unreachableNote(e)}${metricsErrorNote(e) || progressBlock(e) + metricLine(e)}</div>`;
 }
 
 export function queueItem(e, i, hosts = []) {

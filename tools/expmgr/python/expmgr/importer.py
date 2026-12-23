@@ -17,16 +17,18 @@ directories of training_logs it imports into which group, and the `code-*` workt
 """
 
 import argparse
+import contextlib
 import glob
 import json
 import math
 import os
+import sqlite3
 import sys
 import time
 
 import yaml
 
-from .store import MetricsStore
+from .store import MetricsStore, refuse_newer
 
 MAX_IMAGES_PER_TAG = 30
 # Scalars logged once per validation (expmgr passes the tags of the manifest's [[summary]])
@@ -82,6 +84,11 @@ def steps_per_epoch(config: dict, repo: str) -> int | None:
 def import_run(name: str, versions: list[str], out_dir: str, repo: str, val_tags=VAL_TAGS) -> dict:
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator  # pylint: disable=C0415
 
+    final = os.path.join(out_dir, name, "metrics.db")
+    if os.path.exists(final):
+        # Replacing the import of a newer expmgr would lose the frames rendered into it, whose table may differ
+        with contextlib.closing(sqlite3.connect(final)) as db:
+            refuse_newer(db, final)
     accs = []
     for version in versions:
         acc = EventAccumulator(version, size_guidance={"scalars": 0, "images": MAX_IMAGES_PER_TAG, "tensors": 1})
@@ -92,7 +99,6 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str, val_tags
     tags = sorted(set().union(*(acc.Tags()["scalars"] for acc in accs)))
 
     os.makedirs(os.path.join(out_dir, name), exist_ok=True)
-    final = os.path.join(out_dir, name, "metrics.db")
     tmp = f"{final}.{os.getpid()}.tmp"  # per process: a concurrent import of the same run must not share it
     for path in (tmp, tmp + "-wal", tmp + "-shm"):
         if os.path.exists(path):
