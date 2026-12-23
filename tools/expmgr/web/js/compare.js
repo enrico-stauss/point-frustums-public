@@ -26,9 +26,9 @@ export async function comparePage(main, query) {
   const st = { x: "epoch", smooth: 0.6, robust: true };
   main.innerHTML = `
     <div class="row section"><h1 class="grow">Compare</h1></div>
-    <div class="grid2 section" style="grid-template-columns: minmax(260px, 340px) 1fr">
+    <div class="grid2 cmp-grid section">
       <div class="card"><h3>Experiments</h3><input id="c-filter" placeholder="Filter…" style="width:100%;margin-bottom:6px">
-        <div class="multi grouped" id="c-list" style="max-height:340px">${compareList(all, names)}</div></div>
+        <div class="multi grouped" id="c-list">${compareList(all, names)}</div></div>
       <div class="card" style="padding:0" id="c-table"></div></div>
     <div id="c-env"></div>
     <div class="row section">
@@ -52,7 +52,7 @@ export async function comparePage(main, query) {
     $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th>${summaryDefs().map((d, k) => `<th class="n">${esc(summaryLabel(d))}</th>${k ? "" : `<th class="n">best</th>`}`).join("")}</tr></thead><tbody>
       ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a>${x.metrics_error ? ` <span class="badge stalled" title="${esc(x.metrics_error)}">metrics not shown</span>` : ""}</td><td>${badge(phaseOf(x))}</td>
         <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
-        ${summaryDefs().map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
+        ${summaryDefs().map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments in the list.</div>`;
     const environment = await environmentNotice(sel.map((x) => x.name));
     if (my !== token) return;
     $("#c-env").innerHTML = environment;
