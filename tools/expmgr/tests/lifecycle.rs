@@ -3145,6 +3145,8 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     assert_eq!(e["executor_state"], json!({"executor": "elsewhere", "started": 1.0, "slurm_job": 77}));
     wait_until("polled and synced", async || far.called("poll") > 0 && far.called("sync") > 0).await;
 
+    // The tick lists after its sync: until then a read may get the empty listing from before the launch
+    wait_until("listed", async || h.get("/api/experiments/g/r/checkpoints").await != json!([])).await;
     let ckpts = h.get("/api/experiments/g/r/checkpoints").await;
     let listed = json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true, "where": "local", "pulling": false}]);
     assert_eq!(ckpts, listed);
