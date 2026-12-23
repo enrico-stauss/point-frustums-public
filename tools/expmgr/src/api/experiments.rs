@@ -161,6 +161,8 @@ pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
         crate::app::check_policies(&merged).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
         set.push(("options", merged.to_string().into()));
     }
+    // No move while it is being deleted under its present id
+    let _busy = body.group.is_some().then(|| app.mark_busy(&name)).transpose()?;
     app.db().update(&name, &set)?;
     let mut id = name.clone();
     if let Some(group) = body.group {

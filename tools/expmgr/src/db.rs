@@ -1046,13 +1046,15 @@ impl Db {
         Ok(())
     }
 
-    /// Jobs left running by a previous server process that ran inside it: they can never finish. Detached jobs that
+    /// Jobs left running by a previous server process that ran inside it: they can never finish, except a group's
+    /// deletion, which goes on from its intent (`App::resume_group_deletions`). Detached jobs that
     /// wait for their slot or run are kept: the job runner adopts them, also one that was being started (see
     /// `App::recover_jobs`)
     pub fn fail_orphaned_jobs(&self) -> Result<()> {
         self.conn.execute(
             "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' \
-             WHERE status = 'running' AND spec IS NULL",
+             WHERE status = 'running' AND spec IS NULL AND id NOT IN \
+             (SELECT value ->> 'job' FROM state WHERE key GLOB 'delete_group:*' AND value ->> 'job' IS NOT NULL)",
             [now()],
         )?;
         Ok(())
