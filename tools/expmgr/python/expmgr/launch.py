@@ -18,7 +18,8 @@ Resume (EXPMGR_RESUME=<checkpoint>, set by the server's Resume): the newest chec
 loads (a crash can leave the last one written half) is passed as `ckpt_path`; the loggers continue in the version
 directory of the checkpoint (so checkpoints keep replacing each other there and TensorBoard drops the events after it)
 and what the metrics store holds after the checkpoint's step is deleted, since those steps run again (the analogue of
-TensorBoard's purge_step; for an ExpmgrLogger configured with a store of its own path too).
+TensorBoard's purge_step; for an ExpmgrLogger configured with a store of its own path too). The loggers of external
+services (W&B, MLflow) continue their run by its recorded id (see external_runs.py).
 
 DDP: Lightning starts the ranks > 0 by running this module again (LOCAL_RANK set). Only the global rank 0 writes the
 run's records (launch meta, the resume truncation, the exit status); the other ranks only train.
@@ -35,7 +36,7 @@ import time
 
 from pytorch_lightning.cli import LightningCLI, SaveConfigCallback
 
-from . import interrupt_on_break
+from . import external_runs, interrupt_on_break
 from .lightning import ExpmgrCallback, ExpmgrLogger
 from .store import MetricsStore
 
@@ -71,14 +72,18 @@ def config_args(argv: list[str]) -> list[str]:
     return paths
 
 
+def configured_loggers(config) -> list:
+    """The entries of trainer.logger (none for Lightning's default logger)"""
+    loggers = config.trainer.logger
+    if loggers is None or isinstance(loggers, bool):
+        return []
+    return loggers if isinstance(loggers, list) else [loggers]
+
+
 def redirect_outputs(config, directory: str) -> None:
     """Point trainer.default_root_dir and every configured logger's save_dir into the run directory"""
-    trainer = config.trainer
-    trainer.default_root_dir = directory
-    loggers = trainer.logger
-    if loggers is None or isinstance(loggers, bool):
-        return
-    for logger in loggers if isinstance(loggers, list) else [loggers]:
+    config.trainer.default_root_dir = directory
+    for logger in configured_loggers(config):
         init_args = getattr(logger, "init_args", None)
         if init_args is not None and "save_dir" in init_args:
             init_args.save_dir = directory
@@ -106,21 +111,20 @@ def resume_checkpoint(path: str) -> dict:
 
 
 def continue_in(config, resume: dict) -> None:
-    """Resume from the checkpoint, logging into its version directory"""
+    """Resume from the checkpoint; the loggers with version directories go on in the checkpoint's"""
     config.ckpt_path = resume["path"]
-    loggers = config.trainer.logger
-    if loggers is None or isinstance(loggers, bool) or resume["version"] is None:
+    if resume["version"] is None:
         return
-    for logger in loggers if isinstance(loggers, list) else [loggers]:
+    for logger in configured_loggers(config):
+        names = external_runs.class_names(external_runs.configured_class(logger))
         init_args = getattr(logger, "init_args", None)
-        if init_args is None or "version" not in init_args:
+        if not names & external_runs.VERSIONED or init_args is None or "version" not in init_args:
             continue
         init_args.version = resume["version"]
-        class_path = str(getattr(logger, "class_path", ""))
-        if class_path.endswith("TensorBoardLogger"):
+        if "TensorBoardLogger" in names and "purge_step" in init_args:
             # Events after the checkpoint are logged again (the checkpoint's own step keeps its validation)
             init_args.purge_step = resume["step"] + 1
-        elif class_path.endswith(("ExpmgrLogger", "SQLiteLogger")):
+        elif "ExpmgrLogger" in names:
             # main() truncates the run's store; a store elsewhere is truncated here
             path = init_args.get("path")
             if path and is_global_zero() and os.path.abspath(path) != os.path.abspath(db_path()):
@@ -158,12 +162,16 @@ class _LogDirView:
 
 class ExpmgrCLI(LightningCLI):
     resume: dict | None = None
+    record_external_runs: external_runs.RecordExternalRuns | None = None
 
     def before_instantiate_classes(self) -> None:
         config = self.config[self.subcommand] if self.subcommand else self.config
         redirect_outputs(config, run_dir())
         if self.resume is not None:
             continue_in(config, self.resume)
+        self.record_external_runs = external_runs.prepare(configured_loggers(config), db_path(), run_dir(),
+                                                          resumed=self.resume is not None,
+                                                          global_zero=is_global_zero())  # fmt: skip
 
     def instantiate_trainer(self, **kwargs):
         trainer = super().instantiate_trainer(**kwargs)
@@ -178,6 +186,8 @@ class ExpmgrCLI(LightningCLI):
         if not any(isinstance(cb, ExpmgrCallback) for cb in trainer.callbacks):
             # The store comes from the ExpmgrLogger (in setup)
             trainer.callbacks.append(ExpmgrCallback(heartbeat_secs=float(os.environ.get("EXPMGR_HEARTBEAT_SECS", "5"))))
+        if self.record_external_runs is not None:
+            trainer.callbacks.append(self.record_external_runs)
         return trainer
 
 
