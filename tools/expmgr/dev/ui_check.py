@@ -168,6 +168,10 @@ def main() -> int:
                         "eval": "'differences: ' + [...document.querySelectorAll('.delta')].map((d) => d.innerText + ' ' + d.classList[1]).join('; ')"
                     }
                 )
+            if label in ("compare", "overview"):
+                # What the page says about the environments the runs trained in, for the caller to check
+                box = "#c-env" if label == "compare" else "#environment"
+                steps.append({"eval": f"'environment on {label}: ' + document.querySelector('{box}')?.innerText"})
             if label == "duel":
                 # The duel's warnings (two ledgers that differ in data, rule or classes), for the caller to check
                 steps.append(

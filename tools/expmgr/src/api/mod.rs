@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, CreateRequest};
 use crate::db::{Experiment, Status};
-use crate::{git, metrics, procs};
+use crate::{environment, git, metrics, procs};
 
 mod assets;
 mod access;
@@ -130,6 +130,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/refs", get(refs))
         .route("/config-files", get(config_files))
         .route("/compare", get(compare))
+        .route("/environments", get(environments))
         .route("/pair", post(pair))
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", axum::routing::delete(revoke))
