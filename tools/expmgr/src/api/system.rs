@@ -172,3 +172,29 @@ pub(super) async fn config_tree(State(app): S, Json(b): Json<TreeBody>) -> ApiRe
     let tree = crate::configtree::tree(&this, other.as_ref());
     Ok(Json(json!({"tree": tree, "against": b.against})))
 }
+
+#[derive(Deserialize)]
+pub(super) struct TableQuery {
+    names: String,
+}
+
+/// The keys in which the configs of several experiments differ; a config that cannot be read is left out and named with
+/// the reason in `errors`
+pub(super) async fn config_table(State(app): S, Query(q): Query<TableQuery>) -> ApiResult<Json<Value>> {
+    let out = blocking(move || {
+        let (mut configs, mut errors) = (vec![], serde_json::Map::new());
+        for name in q.names.split(',').filter(|n| !n.is_empty()) {
+            // An imported run from before the record has an empty one
+            let config = app.read_config(name).and_then(|text| {
+                anyhow::ensure!(!text.trim().is_empty(), "no config is recorded for this run");
+                crate::configtree::parse(&text)
+            });
+            match config {
+                Ok(config) => configs.push((name.to_string(), config)),
+                Err(e) => drop(errors.insert(name.into(), json!(format!("{e:#}")))),
+            }
+        }
+        Ok(json!({"rows": crate::configtree::table(&configs), "errors": errors}))
+    });
+    Ok(Json(out.await?))
+}
