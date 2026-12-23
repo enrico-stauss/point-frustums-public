@@ -326,6 +326,15 @@ hints of the constructors (dataclasses included) and reads their docstrings (reS
 comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
 resolved onto the base config (not saved until Save), to refine from there.
 
+## Compare and the running experiments
+
+The header shows the names of the running experiments; names that do not fit pass from right to left (they pause under
+the pointer and with the keyboard focus; with reduced motion they are scrolled by hand). A click opens
+`#/compare?running`: the Compare page with every running experiment selected. Other experiments are added or removed in
+the list, up to 8; the address keeps the selection and the tab. **Overview** has a card per run (status, progress, ETA,
+host, key metrics; refreshed every 5 s), **Metrics** the table of the key metrics and the overlaid charts, **Config** the
+keys in which the configs differ, one column per run.
+
 ## Rendering from checkpoints
 
 Point clouds with targets and detections can be rendered from any checkpoint (CPU, so that it does not compete with a
@@ -707,6 +716,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved) |
 | GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
 | POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
+| GET | `/config-table` | `?names=a,b`: the keys in which these configs differ, `{rows: [{path, values: {ID: value}}], errors: {ID: reason}}` (an experiment without the key is missing in `values`, one whose config cannot be read is in `errors`) |
 | GET | `/ledgers` | the ledgers of all experiments |
 | GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
 | GET, POST | `/groups` | groups / `{name, description?}` |
@@ -749,7 +759,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)

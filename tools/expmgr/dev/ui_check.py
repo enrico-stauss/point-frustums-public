@@ -147,6 +147,47 @@ CODE_CHOICE = """((prefix) => {
 })"""
 
 
+# The running experiments in the header (names: theirs): one link that names each once for a screen reader, in a pane
+# that ends on the screen. Names wider than the pane move, and a refresh of the header does not start them over. With
+# reduced motion (set on Windows servers) they rest and the pane scrolls
+TICKER = """(async (names) => {
+  const links = document.querySelectorAll('#sched a'), pane = links[0];
+  if (links.length !== 1 || pane.getAttribute('href') !== '#/compare?running') throw new Error('not one link to the running view');
+  const [read, copy] = pane.querySelectorAll('.ticker-track > span');
+  if (read?.textContent !== names.join(' · ') || !copy?.ariaHidden) throw new Error('names: ' + read?.textContent);
+  const r = pane.getBoundingClientRect();
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (r.left < 0 || r.right > innerWidth || getComputedStyle(pane).overflowX !== (still ? 'auto' : 'hidden')) throw new Error('the pane is not bounded');
+  const wide = read.offsetWidth > pane.clientWidth, [loop] = pane.getAnimations({ subtree: true });
+  if ((wide && !still) !== !!loop) throw new Error(loop ? 'names that fit, or with reduced motion, move' : 'cut off names rest');
+  if (loop) {
+    const speed = (read.offsetWidth + 40) / loop.effect.getComputedTiming().duration * 1000;
+    if (Math.abs(speed - 45) > 1) throw new Error('the names move at ' + speed + ' px/s');
+    const before = loop.currentTime;
+    await (await import('/js/main.js')).refreshSched();
+    const [after] = pane.getAnimations({ subtree: true });
+    if (!pane.isConnected || after !== loop || !(after.currentTime >= before)) throw new Error('a refresh starts the names over');
+  }
+  return 'ticker: ' + (loop ? 'moves' : wide ? 'scrolls' : 'rests');
+})(%s)"""
+
+# The view of the running experiments (names: theirs): a card for each; another run is added to them, the selection
+# goes into the address and stays over a refresh (every 5 s)
+RUNNING_VIEW = """(async (names) => {
+  const cards = () => [...document.querySelectorAll('#c-side .exp-card')].map((c) => c.dataset.name);
+  const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  if (!same(cards(), names)) throw new Error('cards: ' + cards());
+  const other = document.querySelector('#c-list input:not(:checked)');
+  if (!other) throw new Error('no experiment left to select');
+  other.click();
+  await new Promise((done) => setTimeout(done, 5500));
+  const all = [...names, other.value];
+  if (!same(cards(), all) || !other.checked) throw new Error('cards with ' + other.value + ': ' + cards());
+  if (!same((new URLSearchParams(location.hash.split('?')[1]).get('names') || '').split(','), all)) throw new Error('address: ' + location.hash);
+  return 'running view: ' + document.querySelector('#c-tabs .active').innerText + ', ' + names.length + ' running';
+})(%s)"""
+
+
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
@@ -162,6 +203,7 @@ def main() -> int:
     kinds = call("/job-kinds")
     datasets = [d["id"] for d in call("/datasets") if d.get("locations") is not None]
     names = [e["name"] for e in experiments]
+    active = call("/system")["active"]
     # Runs with a value of any key metric of the project
     with_metrics = [e["name"] for e in experiments if e.get("summary")]
     pc = sys.argv[4] if len(sys.argv) > 4 else (names[0] if names else None)
@@ -170,6 +212,9 @@ def main() -> int:
         ("hosts", "#/hosts"),
         ("system", "#/system"),
         ("compare", "#/compare?names=" + ",".join(with_metrics[:3])),
+        ("compare-overview", "#/compare?names=" + ",".join(with_metrics[:3]) + "&tab=overview"),
+        ("compare-config", "#/compare?names=" + ",".join(with_metrics[:3]) + "&tab=config"),
+        ("running", "#/compare?running"),
     ]
     pages += [("data", "#/data")] + [(f"data-{i}", f"#/data/{d}") for i, d in enumerate(datasets)]
     if names:
@@ -200,6 +245,14 @@ def main() -> int:
                         "eval": "'differences: ' + [...document.querySelectorAll('.delta')].map((d) => d.innerText + ' ' + d.classList[1]).join('; ')"
                     }
                 )
+            if label == "list" and active:
+                steps.append({"eval": TICKER % json.dumps(active)})
+            if label == "running":
+                steps.append({"eval": RUNNING_VIEW % json.dumps(active)})
+                steps.append({"shot": os.path.join(out, f"{device}-running-added.png")})
+            if label == "compare-config":
+                # The keys that differ, for the caller to check
+                steps.append({"eval": "'config table: ' + document.querySelector('#c-side').innerText"})
             if label in ("compare", "overview"):
                 # What the page says about the environments the runs trained in, for the caller to check
                 box = "#c-env" if label == "compare" else "#environment"
