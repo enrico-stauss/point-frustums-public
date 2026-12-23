@@ -122,6 +122,45 @@ def test_lost_process_and_reboot_are_not_alive(tmp_path):
     }  # fmt: skip
 
 
+# No system gives a process an id this high
+NO_PID = 2**31 - 1
+
+
+def ended_run(tmp_path, name: str, **record) -> str:
+    """The directory of a run whose process ended without an exit record so far"""
+    run = tmp_path / name
+    run.mkdir()
+    text = json.dumps({"pid": NO_PID, "boot_id": remote.boot_id(), **record})
+    (run / remote.RECORD).write_text(text, encoding="utf-8")
+    return str(run)
+
+
+def test_a_process_that_just_ended_is_not_lost(tmp_path):
+    """Ensure that a status between the end of a training and its exit record waits for the record."""
+    code = "import json, sys, time; time.sleep(0.5); json.dump({'exit_code': 0}, open(sys.argv[1], 'w'))"
+    with subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "run" / remote.EXIT)]) as supervisor:
+        d = remote.dir_status(ended_run(tmp_path, "run", supervisor=supervisor.pid), remote.boot_id())
+    assert (d["alive"], d["exit_code"]) == (False, 0)
+
+
+@pytest.mark.parametrize("record", [{"supervisor": NO_PID}, {}], ids=["killed", "of-an-older-expmgr"])
+def test_no_exit_record_is_awaited_without_a_supervisor(tmp_path, record):
+    """Ensure that a status does not wait if nothing is left that could write the exit record."""
+    run, asked = ended_run(tmp_path, "run", **record), time.monotonic()
+    d = remote.dir_status(run, remote.boot_id())
+    assert (d["alive"], d["exit_code"]) == (False, None) and time.monotonic() - asked < remote.EXIT_WAIT_S / 2
+
+
+def test_the_wait_for_exit_records_ends(tmp_path, monkeypatch):
+    """Ensure that supervisors that live on without writing (here: this process) delay a status once, not per run."""
+    monkeypatch.setattr(remote, "EXIT_WAIT_S", 1.0)
+    runs = [ended_run(tmp_path, name, supervisor=os.getpid()) for name in ("a", "b", "c")]
+    asked = time.monotonic()
+    dirs = remote.status(runs, None)["dirs"]
+    assert [(d["alive"], d["exit_code"]) for d in dirs.values()] == [(False, None)] * 3
+    assert 1.0 <= time.monotonic() - asked < 2.5
+
+
 def test_status_reads_the_store(tmp_path):
     run = tmp_path / "run"
     store = MetricsStore(str(run / "metrics.db"), flush_secs=0)

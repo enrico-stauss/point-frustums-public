@@ -41,6 +41,8 @@ import time
 
 RECORD = ".expmgr-launch.json"
 EXIT = ".exit"
+# How long a status waits, for all runs together, for the exit records of processes that have just ended
+EXIT_WAIT_S = 5.0
 # Names the scope (its key) of the R2 credentials a run uses, so that the server renews only those
 R2_SCOPE = ".expmgr-r2-scope"
 # How long the files of an expired scope stay before they are deleted
@@ -235,15 +237,27 @@ def _size(path: str) -> int:
         return 0
 
 
-def dir_status(directory: str, boot: str | None) -> dict:
+def _run_state(directory: str, record: dict | None, boot: str | None, until: float) -> tuple[bool, dict | None]:
+    """Whether a launched run is alive, and its exit record. The supervisor writes that record a moment after the
+    process is gone: it is waited for while the supervisor lives (at most `until`), else a finished run would look like a
+    lost one"""
+    file = os.path.join(directory, EXIT)
+    if not record or not same_boot(record.get("boot_id"), boot):
+        return False, _read_json(file)
+    while True:
+        # In this order: a record written after the process ended is seen, one that a dead supervisor wrote too
+        alive = _pid_alive(int(record.get("pid") or 0))
+        writing = _pid_alive(int(record.get("supervisor") or 0))
+        ended = _read_json(file)
+        if ended is not None or alive or not writing or time.monotonic() >= until:
+            return alive and ended is None, ended
+        time.sleep(0.02)
+
+
+def dir_status(directory: str, boot: str | None, until: float | None = None) -> dict:
+    """The state of a run directory; `until` (time.monotonic): see `_run_state`, by default EXIT_WAIT_S from now"""
     record = _read_json(os.path.join(directory, RECORD))
-    ended = _read_json(os.path.join(directory, EXIT))
-    alive = (
-        bool(record)
-        and ended is None
-        and same_boot(record.get("boot_id"), boot)
-        and _pid_alive(int(record.get("pid") or 0))
-    )
+    alive, ended = _run_state(directory, record, boot, time.monotonic() + EXIT_WAIT_S if until is None else until)
     log = record.get("log") if record else None
     db = os.path.join(directory, "metrics.db")
     # A WAL database changes in its -wal file until a checkpoint
@@ -328,11 +342,12 @@ def status(dirs: list[str], disk: str | None, polled: str | None = None, scope_d
     boot = boot_id()
     if polled:
         _touch(polled)
+    until = time.monotonic() + EXIT_WAIT_S
     return {
         "boot_id": boot,
         "disk_free": shutil.disk_usage(disk or (dirs[0] if dirs and os.path.isdir(dirs[0]) else ".")).free,
         "gpus": gpus(),
-        "dirs": {d: dir_status(d, boot) for d in dirs},
+        "dirs": {d: dir_status(d, boot, until) for d in dirs},
         "scopes": scopes(scope_dir),
     }
 
