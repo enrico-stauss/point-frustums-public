@@ -6,6 +6,7 @@ import { environmentNotice } from "./environment.js";
 import { isRunning } from "./experiments.js";
 import { setLastHash } from "./main.js";
 import { fillCharts, groupTags } from "./metrics.js";
+import { xAxisHtml } from "./xaxis.js";
 
 // --- compare ------------------------------------------------------------------------------------------------------------
 export const CMP_CLOSED = () => new Set(JSON.parse(localStorage.getItem("cmpClosed") || "[]"));
@@ -131,7 +132,7 @@ function metricsTab(side, cmp, below) {
   side.style.padding = 0;
   below.innerHTML = `<div id="c-env"></div>
     <div class="row section">
-      <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
+      ${xAxisHtml(st.x)}
       <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
       <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
       <span class="grow"></span><span class="small faint">Drag over a chart to zoom, double-click to reset</span>

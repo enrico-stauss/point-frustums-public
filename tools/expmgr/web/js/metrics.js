@@ -2,6 +2,7 @@
 import { $, api, color, enc, ep, esc, every, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { panel } from "./data.js";
 import { ERR } from "./experiment.js";
+import { noteTimes, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
 
 export function chartHelp(title) {
   let m;
@@ -78,11 +79,16 @@ export function groupTags(tags) {
   return { key, groups, classes, has: (t) => set.has(t) };
 }
 
+/* One stored point per step that any of the series has, those without a place on the x axis left out (point: xPoint) */
+function stepRows(series, point) {
+  return [...new Map(series.flat().map((p) => [p[0], p])).values()].filter((p) => point(p)).sort((a, b) => a[0] - b[0]);
+}
+
 /* The share of the positives per featuremap level from the cumulative counters (a counter restarts at 0 when a
    run is resumed): per logged interval, the increment of each level over the sum of the increments */
-export function levelShares(c, d, x) {
+export function levelShares(c, d, point) {
   const levels = c.tags.map(({ tag, split }) => ({ split, pts: d.series[tag] || [] }));
-  const steps = [...new Set(levels.flatMap((l) => l.pts.map((p) => p[0])))].sort((a, b) => a - b);
+  const rows = stepRows(levels.map((l) => l.pts), point);
   const incr = levels.map((l) => {
     const out = new Map();
     let prev = null;
@@ -93,22 +99,22 @@ export function levelShares(c, d, x) {
     }
     return out;
   });
-  const total = steps.map((s) => incr.reduce((a, m) => a + (m.get(s) || 0), 0));
+  const total = rows.map(([s]) => incr.reduce((a, m) => a + (m.get(s) || 0), 0));
   return levels.map((l, k) => ({
     split: l.split,
-    points: steps.map((s, i) => [x(s), total[i] > 0 && incr[k].has(s) ? incr[k].get(s) / total[i] : null]).filter((p, i) => i > 0 || total.length === 1),
+    points: rows.map((p, i) => point(p, total[i] > 0 && incr[k].has(p[0]) ? incr[k].get(p[0]) / total[i] : null)).filter((p, i) => i > 0 || total.length === 1),
   }));
 }
 
 /* Per-class shares stacked to 100 %: the 7 classes with the largest mean share get a color each, the rest is
    folded into "other" (itemized in the tooltip) */
-export function stackSeries(c, d, x) {
+export function stackSeries(c, d, point) {
   const classes = c.tags.map(({ tag, split }) => ({ label: split.replace(/_/g, " "), pts: d.series[tag] || [] })).filter((k) => k.pts.length);
   if (!classes.length) return [];
-  const steps = [...new Set(classes.flatMap((k) => k.pts.map((p) => p[0])))].sort((a, b) => a - b);
+  const rows = stepRows(classes.map((k) => k.pts), point);
   const aligned = classes.map((k) => {
     const m = new Map(k.pts.map((p) => [p[0], p[2]]));
-    return { label: k.label, points: steps.map((s) => [x(s), m.get(s) ?? null]) };
+    return { label: k.label, points: rows.map((p) => point(p, m.get(p[0]) ?? null)) };
   });
   const mean = (k) => { const v = k.points.map((p) => p[1]).filter((v) => v !== null); return v.reduce((a, b) => a + b, 0) / (v.length || 1); };
   aligned.sort((a, b) => mean(b) - mean(a));
@@ -118,7 +124,7 @@ export function stackSeries(c, d, x) {
     const rest = aligned.slice(7);
     series.push({
       label: "other", color: getComputedStyle(document.documentElement).getPropertyValue("--ink-3").trim(), members: rest,
-      points: steps.map((s, i) => [x(s), rest.reduce((a, k) => a + (k.points[i][1] || 0), 0)]),
+      points: rows.map((p, i) => point(p, rest.reduce((a, k) => a + (k.points[i][1] || 0), 0))),
     });
   }
   return series;
@@ -127,18 +133,18 @@ export function stackSeries(c, d, x) {
 export const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
 
 /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
-   added to `instances` (destroyed by the caller). st: {x: epoch|step, smooth, robust, log?: {chart key: true},
+   added to `instances` (destroyed by the caller). st: {x: epoch|step|time, smooth, robust, log?: {chart key: true},
    setLog?: (chart key, on) => … (keeps the log scale of a chart for other run sets and x axes)} */
 export async function fillCharts(container, charts, names, st, instances) {
   const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
-  const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}`);
+  const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}${st.x === "time" ? "&time=true" : ""}`);
+  noteTimes(st.x, data);
   // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
   //   position; charts that are gone are removed at the end
   const oldCards = new Map([...container.querySelectorAll(".chart-card")].map((card) => [card.dataset.title, card]));
   const made = [];
   // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
   const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
-  const xOf = (d) => (s) => (st.x === "epoch" && d.steps_per_epoch ? s / d.steps_per_epoch : s);
   // Cards are moved only if they are out of order: moving a node (e.g. under the pointer or with focus) can make the
   //   browser lose its scroll anchor and jump
   let pos = 0;
@@ -177,16 +183,16 @@ export async function fillCharts(container, charts, names, st, instances) {
       names.forEach((n) => {
         const d = data[n];
         if (!d) return;
-        const series = stackSeries(c, d, xOf(d));
+        const series = stackSeries(c, d, xPoint(d, st.x));
         if (!series.length) return;
         const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
-        chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${st.x}`) });
+        chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, ...xOptions(st.x), stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${st.x}`) });
       });
       continue;
     }
     if (c.kind === "levels") {
-      const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xOf(data[n])) : []));
-      const opts = { yFormat: pct, xLabel: st.x === "epoch" ? "epoch" : "step", robust: false, sync: key(`zoom|${st.x}`) };
+      const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xPoint(data[n], st.x)) : []));
+      const opts = { yFormat: pct, ...xOptions(st.x), robust: false, sync: key(`zoom|${st.x}`) };
       const show = (card, series) => {
         chartIn(card, { ...opts, ...logOf(`${c.key}|${card.dataset.title}`), series, stateKey: key(`${c.key}|${card.dataset.title}`) });
       };
@@ -213,11 +219,11 @@ export async function fillCharts(container, charts, names, st, instances) {
     names.forEach((n, ni) => {
       const d = data[n];
       if (!d) return;
-      const spe = d.steps_per_epoch;
+      const point = xPoint(d, st.x);
       for (const { tag, split } of c.tags) {
         const raw = d.series[tag];
         if (!raw || !raw.length) continue;
-        let pts = raw.map(([s, , v]) => [st.x === "epoch" && spe ? s / spe : s, v]);
+        let pts = raw.map((p) => point(p, p[2])).filter(Boolean);
         // train / step: the noisy per-step curve; val / epoch: the evaluation or epoch aggregate
         const thin = split === "train" || split === "step";
         if (thin) pts = Charts.smooth(pts, st.smooth);
@@ -237,7 +243,7 @@ export async function fillCharts(container, charts, names, st, instances) {
     const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
     card.querySelector(".chart-title .sub")?.remove();
     if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-    chartIn(card, { series, xLabel: st.x === "epoch" ? "epoch" : "step", robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
+    chartIn(card, { series, ...xOptions(st.x), robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
   }
   for (const card of oldCards.values()) {
     const i = instances.indexOf(card._chart);
@@ -393,14 +399,14 @@ export async function metricsTab(el, e) {
   const smooth = typeof vs.smooth === "number" && vs.smooth >= 0 && vs.smooth <= 0.95 ? vs.smooth : 0.6;
   const log = vs.log && typeof vs.log === "object" ? { ...vs.log } : {};
   const st = {
-    x: vs.x === "step" ? "step" : "epoch", smooth, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: vs.robust !== false,
+    x: xAxis(vs.x), smooth, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: vs.robust !== false,
     // The log scale of a chart (by its key), for every run set and x axis
     log, setLog: (k, on) => { on ? (log[k] = true) : delete log[k]; setView(e.name, { log: { ...log } }); },
   };
   const open = new Set(Array.isArray(vs.open) ? vs.open : []);
   el.innerHTML = `
     <div class="row section">
-      <div class="seg" id="xaxis"><button data-x="epoch" class="${st.x === "epoch" ? "on" : ""}">Epochs</button><button data-x="step" class="${st.x === "step" ? "on" : ""}">Steps</button></div>
+      ${xAxisHtml(st.x)}
       <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="${st.smooth}" style="width:110px"></label>
       <label class="check small"><input type="checkbox" id="robust" ${st.robust ? "checked" : ""}> Ignore outliers</label>
       <span class="grow"></span>
