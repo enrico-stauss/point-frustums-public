@@ -99,6 +99,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/config-from", get(config_from))
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
+        .route("/config-table", get(config_table))
         .route("/groups", get(groups).post(create_group))
         .route("/groups/{group}", axum::routing::patch(patch_group).delete(delete_group))
         .route("/groups/{group}/rebase", post(rebase_group))

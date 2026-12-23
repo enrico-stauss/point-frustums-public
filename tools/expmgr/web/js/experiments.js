@@ -12,7 +12,7 @@ export async function experimentsPage(main) {
   const draw = async () => {
     const [list, sys, groups, hosts] = await Promise.all([api("/experiments"), api("/system"), api("/groups"), api("/hosts")]);
     if (left()) return;
-    const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
+    const running = list.filter(isRunning);
     const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
     const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
     const history = list.filter((e) => !running.includes(e) && !queue.includes(e) && !drafts.includes(e));
@@ -83,6 +83,9 @@ export function recoveryBanner(sys, queue) {
       <button title="Start the queue again; the interrupted trainings stay interrupted (resume them later)" data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
 }
 
+/* An active experiment, or an imported run whose process is alive */
+export const isRunning = (e) => (e.kind === "managed" ? ["preparing", "running", "stopping"].includes(e.status) : !!e.alive);
+
 export function progressBlock(e) {
   const p = e.progress || {};
   const frac = p.fraction ?? 0;
@@ -132,8 +135,13 @@ export function stopTitle(e) {
 
 export function runningCard(e) {
   const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="${stopTitle(e)}">Stop</button>` : `<span class="tag">external</span>`;
-  return `<div class="card exp-card">
-    <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
+  return runCard(e, badge(phaseOf(e)), stop);
+}
+
+/* The state of a run: progress, ETA, host and key metrics, with the HTML of its title before and after the name */
+export function runCard(e, before, after = "") {
+  return `<div class="card exp-card" data-name="${esc(e.name)}">
+    <div class="title">${before}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${after}</div>
     ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
     ${unreachableNote(e)}${metricsErrorNote(e) || progressBlock(e) + metricLine(e)}</div>`;
 }
