@@ -45,7 +45,24 @@ header.top .brand img { width: 22px; height: 22px; }
 header.top nav { display: flex; gap: 4px; }
 header.top nav a { padding: 6px 10px; border-radius: 6px; color: var(--ink-2); font-weight: 550; }
 header.top nav a.active { color: var(--ink); background: var(--surface-2); text-decoration: none; }
-header.top .sched { margin-left: auto; font-size: 12.5px; color: var(--ink-2); display: flex; align-items: center; gap: 2px 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+header.top .sched { margin-left: auto; font-size: 12.5px; color: var(--ink-2); display: flex; align-items: center; justify-content: flex-end; gap: 2px 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+/* The names of the running experiments pass from right to left, cut off at the edges of the pane; names that fit rest */
+.ticker { display: block; flex: 0 1 auto; min-width: 0; max-width: min(420px, 100%); overflow: hidden; }
+.ticker-track { display: flex; width: max-content; gap: 40px; }
+.ticker-track span { white-space: nowrap; }
+.ticker-track [aria-hidden] { display: none; }
+.ticker.moving .ticker-track { animation: ticker var(--ticker-s) linear infinite; }
+.ticker.moving [aria-hidden] { display: inline; }
+.ticker:focus-visible .ticker-track { animation-play-state: paused; }
+/* Only a mouse hovers: a tap would leave it paused */
+@media (hover: hover) { .ticker:hover .ticker-track { animation-play-state: paused; } }
+/* From the first copy of the names to the second one, which looks the same (half of the track and of its gap) */
+@keyframes ticker { to { transform: translateX(calc(-50% - 20px)); } }
+@media (prefers-reduced-motion: reduce) {
+  .ticker { overflow-x: auto; }
+  .ticker.moving .ticker-track { animation: none; }
+  .ticker.moving [aria-hidden] { display: none; }
+}
 main { padding: 18px 20px 40px; max-width: 1400px; margin: 0 auto; }
 
 /* --- building blocks ---------------------------------------------------------------------------------------------- */
@@ -355,7 +372,7 @@ dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); disp
 /* phone */
 @media (max-width: 760px) {
   header.top { gap: 10px; padding: 8px 12px; padding-top: max(8px, env(safe-area-inset-top)); flex-wrap: wrap; }
-  header.top .sched { width: 100%; margin-left: 0; order: 3; }
+  header.top .sched { width: 100%; margin-left: 0; order: 3; justify-content: flex-start; }
   main { padding: 12px 12px 40px; }
   .charts { grid-template-columns: 1fr; }
   .grid2 { grid-template-columns: 1fr; }
@@ -531,6 +548,17 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
   /* Long names wrap, so that the metrics start on the screen; the table scrolls in its box for the rest */
   .cmp-grid td:first-child { min-width: 46vw; white-space: normal; overflow-wrap: anywhere; }
 }
+
+.cmp-grid:has(.cmp-cards, .cfg-table) { align-items: start; }
+.cmp-cards .swatch { margin-left: 0; }
+.cmp-cards .title { flex-wrap: wrap; }
+.cmp-cards .title a { white-space: normal; overflow-wrap: anywhere; }
+/* What differs between the configs: the keys stay in sight while the runs scroll sideways */
+.cfg-table { border-radius: var(--radius); }
+.cfg-table th, .cfg-table td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; min-width: 130px; }
+.cfg-table td { font-family: var(--mono); font-size: 12px; }
+.cfg-table th:first-child { position: sticky; left: 0; z-index: 1; min-width: 150px; background: var(--surface); box-shadow: inset -1px 0 var(--border); }
+.cfg-table tbody th { color: var(--ink); font: 500 12px/1.45 var(--mono); }
 
 /* "Compare with…" (experiment tabs): a panel under the button, kept inside the window by app.js; a sheet on a phone.
    The summary's backdrop closes it on a click (or tap) outside. */
