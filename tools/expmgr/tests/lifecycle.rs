@@ -3039,7 +3039,7 @@ async fn stop_during_spawn_stops_the_new_training() {
     tokio::time::timeout(Duration::from_secs(30), entered_rx).await.expect("spawn was never reached").unwrap();
     assert_eq!(h.get("/api/experiments/g/a").await["status"], "preparing");
     let res = h.send(Method::POST, "/api/experiments/g/a/stop", json!({})).await;
-    assert_eq!(res["result"], "stop requested (preparing)", "{res}");
+    assert_eq!(res["result"], "stopping the preparation", "{res}");
     // Let spawn finish and persist the handle
     let _ = release_tx.send(());
 

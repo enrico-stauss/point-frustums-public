@@ -362,7 +362,8 @@ own points suffice), *void* without any points (the learned prior).
    valid, else it goes back to draft. Saving a changed config of a queued experiment takes it out of the queue
    (back to draft: it was validated with the old config); queue it again.
 3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends the adapter's stop signal (SIGINT: Lightning shuts down gracefully), escalating to SIGTERM
-   and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
+   and SIGKILL. Stopped while it is preparing, the experiment is `stopped` at once: the running step (a build, an upload,
+   the wait for a host) is ended and no training starts; a cancelled resume can be resumed again. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
    changes), so its config validates.
@@ -447,7 +448,10 @@ shared/<name>                    what the links point to: put the host's .data-r
 - **Prepare** (status preparing, log in the local `run/build.log`): push, worktree, links, venv, the build (with the
   host's `--build-env` and `TORCH_CUDA_ARCH_LIST` from its check), the config with the server's paths replaced by the
   host's (run directory, worktree, repository → the worktree, the interpreter, the package). Every step finds what an
-  earlier attempt left, so a start after a failure continues.
+  earlier attempt left, so a start after a failure continues. A step runs under `remote.py step`, which ends it with
+  everything it started when the server's connection closes: at a Stop, when the server ends, or when the link drops. Lock
+  files (`<name>/.expmgr-step.lock`, `<venv>.lock`, `<ext>.lock`) make the next preparation wait until it is gone. The last
+  line of `build.log` says that the preparation was stopped.
 - **Launch**: `remote.py launch` starts the training detached under a supervisor that records its exit code, with the
   same `EXPMGR_*` variables as here (paths mapped), plus the host alias, driver and CUDA for the run meta `executor`.
   The variables go on stdin, never on the host's command line (`ps`); the launch record names them without values.
@@ -535,7 +539,9 @@ billed and unseen). An alias whose entry names another session than the host is 
   run); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
   **Pause**: `expmgr stop NAME`, then `expmgr host stop ALIAS`; later `expmgr host start ALIAS` and `expmgr resume NAME`,
   which uploads the newest checkpoint pulled here (a resume by hand starts no runtime, and is not one of the 3).
-  Stop on a queued recovery leaves it interrupted; Restart drops the recovery and its count. The store
+  Stop on a queued recovery leaves it interrupted; Stop while it waits for its runtime starts none, but a `colab new`
+  already under way goes on to its end (killed, it could leave a billed runtime unseen): the idle stop below or
+  `host stop` ends that runtime; Restart drops the recovery and its count. The store
   here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
   after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
   on the experiment.
@@ -580,7 +586,7 @@ expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NA
 expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local|any-remote]   # --on: where it runs (kept)
 expmgr place NAME ALIAS|local|any-remote     # draft/queued: change where it runs (a queued one keeps its place)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
-expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft (a queued resume or recovery: interrupted)
+expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); preparing: no training starts; queued: back to draft (a queued resume or recovery: interrupted)
 expmgr resume NAME [--on local]             # interrupted/failed/stopped: continue from the newest checkpoint (--on local: a pulled one, host gone)
 expmgr pull NAME [--ckpt last|best|all|PATH] [--tb]   # a host's run: copy checkpoints (and event files) here in the background
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
@@ -655,7 +661,7 @@ All under `/api`, JSON unless noted:
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS`, `local` or `any-remote`: where it runs, kept) |
 | POST | `/experiments/{group}/{name}/place` | `{on: ALIAS \| local \| any-remote}`: where a draft or queued one runs (`placement` in its JSON; `executor`: where it runs or ran) |
-| POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
+| POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age; preparing: ends the preparation, no training starts |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}`; `?on=local`: from the newest pulled checkpoint here (host gone) |
 | POST | `/experiments/{group}/{name}/pull` | `{ckpt: last\|best\|all\|<path>, tb?}`: copy a host run's checkpoints (and event files) here in the background → `{queued, pull}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |

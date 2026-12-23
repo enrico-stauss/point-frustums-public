@@ -74,8 +74,11 @@ impl Colab {
         Ok(())
     }
 
-    /// Start the session's runtime (`colab new -s NAME --gpu GPU`); nothing if it runs. Whether it started one
+    /// Start the session's runtime (`colab new -s NAME --gpu GPU`); nothing if it runs. Whether it started one. Given up
+    /// (dropped, e.g. by a Stop) before `colab new` it starts none; a `colab new` under way goes on to its end, since a
+    /// killed one could leave a billed runtime that no session list names
     pub async fn start(&self) -> Result<bool> {
+        let changing = CHANGING.clone().lock_owned().await;
         let sessions = ask_sessions(&self.cli).await?;
         if sessions.contains(&self.session) {
             return Ok(false);
@@ -85,7 +88,14 @@ impl Colab {
             args.extend(["--gpu", gpu]);
         }
         forget_sessions();
-        run(self.command(&args), "colab new").await.with_context(|| match sessions.is_empty() {
+        let new = self.command(&args);
+        let started = tokio::spawn(async move {
+            let _changing = changing;
+            let started = run(new, "colab new").await;
+            forget_sessions();
+            started
+        });
+        started.await?.with_context(|| match sessions.is_empty() {
             true => format!("session {} did not start", self.session),
             false => format!(
                 "session {} did not start; the account runs {} already, and Colab may allow no more (`colab stop -s NAME` ends one)",
@@ -93,13 +103,13 @@ impl Colab {
                 sessions.join(", ")
             ),
         })?;
-        forget_sessions();
         tracing::info!("colab session {} started ({})", self.session, self.gpu.as_deref().unwrap_or("CPU"));
         Ok(true)
     }
 
     /// Stop the session's runtime (`colab stop -s NAME`), which ends its billing; nothing if it does not run
     pub async fn stop(&self) -> Result<bool> {
+        let _changing = CHANGING.lock().await;
         if !self.running().await? {
             return Ok(false);
         }
@@ -140,6 +150,10 @@ static SESSIONS: std::sync::Mutex<Vec<(PathBuf, std::time::Instant, Vec<String>)
 
 /// Bumped by each `forget_sessions`: a list asked for before it is not cached
 static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One start or stop of a runtime at a time: a second start finds the session of the first, and a stop comes after a
+/// start under way
+static CHANGING: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(Default::default);
 
 /// Ask the CLI again at the next call (tests: after a fake's sessions changed)
 pub fn forget_sessions() {
