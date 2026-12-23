@@ -448,10 +448,12 @@ shared/<name>                    what the links point to: put the host's .data-r
 - **Prepare** (status preparing, log in the local `run/build.log`): push, worktree, links, venv, the build (with the
   host's `--build-env` and `TORCH_CUDA_ARCH_LIST` from its check), the config with the server's paths replaced by the
   host's (run directory, worktree, repository → the worktree, the interpreter, the package). Every step finds what an
-  earlier attempt left, so a start after a failure continues. A step runs under `remote.py step`, which ends it with
+  earlier attempt left, so a start after a failure continues. While a step runs, the log shows its heading;
+  the step's output follows when it ends. A step runs under `remote.py step`, which ends it with
   everything it started when the server's connection closes: at a Stop, when the server ends, or when the link drops. Lock
   files (`<name>/.expmgr-step.lock`, `<venv>.lock`, `<ext>.lock`) make the next preparation wait until it is gone. The last
-  line of `build.log` says that the preparation was stopped.
+  line of `build.log` says how a preparation without a training ended; the next one starts a new log. The Log tab
+  shows it while no training of the latest attempt has written its own log, and next to the training's log after.
 - **Launch**: `remote.py launch` starts the training detached under a supervisor that records its exit code, with the
   same `EXPMGR_*` variables as here (paths mapped), plus the host alias, driver and CUDA for the run meta `executor`.
   The variables go on stdin, never on the host's command line (`ps`); the launch record names them without values.
@@ -593,7 +595,7 @@ expmgr restart NAME                         # interrupted/failed/stopped: start 
 expmgr queue [NAME ...]                     # show / set the order
 expmgr hold ; expmgr continue [--resume]    # hold the queue / continue it (--resume: the interrupted trainings first)
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
-expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
+expmgr log NAME [--build] ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
                                             # indices, sample tokens or random (default: one random sample); --code: imported runs
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
@@ -640,7 +642,7 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
   (`expmgr show ID` → `worktree`) and the config through `set-config`; check `expmgr config-diff ID` (against the
   group's baseline) and `expmgr validate ID` before `start`.
 - Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
-  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
+  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log` (before the training started: `--build`).
 - Do not stop or reorder experiments you did not start unless asked.
 - Wait for what happens with `expmgr watch` instead of polling: `expmgr watch --until
   experiment.finished,experiment.failed,experiment.interrupted,job.failed` blocks until the first such event, prints
@@ -667,7 +669,7 @@ All under `/api`, JSON unless noted:
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
 | POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
 | GET | `/experiments/{group}/{name}/diff` | the code diff against its base |
-| GET | `/experiments/{group}/{name}/log` | the tail of the training log (`?bytes=`) |
+| GET | `/experiments/{group}/{name}/log` | the tail of the training's log, or of the preparation's (`?file=build`), of `?bytes=`; `logs`: which there are, `current`: the latest attempt's |
 | GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
 | GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
 | GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |

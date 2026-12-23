@@ -143,9 +143,11 @@ impl App {
         let Ok(busy) = self.mark_busy_for_task(name) else { return Ok(false) };
         {
             let db = self.db();
-            if !db.get(name)?.is_some_and(|e| e.status == Status::Queued) || self.colab_stopping(target) {
+            let Some(e) = db.get(name)?.filter(|e| e.status == Status::Queued) else { return Ok(false) };
+            if self.colab_stopping(target) {
                 return Ok(false);
             }
+            self.forget_build_log(&e);
             // Where it runs, with the status: a restart finds a preparation with its executor
             db.update(name, &[("status", s("preparing")), ("error", null()), ("executor", s(target))])?;
         }
@@ -169,7 +171,9 @@ impl App {
             return Ok(());
         }
         let db = self.db();
-        let mut options = db.must_get(name)?.options;
+        let e = db.must_get(name)?;
+        self.note_failure(&e, error);
+        let mut options = e.options;
         super::recovery::drop_pending_resume(&mut options, false);
         let fields = [("status", s("failed")), ("error", s(format!("{error:#}"))), ("ended", f(now())), ("options", options.to_string().into())];
         db.update(name, &fields)

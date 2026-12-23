@@ -1,5 +1,5 @@
 /* expmgr web UI: The Point clouds and Images tabs */
-import { $, api, enc, ep, esc, every, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
+import { $, api, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
 import { panel } from "./data.js";
 import { showError } from "./experiments.js";
 import { route } from "./main.js";
@@ -291,18 +291,43 @@ export async function imagesTab(el, e) {
   });
 }
 
-// Log
+// Log: the training's console, or the log of the preparation before it
 export async function logTab(el, e) {
-  let bytes = 60000;
-  el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
+  let bytes = 60000, file = e.status === "preparing" ? "build" : "run", chosen = false;
+  const left = leftPage();
+  el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button>
+      <div class="seg" id="log-file" hidden><button title="The console log of the training" data-f="run">Training</button><button title="The log of the preparation: the extension's build, the host's setup" data-f="build">Preparation</button></div>
+      <label class="check"><input type="checkbox" id="follow" ${e.alive || e.status === "preparing" ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div>
+    <div class="muted small section" id="log-note" hidden></div><pre class="log" id="log"></pre>`;
   const pre = $("#log");
+  const show = (f) => { file = f; pre.textContent = ""; return load(); };
+  const note = (r) => {
+    if (file === "build" && r.status === "preparing") return "Preparing: the output of a step appears when the step ends.";
+    if (file === "build") return "The preparation before the training: the extension's build, the host's setup.";
+    return r.current === "build" && r.text ? "The log of an earlier run, not of the latest attempt." : "";
+  };
   const load = async () => {
-    const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
+    const asked = file;
+    el.querySelectorAll("[data-f]").forEach((b) => b.classList.toggle("on", b.dataset.f === asked));
+    let r;
+    try { r = await api(`/experiments/${ep(e.name)}/log?file=${asked}&bytes=${bytes}`); } catch (err) {
+      // What is shown stays; following tries again
+      if (!left() && file === asked && !pre.textContent) pre.textContent = `(the log could not be loaded: ${err.message})`;
+      return;
+    }
+    if (left() || file !== asked) return;
+    // A log chosen by hand stays; else a new status redraws the page, and the tab shows the latest attempt's log
+    if (!chosen && r.status && r.status !== e.status) return route();
+    if (!chosen && r.current && r.current !== file) return show(r.current);
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-    pre.textContent = r.text || "(empty)";
+    pre.textContent = r.text || (r.status === "preparing" ? "(nothing logged yet)" : "(empty)");
     $("#log-path").textContent = r.path || "";
+    $("#log-note").textContent = note(r);
+    $("#log-note").hidden = !note(r);
+    $("#log-file").hidden = !(r.logs || []).includes("build");
     if (atBottom || $("#follow").checked) pre.scrollTop = pre.scrollHeight;
   };
+  el.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => { chosen = true; show(b.dataset.f); }));
   $("#more").onclick = () => { bytes *= 4; load(); };
   await load();
   pre.scrollTop = pre.scrollHeight;
