@@ -121,6 +121,17 @@ LOG_TAB = """(() => {
 })()"""
 
 
+# The code choice of the render card (prefix r) and of the Duel's build form (prefix b): what is missing, whether the
+# button waits for a choice, and that a choice enables it
+CODE_CHOICE = """((prefix) => {
+  const choice = document.querySelector('#' + prefix + '-code'), go = document.querySelector('#' + prefix + '-go');
+  if (!choice) return 'code choice: none';
+  const why = document.querySelector('#' + prefix + '-why')?.innerText || '', asked = go.disabled;
+  if (choice.options.length > 1) { choice.value = choice.options[1].value; choice.onchange?.(); }
+  return 'code choice: ' + JSON.stringify({ prefix, why, asked, first: choice.options[0].text, next: choice.options[1]?.text, ready: !go.disabled });
+})"""
+
+
 def main() -> int:
     base, token, out = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
@@ -183,6 +194,8 @@ def main() -> int:
                 box = "#c-env" if label == "compare" else "#environment"
                 steps.append({"eval": f"'environment on {label}: ' + document.querySelector('{box}')?.innerText"})
             if label == "duel":
+                steps.append({"eval": "document.querySelector('.duel-build').open = true; 1", "settle": 0.5})
+                steps.append({"eval": CODE_CHOICE + "('b')", "settle": 0.3})
                 # The duel's warnings (two ledgers that differ in data, rule or classes), for the caller to check
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
@@ -251,6 +264,7 @@ def main() -> int:
             if label == "pointclouds":
                 # The frame's dataset and annotated region, for the caller to check
                 steps.append({"eval": "'pc info: ' + (document.querySelector('#pc-info')?.innerText || 'none')"})
+                steps.append({"eval": CODE_CHOICE + "('r')", "settle": 0.3})
             if label == "system" and any(k["scope"] == "global" for k in kinds):
                 # The form of the first job of the project: open, check, close
                 steps.append({"eval": "document.querySelector('#sys [data-kind]').click(); 1", "settle": 1.5})

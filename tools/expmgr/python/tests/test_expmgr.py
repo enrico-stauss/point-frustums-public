@@ -364,3 +364,17 @@ def test_boxes_carry_their_finite_velocity():
     boxes = encode_boxes(corners, [0, 1, 2], velocities=velocities)
     assert boxes[0]["v"] == [123, -50] and "v" not in boxes[1] and boxes[2]["v"] == [0, 200]
     assert "v" not in encode_boxes(corners, [0, 1, 2])[0]
+
+
+def test_a_frame_names_the_code_of_its_job(tmp_path, monkeypatch):
+    """Ensure that a frame written in a job names the job's code, and that a training's frame has no such key."""
+    db = str(tmp_path / "metrics.db")
+    store = MetricsStore(db)
+    frame = {"step": 1, "epoch": 0, "sample": None, "n_points": 0, "points": b"", "boxes": {}}
+    store.add_pointcloud(tag="val/0", source="val", meta={"classes": []}, **frame)
+    monkeypatch.setenv("EXPMGR_CODE", '{"worktree": "/code", "version": "12345678"}')
+    store.add_pointcloud(tag="val/0", source="checkpoint:last.ckpt", meta={"classes": []}, **frame)
+    store.close()
+    logged, rendered = (json.loads(meta) for (meta,) in rows(db, "SELECT meta FROM pointclouds ORDER BY id"))
+    assert logged == {"classes": []}
+    assert rendered == {"classes": [], "code": {"worktree": "/code", "version": "12345678"}}

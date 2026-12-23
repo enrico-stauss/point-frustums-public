@@ -15,7 +15,7 @@ Tables
 - pointclouds(id, tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes): `points` is a zlib
   compressed array of N records [x, y, z: int16 in cm, one uint8 per channel, pad to an even size] (see
   pointcloud.py), `meta` JSON (`channels`: their names, default ["intensity"]; `region`: the annotated region, null =
-  everything; `dataset`: the dataset id), `boxes` JSON with box corners
+  everything; `dataset`: the dataset id; `code`: {worktree, version} of the job that rendered it), `boxes` JSON with box corners
 """
 
 import json
@@ -181,6 +181,9 @@ class MetricsStore:
 
     def add_pointcloud(self, tag: str, step: int, epoch: int | None, source: str, sample: str | None, n_points: int,
                        meta: dict, points: bytes, boxes: dict):  # fmt: skip
+        # The code of the job that writes the frame (set by the server), whichever analysis code runs in it
+        if code := os.environ.get("EXPMGR_CODE"):
+            meta = {**meta, "code": json.loads(code)}
         with self._lock:
             self._db.execute(
                 "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) "

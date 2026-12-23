@@ -426,6 +426,7 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 .duel-pick { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; margin-bottom: 12px; }
 .duel-pick .field select { max-width: min(560px, 86vw); }
 .duel-build { margin-bottom: 12px; }
+.duel-build .field, .duel-build .field select { max-width: 100%; }
 .duel-build summary { cursor: pointer; font-weight: 600; }
 .duel-meta { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 10px; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
