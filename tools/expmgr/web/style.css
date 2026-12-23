@@ -522,6 +522,16 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .disk-path pre { margin: 2px 0 0; padding: 6px 60px 6px 8px; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 #sys .grid2, #storage { margin-top: 16px; }
 
+/* Compare: the list of runs beside the results; on a phone above them, short, so that the results stay in sight */
+.cmp-grid { grid-template-columns: minmax(260px, 340px) 1fr; }
+.cmp-grid #c-list { max-height: 340px; }
+@media (max-width: 760px) {
+  .cmp-grid { grid-template-columns: minmax(0, 1fr); }
+  .cmp-grid #c-list { max-height: 170px; }
+  /* Long names wrap, so that the metrics start on the screen; the table scrolls in its box for the rest */
+  .cmp-grid td:first-child { min-width: 46vw; white-space: normal; overflow-wrap: anywhere; }
+}
+
 /* "Compare with…" (experiment tabs): a panel under the button, kept inside the window by app.js; a sheet on a phone.
    The summary's backdrop closes it on a click (or tap) outside. */
 .cmp-pick { position: relative; }
