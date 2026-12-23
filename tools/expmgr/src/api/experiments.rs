@@ -341,23 +341,51 @@ pub(super) async fn diff(State(app): S, UrlPath((g, n)): UrlPath<(String, String
 #[derive(Deserialize)]
 pub(super) struct LogQuery {
     bytes: Option<u64>,
+    #[serde(default)]
+    file: LogFile,
 }
 
-/// The tail of the run's console log, with progress bar redraws (\r) collapsed to their last state
+/// The logs of a run directory: a request names one of them, never a path
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum LogFile {
+    /// The training's console
+    #[default]
+    Run,
+    /// The preparation before it
+    Build,
+}
+
+impl LogFile {
+    fn path(self, run_dir: &Path) -> PathBuf {
+        match self {
+            Self::Run => crate::app::run_log(run_dir),
+            Self::Build => crate::app::build_log(run_dir),
+        }
+    }
+}
+
+/// The tail of a log of the experiment, with progress bar redraws (\r) collapsed to their last state; which logs there
+/// are (`logs`), and the one of the latest attempt (`current`): the preparation's until its training writes
 pub(super) async fn log(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    use std::io::{Read, Seek, SeekFrom};
     let e = app.get(&name)?;
-    let path = crate::app::run_log(Path::new(e.run_dir.as_deref().unwrap_or_default()));
+    let run_dir = Path::new(e.run_dir.as_deref().unwrap_or_default());
+    let written = |f: LogFile| std::fs::metadata(f.path(run_dir)).and_then(|m| m.modified()).ok();
+    // Of one attempt the training writes last, and a preparation removes the earlier build.log before it starts: the
+    // newer file is the latest attempt's. Both are written on this machine (a host's logs are mirrored), by one clock
+    let (run, build) = (written(LogFile::Run), written(LogFile::Build));
+    let current = if e.status == Status::Preparing || build > run { LogFile::Build } else { LogFile::Run };
+    let logs: Vec<LogFile> = [run.map(|_| LogFile::Run), build.map(|_| LogFile::Build)].into_iter().flatten().collect();
+    let mut answer = json!({"text": "", "size": 0, "status": e.status, "logs": logs, "current": current});
+    let path = q.file.path(run_dir);
     let want = q.bytes.unwrap_or(60_000).min(2_000_000);
-    let Ok(mut file) = std::fs::File::open(&path) else { return Ok(Json(json!({"text": "", "size": 0}))) };
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    file.seek(SeekFrom::Start(size.saturating_sub(want))).map_err(anyhow::Error::from)?;
-    let mut buf = vec![];
-    file.read_to_end(&mut buf).map_err(anyhow::Error::from)?;
-    let text = String::from_utf8_lossy(&buf);
+    let Ok((text, size)) = crate::files::tail(&path, want) else { return Ok(Json(answer)) };
     let text: Vec<&str> = text.split('\n').map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("")).collect();
-    Ok(Json(json!({"text": text.join("\n"), "size": size, "path": path})))
+    answer["text"] = text.join("\n").into();
+    answer["size"] = size.into();
+    answer["path"] = json!(path);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

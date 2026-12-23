@@ -41,7 +41,7 @@ pub use runs::RestartPolicy;
 pub use pull::PullPolicy;
 pub use ckpts::Listing;
 pub(crate) use runs::FinalSync;
-pub(crate) use runs::run_log;
+pub(crate) use runs::{build_log, run_log};
 pub use storage::tree_size;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
