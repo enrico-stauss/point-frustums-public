@@ -98,6 +98,19 @@ pub struct BuildSpec {
     pub artifacts: Vec<(String, String)>,
 }
 
+/// The command line that runs `command` as a step of a preparation (`remote.py step`, at `agent`): with everything it
+/// started it ends when its stdin closes. Then, or if it fails, it deletes what it wrote of `unfinished` (directory, name
+/// pattern). It holds the lock files `locks` until it is gone, so that the next preparation waits for one just being ended
+pub fn step_argv(python: &str, agent: &str, locks: &[&str], unfinished: &[(String, String)], command: Vec<String>) -> Vec<String> {
+    // -I: the project's modules (PYTHONPATH) are the command's, not the agent's
+    let mut argv = vec![python.to_string(), "-I".into(), agent.into(), "step".into()];
+    argv.extend(locks.iter().flat_map(|l| ["--lock".to_string(), l.to_string()]));
+    argv.extend(unfinished.iter().flat_map(|(dir, pattern)| ["--unfinished".to_string(), dir.clone(), pattern.clone()]));
+    argv.push("--".into());
+    argv.extend(command);
+    argv
+}
+
 /// A started process as its executor identifies it (stored as `experiments.executor_state` / `jobs.executor_state`).
 /// Opaque to the core: only its executor reads `id` (local: pid, boot id, run dir and log; over SSH it adds the host;
 /// Slurm: a job id). Its JSON is `{executor, started, ...id}`, the shape handles were stored in before they were

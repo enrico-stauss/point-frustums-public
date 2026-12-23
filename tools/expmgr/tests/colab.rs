@@ -45,8 +45,8 @@ cache_dir = "cache_dir"
 cache_size = "cache_size"
 "#;
 
-/// The Colab CLI: sessions in `sessions` (it fails while a file `sessions.fail` exists), each call in `colab.argv`. `new` fails once per file `new.fail`, `stop` waits
-/// while a file `stop.slow` exists
+/// The Colab CLI: sessions in `sessions` (it fails while a file `sessions.fail` exists), each call in `colab.argv`. `new` fails once per file `new.fail`, `new` and
+/// `stop` wait while a file `new.slow` or `stop.slow` exists
 const FAKE_COLAB: &str = r#"#!/usr/bin/env python3
 import os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -63,7 +63,7 @@ elif cmd in ("new", "stop"):
     if cmd == "new" and os.path.exists(os.path.join(here, "new.fail")):
         os.remove(os.path.join(here, "new.fail"))
         sys.exit("no T4 available")
-    while cmd == "stop" and os.path.exists(os.path.join(here, "stop.slow")):
+    while os.path.exists(os.path.join(here, cmd + ".slow")):
         time.sleep(0.1)
     name = args[args.index("-s") + 1]
     names = [n for n in names if n != name] + ([name] if cmd == "new" else [])
@@ -391,6 +391,38 @@ fn a_lost_runtime_recovers_under_the_policy() {
     });
     drop(h);
     rt.shutdown_background();
+}
+
+/// A recovery stopped while its new runtime is being started ends at once and stays stopped. The start goes on to its
+/// end, so that the runtime is known (idle stop, `host stop`), and a resume by hand uses it instead of a further one
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_recovery_leaves_a_known_runtime() {
+    let s = setup(60, 10);
+    let (api, _) = cloudflare().await;
+    let h = server(&s, &api).await;
+    h.send(Method::POST, "/api/hosts/cb/start", json!({})).await;
+    create(&h, "g/c", json!({"ckpt_pull": "new", "restart_policy": "restart-from-checkpoint"})).await;
+    h.send(Method::POST, "/api/experiments/g/c/start?validate=0&on=cb", json!({})).await;
+    let e = h.wait_status("g/c", &["running"], 120).await;
+    let kept = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/step=10.ckpt");
+    wait_until("a checkpoint pulled here", async || kept.exists()).await;
+    std::fs::write(s.fakes.join("new.slow"), "").unwrap();
+    lose_runtime(&s, "g/c");
+    let starts = || s.calls("colab").matches("new -s s1").count();
+    wait_until("the recovery's start", async || starts() == 2).await;
+
+    h.send(Method::POST, "/api/experiments/g/c/stop", json!({})).await;
+    let e = h.wait_status("g/c", &["stopped", "failed", "running"], 10).await;
+    assert_eq!((e["status"].as_str(), e["options"].get("recover"), &e["error"]), (Some("stopped"), None, &Value::Null), "{e}");
+    assert!(s.fakes.join("new.slow").exists(), "stopped while the runtime was still starting");
+    std::fs::remove_file(s.fakes.join("new.slow")).unwrap();
+    wait_until("the started runtime", async || std::fs::read_to_string(s.fakes.join("sessions")).unwrap().contains("s1")).await;
+    wait_until("the runtime seen", async || h.get("/api/hosts").await[0]["colab"]["session_running"] == true).await;
+    assert_eq!(h.get("/api/experiments/g/c").await["status"], "stopped", "the policy does not queue it again");
+
+    h.send(Method::POST, "/api/experiments/g/c/resume", json!({})).await;
+    let e = h.wait_status("g/c", &["finished", "failed", "interrupted", "stopped"], 120).await;
+    assert_eq!((e["status"].as_str(), starts()), (Some("finished"), 2), "{e}");
 }
 
 /// Without the policy a lost runtime leaves the run interrupted, and nothing starts a new runtime

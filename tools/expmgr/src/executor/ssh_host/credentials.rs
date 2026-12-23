@@ -30,8 +30,10 @@ const RENEW_RETRY: f64 = 60.0;
 /// The directory of the host's secrets, in its workdir (on a colab runtime under /content)
 const SECRETS: &str = ".expmgr-secrets";
 
-/// A secret from stdin into `$1/$2`: the directory 0700, the file 0600, whole or not at all
-const WRITE_SECRET: &str = r#"umask 077; mkdir -p "$1" && chmod 700 "$1" && cat > "$1/.$2.tmp" && mv -f "$1/.$2.tmp" "$1/$2""#;
+/// A secret of `$3` bytes from stdin into `$1/$2`: the directory 0700, the file 0600, whole or not at all (stdin also
+/// ends when the server gives up the write, e.g. for a stopped preparation; other trainings may use the file)
+const WRITE_SECRET: &str = r#"umask 077; mkdir -p "$1" && chmod 700 "$1" && cat > "$1/.$2.tmp" &&
+[ "$(wc -c < "$1/.$2.tmp")" -eq "$3" ] && mv -f "$1/.$2.tmp" "$1/$2""#;
 
 /// The scope of a launch's stream: its root in the configs, if it is an `s3://` one
 fn scope_of(s: &LaunchSpec) -> Option<Scope> {
@@ -47,7 +49,7 @@ impl SshHost {
 
     /// A secret file on the host, through stdin (never a command line): 0600 in the 0700 secrets directory
     async fn write_secret(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let argv: Vec<String> = ["sh", "-c", WRITE_SECRET, "sh", &self.secrets_dir(), name].map(String::from).to_vec();
+        let argv: Vec<String> = ["sh", "-c", WRITE_SECRET, "sh", &self.secrets_dir(), name, &bytes.len().to_string()].map(String::from).to_vec();
         let (out, _) = self.host().await?.run_input(&argv, Some(bytes), super::AGENT_TIMEOUT).await?;
         out.check(&format!("writing {name} into the secrets directory of {}", self.alias)).map(drop)
     }
@@ -144,6 +146,23 @@ fn renewal_due(used: bool, expires: f64, failed_at: Option<f64>, now: f64) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write given up on its way (stdin ends early) leaves the credentials that another training may be using
+    #[test]
+    fn half_a_secret_replaces_nothing() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |sent: &str, bytes: usize| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", WRITE_SECRET, "sh", ".", "r2.json", &bytes.to_string()]).current_dir(dir.path());
+            let mut child = cmd.stdin(std::process::Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            child.wait().unwrap().success()
+        };
+        assert!(write("the old one", 11));
+        assert!(!write("the n", 11) && !write("", 11));
+        assert_eq!(std::fs::read_to_string(dir.path().join("r2.json")).unwrap(), "the old one");
+    }
 
     /// Only the scopes of runs that go on, at half their life, and not again right after a failure
     #[test]

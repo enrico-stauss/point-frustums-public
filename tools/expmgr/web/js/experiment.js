@@ -1,7 +1,7 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
 import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
-import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError } from "./experiments.js";
+import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
@@ -34,7 +34,7 @@ export async function experimentPage(main, name, tab) {
     if (e.resumable) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
     btns.push(`<button ${e.resumable ? "" : 'class="primary" '}data-act="restart" data-name="${esc(name)}" title="Start over: the run is kept aside, the experiment becomes a draft again (same code), to edit its config and queue it">↺ Restart</button>`);
   }
-  if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
+  if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="${stopTitle(e)}" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
   btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
   btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
   if (!managed) btns.push(`<button title="Move this imported run into another group" id="move">Move to group…</button>`);
@@ -125,7 +125,7 @@ export async function overviewTab(el, e) {
           ${e.run_dir ? `<dt>Run dir</dt><dd class="mono small">${esc(e.run_dir)}</dd>` : ""}
           <dt>Created</dt><dd>${clock(e.created)}</dd>
           ${e.started ? `<dt>Started</dt><dd>${clock(e.started)}</dd>` : ""}
-          ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)} (${dur(e.ended - e.started)})</dd>` : ""}
+          ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)}${e.started ? ` (${dur(e.ended - e.started)})` : ""}</dd>` : ""}
           ${e.process ? `<dt>Process</dt><dd class="mono">${esc(e.process)}${e.unreachable_since ? ` (host unreachable since ${clock(e.unreachable_since)})` : e.alive === false ? " (gone)" : ""}</dd>` : ""}
         </dl></div>
         <div class="card"><h3>Notes</h3>
