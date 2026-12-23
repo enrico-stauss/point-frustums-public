@@ -107,7 +107,8 @@ async fn server(s: &Setup) -> Harness {
     let root = s.root.clone();
     let h = harness_tuned(&s.repo, None, move |st| {
         st.hosts_local_root = Some(root);
-        st.stop_grace = [Duration::from_secs(1), Duration::from_secs(1)];
+        // Longer than a slow tick over the host: a tick that comes late sends the signal due by then and skips the one before
+        st.stop_grace = [Duration::from_secs(4), Duration::from_secs(4)];
     })
     .await;
     if h.get("/api/hosts").await.as_array().unwrap().is_empty() {
@@ -249,7 +250,9 @@ async fn stop_escalates_on_a_host() {
     create(&h, "g/s").await;
     h.send(Method::POST, "/api/experiments/g/s/start?validate=0&on=gpu1", json!({})).await;
     h.wait_status("g/s", &["running"], 120).await;
-    wait_until("the fake's handlers", async || log_of(&h, "g/s").await.contains("probe")).await;
+    // Its store is open and it steps: a handler does not run while the main thread is still inside a blocking call
+    let stepping = Path::new(&run_dir_on_host(&s, "g/s")).join("tb/events.out.tfevents.fake");
+    wait_until("the fake steps", async || stepping.exists()).await;
     h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
     let e = h.wait_status("g/s", &["stopped", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), None), "killed with its supervisor: {e}");
