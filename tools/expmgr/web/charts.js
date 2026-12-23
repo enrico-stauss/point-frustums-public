@@ -1,5 +1,6 @@
 /* Minimal canvas line charts: thin 2px lines, hairline grid, nice ticks, crosshair + tooltip on hover/touch,
-   legend for >= 2 series. Colors come from CSS variables (light/dark). */
+   legend for >= 2 series (a click on an entry fades the other curves for a moment). Colors come from CSS variables
+   (light/dark). */
 (function () {
   "use strict";
 
@@ -47,6 +48,9 @@
     }
     return Math.abs(points[lo][0] - x0) <= Math.abs(points[hi][0] - x0) ? lo : hi;
   }
+
+  const FOCUS_MS = 3000; // how long a clicked legend entry keeps the other curves faded
+  const FADED = 0.2; // the opacity of a faded curve: still there, but not in the way
 
   class LineChart {
     /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY,
@@ -233,15 +237,36 @@
       this.draw();
     }
 
+    /* The curves of a legend entry alone in front for FOCUS_MS, the others faded; another entry takes over with its full
+       time. Kept by the chart and not by the drawn elements, so a refresh or a zoom meanwhile changes nothing */
+    focusOn(label) {
+      clearTimeout(this.focus?.timer);
+      this.focus = { label, timer: setTimeout(() => { this.focus = null; this.syncLegend(); this.draw(); }, FOCUS_MS) };
+      this.syncLegend();
+      this.draw();
+    }
+
+    /* Whether series `s` is faded (never if a refresh took the clicked entry away: no curve would stand out) */
+    faded(s) {
+      return !!this.focus && s.label !== this.focus.label && this.opts.series.some((x) => x.label === this.focus.label);
+    }
+
+    syncLegend() {
+      for (const b of this.legend.querySelectorAll(".entry")) b.setAttribute("aria-pressed", b.dataset.label === this.focus?.label);
+    }
+
     renderLegend() {
       // One entry per label (series of the same experiment share a label and color)
       const seen = new Set();
       const ordered = [...this.opts.series].sort((a, b) => (a.dash ? 1 : 0) - (b.dash ? 1 : 0)); // solid swatches first
       const s = ordered.filter((x) => !x.hideInLegend && !seen.has(x.label) && seen.add(x.label));
       s.sort((a, b) => this.opts.series.indexOf(a) - this.opts.series.indexOf(b));
-      // A refresh rebuilds the legend: keep the focus on a tool button (just clicked) without scrolling
-      const focused = this.legend.contains(document.activeElement) ? document.activeElement.dataset.a : null;
-      if (focused) queueMicrotask(() => this.tools?.querySelector(`[data-a=${focused}]`)?.focus({ preventScroll: true }));
+      // A refresh rebuilds the legend: keep the keyboard focus on its button (just clicked) without scrolling
+      const { a, label } = this.legend.contains(document.activeElement) ? document.activeElement.dataset : {};
+      if (a || label) {
+        queueMicrotask(() => [...this.legend.querySelectorAll("button")]
+          .find((b) => b.dataset.a === a && b.dataset.label === label)?.focus({ preventScroll: true }));
+      }
       this.legend.innerHTML = "";
       // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart or pinch to zoom, double-click/-tap resets)
       this.tools = document.createElement("span");
@@ -256,7 +281,12 @@
       this.syncTools();
       if (s.length < 2) { this.legend.append(this.tools); return; }
       for (const x of s) {
-        const item = document.createElement("span");
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "entry";
+        item.dataset.label = x.label;
+        item.title = "Fade the other curves for 3 seconds";
+        item.onclick = () => this.focusOn(x.label);
         const sw = document.createElement("span");
         sw.className = "sw" + (x.dash ? " dash" : "");
         sw.style.borderTopColor = x.color;
@@ -264,9 +294,11 @@
         this.legend.append(item);
       }
       this.legend.append(this.tools);
+      this.syncLegend();
     }
 
     destroy() {
+      clearTimeout(this.focus?.timer);
       this.ro.disconnect();
       this.legend.remove();
       this.el.innerHTML = "";
@@ -400,9 +432,10 @@
         ctx.restore();
         return this.stackedTip(ctx, d, X, left, top, pw, ph, W, right, axis);
       }
-      for (const s of this.opts.series) {
+      // The faded curves first: the clicked one lies on top where they overlap
+      for (const s of [...this.opts.series].sort((a, b) => this.faded(b) - this.faded(a))) {
         ctx.strokeStyle = s.color;
-        ctx.globalAlpha = s.alpha ?? 1;
+        ctx.globalAlpha = (s.alpha ?? 1) * (this.faded(s) ? FADED : 1);
         ctx.lineWidth = s.width ?? 2;
         ctx.setLineDash(s.dash ? [5, 4] : []);
         ctx.beginPath();
@@ -474,6 +507,7 @@
       const lo = new Array(xs.length).fill(0);
       for (const s of series) {
         ctx.fillStyle = s.color;
+        ctx.globalAlpha = (s.alpha ?? 1) * (this.faded(s) ? FADED : 1);
         xs.forEach((x, i) => {
           const v = s.points[i]?.[1];
           if (v === null || v === undefined || !isFinite(v) || v <= 0) return;
@@ -483,6 +517,7 @@
           lo[i] += v;
         });
       }
+      ctx.globalAlpha = 1;
       // gaps between the bands and the intervals
       ctx.strokeStyle = surface;
       ctx.lineWidth = 1;
