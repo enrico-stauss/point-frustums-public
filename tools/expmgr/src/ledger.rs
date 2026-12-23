@@ -47,6 +47,13 @@ pub fn meta(conn: &Connection) -> Result<Map<String, Value>> {
     Ok(out)
 }
 
+/// Record the code that built a ledger in its meta (the job's own code may predate that key)
+pub fn set_code(path: &Path, code: &Value) -> Result<()> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('code', ?)", [code.to_string()])?;
+    Ok(())
+}
+
 /// The finished ledgers of a run directory (files still being written end in `.partial`)
 pub fn list(run_dir: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(dir(run_dir)) else { return vec![] };
