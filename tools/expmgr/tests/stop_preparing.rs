@@ -1,6 +1,6 @@
-//! Stop of an experiment that is still preparing, here and on a host (over the `Local` transport): its running step
-//! ends with everything it started, nothing half-built stays, no training starts, the queue goes on, and the
-//! experiment can start again; also when the server restarts in between.
+//! An experiment that is still preparing, here and on a host (over the `Local` transport): the log of its preparation,
+//! and its Stop: its running step ends with everything it started, nothing half-built stays, no training starts, the
+//! queue goes on, and the experiment can start again; also when the server restarts in between.
 //!
 //! The host's cases are unix-only, like the agent (see tests/ssh_host.rs).
 
@@ -35,10 +35,11 @@ stop_signal = "TERM"
 pattern = "*.ckpt"
 "#;
 
-/// Writes half an artifact, then, while `slow-<experiment>` exists, a child of it beats into `beat` for as long as it
-/// lives, then finishes the artifact
+/// Fails while `broken-<experiment>` exists. Else writes half an artifact, then, while `slow-<experiment>` exists, a
+/// child of it beats into `beat` for as long as it lives, then finishes the artifact
 const BUILD: &str = r#"
 name=$(basename "$(dirname "$PWD")")
+[ ! -e "@/broken-$name" ] || { echo compiling; echo "no compiler here" >&2; exit 1; }
 echo half > ext.so
 if [ -e "@/slow-$name" ]; then
   (while [ -e "@/slow-$name" ]; do echo x >> "@/beat"; sleep 0.1; done) &
@@ -53,6 +54,7 @@ import os
 name = os.path.basename(os.path.dirname(os.getcwd()))
 with open("ext.so") as ext, open(f"@/trained-{name}", "a", newline="\n") as out:
     out.write(ext.read())
+print("trained")
 "#;
 
 struct Setup {
@@ -201,6 +203,70 @@ async fn a_stop_ends_a_step_on_a_host() {
     a_stop_ends_the_build("gpu1").await;
 }
 
+/// The preparation's log is served next to the run's: while a build runs, after the training, and after a preparation
+/// that failed, where it is the current one although an earlier run left a log. A new attempt never shows the log of
+/// the one before
+async fn the_preparation_log(on: &str) {
+    let s = setup();
+    let h = s.server(None).await;
+    let log = async |name: &str, file: &str| h.get(&format!("/api/experiments/g/{name}/log?file={file}")).await;
+    let earlier = |name: &str| {
+        let run = h.app.settings.experiment_dir(&format!("g/{name}")).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("build.log"), "an earlier preparation").unwrap();
+        std::fs::write(run.join("run.log"), "an earlier run").unwrap();
+    };
+    for name in ["broken", "a", "again"] {
+        create(&h, name).await;
+    }
+    for file in ["run", "build"] {
+        let r = log("a", file).await;
+        assert_eq!((&r["text"], &r["logs"], &r["current"]), (&json!(""), &json!([]), &json!("run")), "nothing ran yet");
+    }
+    let (status, _) = h.call(Method::GET, "/api/experiments/g/a/log?file=../code/config.json", None, true).await;
+    assert_eq!(status, 400, "a log by its name only");
+
+    earlier("broken");
+    std::fs::write(s.gate.join("broken-broken"), "").unwrap();
+    start(&h, "broken", on).await;
+    h.wait_status("g/broken", &["failed", "finished"], 60).await;
+    let r = log("broken", "build").await;
+    let text = r["text"].as_str().unwrap();
+    assert_eq!((&r["logs"], &r["current"]), (&json!(["run", "build"]), &json!("build")), "{r}");
+    assert_eq!(text.matches("no compiler here").count(), 1, "the step's output once: {text}");
+    assert!(text.contains("\nfailed: ") && !text.contains("an earlier"), "{text}");
+    assert_eq!(log("broken", "run").await["text"], "an earlier run");
+
+    s.slow("a", true);
+    start(&h, "a", on).await;
+    s.building().await;
+    let r = log("a", "build").await;
+    assert_eq!((&r["status"], &r["logs"], &r["current"]), (&json!("preparing"), &json!(["build"]), &json!("build")), "{r}");
+    assert!(r["text"].as_str().unwrap().contains("== build the extension"), "{r}");
+    s.slow("a", false);
+    h.wait_status("g/a", &["finished"], 60).await;
+    let r = h.get("/api/experiments/g/a/log").await;
+    assert_eq!((&r["logs"], &r["current"]), (&json!(["run", "build"]), &json!("run")), "{r}");
+    assert!(r["path"].as_str().unwrap().ends_with("run.log"), "the run's by default: {r}");
+
+    // The extension is cached: here no step writes a log
+    earlier("again");
+    start(&h, "again", on).await;
+    h.wait_status("g/again", &["finished"], 60).await;
+    assert!(!log("again", "build").await["text"].as_str().unwrap().contains("an earlier"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_of_a_preparation_here() {
+    the_preparation_log("local").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_of_a_preparation_on_a_host() {
+    the_preparation_log("gpu1").await;
+}
+
 /// The local executor, whose prepare is stopped by the user just before it returns
 struct StoppedAtTheEnd {
     local: LocalExecutor,
@@ -304,10 +370,22 @@ fn a_restart_during_the_build(on: &str) {
     });
     rt.shutdown_background();
 
-    // The flag is written, and the server gone before it acted on it. The held queue launches nothing that would find it
+    // Back in the held queue, the log says why the preparation ended
     let hold = json!({"reason": "user", "experiments": [], "since": expmgr::db::now()});
     expmgr::db::Db::open(db_path.get().unwrap()).unwrap().set_state(expmgr::app::QUEUE_HOLD, Some(&hold)).unwrap();
-    rusqlite::Connection::open(db_path.get().unwrap()).unwrap().execute("UPDATE experiments SET stop_requested = 1", []).unwrap();
+    let rt = runtime();
+    rt.block_on(async {
+        s.build_ended().await;
+        let h = s.server(None).await;
+        h.wait_status("g/a", &["queued"], 30).await;
+        let log = build_log(&h, "a");
+        assert_eq!(log.lines().last(), Some("interrupted: the server went down; the experiment is queued again"), "{log}");
+    });
+    rt.shutdown_background();
+
+    // The flag is written, and the server gone before it acted on it. The held queue launches nothing that would find it
+    let stopping = "UPDATE experiments SET status = 'preparing', stop_requested = 1";
+    rusqlite::Connection::open(db_path.get().unwrap()).unwrap().execute(stopping, []).unwrap();
     let rt = runtime();
     rt.block_on(async {
         s.build_ended().await;

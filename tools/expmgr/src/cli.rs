@@ -125,9 +125,12 @@ pub enum ClientCommand {
         #[arg(long, default_value_t = 500)]
         max_points: usize,
     },
-    /// The tail of the console log
+    /// The tail of the console log, or of the log of the preparation before it
     Log {
         name: String,
+        /// The preparation (the extension's build, the host's setup): why no training started
+        #[arg(long)]
+        build: bool,
         #[arg(long, default_value_t = 20000)]
         bytes: u64,
     },
@@ -467,6 +470,11 @@ fn id_path(id: &str) -> String {
     id.split('/').map(enc).collect::<Vec<_>>().join("/")
 }
 
+fn log_path(name: &str, build: bool, bytes: u64) -> String {
+    let file = if build { "build" } else { "run" };
+    format!("/api/experiments/{}/log?file={file}&bytes={bytes}", id_path(name))
+}
+
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -655,8 +663,8 @@ impl ClientCommand {
                 id_path(&name),
                 enc(&tags)
             ))?),
-            ClientCommand::Log { name, bytes } => {
-                let r = c.get(&format!("/api/experiments/{}/log?bytes={bytes}", id_path(&name)))?;
+            ClientCommand::Log { name, build, bytes } => {
+                let r = c.get(&log_path(&name, build, bytes))?;
                 println!("{}", r["text"].as_str().unwrap_or(""));
             }
             ClientCommand::Diff { name } => {
@@ -810,7 +818,21 @@ fn parse_options(options: &[String]) -> Result<serde_json::Map<String, Value>> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Subcommand;
+    use clap::{FromArgMatches, Subcommand};
+
+    #[test]
+    fn log_asks_for_the_training_or_its_preparation() {
+        for (args, query) in [
+            (vec!["log", "g/a b"], "file=run&bytes=20000"),
+            (vec!["log", "g/a b", "--build"], "file=build&bytes=20000"),
+            (vec!["log", "--build", "--bytes", "5", "g/a b"], "file=build&bytes=5"),
+        ] {
+            let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr").no_binary_name(true));
+            let parsed = super::ClientCommand::from_arg_matches(&cmd.try_get_matches_from(args).unwrap()).unwrap();
+            let super::ClientCommand::Log { name, build, bytes } = parsed else { panic!("another command") };
+            assert_eq!(super::log_path(&name, build, bytes), format!("/api/experiments/g/a%20b/log?{query}"));
+        }
+    }
 
     #[test]
     fn options_are_pairs() {
