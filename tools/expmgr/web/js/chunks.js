@@ -4,19 +4,17 @@ import { $, api, esc, jobBadge, jobForm, jobProgress, morph, morphChildren, proj
 import { showError } from "./experiments.js";
 import { gb } from "./system.js";
 
-/* The project's jobs this page starts, by what they do, and the labels of the build form's parameters where the
-   manifest gives none. The one place in expmgr that names project job kinds. TEMPORARY: see map/temporary.md */
-export const DATA_JOBS = { build: "nuscenes.build", sync: "data.sync", remove: "data.remove" };
-const BUILD_LABELS = { version: "Dataset version", parts: "Parts to build", target: "Where to build it", local: "Local stream directory",
-  bucket: "Bucket stream", num_workers: "Workers", output: "Stream", source_dir: "Directory with downloaded archives" };
-const TARGET_NOTES = { local: "this machine", bucket: "the bucket only", both: "this machine, then mirrored to the bucket" };
-export const dataKind = (role) => ((project && project.jobs) || []).find((k) => k.kind === DATA_JOBS[role]);
+/* The project's jobs that this page starts, by role (build, sync, remove): the manifest names them ([datasets.jobs]) and
+   vouches for the params passed here (src/data_jobs.rs); a role it leaves out has no control on the page */
+const roles = () => project?.datasets?.jobs || {};
+export const dataKind = (role) => (project?.jobs || []).find((k) => k.kind === roles()[role]);
+export const dataKinds = () => Object.values(roles()).filter(Boolean);
 
 /* The data jobs whose result the descriptor does not show yet: queued or running, or ended after the descriptor was
    written (its describe is still to come); a failed or cancelled job changed nothing to wait for */
 export function pendingJobs(jobs, describedAt) {
   const since = Date.parse(describedAt || "") / 1000 || 0;
-  const kinds = [DATA_JOBS.sync, DATA_JOBS.remove];
+  const kinds = [roles().sync, roles().remove];
   return (jobs || []).filter((j) => kinds.includes(j.kind) && (j.status === "running" || (j.status === "done" && j.ended > since)));
 }
 
@@ -24,7 +22,7 @@ export function pendingJobs(jobs, describedAt) {
 function pendingChunks(jobs, describedAt) {
   const by = new Map();
   for (const j of pendingJobs(jobs, describedAt)) {
-    const p = j.params || {}, uri = j.kind === DATA_JOBS.sync ? p.dst : p.location;
+    const p = j.params || {}, uri = j.kind === roles().sync ? p.dst : p.location;
     if (!by.has(uri)) by.set(uri, new Set());
     for (const name of String(p.chunks || "").split(" ").filter(Boolean)) by.get(uri).add(name.includes("/") ? name : `${p.splits}/${name}`);
   }
@@ -203,7 +201,7 @@ function groupBlock(g, gi, model, label, splitIdx) {
   const boxes = splits.map((sp, k) => `<span class="grp-selbox" data-box="${gi}" data-s="${esc(sp.split)}" style="grid-column:${k + 2} / ${k + 3}; grid-row:1 / ${model.locs.length + 2}"></span>`);
   const copies = [...model.locs.map(row), underline, ...boxes];
   const columns = `max-content ${splits.map((sp) => `minmax(28px, ${sp.chunks.length}fr)`).join(" ")} max-content`;
-  const acts = `${sync.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to copy them to">Sync…</button>` : ""}${remove.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to remove them from">Remove…</button>` : ""}`;
+  const acts = `${dataKind("sync") && sync.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to copy them to">Sync…</button>` : ""}${dataKind("remove") && remove.length ? `<button class="icon" data-gact="${gi}" title="Select the group's chunks and choose the copies to remove them from">Remove…</button>` : ""}`;
   return `<div class="grp">
     <div class="grp-head"><button class="grp-open" data-gopen="${gi}" title="Show the group's chunks"><b>${esc(groupName(g.group))}</b>${g.parts.length ? ` <span class="small faint">${g.parts.length === 1 ? "part" : "parts"} ${esc(span(g.parts))}</span>` : ""} <span class="faint">›</span></button><span class="grow"></span><span class="grp-acts">${acts}</span></div>
     ${about.length ? `<div class="small faint grp-about" title="${esc(g.parts.map((p) => label.get(p)).join("\n"))}">${about.join(" · ")}</div>` : ""}
@@ -222,7 +220,7 @@ function overlay(g, gi, model, keys, splitIdx) {
       <div class="grp-legend ck-ov-legend">${legend}</div></div>
     <div class="ck-ov-body">${LEGEND}
       ${splits.map((s) => splitBlock(s, g.chunks.filter((c) => c.split === s), gi, model, keys, splitIdx.get(s) ?? 0)).join("")}
-      <div class="small faint ck-hint">Click a chunk or a split to select it (Shift or Ctrl/Cmd adds to the selection); its details and actions open at the bottom.</div></div></div></div>`;
+      <div class="small faint ck-hint">Click a chunk or a split to select it (Shift or Ctrl/Cmd adds to the selection); its details open at the bottom.</div></div></div></div>`;
 }
 
 const LEGEND = `<div class="legend"><span><i class="cbox present"></i> present</span><span><i class="cbox missing"></i> missing</span>
@@ -265,24 +263,22 @@ function sheet(cardId, model, classes) {
   const title = chosen.length === 1 ? `<b class="mono">${esc(chosen[0].name)}</b>` : `<b>${chosen.length.toLocaleString("en-US")} chunks</b>`;
   const about = chosen.length === 1 ? details(model, chosen[0], false)
     : `${[...new Set(chosen.map((c) => c.split))].map(esc).join(", ")} · ${items.toLocaleString("en-US")} items · ${gb(sizeOf(chosen))}`;
-  const syncKind = dataKind("sync"), removeKind = dataKind("remove");
-  const why = (role) => `the project declares no job ${DATA_JOBS[role]}`;
   const syncN = sync.filter((x) => t.sync.has(x.b)).reduce((n, x) => n + x.chunks.length, 0);
   const pendingN = chosen.filter((c) => c.pending.some(Boolean)).length;
   // While a submission runs (its check can take seconds) both buttons wait: a second click must not start it twice
   const label = (role, text) => (t.busy === role ? "Starting…" : text), off = (ok) => (ok && !t.busy ? "" : "disabled");
   const removing = remove.filter((x) => t.remove.has(x.a)), removeN = new Set(removing.flatMap((x) => x.chunks.map((c) => c.key))).size;
-  const syncRow = sync.length
+  const syncRow = !dataKind("sync") ? "" : sync.length
     ? `<div class="ck-act"><span class="ck-label">Sync to</span>${copyPicker("sync", sync.map((x) => ({ i: x.b, loc: x.dst, note: `${x.chunks.length} missing` })), t.sync)}
-        <button data-sync ${off(syncKind && syncN)} title="${syncKind ? "Copy the selected chunks that the ticked copies lack, from a copy that holds them" : why("sync")}">${label("sync", `Sync${syncN ? ` ${syncN}` : ""}`)}</button></div>`
+        <button data-sync ${off(syncN)} title="Copy the selected chunks that the ticked copies lack, from a copy that holds them">${label("sync", `Sync${syncN ? ` ${syncN}` : ""}`)}</button></div>`
     : `<div class="ck-act small faint">Sync: ${pendingN ? "nothing else to copy while the pending jobs run." : "every copy holds the selected chunks already."}</div>`;
-  const removeRow = remove.length
+  const removeRow = dataKind("remove") && remove.length
     ? `<div class="ck-act"><span class="ck-label">Remove from</span>${copyPicker("remove", remove.map((x) => ({ i: x.a, loc: x.loc, note: `holds ${x.chunks.length}` })), t.remove)}
-        <button class="danger" data-remove ${off(removeKind && removeN)} title="${removeKind ? "Delete the selected chunks from the ticked copies (asks first)" : why("remove")}">${label("remove", `Remove${removeN ? ` ${removeN}` : ""}${removing.length > 1 ? ` from ${removing.length} copies` : ""}…`)}</button></div>`
+        <button class="danger" data-remove ${off(removeN)} title="Delete the selected chunks from the ticked copies (asks first)">${label("remove", `Remove${removeN ? ` ${removeN}` : ""}${removing.length > 1 ? ` from ${removing.length} copies` : ""}…`)}</button></div>`
     : "";
   return `<div class="ck-sheet card" role="dialog" aria-label="Selected chunks">
     <div class="ck-sheet-head"><div class="grow">${title}</div><button data-away title="Put the pane away; the selection stays (click a chunk to bring it back)">Done</button><button data-clear title="Select nothing">Clear</button></div>
-    <div class="ck-sheet-body"><div class="small">${about}</div>${pendingN ? `<div class="small"><i class="cbox missing pending"></i> ${pendingN === 1 && chosen.length === 1 ? "A job is pending for this chunk" : `${pendingN.toLocaleString("en-US")} of the selected chunks have a job pending`}: left out of new actions until it is done and described.</div>` : ""}${classBars(chosen, classes)}<div class="ck-sect">${syncRow}${removeRow}</div></div></div>`;
+    <div class="ck-sheet-body"><div class="small">${about}</div>${pendingN ? `<div class="small"><i class="cbox missing pending"></i> ${pendingN === 1 && chosen.length === 1 ? "A job is pending for this chunk" : `${pendingN.toLocaleString("en-US")} of the selected chunks have a job pending`}: left out of new actions until it is done and described.</div>` : ""}${classBars(chosen, classes)}${syncRow || removeRow ? `<div class="ck-sect">${syncRow}${removeRow}</div>` : ""}</div></div>`;
 }
 
 /* A card per stream with a catalog: its build groups, per copy what it holds of each, and the parts no copy holds;
@@ -452,17 +448,17 @@ export function wireChunks(root, redraw) {
 
 /* One job per split: chunk names are unique within a split only. Never a job without chunks (empty means all) */
 async function submitPerSplit(role, chunks, params) {
-  const kind = dataKind(role), declared = new Set(kind.params.map((p) => p.name));
+  const { kind } = dataKind(role) || {}; // the manifest may have been read again since the button was drawn
+  if (!kind) throw new Error(`The project has no ${role} job any more: reload the page.`);
   const splits = [...new Set(chunks.map((c) => c.split))];
   const ids = [];
   for (const split of splits) {
     const names = chunks.filter((c) => c.split === split).map((c) => c.name);
     if (!names.length) continue;
-    const all = { ...params, splits: split, chunks: names.join(" ") };
-    const json = { kind: kind.kind, params: Object.fromEntries(Object.entries(all).filter(([k]) => declared.has(k))) };
+    const json = { kind, params: { ...params, splits: split, chunks: names.join(" ") } };
     ids.push((await api("/jobs", { method: "POST", json })).job);
   }
-  toast(`${ids.length === 1 ? "Job" : "Jobs"} ${ids.join(", ")} queued (${kind.kind})`);
+  toast(`${ids.length === 1 ? "Job" : "Jobs"} ${ids.join(", ")} queued (${kind})`);
 }
 
 async function startSync(targets) {
@@ -530,10 +526,9 @@ export function builtParts(desc, locs) {
 /* Build (and Add parts: the parts no copy holds yet) if the project's build job builds this dataset's version */
 export function buildButtons(desc, locs) {
   const kind = dataKind("build");
-  const version = kind?.params.find((p) => p.name === "version");
-  if (!kind || (version && !version.choices.includes(desc.version))) return "";
+  if (!kind?.params.find((p) => p.name === "version")?.choices.includes(desc.version)) return "";
   const missing = [...builtParts(desc, locs)].filter(([, at]) => !at.length).map(([p]) => p);
-  return `<button data-build="all" title="Build parts of ${esc(desc.title)} (job ${esc(kind.kind)}): choose the parts, where to (local, bucket, both) and the workers">Build…</button>
+  return `<button data-build="all" title="Build parts of ${esc(desc.title)} (job ${esc(kind.kind)}): choose what and where to">Build…</button>
     ${missing.length ? `<button data-build="missing" title="Build the parts that no copy holds yet: ${esc(missing.join(", "))}">Add ${missing.length} missing part${missing.length === 1 ? "" : "s"}…</button>` : ""}`;
 }
 
@@ -542,9 +537,8 @@ export function wireBuild(root, desc, locs) {
     const kind = dataKind("build"), built = builtParts(desc, locs);
     const notes = Object.fromEntries([...built].filter(([, at]) => at.length).map(([p, at]) => [p, `built: ${at.join(", ")}`]));
     const missing = [...built].filter(([, at]) => !at.length).map(([p]) => p);
-    const labels = Object.fromEntries(kind.params.filter((p) => !p.label && BUILD_LABELS[p.name]).map((p) => [p.name, BUILD_LABELS[p.name]]));
     const add = b.dataset.build === "missing";
-    jobForm(kind, undefined, { labels, values: { version: desc.version, ...(add ? { parts: missing } : {}) }, notes: { parts: notes, target: TARGET_NOTES },
+    jobForm(kind, undefined, { values: { version: desc.version, ...(add ? { parts: missing } : {}) }, notes: { parts: notes },
       intro: add ? `Preselected: the parts no copy holds yet (${missing.join(", ")}).` : "Parts marked built are held by the copies named." });
   }));
 }
@@ -552,7 +546,7 @@ export function wireBuild(root, desc, locs) {
 /* The data jobs of this dataset (build, sync, remove: a parameter names one of its copies or its version): the
    running ones with their progress and Cancel, the last ended ones; a copy is shown by its id */
 export function dataJobs(jobs, desc) {
-  const kinds = Object.values(DATA_JOBS);
+  const kinds = dataKinds();
   const locs = desc.streams.flatMap((s) => s.locations), idOf = new Map(locs.map((l) => [l.uri, l.id]));
   const ours = (j) => Object.values(j.params || {}).some((v) => idOf.has(v) || v === desc.version);
   const xs = jobs.filter((j) => kinds.includes(j.kind) && ours(j));
