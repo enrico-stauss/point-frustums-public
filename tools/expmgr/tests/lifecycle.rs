@@ -2322,7 +2322,7 @@ argv = ["true"]
 params = [{ name = "location", type = "string" }, { name = "splits", type = "string" }, { name = "chunks", type = "string" }, { name = "allow_last_copy", type = "bool" }]
 "#;
 
-/// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or horizontal overflow
+/// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or cut off content
 /// (`dev/ui_check.py`, headless Chrome), against a server with a finished toy run. Needs Chrome, hence opt-in:
 /// `cargo test --test lifecycle -- --ignored web_pages` (CI runs it)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
