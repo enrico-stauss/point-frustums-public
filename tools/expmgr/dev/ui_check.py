@@ -69,6 +69,21 @@ EDIT_COLAB = """(() => {
   return 'colab edit: ' + d.querySelector('#hf-session').value;
 })()"""
 
+# Cut off content: the page is wider than the screen, or a visible card or table reaches over its edge or got almost no
+# width. The last does not widen the page: a table with its own horizontal scroll fits into a column of a few pixels.
+# Not found: a table without .table-wrap, and a card that ends on the screen while its parent scrolls or cuts it off
+LAYOUT = """(() => {
+  const page = document.documentElement.scrollWidth;
+  if (page > innerWidth + 1) return 'layout: horizontal overflow: ' + page;
+  for (const el of document.querySelectorAll('main .card, main .table-wrap')) {
+    if (!el.checkVisibility()) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 120 || r.right > innerWidth + 1)
+      return `layout: cut off: ${el.id || el.className}, ${Math.round(r.width)} px wide, ends at ${Math.round(r.right)} of ${innerWidth}`;
+  }
+  return true;
+})()"""
+
 # Touches the first chart: a scroll that starts on it must not open the tooltip, a held or sideways finger opens it, and
 # pointercancel alone closes it (iOS may send no pointerleave after it). A new touch closes what a touch without an end
 # left open, and only two taps reset the zoom, not flicks, sideways moves or a pinch; throws otherwise
@@ -176,11 +191,7 @@ def main() -> int:
         steps.append({"goto": f"{base}/login?code={code}&next=" + urllib.parse.quote("/#/", safe=""), "settle": 2.5})
         for label, route in pages:
             steps.append({"eval": f"location.hash = {json.dumps(route)}; 1", "settle": 3})
-            steps.append(
-                {
-                    "eval": "document.documentElement.scrollWidth <= innerWidth + 1 || 'horizontal overflow: ' + document.documentElement.scrollWidth"
-                }
-            )
+            steps.append({"eval": LAYOUT})
             steps.append({"shot": os.path.join(out, f"{device}-{label}.png")})
             if label == "list":
                 # The history's differences to the baseline, for the caller to check
@@ -281,10 +292,10 @@ def main() -> int:
     for session in call("/sessions")["sessions"]:
         if session["label"] == "ui_check":
             call(f"/sessions/{session['id']}", "DELETE")
-    overflow = [line for line in proc.stdout.splitlines() if "horizontal overflow" in line]
-    for line in overflow:
+    cut_off = [line for line in proc.stdout.splitlines() if '"layout: ' in line]
+    for line in cut_off:
         print("LAYOUT", line)
-    return 1 if proc.returncode or overflow else 0
+    return 1 if proc.returncode or cut_off else 0
 
 
 if __name__ == "__main__":
