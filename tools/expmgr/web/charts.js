@@ -53,7 +53,8 @@
   const FADED = 0.2; // the opacity of a faded curve: still there, but not in the way
 
   class LineChart {
-    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY,
+    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null, note?], ...]}] (note: said with the point's
+              value in the tooltip), xLabel, xFormat, xTicks: (lo, hi, count) => [{at, label}], logY,
               yRange: [lo, hi] (fixed), yFormat: (v) => text,
               stacked: true (the series are stacked as areas, a band per x interval; all series share the same x values;
                        a series may list `members` [{label, points}] that the tooltip itemizes),
@@ -224,7 +225,7 @@
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null, onLog: null }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null, onLog: null, xTicks: null }, opts);
       if (this.opts.sync) {
         if (!SYNC.has(this.opts.sync)) SYNC.set(this.opts.sync, { charts: new Set(), view: undefined });
         const group = SYNC.get(this.opts.sync);
@@ -331,9 +332,8 @@
       }
       if (!isFinite(x0)) return null;
       if (this.opts.stacked) {
-        // The first band starts one interval before the first x
         const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
-        if (xs.length) x0 = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
+        if (xs.length) x0 = firstBand(xs);
       }
       this.fullX = [x0, x1];
       if (view) { x0 = view[0]; x1 = view[1]; }
@@ -402,17 +402,16 @@
         ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(W - right, y); ctx.stroke();
         ctx.fillText(ylabels[i], left - 6, y);
       });
-      const xt = ticks(d.x0, d.x1, Math.max(2, Math.floor(pw / 80)));
-      const xstep = xt.length > 1 ? xt[1] - xt[0] : 1;
+      const xt = this.xTicks(d, Math.max(2, Math.floor(pw / 80)));
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       const xLabelW = this.opts.xLabel ? ctx.measureText(this.opts.xLabel).width : 0;
-      for (const t of xt) {
-        const x = X(t);
+      for (const { at, label } of xt) {
+        const x = X(at);
         if (x < left - 1 || x > W - right + 1) continue;
-        const lw = ctx.measureText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep)).width;
+        const lw = ctx.measureText(label).width;
         if (xLabelW && x + lw / 2 > W - right - xLabelW - 6) continue; // would collide with the axis label
-        ctx.fillText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep), x, top + ph + 6);
+        ctx.fillText(label, x, top + ph + 6);
       }
       ctx.strokeStyle = axis;
       ctx.beginPath(); ctx.moveTo(left, top + ph + 0.5); ctx.lineTo(W - right, top + ph + 0.5); ctx.stroke();
@@ -490,14 +489,26 @@
         ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
       }
       const yf = (v) => (this.opts.yFormat ? this.opts.yFormat(v) : fmt(v));
-      const xs = this.opts.xFormat ? this.opts.xFormat(snapX ?? x0) : fmt(snapX ?? x0);
-      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs}</div>` +
-        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}</span><b class="num">${yf(p[1])}</b></div>`).join("");
+      // The points' notes: once in the title if they agree, else each with its curve
+      const notes = new Set(rows.map(({ p }) => p[2]));
+      this.tip.innerHTML = this.tipTitle(snapX ?? x0, notes.size === 1 ? rows[0].p[2] : null) +
+        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}${notes.size > 1 && p[2] ? ` <span class="faint">${esc(p[2])}</span>` : ""}</span><b class="num">${yf(p[1])}</b></div>`).join("");
       this.tip.hidden = false;
       const tw = this.tip.offsetWidth;
       const tx = cx + 12 + tw > W ? cx - 12 - tw : cx + 12;
       this.tip.style.left = Math.max(0, tx) + "px";
       this.tip.style.top = top + 4 + "px";
+    }
+
+    xTicks({ x0, x1 }, count) {
+      if (this.opts.xTicks) return this.opts.xTicks(x0, x1, count);
+      const at = ticks(x0, x1, count), step = at.length > 1 ? at[1] - at[0] : 1;
+      return at.map((t) => ({ at: t, label: this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, step) }));
+    }
+
+    tipTitle(x, note) {
+      const { xLabel, xFormat } = this.opts;
+      return `<div class="t">${xLabel ? xLabel + " " : ""}${xFormat ? xFormat(x) : fmt(x)}${note ? ` · ${esc(note)}` : ""}</div>`;
     }
 
     /* Stacked bands: interval (x[i-1], x[i]] of every series on top of the previous ones, separated by a surface gap */
@@ -511,7 +522,7 @@
         xs.forEach((x, i) => {
           const v = s.points[i]?.[1];
           if (v === null || v === undefined || !isFinite(v) || v <= 0) return;
-          const xl = i ? xs[i - 1] : x - (xs.length > 1 ? xs[1] - xs[0] : 1);
+          const xl = i ? xs[i - 1] : firstBand(xs);
           const a = X(xl), b = X(x), top = Y(lo[i] + v), bottom = Y(lo[i]);
           ctx.fillRect(a, top, Math.max(0, b - a), Math.max(0, bottom - top));
           lo[i] += v;
@@ -548,8 +559,7 @@
         } else rows.push({ color: s.color, label: s.label, v: s.points[i]?.[1] });
       }
       rows.sort((a, b) => (b.v ?? -1) - (a.v ?? -1));
-      const xs_ = this.opts.xFormat ? this.opts.xFormat(xs[i]) : fmt(xs[i]);
-      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs_}</div>` +
+      this.tip.innerHTML = this.tipTitle(xs[i], series[0].points[i][2]) +
         rows.map((r) => `<div class="r"><span><span class="sw" style="background:${r.color}"></span>${esc(r.label)}</span><b class="num">${yf(r.v)}</b></div>`).join("");
       this.tip.hidden = false;
       const cx = X(xs[i]);
@@ -568,14 +578,22 @@
     return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   }
 
+  /* Where the first band of a stacked chart starts: one interval before its x, but not before the run. At
+     x = 0 it does start before it: the band would have no width, and its values would not show */
+  function firstBand(xs) {
+    const start = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
+    return xs[0] > 0 ? Math.max(0, start) : start;
+  }
+
   /* Exponential moving average for noisy training curves (0 = off) */
   function smooth(points, weight) {
     if (!weight) return points;
     let last = null;
-    return points.map(([x, y]) => {
-      if (y === null || !isFinite(y)) return [x, y];
+    return points.map((p) => {
+      const [x, y, ...note] = p;
+      if (y === null || !isFinite(y)) return p;
       last = last === null ? y : last * weight + (1 - weight) * y;
-      return [x, last];
+      return [x, last, ...note];
     });
   }
 
