@@ -2,7 +2,7 @@
 import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, project, safeHref, toast } from "./core.js";
 import { showError } from "./experiments.js";
 import { gb } from "./system.js";
-import { buildButtons, chunkCard, DATA_JOBS, dataJobs, dataKind, labelRange, partsOf, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
+import { buildButtons, chunkCard, dataJobs, dataKinds, labelRange, partsOf, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
 
 // --- data ----------------------------------------------------------------------------------------------------------------
 /* The datasets (descriptors expmgr.dataset/1 that the project's describe command writes): #/data lists them with what
@@ -139,7 +139,7 @@ export function panel(p, current) {
 export async function datasetPage(main, id) {
   main.innerHTML = `<div id="ds"></div>`;
   const draw = async () => {
-    const withJobs = canDescribe() || Object.keys(DATA_JOBS).some(dataKind);
+    const withJobs = canDescribe() || dataKinds().length > 0;
     const [d, jobs] = await Promise.all([api(`/datasets/${ep(id)}`), withJobs ? api("/jobs?limit=50").catch(() => []) : []]);
     const desc = d.descriptor, el = $("#ds");
     if (!el) return;
