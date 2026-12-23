@@ -172,6 +172,45 @@ LEGEND_FADE = """(async () => {
   return 'legend fade: ok';
 })()"""
 
+# Switches the charts to the time a run has trained: x is the server's elapsed time, the tooltip says it with the epoch or
+# step, the ticks are readable times and a zoom works; throws otherwise. Returns the note under the switch
+TIME_VIEW = """(async () => {
+  const { elapsedText, elapsedTicks } = await import('/js/xaxis.js');
+  for (const [s, text] of [[0, '0'], [44.6, '45 s'], [750, '12 min 30 s'], [3599.7, '1 h'], [12000, '3 h 20 min'], [191400, '2 d 5 h 10 min']])
+    if (elapsedText(s) !== text) throw new Error(s + ' s reads ' + elapsedText(s));
+  for (const [lo, hi, labels] of [[0, 200, '0,1 min,2 min,3 min'], [0, 6000, '0,30 min,1 h,1 h 30 min'], [0, 8e5, '0,2 d,4 d,6 d,8 d'], [-60, 140, '0,1 min,2 min'], [90000, 90004, '1 d 1 h,1 d 1 h 1 s,1 d 1 h 2 s,1 d 1 h 3 s,1 d 1 h 4 s']])
+    if (elapsedTicks(lo, hi, 4).map((t) => t.label).join() !== labels) throw new Error('ticks ' + elapsedTicks(lo, hi, 4).map((t) => t.label));
+  const on = () => document.querySelector('#xaxis .on').dataset.x;
+  if (on() !== 'epoch') throw new Error('the x axis starts with ' + on());
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  document.querySelector('#xaxis [data-x=time]').click();
+  const card = [...document.querySelectorAll('.chart-card')].find((c) => c.clientWidth && c.querySelectorAll('.legend .entry').length > 1);
+  const chart = card._chart;
+  for (let i = 0; i < 50 && chart.opts.xLabel !== 'time'; i++) await wait(100);
+  const points = chart.opts.series[0].points;
+  if (on() !== 'time' || chart.opts.xLabel !== 'time' || !points.length) throw new Error('no charts over time');
+  // Of a toy run: some seconds, counted from its launch and rising, whatever the day
+  if (points.some(([x], i) => !(x >= 0 && x < 3600) || (i && x < points[i - 1][0]))) throw new Error('elapsed: ' + points.map((p) => p[0]));
+  card.scrollIntoView({ block: 'center' });
+  const r = chart.canvas.getBoundingClientRect();
+  chart.hover(r.left + r.width / 2);
+  const tip = card.querySelector('.tooltip').innerText;
+  if (!/^time .*(s|min|0)\\b/.test(tip) || !/(epoch|step) \\d/.test(tip)) throw new Error('tooltip: ' + tip);
+  chart.hover(null);
+  const [x0, x1] = chart.fullX;
+  chart.setView([x0, (x0 + x1) / 2]);
+  if (chart.plot.dom.x1 !== (x0 + x1) / 2) throw new Error('no zoom over time');
+  chart.reset();
+  return 'time view: ok, note: ' + document.querySelector('#xaxis-note').innerText;
+})()"""
+
+# On the Metrics tab opened again: the axis is still time; then back to the default, for the next device
+TIME_KEPT = """(async () => {
+  if (document.querySelector('#xaxis .on').dataset.x !== 'time') throw new Error('the x axis is not kept');
+  document.querySelector('#xaxis [data-x=epoch]').click();
+  return 'time view: kept';
+})()"""
+
 # What the Log tab shows: the log's name in the switch (none without the switch), the note and the text
 LOG_TAB = """(() => {
   const files = document.querySelector('#log-file');
@@ -356,6 +395,12 @@ def main() -> int:
                 steps.append({"eval": CHART_TOUCH, "settle": 0.3})
             if label in ("metrics", "compare"):
                 steps.append({"eval": LEGEND_FADE, "settle": 0.3})
+                steps.append({"eval": TIME_VIEW, "settle": 1})
+                steps.append({"shot": os.path.join(out, f"{device}-{label}-time.png")})
+            if label == "metrics":
+                steps.append({"eval": "location.hash = '#/hosts'; 1", "settle": 2})
+                steps.append({"eval": f"location.hash = {json.dumps(route)}; 1", "settle": 3})
+                steps.append({"eval": TIME_KEPT, "settle": 1})
             if label == "hosts":
                 # The dialog that adds a host: open, shoot, close
                 steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 1.5})

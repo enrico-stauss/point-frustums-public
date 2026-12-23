@@ -2405,6 +2405,8 @@ async fn web_pages_have_no_errors() {
             conn.execute("INSERT INTO meta VALUES ('environment', ?)", [env.to_string()]).unwrap();
             let edited = conn.execute("UPDATE meta SET value = replace(value, 'max_epochs: 2', 'max_epochs: <b>7</b>') WHERE key = 'config'", []);
             assert_eq!(edited.unwrap(), 1);
+        } else {
+            conn.execute("DELETE FROM events WHERE kind = 'fit_start'", []).unwrap();
         }
         let id = h.app.db().upsert_imported(name, &dir.display().to_string(), &store.display().to_string()).unwrap();
         h.app.db().update(&id, &[("created", (a["created"].as_f64().unwrap() - 1e-6 * (i + 1) as f64).into())]).unwrap();
@@ -2442,6 +2444,11 @@ async fn web_pages_have_no_errors() {
     assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
     // A click on a legend entry fades the other curves for 3 s, on the Metrics tab and on Compare
     assert_eq!(stdout.matches("legend fade: ok").count(), 4, "{stdout}");
+    // The charts over the time trained, on both pages; Compare says which run records no launch
+    let note = "No launch recorded, time since the first logged point with any pauses: g/g-unrecorded";
+    assert_eq!(stdout.matches("time view: ok, note: ").count(), 4, "{stdout}");
+    assert_eq!(stdout.matches(&format!("time view: ok, note: {note}")).count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("time view: kept").count(), 2, "{stdout}");
     // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
     // arrows are escaped)
     let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();

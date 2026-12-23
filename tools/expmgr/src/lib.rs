@@ -9,6 +9,7 @@ pub mod configtree;
 pub mod data_jobs;
 pub mod datasets;
 pub mod db;
+pub mod elapsed;
 pub mod environment;
 pub mod executor;
 pub mod files;
