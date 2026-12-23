@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
-use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
+use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal, step_argv};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
@@ -20,6 +20,7 @@ use crate::{git, metrics};
 mod create;
 mod queue;
 mod lifecycle;
+mod preparation;
 mod rebase;
 mod extcache;
 mod legacy;
@@ -77,6 +78,8 @@ pub struct App {
     /// Per host alias, what its executors share (its runs' watch, the backoff while it does not answer)
     host_states: Mutex<HashMap<String, Arc<crate::executor::ssh_host::HostState>>>,
     wake: tokio::sync::Notify,
+    /// A stop was requested (the DB says for which experiment): wakes the preparations
+    stop_asked: tokio::sync::Notify,
     last_reimport: Mutex<f64>,
     /// Legacy runs that were training at the last re-import (imported once more when they end)
     last_running: Mutex<HashSet<String>>,
@@ -185,6 +188,7 @@ impl App {
             busy: Mutex::new(HashSet::new()),
             host_states: Mutex::new(host_states),
             wake: tokio::sync::Notify::new(),
+            stop_asked: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),

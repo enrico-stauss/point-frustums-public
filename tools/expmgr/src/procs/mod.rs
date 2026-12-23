@@ -27,6 +27,15 @@ pub struct Output {
 }
 
 impl Output {
+    fn of(out: std::process::Output) -> Self {
+        Self {
+            ok: out.status.success(),
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
     pub fn log(&self) -> String {
         let mut log = self.stdout.clone();
         if !self.stderr.is_empty() {
@@ -70,19 +79,32 @@ pub async fn run(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)
 
 /// `run`, with `pass` restricting the inherited environment (see restrict_env)
 pub async fn run_with(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> Result<Output> {
+    let mut cmd = command(program, args, cwd, env, pass);
+    let out = cmd.stdin(std::process::Stdio::null()).kill_on_drop(true).output().await;
+    Ok(Output::of(out.with_context(|| format!("spawn {program} {args:?}"))?))
+}
+
+/// `run_with` for a command that ends itself, and what it started, when its stdin closes (`remote.py step`): that
+/// happens when this future is dropped or this server ends. It is not killed, so that it can do so
+pub async fn run_held(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> Result<Output> {
+    use std::process::Stdio;
+    let mut cmd = command(program, args, cwd, env, pass);
+    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = child.with_context(|| format!("spawn {program} {args:?}"))?;
+    let stdin = child.stdin.take();
+    let out = child.wait_with_output().await?;
+    drop(stdin);
+    Ok(Output::of(out))
+}
+
+fn command(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.args(args).current_dir(cwd);
     restrict_env(&mut cmd, pass);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().await.with_context(|| format!("spawn {program} {args:?}"))?;
-    Ok(Output {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    cmd
 }
 
 /// Whether the training started at `started` (seconds since the epoch) with this pid still runs. A pid recorded

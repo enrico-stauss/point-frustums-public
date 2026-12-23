@@ -214,6 +214,15 @@ pub fn is_plain_path(path: &str) -> bool {
     path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b))
 }
 
+/// What a command on a host reads on its stdin
+enum Stdin<'a> {
+    Null,
+    /// These bytes, then the end
+    Bytes(&'a [u8]),
+    /// Nothing, and it stays open until the caller has the output or gives up
+    Held,
+}
+
 /// The file in `Local`'s root where it records each command line it runs (tests and rehearsals)
 pub const LOCAL_COMMANDS: &str = ".expmgr-commands";
 
@@ -236,8 +245,10 @@ impl Transport {
                     let _ = writeln!(log, "{line}");
                 }
                 // `sh` from PATH: /bin/sh does not exist on Windows, where Git for Windows provides it
+                // The shell stays the command's parent (`exit $?`: no `exec` of the last command): killing it leaves the
+                // command, as a killed ssh does on a host. A command that a signal ended shows as 128 + its number
                 let mut cmd = tokio::process::Command::new("sh");
-                cmd.args(["-c", &line]).current_dir(root);
+                cmd.args(["-c", &format!("{line}; exit $?")]).current_dir(root);
                 cmd
             }
         };
@@ -285,28 +296,43 @@ impl Transport {
         self.run_input(argv, None, timeout).await
     }
 
+    /// `run` a command that ends itself when its stdin closes (`remote.py step`): killing the local ssh ends nothing on
+    /// the host, but dropping this future, the end of this server and a lost connection all close that stdin
+    pub async fn run_held(&self, argv: &[String], timeout: Duration) -> Result<Output> {
+        let (mut out, stdout) = self.run_stdin(argv, Stdin::Held, timeout).await?;
+        out.stdout = String::from_utf8_lossy(&stdout).into_owned();
+        Ok(out)
+    }
+
     /// `run_raw` with `input` on the command's stdin (closed after it): content of any size, and nothing that `ps`
     /// on the host shows (an argument is at most 128 KiB on Linux, and visible to every user there)
     pub async fn run_input(&self, argv: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<(Output, Vec<u8>)> {
+        self.run_stdin(argv, input.map_or(Stdin::Null, Stdin::Bytes), timeout).await
+    }
+
+    async fn run_stdin(&self, argv: &[String], input: Stdin<'_>, timeout: Duration) -> Result<(Output, Vec<u8>)> {
         if let Transport::Ssh { alias } = self {
             ensure_master(alias).await?;
         }
         let what = argv.first().map_or("", String::as_str);
         let mut cmd = self.command(argv);
-        if input.is_some() {
+        if !matches!(input, Stdin::Null) {
             cmd.stdin(std::process::Stdio::piped());
         }
         let output = async {
             let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-            let stdin = child.stdin.take();
-            let feed = async move {
-                if let (Some(input), Some(mut stdin)) = (input, stdin) {
+            let mut stdin = child.stdin.take();
+            let feed = async {
+                if let Stdin::Bytes(input) = input {
                     use tokio::io::AsyncWriteExt;
-                    // A command that ends without reading all of it (an error) closes the pipe: its exit tells
-                    let _ = stdin.write_all(input).await;
+                    if let Some(mut pipe) = stdin.take() {
+                        // A command that ends without reading all of it (an error) closes the pipe: its exit tells
+                        let _ = pipe.write_all(input).await;
+                    }
                 }
             };
             let (_, out) = tokio::join!(feed, child.wait_with_output());
+            drop(stdin);
             out
         };
         let out = match tokio::time::timeout(timeout, output).await {
