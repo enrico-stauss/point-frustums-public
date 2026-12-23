@@ -2437,6 +2437,8 @@ async fn web_pages_have_no_errors() {
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
     // On both devices a scroll that starts on a chart leaves its tooltip closed, a held or sideways finger opens it
     assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
+    // A click on a legend entry fades the other curves for 3 s, on the Metrics tab and on Compare
+    assert_eq!(stdout.matches("legend fade: ok").count(), 4, "{stdout}");
     // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
     // arrows are escaped)
     let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();
