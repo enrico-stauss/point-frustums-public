@@ -9,6 +9,11 @@ pub(crate) fn run_log(run_dir: &Path) -> PathBuf {
     run_dir.join("run.log")
 }
 
+/// The log of the run directory's latest preparation: everything before its training started, on every executor
+pub(crate) fn build_log(run_dir: &Path) -> PathBuf {
+    run_dir.join("build.log")
+}
+
 /// What to do when a run is lost (its process ended without shutting down: crash, reboot, a host that went away);
 /// `options.restart_policy`, A6 of the architecture. `none`: the run is interrupted and resumed by hand.
 /// `restart-from-checkpoint`: it is queued first and resumes from its newest checkpoint pulled here
