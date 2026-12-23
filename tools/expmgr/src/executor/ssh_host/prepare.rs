@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::SshHost;
-use crate::executor::LaunchSpec;
+use crate::executor::{LaunchSpec, step_argv};
 
 /// The usual places of uv and nvcc, which a non-interactive ssh shell's PATH often lacks
 const PATH_PRELUDE: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cuda/bin"; export PATH; set -e"#;
@@ -33,6 +33,8 @@ const WHOLE_STREAM: &str = "100TB";
 pub(super) struct Layout {
     pub code: String,
     pub run: String,
+    /// The lock file of the experiment's steps: the next preparation waits until a step of a stopped one is gone
+    pub lock: String,
     /// The interpreter of the run: the venv of the commit's `uv.lock`, else the host's `python3`
     pub python: String,
     /// The environment of the commit's `uv.lock`, if it has one
@@ -155,7 +157,7 @@ impl SshHost {
             None => None,
         };
         let python = venv.as_ref().map_or("python3".to_string(), |v| format!("{}/bin/python", v.dir));
-        Ok(Layout { code: format!("{exp}/code"), run: format!("{exp}/run"), python, venv })
+        Ok(Layout { code: format!("{exp}/code"), run: format!("{exp}/run"), lock: format!("{exp}/.expmgr-step.lock"), python, venv })
     }
 
     /// The server's paths in a launch → the host's: the run directory, the worktree, the interpreter, the Python
@@ -172,12 +174,27 @@ impl SshHost {
     }
 
     /// A shell script on the host (`sh -c script sh args...`: arguments by position, never in the text), its output
-    /// into the log under `title`
-    async fn step(&self, log: &mut BuildLog, title: &str, script: &str, args: &[&str]) -> Result<String> {
+    /// into the log under `title`. It holds the lock files `locks`, and it ends when this future is dropped
+    async fn step(&self, log: &mut BuildLog, title: &str, locks: &[&str], script: &str, args: &[&str]) -> Result<String> {
+        self.step_writing(log, title, locks, &[], script, args).await
+    }
+
+    /// `step`, where a step that is cut short leaves none of its `outputs` (directory, name pattern)
+    async fn step_writing(
+        &self,
+        log: &mut BuildLog,
+        title: &str,
+        locks: &[&str],
+        outputs: &[(String, String)],
+        script: &str,
+        args: &[&str],
+    ) -> Result<String> {
         log.note(&format!("== {title}"));
-        let mut argv: Vec<String> = vec!["sh".into(), "-c".into(), format!("{PATH_PRELUDE}\n{script}"), "sh".into()];
-        argv.extend(args.iter().map(|a| a.to_string()));
-        let out = self.host().await?.run(&argv, STEP_TIMEOUT).await?;
+        self.ensure_agent().await?;
+        let mut command: Vec<String> = vec!["sh".into(), "-c".into(), format!("{PATH_PRELUDE}\n{script}"), "sh".into()];
+        command.extend(args.iter().map(|a| a.to_string()));
+        let argv = step_argv("python3", &self.agent_path(), locks, outputs, command);
+        let out = self.host().await?.run_held(&argv, STEP_TIMEOUT).await?;
         log.note(out.log().trim_end());
         Ok(out.check(&format!("{title} on {} (see run/build.log)", self.alias))?.stdout)
     }
@@ -222,7 +239,7 @@ impl SshHost {
 
         // The code: the snapshot commit pushed into the host's repository, checked out in the experiment's worktree
         let repo = format!("{wd}/repo.git");
-        self.step(log, "repository", r#"[ -d "$1" ] || git init -q --bare "$1""#, &[&repo]).await?;
+        self.step(log, "repository", &[&l.lock], r#"[ -d "$1" ] || git init -q --bare "$1""#, &[&repo]).await?;
         log.note("== push");
         let (url, env) = self.host().await?.git_remote(&repo).await?;
         let refspec = format!("{}:refs/heads/exp/{}", s.commit, s.experiment);
@@ -232,7 +249,7 @@ impl SshHost {
         pushed.check("git push to the host (see run/build.log)")?;
         let worktree = r#"if [ -e "$2/.git" ]; then git -C "$2" checkout -q --force --detach "$3"
 else mkdir -p "$(dirname "$2")"; git -C "$1" worktree prune; git -C "$1" worktree add -q --force --detach "$2" "$3"; fi"#;
-        self.step(log, "worktree", worktree, &[&repo, &l.code, &s.commit]).await?;
+        self.step(log, "worktree", &[&l.lock], worktree, &[&repo, &l.code, &s.commit]).await?;
 
         let links = r#"code="$1"; shared="$2"; shift 2; mkdir -p "$shared"
 for name; do mkdir -p "$(dirname "$code/$name")"; ln -sfn "$shared/$name" "$code/$name"
@@ -240,7 +257,7 @@ for name; do mkdir -p "$(dirname "$code/$name")"; ln -sfn "$shared/$name" "$code
         let shared = format!("{wd}/shared");
         let mut args = vec![l.code.as_str(), shared.as_str()];
         args.extend(s.links.iter().map(String::as_str));
-        self.step(log, "links", links, &args).await?;
+        self.step(log, "links", &[&l.lock], links, &args).await?;
 
         match &l.venv {
             Some(venv) => {
@@ -259,7 +276,7 @@ command -v uv >/dev/null || { echo "uv is not installed on the host: install it 
 cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-install-project "$@"; touch "$env/.expmgr-complete""#;
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let _only = self.watch.exclusive(&venv.dir).await;
-                self.step(log, "environment (uv sync --frozen)", sync, &args).await?;
+                self.step(log, "environment (uv sync --frozen)", &[&l.lock, &format!("{}.lock", venv.dir)], sync, &args).await?;
             }
             None => log.note("note: the commit has no uv.lock: the training runs with the host's python3"),
         }
@@ -284,7 +301,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             self.write_file(log, &target, &text).await?;
         }
         // A new run starts in an empty run directory: an earlier one's is kept next to it
-        self.step(log, "run directory", RUN_DIR, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
+        self.step(log, "run directory", &[&l.lock], RUN_DIR, &[&l.run, if s.fresh { "1" } else { "0" }]).await?;
         self.upload_resume(log, s, &l.run).await?;
         if let Some(note) = self.provide_credentials(s, &l.run).await? {
             log.note(&note);
@@ -345,13 +362,15 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         let cache = ext_cache(&self.workdir, &b.key, self.cuda_arch.as_deref(), env, &self.build_env);
         // Another training of the host may build the same extension now: it finds it cached once that one is done
         let _only = self.watch.exclusive(&cache).await;
+        let cache_lock = format!("{cache}.lock");
+        let locks = [l.lock.as_str(), cache_lock.as_str()];
         let cached = self.host().await?.run(&["test".into(), "-f".into(), format!("{cache}/.expmgr-complete")], STEP_TIMEOUT).await?.ok;
         // `$3` unquoted: the artifact's file name pattern
         let copy = r#"found=0; for f in "$1"/$3; do [ -e "$f" ] || continue; mkdir -p "$2"; cp "$f" "$2/"; found=1; done
 [ "$found" = 1 ] || { echo "no $3 in $1" >&2; exit 1; }"#;
         if cached {
             for (dir, pattern) in &b.artifacts {
-                self.step(log, "extension from the cache", copy, &[&cache, &format!("{}/{dir}", l.code), pattern]).await?;
+                self.step(log, "extension from the cache", &locks, copy, &[&cache, &format!("{}/{dir}", l.code), pattern]).await?;
             }
             return Ok(());
         }
@@ -363,23 +382,27 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         args.extend(env);
         args.extend(b.argv.iter().map(|a| map.apply(a)));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.step(log, "build the extension", r#"cd "$1"; shift; exec "$@""#, &args).await?;
+        // Half an artifact would pass for a finished one in the next build, and go into the cache
+        let output = |(dir, pattern): &(String, String)| (format!("{}/{dir}", l.code), pattern.clone());
+        let outputs: Vec<(String, String)> = b.artifacts.iter().map(output).collect();
+        let run = r#"cd "$1"; shift; exec "$@""#;
+        self.step_writing(log, "build the extension", &[&l.lock], &outputs, run, &args).await?;
         let tmp = format!("{cache}.tmp");
-        self.step(log, "cache", r#"rm -rf "$1""#, &[&tmp]).await?;
+        self.step(log, "cache", &locks, r#"rm -rf "$1""#, &[&tmp]).await?;
         for (dir, pattern) in &b.artifacts {
-            self.step(log, "cache", copy, &[&format!("{}/{dir}", l.code), &tmp, pattern]).await?;
+            self.step(log, "cache", &locks, copy, &[&format!("{}/{dir}", l.code), &tmp, pattern]).await?;
         }
-        self.step(log, "cache", r#"rm -rf "$2"; mv "$1" "$2"; touch "$2/.expmgr-complete""#, &[&tmp, &cache]).await?;
+        self.step(log, "cache", &locks, r#"rm -rf "$2"; mv "$1" "$2"; touch "$2/.expmgr-complete""#, &[&tmp, &cache]).await?;
         Ok(())
     }
 
-    /// A file on the host with this text, replaced whole
-    /// A file on the host with `text`, through stdin (a config can pass the 128 KiB of one argument)
+    /// A file on the host with `text`, through stdin (a config can pass the 128 KiB of one argument), whole or not at
+    /// all: stdin also ends when the write is given up
     async fn write_file(&self, log: &mut BuildLog, path: &str, text: &str) -> Result<()> {
         let title = format!("write {path}");
         log.note(&format!("== {title}"));
-        let script = format!("{PATH_PRELUDE}\nmkdir -p \"$(dirname \"$1\")\"; cat > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"");
-        let argv: Vec<String> = vec!["sh".into(), "-c".into(), script, "sh".into(), path.into()];
+        let script = format!("{PATH_PRELUDE}\nmkdir -p \"$(dirname \"$1\")\"; cat > \"$1.tmp\"\n[ \"$(wc -c < \"$1.tmp\")\" -eq \"$2\" ] && mv \"$1.tmp\" \"$1\"");
+        let argv: Vec<String> = vec!["sh".into(), "-c".into(), script, "sh".into(), path.into(), text.len().to_string()];
         let (out, _) = self.host().await?.run_input(&argv, Some(text.as_bytes()), STEP_TIMEOUT).await?;
         log.note(out.log().trim_end());
         out.check(&format!("{title} on {} (see run/build.log)", self.alias))?;
@@ -425,14 +448,17 @@ mod tests {
     }
 
     /// Two trainings prepared at once on one host (two slots) build a missing extension once: the second waits and
-    /// takes it from the cache, never building into the same cache next to the first
+    /// takes it from the cache, never building into the same cache next to the first. Unix only: the steps run under
+    /// the agent with the host's `python3`, and a Windows server prepares no host
+    #[cfg(unix)]
     #[tokio::test]
     async fn one_build_of_an_extension_at_a_time_per_host() {
         let dir = tempfile::tempdir().unwrap();
         let wd = crate::files::canonicalize(dir.path()).unwrap().display().to_string().replace('\\', "/");
         let host = crate::hosts::Host::bare("h", &wd);
         let p = dir.path().to_path_buf();
-        let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib: p.clone(), experiments: p.clone() };
+        let pylib = Path::new(env!("CARGO_MANIFEST_DIR")).join("python");
+        let local = super::super::LocalPaths { repo: p.clone(), python: p.clone(), pylib, experiments: p.clone() };
         let x = SshHost::new(&host, crate::ssh::Transport::Local { root: p }, local, Default::default());
         // A build that fails if another one runs at the same time
         let script = format!("mkdir {wd}/building || exit 3; sleep 1; echo built > ext.so; rmdir {wd}/building");
@@ -440,7 +466,7 @@ mod tests {
         let prepare = async |name: &str| {
             let code = format!("{wd}/experiments/g/{name}/code");
             std::fs::create_dir_all(&code).unwrap();
-            let l = Layout { code: code.clone(), run: format!("{wd}/run-{name}"), python: "python3".into(), venv: None };
+            let l = Layout { code: code.clone(), run: format!("{wd}/run-{name}"), lock: format!("{wd}/{name}.lock"), python: "python3".into(), venv: None };
             let mut log = BuildLog(std::fs::File::create(dir.path().join(format!("{name}.log"))).unwrap());
             let built = x.build_extension(&mut log, &l, &build, &Mapper::new([])).await;
             (built.map(|_| std::fs::read_to_string(format!("{code}/ext.so")).unwrap()), std::fs::read_to_string(dir.path().join(format!("{name}.log"))).unwrap())

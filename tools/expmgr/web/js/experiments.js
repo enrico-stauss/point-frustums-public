@@ -124,8 +124,14 @@ export function metricLine(e) {
   return parts.length ? `<div class="small muted">${parts.join(" · ")}</div>` : "";
 }
 
+/* What the Stop button of an active experiment does in its status */
+export function stopTitle(e) {
+  return e.status === "preparing" ? "Stop the preparation: its running step is ended and no training starts"
+    : "Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)";
+}
+
 export function runningCard(e) {
-  const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
+  const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="${stopTitle(e)}">Stop</button>` : `<span class="tag">external</span>`;
   return `<div class="card exp-card">
     <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
     ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
@@ -242,7 +248,8 @@ export async function action(act, name, after) {
       const job = await waitJob(r.job);
       showError(job.status === "done" ? `Rebased ${what} onto main` : `Rebase of ${what}: not (all) done`, job.log);
     } else if (act === "stop") {
-      if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
+      const { status } = await api(`/experiments/${ep(name)}`);
+      if (!confirm(status === "preparing" ? `Stop the preparation of ${name}? No training starts.` : `Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
       const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
       toast(`${name}: ${r.result}`);
     } else if (act === "archive-group") {
