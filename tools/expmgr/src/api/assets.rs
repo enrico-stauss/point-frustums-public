@@ -5,13 +5,14 @@ use super::*;
 pub(super) const INDEX: &str = include_str!("../../web/index.html");
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 15] = [
+const JS_MODULES: [(&str, &str); 16] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
     ("newexp.js", include_str!("../../web/js/newexp.js")),
     ("experiment.js", include_str!("../../web/js/experiment.js")),
     ("metrics.js", include_str!("../../web/js/metrics.js")),
+    ("xaxis.js", include_str!("../../web/js/xaxis.js")),
     ("media.js", include_str!("../../web/js/media.js")),
     ("compare.js", include_str!("../../web/js/compare.js")),
     ("comparetabs.js", include_str!("../../web/js/comparetabs.js")),
