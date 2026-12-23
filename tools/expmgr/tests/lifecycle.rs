@@ -1954,7 +1954,10 @@ writes = ["{repo}/elsewhere"]
     std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
     let build = run_job(&h, "toy.build", json!({})).await;
     wait_until("the build runs", async || root.join("building").exists()).await;
-    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    // Its process can write that file before the server has recorded the start
+    let shown = async || h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    wait_until("the build is recorded as started", async || shown().await["locations"][0]["locks"][0]["started"] == true).await;
+    let d = shown().await;
     assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
     assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
     h.wait_done(build).await;
