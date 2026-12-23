@@ -2436,7 +2436,8 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let e = h.wait_status("n/a", &["running", "failed"], 60).await;
     assert_eq!(e["status"], "running", "{e}");
     let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
-    wait_until("a checkpoint", async || !h.get("/api/experiments/n/a/checkpoints").await.as_array().unwrap().is_empty()).await;
+    // Listed as incomplete until its commit marker is written
+    wait_until("a complete checkpoint", async || h.get("/api/experiments/n/a/checkpoints").await[0]["complete"] == true).await;
     let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
     assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
 
