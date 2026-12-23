@@ -128,6 +128,50 @@ CHART_TOUCH = """(async () => {
   return 'chart touch: ok';
 })()"""
 
+# Clicks legend entries of the first chart with several curves: the others fade for 3 s, a second click switches and starts
+# the time again, neither a refresh nor a zoom ends or freezes it, and a chart that is gone has no timer; throws otherwise
+LEGEND_FADE = """(async () => {
+  const card = [...document.querySelectorAll('.chart-card')].find((c) => c.clientWidth && c.querySelectorAll('.legend .entry').length > 1);
+  if (!card) throw new Error('no chart with a legend of several curves');
+  const chart = card._chart, picture = () => card.querySelector('canvas').toDataURL();
+  const entry = (i) => card.querySelectorAll('.legend .entry')[i];
+  const until = (t) => new Promise((done) => setTimeout(done, t - performance.now()));
+  const expect = (label, what) => {
+    const pressed = [...card.querySelectorAll('.legend [aria-pressed=true]')].map((b) => b.dataset.label).join();
+    const clear = [...new Set(chart.opts.series.filter((s) => !chart.faded(s)).map((s) => s.label))];
+    if (pressed !== (label || '') || (label ? clear.join() !== label : clear.length < 2))
+      throw new Error('legend ' + what + ': pressed ' + pressed + ', not faded ' + clear);
+  };
+  card.scrollIntoView({ block: 'center' });
+  if (matchMedia('(pointer: coarse)').matches && entry(0).offsetHeight < 28) throw new Error('legend entry too small to touch: ' + entry(0).offsetHeight);
+  const first = entry(0).dataset.label, second = entry(1).dataset.label, plain = picture();
+  const start = performance.now();
+  entry(0).focus(); entry(0).click(); expect(first, 'after a click');
+  const faded = picture();
+  if (faded === plain) throw new Error('the other curves are not faded');
+  await until(start + 2500);
+  const switched = performance.now();
+  entry(1).click(); expect(second, 'after a click on another entry');
+  if ([plain, faded].includes(picture())) throw new Error('the second entry does not take over');
+  chart.set(chart.opts); expect(second, 'after a refresh');
+  const [x0, x1] = chart.fullX;
+  chart.setView([x0, (x0 + x1) / 2]); expect(second, 'after a zoom');
+  chart.reset();
+  await until(start + 3300); expect(second, '3 s after the first click');
+  await until(switched + 3300); expect(null, '3 s after the last click');
+  if (picture() !== plain) throw new Error('the chart does not look as before the click');
+  if (document.activeElement !== entry(0)) throw new Error('a refresh took the focus from the legend entry');
+  document.activeElement.blur();
+  const box = document.body.appendChild(document.createElement('div')).appendChild(document.createElement('div'));
+  const gone = new Charts.LineChart(box, chart.opts);
+  let drawn = 0;
+  gone.focusOn(first); gone.destroy(); box.parentElement.remove();
+  gone.draw = () => { drawn += 1; };
+  await until(performance.now() + 3300);
+  if (drawn) throw new Error('a destroyed chart still draws');
+  return 'legend fade: ok';
+})()"""
+
 # What the Log tab shows: the log's name in the switch (none without the switch), the note and the text
 LOG_TAB = """(() => {
   const files = document.querySelector('#log-file');
@@ -310,6 +354,8 @@ def main() -> int:
                 steps.append({"shot": os.path.join(out, f"{device}-{label}-selected.png")})
             if label == "metrics":
                 steps.append({"eval": CHART_TOUCH, "settle": 0.3})
+            if label in ("metrics", "compare"):
+                steps.append({"eval": LEGEND_FADE, "settle": 0.3})
             if label == "hosts":
                 # The dialog that adds a host: open, shoot, close
                 steps.append({"eval": "document.querySelector('#add-host').click(); 1", "settle": 1.5})
