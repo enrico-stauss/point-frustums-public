@@ -17,12 +17,8 @@ import os
 import random
 import re
 import sys
-import tempfile
-import types
 
 import torch
-import yaml
-from pytorch_lightning.cli import LightningCLI
 
 from expmgr import job
 from expmgr.pointcloud import encode_boxes, encode_points
@@ -32,6 +28,7 @@ from point_frustums.logging.frames import build_frame
 from point_frustums.logging.writers import _box_arrays
 
 from .cameras import camera_views, coos_of
+from .loading import load
 
 
 def class_names(pl_module) -> list[str]:
@@ -148,40 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     samples = [i for i in re.split(r"[\s,;]+", args.indices) if i] or ["random"]
 
-    # The experiment's config is a `fit` config: without a subcommand, the subcommand's own keys (ckpt_path,
-    # weights_only, ...) are rejected; keep the sections of the LightningCLI itself
-    with open(args.config, encoding="utf-8") as fp:
-        config = yaml.safe_load(fp)
-    config = {
-        k: v
-        for k, v in config.items()
-        if k in ("seed_everything", "trainer", "model", "data", "optimizer", "lr_scheduler")
-    }
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fp:
-        yaml.safe_dump(config, fp)
-        config_path = fp.name
-    sys.argv = sys.argv[:1]
-    try:
-        cli = LightningCLI(
-            parser_kwargs={"parser_mode": "omegaconf"},
-            run=False,
-            args=["--config", config_path, "--trainer.logger=false"],
-        )
-    finally:
-        os.remove(config_path)
-    model, dm = cli.model, cli.datamodule
-    if hasattr(dm, "dataset") and hasattr(model, "_annotations"):
-        model._annotations = dm.dataset.annotations  # pylint: disable=protected-access
-    checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    model.load_state_dict(checkpoint["state_dict"])
-    model.eval().to(args.device)
-    # The model's inference reads a few trainer attributes (e.g. the epoch a loss term starts at): a minimal stand-in
-    model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access
-        training=False, current_epoch=int(checkpoint.get("epoch", 0)), sanity_checking=False, loggers=[],
-        global_step=int(checkpoint.get("global_step", 0)),
-    )  # fmt: skip
-    dm.prepare_data()
-    dm.setup("fit")
+    model, dm, checkpoint = load(args.config, args.ckpt)
+    model.to(args.device)
     # Only the dataset and the collate function are used: the DataLoader's workers are never started
     loader = dm.val_dataloader() if args.split == "val" else dm.train_dataloader()
     dataset = loader.dataset

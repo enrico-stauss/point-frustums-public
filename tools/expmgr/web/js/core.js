@@ -81,6 +81,21 @@ export function jobProgress(j) {
 export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status]
   || (j.progress && (j.progress.started === null || j.progress.started === undefined) ? "queued" : "running"));
 
+/* The code choice of an analysis job: `info` = GET render-info, `type` = the data type the job produces. The first option
+   (empty value) is the default code; where that cannot run the job it asks for a choice, and `why` names what is missing */
+export function codeChoice(info, type) {
+  const { lacks, worktrees } = info.jobs?.[type] || { lacks: null, worktrees: [] };
+  const label = (w) => (w === info.main ? "main checkout" : w.replace(/^.*[\\/]training_logs[\\/]/, ""));
+  const must = !info.code || !!lacks;
+  const why = info.error ? `The code this job can run with could not be loaded (${info.error}): reload the page.` : !must ? "" : (info.code ? `Its own code has no ${lacks}. ` : "The code of this run is unknown. ")
+    + (worktrees.length ? "Choose the worktree to run this job with." : "No worktree of the repository can run this job.");
+  const options = `<option value="">${must ? "choose a worktree…" : `default: ${esc(label(info.code))}`}</option>`
+    + worktrees.map((w, i) => `<option value="${esc(w)}">${esc(label(w))}${must && i === 0 ? " (suggested)" : ""}</option>`).join("");
+  return { must, why, options };
+}
+/* The code that made a result (`code` of a frame's or ledger's meta; none in results from before it was recorded) */
+export const codeText = (code) => (code ? `code ${code.version}` : "code not recorded");
+
 /* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
    project's check (or shows the command), Run queues it. `preset`: values that replace the defaults, and notes per
    choice of a multi parameter, and a line of text above the parameters (`{values: {parts: ["3"]}, notes: {parts:

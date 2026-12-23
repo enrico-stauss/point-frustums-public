@@ -141,11 +141,12 @@ A training without the launcher records no status in its store: it finishes by i
 `[[jobs]]` in the manifest declares commands expmgr runs for the project (dataset builds, syncs, analyses): `kind`,
 `title`, `scope` (`global` | `experiment` | `checkpoint`), `slot` (a name of `[slots]`; default slots `analysis`,
 `data`, `meta` with one place each, counted per executor), `argv` (no shell; placeholders `{python} {repo} {job_id}
-{out} {experiment} {worktree} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
-`{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, label (default: the name), default, min, max, choices, pattern, help`), `out`
+{out} {experiment} {worktree} {code} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
+`{{ }}`; `{code}` is the version of the code: the worktree's short commit, plus a hash of its uncommitted changes to
+tracked files), `params` (`name, type = int|float|bool|enum|string|multi, label (default: the name), default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
 `group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
-`reads`/`writes`. A request like a job that is queued or running (kind, experiment and parameters alike), or whose
+`reads`/`writes`. A request like a job that is queued or running (kind, experiment, parameters and code alike), or whose
 check runs, is refused with that job's id: a second click never starts the same work twice.
 
 - `check` (an argv) runs with a JSON file of the validated parameters appended and prints `{ok, errors[],
@@ -156,7 +157,8 @@ check runs, is refused with that job's id: a second click never starts the same 
   (`App::add_pre_start_hook`: locks, disk space) may hold a job whose slot is free.
 - The job reports through files named by its environment (`expmgr.job.progress(...)`, `expmgr.job.result({...})`):
   `EXPMGR_PROGRESS` (`{done, total, unit, phase?, message?, safe_to_cancel?}`; the server adds the rate and ETA),
-  `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`.
+  `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`
+  and `EXPMGR_CODE` (`{worktree, version}` of the code it runs with).
 - Cancel: SIGTERM to the job's process alone (it stops its workers at a safe point), SIGKILL to its process group
   `kill_after_s` later. Exit code 3, or any end after a cancel, is `cancelled`; 0 is `done`; else `failed`.
 - Locks (`src/locks.rs`). Locations are absolute paths, `s3://bucket/prefix` or `ssh://<alias>/<abs path>`; two
@@ -172,9 +174,16 @@ check runs, is refused with that job's id: a second click never starts the same 
 Renders and ledgers are the project's jobs: the render route (Point clouds tab, `expmgr render`) starts the job that
 `produces = "frames/v1"` with the parameters `indices` and `split`, the ledger route (Duel tab, `expmgr ledger`) the
 one that `produces = "ledger/v1"` with `split`, `frames` and `probes` (point-frustums: `point_frustums.analysis`, see
-`expmgr.toml`). Without such a job the routes refuse and the views offer no Render or Build. An imported run's `code`
-choice applies to any job (`code` in the request). The UI offers a form per other job: global ones on the System page,
+`expmgr.toml`). Without such a job the routes refuse and the views offer no Render or Build. The UI offers a form per other job: global ones on the System page,
 the others on an experiment's overview.
+
+A job of an experiment runs in the experiment's own worktree, or in another worktree of the repository named by `code`
+in the request (`--code`, the Code selector), e.g. because the own code predates the project's analysis. The choice is
+for that job: the experiment keeps its code, and its own config is used (an imported run remembers the worktree chosen
+for a render). Code that cannot run the job is refused before the job exists, with a worktree that can: the module of a
+`{python} -m <module>` command is missing in it, or the artifacts of `[build]`. A job that waited fails if its code
+changed meanwhile, since its results name the code: a ledger's meta and a rendered frame's meta hold `code`, and the
+file name of a ledger should hold `{code}`, so that a ledger built with other code does not replace it.
 
 `[[file_roots]]` names the files outside the repository that the views may load (`GET /camera-file?path=`, the camera
 images of a frame): `name`, `from_yaml` (a YAML file of the repository), `key` (its value: a root directory, a list or
@@ -320,9 +329,14 @@ resolved onto the base config (not saved until Save), to refine from there.
 ## Rendering from checkpoints
 
 Point clouds with targets and detections can be rendered from any checkpoint (CPU, so that it does not compete with a
-training), also of imported runs: they render with the config saved next to the checkpoint and the code of the worktree
+training), with the experiment's own code or a worktree chosen for the job (see Jobs), also of imported runs: they
+render with the config saved next to the checkpoint and the code of the worktree
 the queue scripts ran them with (`<run>:code-<x>` or the only `training_logs/code-<x>` in a script that names the run;
 else chosen in the UI, and remembered). Rendered frames are kept when a run is re-imported.
+
+The analysis of point-frustums (render and ledger) loads the weights strictly. With other code than the run's, a config
+key that the code does not know or weights that do not fit its model end the job with the first such keys; keys that the
+code added since take its defaults, which the job's log names.
 
 ## Object duel
 
@@ -601,11 +615,11 @@ expmgr hold ; expmgr continue [--resume]    # hold the queue / continue it (--re
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
 expmgr log NAME [--build] ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
-                                            # indices, sample tokens or random (default: one random sample); --code: imported runs
+                                            # indices, sample tokens or random (default: one random sample); --code: run in that worktree
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
 expmgr watch [--until KINDS] [--kinds KINDS] [--experiment ID] [--after ID] [--timeout S]   # events as JSON lines
 expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME ; expmgr group-delete NAME
-expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--wait]
+expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
@@ -684,9 +698,9 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/pointclouds/{id}/boxes` | its boxes |
 | GET | `/experiments/{group}/{name}/images` | imported TensorBoard images |
 | GET | `/experiments/{group}/{name}/images/{id}` | one image |
-| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
-| GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
-| GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (the worktree to run with)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}}` |
+| GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (the worktree to run with)}` → `{job}` |
 | GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections as columns / delete it |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points` | its points (deflate) |
