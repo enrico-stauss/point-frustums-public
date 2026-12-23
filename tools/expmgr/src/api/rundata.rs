@@ -1,6 +1,7 @@
 //! A run's logged data: tags, scalars, comparisons, events, point clouds, images, checkpoints
 
 use super::*;
+use crate::elapsed::Clock;
 
 /// The metrics store of an experiment, None if it has none yet
 fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
@@ -22,17 +23,23 @@ pub(super) struct ScalarsQuery {
     max_points: Option<usize>,
 }
 
-fn series_json(conn: &rusqlite::Connection, tags: &str, max_points: usize) -> anyhow::Result<Value> {
+/// The points of each tag, at most `max_points`, as `shape` makes them
+fn series_json<T: serde::Serialize>(
+    conn: &rusqlite::Connection,
+    tags: &str,
+    max_points: usize,
+    shape: impl Fn(metrics::Series) -> T,
+) -> anyhow::Result<Value> {
     let mut out = serde_json::Map::new();
     for tag in tags.split(',').filter(|t| !t.is_empty()).take(64) {
         let s = metrics::downsample(&metrics::scalars(conn, tag)?, max_points);
-        out.insert(tag.to_string(), json!(s));
+        out.insert(tag.to_string(), json!(shape(s)));
     }
     Ok(Value::Object(out))
 }
 
 pub(super) async fn scalars(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ScalarsQuery>) -> ApiResult<Json<Value>> {
-    Ok(Json(blocking(move || series_json(&store(&app, &format!("{g}/{n}"))?, &q.tags, q.max_points.unwrap_or(1500))).await?))
+    Ok(Json(blocking(move || series_json(&store(&app, &format!("{g}/{n}"))?, &q.tags, q.max_points.unwrap_or(1500), |s| s)).await?))
 }
 
 #[derive(Deserialize)]
@@ -40,6 +47,9 @@ pub(super) struct CompareQuery {
     names: String,
     tags: String,
     max_points: Option<usize>,
+    /// Also how long the run had trained at each point (it reads the times of the whole run)
+    #[serde(default)]
+    time: bool,
 }
 
 pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> ApiResult<Json<Value>> {
@@ -49,11 +59,18 @@ pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> Api
             let Ok(conn) = store(&app, name) else { continue };
             let e = app.get(name)?;
             let progress = app.progress(&e, None);
+            // Without its times, a run is still drawn by its steps, and so are the others
+            let clock = if q.time {
+                Clock::of(&conn).inspect_err(|e| tracing::warn!("{name}: no training time: {e:#}")).unwrap_or_default()
+            } else {
+                Clock::default()
+            };
             out.insert(
                 name.to_string(),
                 json!({
                     "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
-                    "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800))?,
+                    "time_from": clock.from,
+                    "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800), |s| clock.stamp(s))?,
                 }),
             );
         }
