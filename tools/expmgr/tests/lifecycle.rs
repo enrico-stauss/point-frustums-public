@@ -2313,6 +2313,21 @@ async fn web_pages_have_no_errors() {
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
+    // A preparation that goes on and one that failed, each with the log of an earlier run
+    for (name, status, build) in [("p", "preparing", "== build the extension"), ("f", "failed", "== push\nfailed: no route to the host")] {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name, "from": "g/a"})).await;
+        h.wait_done(r["job"].as_i64().unwrap()).await;
+        let run = h.app.settings.experiment_dir(&format!("g/{name}")).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("run.log"), "an earlier run").unwrap();
+        // A coarse file clock must not give both logs one time
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(run.join("build.log"), build).unwrap();
+        rusqlite::Connection::open(h.app.settings.db_path())
+            .unwrap()
+            .execute("UPDATE experiments SET status = ? WHERE name = ?", [status, &format!("g/{name}")])
+            .unwrap();
+    }
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
@@ -2398,6 +2413,15 @@ async fn web_pages_have_no_errors() {
         for l in lines {
             assert!(shown.iter().all(|s| l.contains(s)), "{shown:?}: {l}");
         }
+    }
+    // The Log tab: the preparation's log while it goes on and after it failed, a log chosen by hand over a refresh, and
+    // a finished run's own log (built from the cache: no switch)
+    for shown in [
+        "log-preparing: Preparation | Preparing: the output of a step appears when the step ends. | == build the extension",
+        "log-chosen: Training | The log of an earlier run, not of the latest attempt. | an earlier run",
+        "log-failed: Preparation | The preparation before the training: the extension's build, the host's setup. | == push\\nfailed: no route",
+    ] {
+        assert_eq!(stdout.matches(shown).count(), 2, "{shown}\n{stdout}");
     }
     // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
     // (either ledger may be A)

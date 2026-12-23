@@ -30,6 +30,17 @@ pub fn mtime(meta: &Metadata) -> f64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// The last `bytes` of a text file (all of it if it is shorter), and its size
+pub fn tail(path: &Path, bytes: u64) -> std::io::Result<(String, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(bytes)))?;
+    let mut buf = vec![];
+    file.read_to_end(&mut buf)?;
+    Ok((String::from_utf8_lossy(&buf).into_owned(), size))
+}
+
 /// `path` relative to `base` with `/` between components on every system: the form ids, URLs and the UI use for files
 /// of a run or the repository (a Windows path would show and compare with `\`). A path outside `base` is returned as
 /// it is (joining a drive and root with `/` would give `C:/\/x`)
