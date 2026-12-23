@@ -33,15 +33,50 @@ impl App {
         };
         self.wait_until_ready(&e.name, x, recovering).await?;
         let spec = self.launch_spec(x, e, worktree, &run_dir, commit, resume.as_deref(), build)?;
-        x.prepare(&spec, &run_dir.join("build.log")).await?;
+        x.prepare(&spec, &build_log(&run_dir)).await?;
         Ok(spec)
+    }
+
+    /// Before a preparation: the log of an earlier one goes, which would pass for this one's until a step writes
+    pub(super) fn forget_build_log(&self, e: &Experiment) {
+        let Some(log) = e.run_dir.as_deref().map(|d| build_log(Path::new(d))) else { return };
+        if let Err(err) = std::fs::remove_file(&log)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("{}: removing the earlier {}: {err}", e.name, log.display());
+        }
+    }
+
+    /// How a preparation ended, as the last line of its log, also if no step has written one: that is where the reason
+    /// is looked for, and an earlier run's log next to it is older
+    pub(super) fn note_preparation(&self, e: &Experiment, text: &str) {
+        use std::io::Write;
+        let Some(log) = e.run_dir.as_deref().map(|d| build_log(Path::new(d))) else { return };
+        let file = std::fs::OpenOptions::new().append(true).create(true).open(log);
+        if let Err(err) = file.and_then(|mut f| writeln!(f, "{text}")) {
+            tracing::warn!("{}: its preparation's log: {err}", e.name);
+        }
+    }
+
+    /// Why a preparation failed, without the output of the failed step that the error repeats and its log has already
+    pub(super) fn note_failure(&self, e: &Experiment, error: &anyhow::Error) {
+        let error = format!("{error:#}");
+        // The step that failed wrote last, and the error repeats at most the last 4000 characters of its output. Never the
+        // whole log: the caller holds the database
+        let log = e.run_dir.as_deref().map(|d| build_log(Path::new(d)));
+        let logged = log.and_then(|log| crate::files::tail(&log, 64 * 1024).ok()).map(|(text, _)| text).unwrap_or_default();
+        let reason = match error.split_once('\n') {
+            Some((first, output)) if logged.contains(output.trim()) => first,
+            _ => &error,
+        };
+        self.note_preparation(e, &format!("failed: {reason}"));
     }
 
     /// End a launch that was asked to stop before its training started: `stopped`, without its pending resume or
     /// recovery (a later resume by hand chooses its checkpoint anew, and starts no billed machine). False, and nothing
     /// changes, if it does not prepare or no stop was requested
     pub(super) fn stop_before_spawn(&self, name: &str) -> Result<bool> {
-        let e = {
+        {
             let db = self.db();
             let e = db.must_get(name)?;
             if e.status != Status::Preparing || !e.stop_requested {
@@ -58,14 +93,9 @@ impl App {
                 ("stop_stage", 0.into()),
                 ("options", options.to_string().into()),
             ];
+            // Before the status: who sees that it stopped finds the reason
+            self.note_preparation(&e, "stopped: the preparation was cancelled, no training started");
             db.update(name, &fields)?;
-            e
-        };
-        // Only into a log that a step has begun
-        let log = e.run_dir.map(|d| Path::new(&d).join("build.log"));
-        if let Some(mut log) = log.and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok()) {
-            use std::io::Write;
-            let _ = writeln!(log, "stopped: the preparation was cancelled, no training started");
         }
         tracing::info!("{name}: stopped before its training started");
         // Its slot is free
