@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 
 import pytest
@@ -45,12 +46,21 @@ def _chrome():
 
 
 def _data_jobs() -> str:
-    """The data.sync and data.remove jobs of the project's manifest, without a bucket profile (moto needs none)."""
+    """The jobs that the project's manifest gives the roles of [datasets.jobs], each under another kind (e2e.<role>: the
+    page must not depend on the project's names) and without a bucket profile (moto needs none)."""
     with open(os.path.join(REPO, "expmgr.toml"), encoding="utf-8") as f:
-        blocks = f.read().split("\n[[jobs]]\n")
-    ours = [b for b in blocks[1:] if b.startswith(('kind = "data.sync"', 'kind = "data.remove"'))]
-    assert len(ours) == 2, "the manifest declares data.sync and data.remove"
-    return "".join(f"\n[[jobs]]\n{b.split(chr(10) + '#')[0]}\n" for b in ours).replace('"pf-r2-rw"', '""')
+        text = f.read()
+    blocks = [f"\n[[jobs]]\n{b.split(chr(10) + '#')[0]}\n" for b in text.split("\n[[jobs]]\n")[1:]]
+    roles = tomllib.loads(text)["datasets"]["jobs"]
+    assert set(roles) == {"build", "sync", "remove"}
+    jobs = ""
+    for role, kind in roles.items():
+        (block,) = [b for b in blocks if tomllib.loads(b)["jobs"][0]["kind"] == kind]
+        jobs += block.replace(f'kind = "{kind}"', f'kind = "e2e.{role}"')
+    return jobs.replace('"pf-r2-rw"', '""')
+
+
+ROLES = '[datasets.jobs]\nbuild = "e2e.build"\nsync = "e2e.sync"\nremove = "e2e.remove"\n'
 
 
 @pytest.fixture
@@ -76,6 +86,7 @@ def server(tmp_path, bucket):
                      bucket, "--remote-id", "r2", "--also", "litdata"]  # fmt: skip
     (repo / "expmgr.toml").write_text(
         f'[project]\nname = "e2e"\n[train]\nmodule = "point_frustums"\nbase_config = "configs/point_frustums.yaml"\n[datasets]\ndescriptors = ["litdata/*/dataset.json"]\ndescribe = {json.dumps(describe_argv)}\n'
+        + ROLES
         + _data_jobs()
     )
     for argv in (
@@ -107,6 +118,7 @@ def server(tmp_path, bucket):
             "url": f"http://127.0.0.1:{port}",
             "key": (state / "cli-key").read_text().strip(),
             "log": tmp_path / "server.log",
+            "manifest": repo / "expmgr.toml",
         }
     finally:
         process.terminate()
@@ -204,7 +216,7 @@ def test_sync_and_remove_from_the_data_page(server):
     assert button == {"text": "Starting…", "disabled": True}
     assert any("pending" in s for s in seen), seen
     assert "present" in seen[-1] and "pending" not in seen[-1], json.dumps([seen[-1], _api(server, "/jobs?limit=5")])
-    syncs = [j for j in _api(server, "/jobs?limit=50") if j["kind"] == "data.sync"]
+    syncs = [j for j in _api(server, "/jobs?limit=50") if j["kind"] == "e2e.sync"]
     assert len(syncs) == 1 and syncs[0]["status"] == "done", syncs
 
     remove = """(() => { const r2 = [...document.querySelectorAll('[data-tick="remove"]')].find((x) => x.closest('label').innerText.includes('r2'));
@@ -224,5 +236,40 @@ def test_sync_and_remove_from_the_data_page(server):
     seen = [s for s in out if isinstance(s, str)]
     assert any("pending" in s for s in seen), seen
     assert "missing" in seen[-1] and "pending" not in seen[-1], seen
-    removes = [j for j in _api(server, "/jobs?limit=50") if j["kind"] == "data.remove"]
+    removes = [j for j in _api(server, "/jobs?limit=50") if j["kind"] == "e2e.remove"]
     assert len(removes) == 1 and removes[0]["status"] == "done", removes
+
+
+def test_the_build_form_comes_from_the_manifest(server):
+    """Ensure that Build opens the form of the job with that role, labelled by the manifest and with the dataset's version."""
+    form = """const d = document.querySelector('dialog'); return JSON.stringify({kind: d.querySelector('.dlg-head .mono').innerText,
+      labels: [...d.querySelectorAll('.field, .check')].map((x) => x.innerText.trim()), version: d.querySelector('[data-p="version"]').value});"""
+    out = _run(
+        server, [_when('[data-build="all"]', "el.click(); return 1;"), _when("dialog #jf", form), *_shot("5-build")]
+    )
+    shown = json.loads(out[1])
+    assert (shown["kind"], shown["version"]) == ("e2e.build", "v1.0-trainval")
+    build = tomllib.loads(server["manifest"].read_text())["jobs"][0]
+    for param in build["params"]:
+        assert any(label.startswith(param["label"]) for label in shown["labels"]), (param["label"], shown["labels"])
+
+
+def test_a_role_without_a_job_has_no_control(server):
+    """Ensure that the page shows its chunks and their details, but no action, if the manifest gives no job a role."""
+    server["manifest"].write_text(server["manifest"].read_text().replace(ROLES, ""))
+    assert _api(server, "/reload", {})["project"]["datasets"]["jobs"] == {"build": None, "sync": None, "remove": None}
+    actions = "[data-build], [data-gact], [data-sync], [data-remove], .ck-act"
+    out = _run(
+        server,
+        [
+            OPEN_GROUP,
+            *_shot("6-no-roles"),
+            _when(_box_selector(0), "el.dispatchEvent(new MouseEvent('click', {bubbles: true})); return 1;"),
+            _when(
+                ".ck-sheet",
+                f"return el.innerText + ' actions: ' + document.querySelectorAll({json.dumps(actions)}).length;",
+            ),
+            *_shot("7-no-roles-pane"),
+        ],
+    )
+    assert "chunk-0-2.bin" in out[-1] and out[-1].endswith("actions: 0"), out[-1]
