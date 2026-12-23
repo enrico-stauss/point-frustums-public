@@ -317,7 +317,7 @@ export async function deleteDialog(name) {
     const d = document.createElement("dialog");
     d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
       <div class="dlg-body">${body}</div>
-      <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+      <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="danger solid" id="del-yes">Delete</button></div>`;
     document.body.append(d);
     let result = null;
     d.querySelector("#del-no").onclick = () => d.close();

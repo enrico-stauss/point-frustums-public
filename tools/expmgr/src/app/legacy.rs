@@ -5,6 +5,28 @@ use super::*;
 /// The scheduler state key of the legacy runs removed from expmgr (JSON list of run names)
 pub const IGNORED_RUNS: &str = "ignored_runs";
 
+fn ignored_runs(db: &Db) -> Vec<String> {
+    let runs = db.state(IGNORED_RUNS).ok().flatten();
+    runs.and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())).unwrap_or_default()
+}
+
+/// Delete a legacy run directory, `lightning_logs` last: a deletion cut short leaves a directory that is still known as
+/// a run's (`legacy_run_dir`). A link to a directory goes alone
+fn remove_run_files(dir: &Path) -> std::io::Result<()> {
+    if !dir.is_symlink() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                std::fs::remove_file(entry.path())?;
+            } else if kind.is_dir() && entry.file_name() != "lightning_logs" {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir)
+}
+
 impl App {
     /// Import legacy TensorBoard runs (all, or the given ones) and register them
     pub async fn import(&self, runs: Option<Vec<String>>, if_changed: bool) -> Result<Value> {
@@ -42,12 +64,15 @@ impl App {
         };
         if let Some(items) = value.as_array() {
             let db = self.db();
+            // Read again: a run removed while the importer ran does not come back, and its new store goes
+            let ignored = ignored_runs(&db);
             for item in items {
                 if item.get("error").is_some() {
                     continue;
                 }
                 if let Some(run) = item.get("run").and_then(Value::as_str) {
                     if ignored.iter().any(|r| r == run) {
+                        let _ = std::fs::remove_dir_all(out_dir.join(run));
                         continue;
                     }
                     let db_path = out_dir.join(run).join("metrics.db");
@@ -67,12 +92,7 @@ impl App {
 
     /// Legacy runs removed from expmgr (their files kept): not imported again
     pub fn ignored_runs(&self) -> Vec<String> {
-        self.db()
-            .state(IGNORED_RUNS)
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()))
-            .unwrap_or_default()
+        ignored_runs(&self.db())
     }
 
     fn set_ignored_runs(&self, runs: &[String]) -> Result<()> {
@@ -168,16 +188,18 @@ impl App {
     pub(super) async fn delete_imported(&self, e: &Experiment, delete_files: bool) -> Result<()> {
         let run = e.run_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string());
         let run = run.context("imported run without a run directory")?;
-        if self.running_legacy_runs().contains(&run) {
-            bail!("{} is still training", e.name);
-        }
+        let files = match delete_files {
+            true => Some(self.legacy_run_dir(e).with_context(|| format!("{}: not a legacy run directory that can be deleted", e.name))?),
+            false => None,
+        };
         let store = self.settings.imported_dir().join(&run);
         if store.starts_with(self.settings.imported_dir()) && store.is_dir() {
-            std::fs::remove_dir_all(&store)?;
+            super::storage::remove_dir(&store).await?;
         }
-        if delete_files {
-            let dir = self.legacy_run_dir(e).with_context(|| format!("{}: not a legacy run directory that can be deleted", e.name))?;
-            std::fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
+        if let Some(dir) = files {
+            let path = dir.clone();
+            let removed = tokio::task::spawn_blocking(move || remove_run_files(&path)).await?;
+            removed.with_context(|| format!("delete {}", dir.display()))?;
             tracing::info!("{}: deleted {}", e.name, dir.display());
         }
         let mut runs = self.ignored_runs();
