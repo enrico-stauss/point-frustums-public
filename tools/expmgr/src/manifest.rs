@@ -154,11 +154,13 @@ pub struct Datasets {
     pub describe: Option<Vec<String>>,
     /// Appended to `describe` for a full refresh (slow: the producer loads the dataset's metadata)
     pub describe_full: Vec<String>,
+    /// The jobs that the Data page starts (data_jobs.rs)
+    pub jobs: crate::data_jobs::DataJobs,
 }
 
 impl Default for Datasets {
     fn default() -> Self {
-        Self { descriptors: vec!["litdata/*/dataset.json".into()], describe: None, describe_full: vec![] }
+        Self { descriptors: vec!["litdata/*/dataset.json".into()], describe: None, describe_full: vec![], jobs: Default::default() }
     }
 }
 
@@ -265,7 +267,7 @@ impl Summary {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobDef {
-    /// Unique name, e.g. `nuscenes.build`
+    /// Unique name, e.g. `stream.verify`
     pub kind: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -688,6 +690,7 @@ impl Manifest {
             ensure!(kinds.insert(&j.kind), "jobs.kind {:?} appears twice", j.kind);
             ensure!(j.kind != crate::datasets::DESCRIBE, "jobs.kind {:?} is built in (see [datasets].describe)", j.kind);
         }
+        self.datasets.jobs.validate(&self.jobs)?;
         Ok(())
     }
 

@@ -82,6 +82,12 @@ describe = ["{python}", "-m", "point_frustums.dataloaders.describe", "--stream",
 # Full mode reads the dataset settings from the stream (build_config.yaml), not from a training config
 describe_full = ["--full"]
 
+# The [[jobs]] below that the Data page starts: Build, Sync and Remove (tools/expmgr/README.md, Datasets: their params)
+[datasets.jobs]
+build = "nuscenes.build"
+sync = "data.sync"
+remove = "data.remove"
+
 # [locks]
 # disk_margin_gb = 10   # space a job leaves free on a filesystem (besides what running jobs reserved)
 
@@ -125,7 +131,7 @@ help = "The trainval parts to build (~23 min and ~13.5 GB each); ignored for min
 
 [[jobs.params]]
 name = "target"
-label = "Build into"
+label = "Build into (both: the local stream, each part then copied to the bucket)"
 type = "enum"
 choices = ["local", "bucket", "both"]
 default = "local"
