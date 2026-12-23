@@ -388,6 +388,10 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
   as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
   repeated.
+  A W&B or MLflow logger continues its run there too: the run's id is made (W&B: `<group>-<name>-<random>`) or read
+  (MLflow) at the first launch and kept in the run meta `external_runs`; an id in the config wins, and a Restart or a Fork
+  gets a new one. The service keeps what was logged after the checkpoint, so the repeated steps are there twice. Another
+  logger, or a run from before the ids were recorded, is left as configured; a resume says so in the log.
 
 ## Trainings on a host (ssh-host)
 
@@ -714,7 +718,8 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+              runs), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
