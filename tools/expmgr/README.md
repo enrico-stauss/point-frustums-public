@@ -49,6 +49,11 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   event import itself is not.
 - **Charts** (Metrics tab, Compare, Duel) are canvas line charts. In one with several curves, a click on a legend entry
   fades the others for 3 s and draws the clicked one on top; another entry takes over with its own 3 s.
+  The metric charts run over epochs (the default), steps or **time**: how long the run had trained, so that runs of
+  different days lie on each other. It counts from the start of the first launch (the fit, after its imports); a resume
+  goes on at the time of its checkpoint, so the pause, the new start-up and the steps that ran twice do not count. A run
+  without recorded launches (imported from TensorBoard) counts from its first logged point with its pauses, and a note
+  under the switch says so. A machine that slept while the training ran counts as training.
 - **Point clouds** are logged compactly (≤ 60k points, int16 cm + a byte per named channel, by default the intensity,
   ~220 kB per frame compressed) and rendered with WebGL; the browser inflates and uploads them to the GPU without
   per-point JavaScript. The viewer colours by any stored channel; a frame's optional annotated region (`region`, e.g.
@@ -749,7 +754,7 @@ All under `/api`, JSON unless noted:
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
 | GET | `/config-files` | the config files of the repository |
-| GET | `/compare` | `?names=a,b&tags=x,y` |
+| GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
 | GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET | `/sessions` | paired devices and the CLI key |
