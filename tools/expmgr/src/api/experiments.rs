@@ -1,29 +1,27 @@
 //! Experiments: list, create, show, change, delete; config, view settings, validate, start, stop, resume, rebase, diff, log
 
-use super::*;
+use std::collections::HashMap;
 
-/// Key metrics of a run (the manifest's `[[summary]]`): the last and the best value of each; null without a store, an
-/// error if its store cannot be read
-pub(super) fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> anyhow::Result<Value> {
-    let Some(path) = e.metrics_db.as_deref().map(Path::new).filter(|p| p.exists()) else { return Ok(Value::Null) };
-    let conn = metrics::open_known(path)?;
-    let mut out = serde_json::Map::new();
-    for def in defs {
-        if let Ok(series) = metrics::scalars(&conn, &def.tag) {
-            let values: Vec<f64> = series.iter().filter_map(|p| p.2).collect();
-            if let Some(last) = values.last() {
-                let best = match def.better {
-                    crate::manifest::Better::Min => values.iter().cloned().fold(f64::INFINITY, f64::min),
-                    crate::manifest::Better::Max => values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                };
-                out.insert(def.key.clone(), json!({"last": last, "best": best, "n": values.len()}));
-            }
-        }
-    }
-    Ok(Value::Object(out))
+use super::*;
+use crate::manifest::Summary;
+use crate::summary::KeyMetrics;
+
+/// The baseline of a group as the comparisons of its runs need it (an archived one too): its id and key metrics
+struct Baseline {
+    id: String,
+    metrics: KeyMetrics,
 }
 
-fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, with_summary: bool) -> Value {
+fn baseline_of(app: &App, defs: &[Summary], group: &str) -> anyhow::Result<Option<Baseline>> {
+    let Some(id) = app.db().group(group)?.and_then(|g| g.baseline) else { return Ok(None) };
+    let store = app.db().get(&id)?.and_then(|e| e.metrics_db);
+    // A baseline that has not started, or whose store cannot be read (its own `metrics_error` says why), has no values:
+    // its runs say so instead of showing a difference
+    let metrics = store.and_then(|path| KeyMetrics::read(defs, Path::new(&path)).ok().flatten()).unwrap_or_default();
+    Ok(Some(Baseline { id, metrics }))
+}
+
+fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, defs: &[Summary], baseline: Option<&Baseline>) -> Value {
     let alive = app.alive(e, legacy_running);
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
@@ -36,12 +34,11 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     v["process"] = json!(app.run_of(e).ok().flatten().map(|(x, h)| x.describe(&h)));
     v["busy"] = json!(app.is_busy(&e.name));
     v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
-    if with_summary {
-        let summary = summary(&app.manifest().summary, e);
-        // Why its progress and metrics are missing, e.g. a store of a newer expmgr
-        v["metrics_error"] = json!(summary.as_ref().err().map(|err| format!("{err:#}")));
-        v["summary"] = summary.unwrap_or(Value::Null);
-    }
+    let baseline = baseline.filter(|b| b.id != e.name).map(|b| &b.metrics);
+    let key_metrics = e.metrics_db.as_deref().map_or(Ok(None), |path| KeyMetrics::read(defs, Path::new(path)));
+    // Why its progress and metrics are missing, e.g. a store of a newer expmgr
+    v["metrics_error"] = json!(key_metrics.as_ref().err().map(|err| format!("{err:#}")));
+    v["summary"] = key_metrics.ok().flatten().map_or(Value::Null, |m| m.json(baseline));
     v
 }
 
@@ -55,7 +52,16 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let experiments = app2.db().list(q.archived == Some(1))?;
         let legacy = app2.running_legacy_runs();
-        Ok(Value::Array(experiments.iter().map(|e| experiment_json(&app2, e, &legacy, true)).collect()))
+        let manifest = app2.manifest();
+        let defs = &manifest.summary;
+        let mut baselines = HashMap::new();
+        for e in &experiments {
+            if !baselines.contains_key(&e.group) {
+                baselines.insert(&e.group, baseline_of(&app2, defs, &e.group)?);
+            }
+        }
+        let json = |e: &Experiment| experiment_json(&app2, e, &legacy, defs, baselines[&e.group].as_ref());
+        Ok(Value::Array(experiments.iter().map(json).collect()))
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
@@ -85,7 +91,9 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
 fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experiment)> {
     let e = app.get(name)?;
     let legacy = app.running_legacy_runs();
-    let mut v = experiment_json(app, &e, &legacy, true);
+    let manifest = app.manifest();
+    let baseline = baseline_of(app, &manifest.summary, &e.group)?;
+    let mut v = experiment_json(app, &e, &legacy, &manifest.summary, baseline.as_ref());
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
