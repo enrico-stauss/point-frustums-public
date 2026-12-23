@@ -30,7 +30,8 @@ The ledger is a SQLite file:
   ledgers may order them differently). `dataset` = {id, stream, fingerprint} names the data the frames come from;
   `evaluation` = {rule, max_distance_m, classes, class_map, region} the rule the scores were matched by. Two ledgers are
   comparable if their dataset, split, frame count and evaluation agree (schema expmgr.ledger/2; ledgers without these
-  keys are expmgr.ledger/1, matched by the same rule on nuScenes).
+  keys are expmgr.ledger/1, matched by the same rule on nuScenes). expmgr adds `code` = {worktree, version} when the job
+  ends.
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
 - objects(frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, det, score_ghost, score_solo, score_void)
 - dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj): obj = the claimed object's k, -1 for a false positive
@@ -44,13 +45,10 @@ import math
 import os
 import sqlite3
 import sys
-import tempfile
 import time
-import types
 
 import numpy as np
 import torch
-import yaml
 
 from expmgr import job
 from expmgr.pointcloud import encode_points
@@ -60,6 +58,7 @@ from point_frustums.logging.frames import dataset_id, denormalized_points
 from point_frustums.utils import catalog
 
 from .cameras import camera_views, coos_of
+from .loading import load
 from .render import class_names
 
 SCHEMA = """
@@ -178,47 +177,6 @@ def detect(model, batch, lidar=None):
     return {k: v[keep] for k, v in d.items()}
 
 
-def load(config_file: str, ckpt: str, threads: int):
-    from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
-
-    torch.set_num_threads(threads)
-    with open(config_file, encoding="utf-8") as fp:
-        config = yaml.safe_load(fp)
-    config = {k: v for k, v in config.items() if k in ("seed_everything", "trainer", "model", "data")}
-    aug = config["data"]["init_args"].get("augmentations")
-    if isinstance(aug, dict) and "val" in aug:
-        aug["train"] = aug["val"]  # training frames without augmentation
-    config["data"]["init_args"]["num_workers"] = 1
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fp:
-        yaml.safe_dump(config, fp)
-        path = fp.name
-    argv, sys.argv = sys.argv, sys.argv[:1]
-    try:
-        cli = LightningCLI(
-            parser_kwargs={"parser_mode": "omegaconf"},
-            run=False,
-            args=["--config", path, "--trainer.logger=false", "--trainer.accelerator=cpu", "--trainer.callbacks=[]"],
-        )
-    finally:
-        os.remove(path)
-        sys.argv = argv
-    model, dm = cli.model, cli.datamodule
-    checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
-    model.load_state_dict(checkpoint["state_dict"])
-    if hasattr(model, "on_load_checkpoint"):
-        model.on_load_checkpoint(checkpoint)
-    model.eval()
-    model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access
-        training=False, current_epoch=int(checkpoint.get("epoch", 0)), sanity_checking=False, loggers=[],
-        global_step=int(checkpoint.get("global_step", 0)),
-    )  # fmt: skip
-    dm.prepare_data()
-    dm.setup("fit")
-    if getattr(model, "_annotations", None) is None and hasattr(dm, "dataset"):
-        model._annotations = dm.dataset.annotations  # pylint: disable=protected-access
-    return model, dm, checkpoint
-
-
 def void_cloud(raw: torch.Tensor, metadata: dict) -> torch.Tensor:
     """One lidar point outside both PointPillars' xy grid and FrustumEncoder's polar FOV, with consistent spherical
     channels and the sample's Normalize transform applied."""
@@ -250,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     # The frame count is known before the model loads (minutes on the CPU)
     job.progress(0, args.frames, unit="frames")
 
-    model, dm, checkpoint = load(args.config, args.ckpt, args.threads)
+    torch.set_num_threads(args.threads)
+    model, dm, checkpoint = load(args.config, args.ckpt, plain_train=True)
     loader = dm.val_dataloader() if args.split == "val" else dm.train_dataloader()
     dataset = loader.dataset
     step = max(1, len(dataset) // args.frames)

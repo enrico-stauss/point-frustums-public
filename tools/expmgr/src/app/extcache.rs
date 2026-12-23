@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// The built artifacts in a worktree
+pub(super) fn artifacts_in(manifest: &crate::manifest::Manifest, worktree: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    for (rel, pattern) in manifest.artifacts() {
+        let Ok(entries) = std::fs::read_dir(worktree.join(rel)) else { continue };
+        files.extend(
+            entries.flatten().filter(|e| crate::manifest::glob_match(pattern, &e.file_name().to_string_lossy())).map(|e| e.path()),
+        );
+    }
+    files
+}
+
 impl App {
     /// The cache key of the extension sources at `commit`: their git hashes (empty without the first key path, or with
     /// no build configured)
@@ -36,22 +48,9 @@ impl App {
         Ok(None)
     }
 
-    /// The built artifacts in a worktree
-    fn ext_artifacts(&self, worktree: &Path) -> Vec<PathBuf> {
-        let manifest = self.manifest();
-        let mut files = vec![];
-        for (rel, pattern) in manifest.artifacts() {
-            let Ok(entries) = std::fs::read_dir(worktree.join(rel)) else { continue };
-            files.extend(
-                entries.flatten().filter(|e| crate::manifest::glob_match(pattern, &e.file_name().to_string_lossy())).map(|e| e.path()),
-            );
-        }
-        files
-    }
-
     pub(super) fn ext_to_cache(&self, worktree: &Path, key: &str) -> Result<()> {
         let dir = self.settings.ext_cache().join(key);
-        for path in self.ext_artifacts(worktree) {
+        for path in artifacts_in(&self.manifest(), worktree) {
             let name = path.file_name().context("artifact name")?.to_string_lossy().to_string();
             std::fs::create_dir_all(&dir)?;
             let tmp = dir.join(format!("{name}.tmp"));
@@ -70,7 +69,7 @@ impl App {
         let mut added = 0;
         for (path, head) in git::worktrees(&self.settings.repo).await? {
             let wt = PathBuf::from(&path);
-            if self.ext_artifacts(&wt).is_empty() {
+            if artifacts_in(&self.manifest(), &wt).is_empty() {
                 continue;
             }
             let mut args = vec!["status", "--porcelain", "--"];
