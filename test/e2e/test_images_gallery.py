@@ -1,0 +1,213 @@
+"""
+The Images tab end to end: the real web UI (index.html and its router) served with a stub API, driven in headless
+Chrome (tools/expmgr/dev/browser.py). Skipped without Chrome; no expmgr binary or run state is needed.
+"""
+
+import base64
+import functools
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.parse
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EXPMGR = os.path.join(REPO, "tools", "expmgr")
+WEB = os.path.join(EXPMGR, "web")
+BROWSER = os.path.join(EXPMGR, "dev", "browser.py")
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+# Two compared runs beside the lead one. The lead logs several images per step (validation samples A and B) and one
+# training image, so the kind selector offers "All". `other` has both samples at step 100; `third` never logged
+# sample B or D and holds a validation image closer in kind but further in progress than its training image.
+IMAGES = {
+    "group/lead": [
+        {"id": 1, "tag": "Val Sample: A", "step": 100, "bytes": 1},
+        {"id": 2, "tag": "Val Sample: B", "step": 100, "bytes": 1},
+        {"id": 3, "tag": "Val Sample: A", "step": 200, "bytes": 1},
+        {"id": 5, "tag": "Train Sample: None", "step": 8000, "bytes": 1},
+        {"id": 4, "tag": "Val Sample: D", "step": 9350, "bytes": 1},
+    ],
+    "group/other": [
+        {"id": 11, "tag": "Val Sample: A", "step": 100, "bytes": 1},
+        {"id": 12, "tag": "Val Sample: B", "step": 100, "bytes": 1},
+        {"id": 13, "tag": "Val Sample: A", "step": 150, "bytes": 1},
+    ],
+    "group/third": [
+        {"id": 31, "tag": "Val Sample: A", "step": 7480, "bytes": 1},
+        {"id": 32, "tag": "Train Sample: X", "step": 8000, "bytes": 1},
+    ],
+}
+EXPERIMENTS = {
+    name: {
+        "id": name,
+        "name": name,
+        "group": "group",
+        "kind": "managed",
+        "status": "finished",
+        "branch": f"exp/{name}",
+        "progress": {"steps_per_epoch": None},
+        "metrics_db": True,
+        "alive": False,
+    }
+    for name in IMAGES
+}
+COMPARE = {"group/lead": ["group/other", "group/third"]}
+
+
+def _chrome():
+    sys.path.insert(0, os.path.dirname(BROWSER))
+    try:
+        from browser import find_chrome  # pylint: disable=import-outside-toplevel,import-error
+    finally:
+        sys.path.pop(0)
+    path = find_chrome()
+    return path if path and os.path.exists(path) else None
+
+
+class _Handler(http.server.SimpleHTTPRequestHandler):
+    """The web directory as files, plus the API routes the Images route of the app calls."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if path.startswith("/api/"):
+            return self._api(path)
+        super().do_GET()
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _api(self, path):
+        parts = path.strip("/").split("/")[2:]  # without api and the group
+        if path == "/api/system":
+            return self._json(
+                {"project": "e2e", "queue": [], "active": [], "interrupted": [], "external_processes": []}
+            )
+        if path == "/api/groups":
+            return self._json([])
+        if path == "/api/hosts":
+            return self._json([])
+        if path == "/api/experiments":
+            return self._json(list(EXPERIMENTS.values()))
+        if len(parts) >= 2 and f"group/{parts[1]}" in EXPERIMENTS:
+            name = f"group/{parts[1]}"
+            if len(parts) == 2:
+                return self._json(EXPERIMENTS[name])
+            if parts[2] == "view":
+                return self._json({"compare": COMPARE.get(name, [])})
+            if parts[2] == "images" and len(parts) == 3:
+                return self._json(IMAGES[name])
+            if parts[2] == "images" and len(parts) == 4:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PIXEL)))
+                self.end_headers()
+                return self.wfile.write(PIXEL)
+        return self._json({"error": "not found"}, 404)
+
+
+@pytest.fixture
+def web_server():
+    if _chrome() is None:
+        pytest.skip("needs Chrome")
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Handler, directory=WEB))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+
+
+def _when(selector: str, action: str, timeout: float = 30) -> dict:
+    """Wait until `selector` matches, then evaluate `action` with the element as `el`."""
+    return {
+        "eval": f"""new Promise((ok) => {{ const t0 = Date.now(); const tick = () => {{
+          const el = document.querySelector({json.dumps(selector)});
+          if (el) ok((() => {{ {action} }})());
+          else if (Date.now() - t0 > {timeout * 1000}) ok('absent: ' + location.hash + ' ' + document.body.innerText.slice(0, 300));
+          else setTimeout(tick, 200); }}; tick(); }})""",
+        "settle": 0.5,
+    }
+
+
+# The chosen image of each panel (by id) and the three captions
+SNAP = {
+    "eval": """(() => { const id = (k) => { const m = (document.querySelector('#gal-img' + k)?.dataset.want || '')
+      .match(/(\\d+)$/); return m ? +m[1] : null; }; const c = (k) => document.querySelector('#gal-cap' + k)?.textContent;
+      return JSON.stringify({lead: id(0), other: id(1), third: id(2), caps: [c(0), c(1), c(2)]}); })()""",
+    "settle": 0.5,
+}
+PREV = {"eval": "document.querySelector('#img-prev').click(); 1", "settle": 0.5}
+
+
+def test_images_gallery_compares_the_same_sample(web_server, tmp_path):
+    """Ensure that the compared runs of the Images tab show the lead view's sample at the same or the closest step,
+    flag a fallback to another sample in the caption, and never fall back to another image kind."""
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/images", "settle": 4},
+        _when("#gal-cap2", "return 1;"),  # all three panels rendered
+        SNAP,  # lead: sample D at step 9350 (the newest image)
+        PREV,
+        SNAP,  # lead: the training image at step 8000
+        PREV,
+        SNAP,  # lead: sample A at step 200
+        PREV,
+        SNAP,  # lead: sample B at step 100
+        PREV,
+        SNAP,  # lead: sample A at step 100
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(steps), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=600, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    snaps = []
+    for line in result.stdout.splitlines():
+        if not line.startswith("eval: "):
+            continue
+        value = json.loads(line[len("eval: ") :])  # SNAP returns a JSON string, hence the second parse
+        if isinstance(value, str) and value.startswith("{"):
+            value = json.loads(value)
+        if isinstance(value, dict) and "caps" in value:
+            snaps.append(value)
+    assert len(snaps) == 5, result.stdout
+
+    # Sample D is missing everywhere: both panels fall back, `third` stays with its validation image (id 31), not the
+    # closer-in-progress training image (id 32), and both captions say so
+    assert (snaps[0]["lead"], snaps[0]["other"], snaps[0]["third"]) == (4, 13, 31), snaps[0]
+    assert all("other sample" in c for c in snaps[0]["caps"][1:]), snaps[0]["caps"]
+
+    # A training image as lead: `third` falls back within the training kind (id 32, same progress) and says "other
+    # sample" even though the progress matches exactly
+    assert (snaps[1]["lead"], snaps[1]["other"], snaps[1]["third"]) == (5, 13, 32), snaps[1]
+    assert "other sample" in snaps[1]["caps"][2] and "same progress" in snaps[1]["caps"][2], snaps[1]["caps"][2]
+
+    # Sample A at step 200: `other` takes its closest image of sample A (id 13) without any fallback hint
+    assert (snaps[2]["lead"], snaps[2]["other"], snaps[2]["third"]) == (3, 13, 31), snaps[2]
+    assert all("other sample" not in c for c in snaps[2]["caps"]), snaps[2]["caps"]
+
+    # Sample B at step 100: `other` switches to sample B's image of the same step (id 12), not the first image of the
+    # step (id 11, sample A) as before; `third` lacks B and flags the fallback
+    assert (snaps[3]["lead"], snaps[3]["other"], snaps[3]["third"]) == (2, 12, 31), snaps[3]
+    assert snaps[3]["caps"][1].endswith("B · same progress"), snaps[3]["caps"][1]
+    assert "other sample" not in snaps[3]["caps"][1] and "other sample" in snaps[3]["caps"][2], snaps[3]["caps"]
+
+    # Sample A at step 100: both panels take sample A's image of the same step without a fallback hint
+    assert (snaps[4]["lead"], snaps[4]["other"], snaps[4]["third"]) == (1, 11, 31), snaps[4]
+    assert all("other sample" not in c for c in snaps[4]["caps"]), snaps[4]["caps"]
