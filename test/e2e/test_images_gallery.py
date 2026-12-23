@@ -208,6 +208,7 @@ def test_images_gallery_compares_the_same_sample(web_server, tmp_path):
     assert snaps[3]["caps"][1].endswith("B · same progress"), snaps[3]["caps"][1]
     assert "other sample" not in snaps[3]["caps"][1] and "other sample" in snaps[3]["caps"][2], snaps[3]["caps"]
 
-    # Sample A at step 100: both panels take sample A's image of the same step without a fallback hint
+    # Sample A at step 100: both panels take sample A's image, `other` at the same step and `third` at its closest,
+    # without a fallback hint
     assert (snaps[4]["lead"], snaps[4]["other"], snaps[4]["third"]) == (1, 11, 31), snaps[4]
     assert all("other sample" not in c for c in snaps[4]["caps"]), snaps[4]["caps"]
