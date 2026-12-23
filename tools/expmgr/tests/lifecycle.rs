@@ -2291,6 +2291,26 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
 }
 
+/// The jobs of the Data page under names of the toy's own
+const TOY_DATA_JOBS: &str = r#"
+[datasets.jobs]
+build = "toy.make"
+sync = "toy.copy"
+remove = "toy.drop"
+[[jobs]]
+kind = "toy.make"
+argv = ["true"]
+params = [{ name = "version", type = "enum", choices = ["v1.0-trainval"] }, { name = "parts", type = "multi", choices = ["1", "2", "3"], label = "Which parts" }]
+[[jobs]]
+kind = "toy.copy"
+argv = ["true"]
+params = [{ name = "src", type = "string" }, { name = "dst", type = "string" }, { name = "splits", type = "string" }, { name = "chunks", type = "string" }]
+[[jobs]]
+kind = "toy.drop"
+argv = ["true"]
+params = [{ name = "location", type = "string" }, { name = "splits", type = "string" }, { name = "chunks", type = "string" }, { name = "allow_last_copy", type = "bool" }]
+"#;
+
 /// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or horizontal overflow
 /// (`dev/ui_check.py`, headless Chrome), against a server with a finished toy run. Needs Chrome, hence opt-in:
 /// `cargo test --test lifecycle -- --ignored web_pages` (CI runs it)
@@ -2298,6 +2318,7 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
 #[ignore]
 async fn web_pages_have_no_errors() {
     let repo = project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_DATA_JOBS}")).unwrap();
     let h = harness(repo.path()).await;
     // A group with a baseline of 3 epochs: a run stopped early, a longer one and one without a common epoch
     let base = imported_run(&h, "cmp", "base", 10, &[(0, 0.1), (1, 0.2), (2, 0.3)]);

@@ -105,7 +105,7 @@ What expmgr knows about the project lives in `expmgr.toml` at the root of the ma
 state paths (`[project]`), the training module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
-experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
+experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors and jobs (`[datasets]`, see
 Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
 names the uv dependency groups a training's environment on a host needs (ssh-host). Every other key is optional and
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
@@ -142,7 +142,7 @@ A training without the launcher records no status in its store: it finishes by i
 `title`, `scope` (`global` | `experiment` | `checkpoint`), `slot` (a name of `[slots]`; default slots `analysis`,
 `data`, `meta` with one place each, counted per executor), `argv` (no shell; placeholders `{python} {repo} {job_id}
 {out} {experiment} {worktree} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
-`{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, default, min, max, choices, pattern, help`), `out`
+`{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, label (default: the name), default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
 `group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
 `reads`/`writes`. A request like a job that is queued or running (kind, experiment and parameters alike), or whose
@@ -222,11 +222,15 @@ A pressed Sync or Remove says "Starting…" until its jobs exist (their checks c
 pending job is left out of new actions. The pane keeps the chosen chunk in sight above it.
 **Done** puts the pane away (a click on a chunk brings it back), **Clear** ends the selection. **Build** and **Add
 parts** (the parts no copy holds, preselected) open the build job's form with the parts each copy holds marked. These
-start the project's jobs `data.sync` (`src`, `dst`: the copies' URIs, `splits`, `chunks`), `data.remove` (`location`,
-`splits`, `chunks`, `allow_last_copy`) and the build job, one job per split with the chunk names (never an empty list,
-which means all); their progress is listed on the page. The kinds are named in `web/js/chunks.js` (`DATA_JOBS`), the
-only place the core names project jobs; with none of them declared, the page offers no actions. The CLI starts the
-same jobs with `expmgr job-run`.
+start the project's jobs, a sync or remove one per split with the chunk names (never an empty list, which means all);
+their progress is listed on the page. The CLI starts the same jobs with `expmgr job-run`. `[datasets.jobs]` names the
+`[[jobs]]` entry (scope `global`) for each role, and a role without one has no control on the page:
+
+| Role | Params the page passes (a job without them is refused when the manifest is read) |
+|---|---|
+| `build` | `version` (enum: the job is offered for the dataset versions among its choices), `parts` (multi); the form asks for the others |
+| `sync` | `src`, `dst` (the copies' URIs), `splits`, `chunks` (names separated by spaces), all strings; the others need a default |
+| `remove` | `location` (the copy's URI), `splits`, `chunks` (strings), `allow_last_copy` (bool); the others need a default |
 
 `[datasets].describe` (an argv with `{python}` and `{repo}`; `describe_full`: arguments appended for a full refresh)
 runs as the built-in job `datasets.describe` in the slot `meta`, so a refresh never waits behind a build: on Refresh
