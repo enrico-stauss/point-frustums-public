@@ -10,6 +10,7 @@ object on stdout.
     python3 remote.py ckpts --dir D [--pattern P] [--directories]  {ckpts[{rel, bytes, mtime}]}
     python3 remote.py watchdog-install --workdir W [--idle-min N --poll-hours H --command-json ARGV]  {installed}
     python3 remote.py watchdog --workdir W [--loop]                {shutdown}
+    python3 remote.py step [--lock F]... [--unfinished D P]... -- argv...  (the command's own output and exit code)
 
 A launch is detached (a new session, so it survives the SSH connection) and runs under a small supervisor that waits
 for it and writes its exit code to `D/.exit`, D being the directory of the log; `D/.expmgr-launch.json` records the
@@ -21,6 +22,10 @@ The idle watchdog (opt-in per host) is a dead man's switch for a host that costs
 minute (cron, or a loop where there is no cron), it shuts the host down once no training of expmgr ran for N minutes
 AND the server has not polled for H hours (`status --polled` marks each poll), e.g. because the Mac is off. Many
 providers bill a stopped machine's disk, and some the machine itself: shutdown is not always the end of the bill.
+
+A step of a preparation (an environment, a build) must not outlive its caller: `step` runs it while its own stdin stays
+open. The caller holds the other end, so a stopped preparation, a server that ended and a lost connection all close it;
+the step is then ended with everything it started. The server runs its local builds with it too, also on Windows.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 RECORD = ".expmgr-launch.json"
@@ -191,6 +197,116 @@ def supervise(log: str, fd: int, argv: list[str]) -> int:
     # A signal shows as 128 + its number, as in a shell
     _write_json(os.path.join(directory, EXIT), {"exit_code": code if code >= 0 else 128 - code, "ended": time.time()})
     return 0
+
+
+# --- step -----------------------------------------------------------------------------------------------------------
+# How long a step that is ended may clean up (a compiler deletes its unfinished output on SIGTERM) before SIGKILL
+STEP_GRACE = 5.0
+
+
+def _step_lock(path: str, cut: threading.Event):
+    """Hold the lock file `path` until this process ends, waiting for the step that holds it; None once `cut` is set"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fp = open(path, "a", encoding="utf-8")
+    waited = False
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fp
+        except (BlockingIOError, PermissionError):
+            if not waited:
+                print("waiting for the end of an earlier step", file=sys.stderr, flush=True)
+                waited = True
+            if cut.wait(0.1):
+                fp.close()
+                return None
+        except OSError as error:
+            # A file system without locks: the step runs, as it can only overlap with one that is just being ended
+            print(f"note: no lock on {path} ({error})", file=sys.stderr, flush=True)
+            return fp
+
+
+def _end_tree(child: subprocess.Popen) -> None:
+    """End a step with everything it started, and wait until it is gone"""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True, check=False)
+        child.wait()
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        end = time.monotonic() + STEP_GRACE
+        try:
+            os.killpg(child.pid, sig)
+            while time.monotonic() < end:
+                child.poll()
+                os.killpg(child.pid, 0)
+                time.sleep(0.02)
+        except (ProcessLookupError, PermissionError):
+            # No process of the group is left (macOS: EPERM while only zombies are)
+            break
+    child.wait()
+
+
+def _remove(path: str) -> None:
+    """Delete a file; on Windows it stays locked for a moment after the process that wrote it was killed"""
+    for _ in range(50):
+        with contextlib.suppress(PermissionError):
+            os.remove(path)
+            return
+        time.sleep(0.1)
+
+
+def _outputs(unfinished: list[list[str]]) -> dict[str, tuple[int, int]]:
+    """The files matching the (directory, name pattern) pairs, with what changes when one is written"""
+    found = {}
+    for directory, pattern in unfinished:
+        for path in glob.glob(os.path.join(glob.escape(directory), pattern)):
+            with contextlib.suppress(OSError):
+                st = os.stat(path)
+                found[path] = (st.st_mtime_ns, st.st_size)
+    return found
+
+
+def step(argv: list[str], locks: list[str], unfinished: list[list[str]]) -> int:
+    """Run argv while stdin stays open, holding `locks`; its exit code. When stdin closes, end it with everything it
+    started. Of a step that was cut short or failed, delete what it wrote of `unfinished` (it may be half a file), before
+    the locks are free"""
+    cut = threading.Event()
+
+    def watch() -> None:
+        with contextlib.suppress(OSError):
+            while os.read(0, 4096):
+                pass
+        cut.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    # A signal to this process alone (Ctrl-C of the server in a terminal) must not leave the step behind
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: cut.set())
+    held = [_step_lock(path, cut) for path in locks]
+    if cut.is_set():
+        return 128 + signal.SIGTERM
+    before = _outputs(unfinished)
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True)
+    finished = True
+    while child.poll() is None:
+        if cut.wait(0.05):
+            _end_tree(child)
+            finished = False
+    if not finished or child.returncode != 0:
+        for path, stamp in _outputs(unfinished).items():
+            if before.get(path) != stamp:
+                _remove(path)
+    del held
+    # A signal shows as 128 + its number, as in a shell
+    return child.returncode if child.returncode >= 0 else 128 - child.returncode
 
 
 # --- status ---------------------------------------------------------------------------------------------------------
@@ -545,6 +661,11 @@ def main(args: list[str] | None = None) -> int:
     p.add_argument("--log", required=True)
     p.add_argument("--fd", type=int, required=True)
     p.add_argument("argv", nargs=argparse.REMAINDER)
+    p = sub.add_parser("step")
+    p.add_argument("--lock", action="append", default=[], help="a file: one step that names it runs at a time")
+    p.add_argument("--unfinished", action="append", default=[], nargs=2, metavar=("DIR", "PATTERN"),
+                   help="files the command writes: deleted if it fails or is cut short")  # fmt: skip
+    p.add_argument("argv", nargs=argparse.REMAINDER)
     p = sub.add_parser("status")
     p.add_argument("--dir", action="append", default=[], dest="dirs")
     p.add_argument("--disk", help="the directory whose file system's free space is reported (default the first --dir)")
@@ -574,8 +695,10 @@ def main(args: list[str] | None = None) -> int:
     argv = getattr(ns, "argv", [])
     if argv and argv[0] == "--":
         argv = argv[1:]
-    if ns.command in ("launch", "_supervise") and not argv:
+    if ns.command in ("launch", "_supervise", "step") and not argv:
         parser.error("no command after --")
+    if ns.command == "step":
+        return step(argv, ns.lock, ns.unfinished)
     if ns.command == "_supervise":
         return supervise(ns.log, ns.fd, argv)
     if ns.command == "launch":

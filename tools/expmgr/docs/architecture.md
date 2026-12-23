@@ -72,6 +72,7 @@ stateDiagram-v2
     queued --> preparing: first in the queue with a free slot where it is placed, no lock, no outside training if local
     preparing --> running: snapshot commit, process spawned
     preparing --> queued: restart found no process
+    preparing --> stopped: stop (its running step is ended, nothing is spawned)
     preparing --> failed: launch error
     running --> stopping: stop
     stopping --> stopped: ended after the stop
@@ -102,6 +103,7 @@ effect, and startup (`recover`) finishes or undoes it:
 |---|---|---|
 | launch: spawned, handle not stored | status `preparing`, `queued_at` | adopt the process by its log's waiter file, else back to `queued` |
 | stop: SIGINT sent, escalation pending | `stop_requested_at` | the tick sends SIGTERM / SIGKILL by the request's age |
+| stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
 | rebase: git steps half done | old and new base | abort the rebase, turn the temporary commit back into changes |
 | training ended while down | the waiter's `.exit` file | finalize with it; vanished ones hold the queue until the user decides |
@@ -175,6 +177,7 @@ map.
 | Creation, config, validation | `src/app/create.rs` |
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
+| The preparation of a launch, and its Stop | `src/app/preparation.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
 | Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
 | Framework adapter | `src/adapter.rs` |

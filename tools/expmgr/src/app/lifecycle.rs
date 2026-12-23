@@ -61,12 +61,17 @@ impl App {
         for mut e in active {
             // Preparing: the server may have gone down after the spawn but before it stored the handle. Reload and
             // fall through so an adopted training whose process died (e.g. a reboot) still triggers the queue hold
-            if e.status == Status::Preparing && self.adopt_launch(&e).await? {
+            if e.status == Status::Preparing {
+                if !self.adopt_launch(&e).await? {
+                    if !self.stop_before_spawn(&e.name)? {
+                        self.db().set_status(&e.name, Status::Queued)?;
+                    }
+                    continue;
+                }
                 e = self.get(&e.name)?;
             }
             let RunState::Gone { exit } = self.poll(&e).await else { continue };
             match e.status {
-                Status::Preparing => self.db().set_status(&e.name, Status::Queued)?,
                 Status::Running | Status::Stopping
                     if !e.stop_requested && ended_unexpectedly(&e) && stopped_from_outside(exit.map(i64::from)) =>
                 {
@@ -98,11 +103,14 @@ impl App {
         };
         let Some(handle) = x.adopt(&run_log(Path::new(run_dir)), e.queued_at.unwrap_or(f64::INFINITY)).await else { return Ok(false) };
         // A resume's checkpoint was used by this launch (launch removes it after the spawn)
+        let db = self.db();
+        // Read again: a Stop may have come while the executor was asked
+        let e = db.must_get(&e.name)?;
         let mut options = e.options.clone();
         super::recovery::drop_pending_resume(&mut options, false);
         let status = if e.stop_requested { "stopping" } else { "running" };
         let stop_at = e.stop_requested.then(|| e.stop_requested_at.unwrap_or_else(now)).map_or(null(), f);
-        self.db().update(
+        db.update(
             &e.name,
             &[
                 ("status", s(status)),
@@ -121,17 +129,15 @@ impl App {
         Ok(true)
     }
 
-    /// Snapshot, extension, spawn (caller holds the busy mark)
+    /// Snapshot, preparation, spawn (caller holds the busy mark)
     pub(super) async fn launch(self: Arc<Self>, name: &str) -> Result<()> {
         let e = self.get(name)?;
         let x = self.executors.get(&e.executor).with_context(|| format!("{name}: its placement"))?;
         let worktree = e.worktree_dir()?;
         let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
-        // A recovery (restart policy `restart-from-checkpoint`) resumes from a checkpoint chosen once its executor is ready
-        let recovering = e.options.get("recover").is_some();
         // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
-        let resuming = e.options.get("resume_from").is_some() || recovering;
+        let resuming = e.options.get("resume_from").is_some() || e.options.get("recover").is_some();
         if let (true, Some(previous)) = (resuming, e.snapshot_commit.as_deref()) {
             let now_tree = git::worktree_tree(&worktree).await?;
             let run_tree = git::git_ok(&worktree, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
@@ -145,40 +151,16 @@ impl App {
         let commit = git::snapshot(&worktree, &format!("{SNAPSHOT_MESSAGE} {name}")).await?;
         self.db().update(name, &[("snapshot_commit", s(commit.clone()))])?;
 
-        let build = self.extension(x.as_ref(), &worktree, &commit, &run_dir).await?;
-        {
-            let db = self.db();
-            let current = db.must_get(name)?;
-            if current.stop_requested {
-                let mut options = current.options;
-                super::recovery::drop_pending_resume(&mut options, false);
-                db.update(
-                    name,
-                    &[
-                        ("status", s("stopped")),
-                        ("ended", f(now())),
-                        ("stop_requested", 0.into()),
-                        ("stop_requested_at", null()),
-                        ("stop_stage", 0.into()),
-                        ("options", options.to_string().into()),
-                    ],
-                )?;
-                return Ok(());
-            }
-        }
-
-        // A resume: the checkpoint (relative to the run directory) for the launcher, used once. A recovery's is chosen
-        // before its executor's machine is started: without one it starts none
-        let resume = match e.options.get("resume_from").and_then(Value::as_str) {
-            Some(c) => Some(run_dir.join(c)),
-            None if recovering => Some(run_dir.join(self.recovery_checkpoint(&e).await?)),
-            None => None,
+        // The snapshot above is not cut short: a killed git leaves lock files in the worktree
+        let prepared = tokio::select! {
+            biased;
+            _ = self.stop_requested(name) => Err(anyhow::anyhow!("stopped")),
+            prepared = self.prepare_launch(x.as_ref(), &e, &worktree, &commit) => prepared,
         };
-        if !self.wait_until_ready(name, x.as_ref(), recovering).await? {
+        if self.stop_before_spawn(name)? {
             return Ok(());
         }
-        let spec = self.launch_spec(x.as_ref(), &e, &worktree, &run_dir, &commit, resume.as_deref(), build)?;
-        x.prepare(&spec, &run_dir.join("build.log")).await?;
+        let spec = prepared?;
         let handle = x.launch(&e, &spec).await?;
         let process = x.describe(&handle);
         let handle_json = serde_json::to_string(&handle)?;
@@ -201,7 +183,7 @@ impl App {
                 ("executor", s(handle.executor.clone())),
                 ("executor_state", s(handle_json)),
             ];
-            if resume.is_some() {
+            if spec.resume.is_some() {
                 let mut options = current.options;
                 super::recovery::drop_pending_resume(&mut options, false);
                 fields.push(("options", options.to_string().into()));
@@ -215,7 +197,7 @@ impl App {
         }
         tracing::info!(
             "started {name} ({process}, commit {commit}{}{})",
-            resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default(),
+            spec.resume.as_ref().map(|c| format!(", resumed from {}", c.display())).unwrap_or_default(),
             if stopping { ", stop already requested" } else { "" },
         );
         // From here on the scheduler's tick polls it, like every running training (also after a server restart)
@@ -224,7 +206,7 @@ impl App {
 
     /// The extension: from the cache, else built in the worktree (and cached); elsewhere by its executor, which gets
     /// what to build
-    async fn extension(&self, x: &dyn Executor, worktree: &Path, commit: &str, run_dir: &Path) -> Result<Option<BuildSpec>> {
+    pub(super) async fn extension(&self, x: &dyn Executor, worktree: &Path, commit: &str, run_dir: &Path) -> Result<Option<BuildSpec>> {
         let key = self.ext_key(worktree, commit).await;
         let build_argv = self.manifest().build_argv(&self.settings.python.to_string_lossy());
         let build = (!x.runs_here() && !key.is_empty()).then(|| BuildSpec {
@@ -233,11 +215,20 @@ impl App {
             artifacts: self.manifest().artifacts().map(|(dir, pattern)| (dir.to_string(), pattern.to_string())).collect(),
         });
         if x.runs_here() && !key.is_empty() && self.ext_from_cache(worktree, commit).await?.is_none() {
-            let argv = build_argv;
+            // Half an artifact would pass for a finished one in the next build, and go into the cache
+            let outputs: Vec<(String, String)> =
+                self.manifest().artifacts().map(|(dir, pattern)| (worktree.join(dir).display().to_string(), pattern.to_string())).collect();
+            let agent = self.settings.pylib.join("expmgr/remote.py");
+            let lock = self.settings.ext_cache().join(".build.lock");
+            let python = self.settings.python.to_string_lossy();
+            let argv = step_argv(&python, &agent.to_string_lossy(), &[&lock.to_string_lossy()], &outputs, build_argv);
             let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
             let env = self.python_env(worktree, None);
-            let out = procs::run_with(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await?;
-            std::fs::write(run_dir.join("build.log"), out.log())?;
+            let log = run_dir.join("build.log");
+            let heading = "== build the extension\n";
+            std::fs::write(&log, heading)?;
+            let out = procs::run_held(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await?;
+            std::fs::write(&log, format!("{heading}{}", out.log()))?;
             out.check("building the extension (see run/build.log)")?;
             self.ext_to_cache(worktree, &key)?;
         }
@@ -246,7 +237,7 @@ impl App {
 
     /// What the executor prepares and launches: argv, env, the hardware overlay, the files around it
     #[allow(clippy::too_many_arguments)]
-    fn launch_spec(
+    pub(super) fn launch_spec(
         &self,
         x: &dyn Executor,
         e: &Experiment,
@@ -427,7 +418,9 @@ impl App {
                 }
                 Status::Preparing => {
                     db.update(name, &[("stop_requested", 1.into()), ("stop_stage", 0.into())])?;
-                    ("stop requested (preparing)".into(), false)
+                    self.stop_asked.notify_waiters();
+                    let msg = if e.stop_requested { "the preparation is being stopped already" } else { "stopping the preparation" };
+                    (msg.into(), true)
                 }
                 Status::Running | Status::Stopping => {
                     Handle::of(&e).context("no process")?;
