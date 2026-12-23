@@ -7,7 +7,7 @@
 //! - `EXPMGR_PROGRESS`: a file the job rewrites atomically with `{done, total|null, unit, phase?, message?,
 //!   safe_to_cancel?}`; the server adds started, seconds_per_unit and eta.
 //! - `EXPMGR_RESULT`: a file with the JSON result, stored as the job's result when it ends.
-//! - `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR` (experiment scopes).
+//! - `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR` and `EXPMGR_CODE` (`Code` as JSON; experiment scopes).
 //! - Cancel: SIGTERM to the job's process alone (it stops its workers at a safe point), SIGKILL to its process group
 //!   `kill_after_s` later. Exit code 3, or any end after a cancel request, is `cancelled`; 0 is `done`.
 //!
@@ -30,6 +30,14 @@ use crate::procs;
 
 mod runner;
 
+/// The code a job of an experiment runs with, for its results to name
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Code {
+    pub worktree: PathBuf,
+    /// git::code_version when the job was submitted
+    pub version: String,
+}
+
 /// What a detached job runs (stored as `jobs.spec`)
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -39,6 +47,8 @@ pub struct JobSpec {
     pub executor: String,
     pub argv: Vec<String>,
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub code: Option<Code>,
     /// Set in the job's environment (besides the inherited `[env].pass` allowlist)
     pub env: Vec<(String, String)>,
     /// The check (expanded), run again right before the start with `params_path` appended
@@ -125,7 +135,8 @@ pub struct JobRequest {
     pub ckpt: Option<String>,
     #[serde(default)]
     pub params: Value,
-    /// The worktree to run an imported run with (default: the one chosen before, or the queue scripts' guess)
+    /// The worktree to run with (default: the experiment's own; an imported run: the one chosen before, or the queue
+    /// scripts' guess)
     #[serde(default)]
     pub code: Option<String>,
 }
@@ -135,6 +146,7 @@ pub struct JobRequest {
 pub struct Target {
     pub experiment: Option<Experiment>,
     pub worktree: Option<PathBuf>,
+    pub code: Option<Code>,
     pub run_dir: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub ckpt: Option<PathBuf>,
@@ -189,8 +201,8 @@ impl App {
         self.pre_start.write().unwrap_or_else(|e| e.into_inner()).push(hook);
     }
 
-    /// The experiment, its code and config, and the checkpoint (inside its run directory). `code`: the worktree to
-    /// run an imported run with (default: the one the queue scripts name)
+    /// The experiment, its code and config, and the checkpoint (inside its run directory). `code`: another worktree of
+    /// the repository to run with; the config stays the experiment's
     pub async fn job_target(&self, experiment: Option<&str>, ckpt: Option<&str>, code: Option<&str>) -> Result<Target> {
         let Some(name) = experiment else {
             ensure!(ckpt.is_none(), "a checkpoint needs its experiment");
@@ -206,32 +218,30 @@ impl App {
             }
             None => None,
         };
-        let code = code.filter(|c| !c.is_empty());
-        let (worktree, config) = if e.kind == "managed" {
-            ensure!(code.is_none(), "a managed experiment runs with its own worktree");
+        let chosen = code.filter(|c| !c.is_empty()).map(PathBuf::from);
+        if let Some(c) = &chosen {
+            ensure!(self.worktrees().await.contains(c), "{} is not a worktree of the repository", c.display());
+        }
+        let (own, config) = if e.kind == "managed" {
             (Some(e.worktree_dir()?), Some(self.config_path(&e)?))
         } else {
             // The config LightningCLI saved next to the checkpoints of this version
             let config = ckpt.as_ref().and_then(|c| c.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file()));
-            let worktree = match code {
-                Some(c) => {
-                    let c = PathBuf::from(c);
-                    if !self.worktrees().await.contains(&c) {
-                        bail!("{} is not a worktree of the repository", c.display());
-                    }
-                    Some(c)
-                }
-                None => self.legacy_code_dir(&e),
-            };
-            (worktree, config)
+            (self.legacy_code_dir(&e), config)
         };
-        Ok(Target { experiment: Some(e), worktree, run_dir: Some(run_dir), config, ckpt })
+        let worktree = chosen.or(own);
+        let code = match &worktree {
+            Some(w) if w.is_dir() => Some(Code { worktree: w.clone(), version: crate::git::code_version(w).await? }),
+            _ => None,
+        };
+        Ok(Target { experiment: Some(e), worktree, code, run_dir: Some(run_dir), config, ckpt })
     }
 
-    /// The environment of a job's process (and of its check): PYTHONPATH with its code, EXPMGR_REPO/RUN_DIR
+    /// The environment of a job's process (and of its check): PYTHONPATH with its code, EXPMGR_REPO/RUN_DIR/CODE
     pub(crate) fn job_base_env(&self, t: &Target) -> Vec<(String, String)> {
         let code = t.worktree.clone().unwrap_or_else(|| self.settings.repo.clone());
-        self.python_env(&code, t.run_dir.as_deref()).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        let env = self.python_env(&code, t.run_dir.as_deref()).into_iter().map(|(k, v)| (k.to_string(), v));
+        env.chain(t.code.iter().map(|c| ("EXPMGR_CODE".to_string(), json!(c).to_string()))).collect()
     }
 
     // --- manifest jobs -------------------------------------------------------------------------------------------------
@@ -269,8 +279,12 @@ impl App {
             bail!("{}", errors.join("; "));
         }
         let t = self.job_target(req.experiment.as_deref(), req.ckpt.as_deref(), req.code.as_deref()).await?;
+        // A job in the repository runs the main checkout's code
         if def.scope != Scope::Global && def.cwd() == crate::manifest::Cwd::Worktree {
             ensure!(t.worktree.as_ref().is_some_and(|w| w.is_dir()), "unknown code of this run (no worktree)");
+            if let (Some(e), Some(w)) = (&t.experiment, &t.worktree) {
+                self.refuse_code(&def, e, w).await?;
+            }
         }
         let mut vars = Vars::new();
         vars.insert("python".into(), self.settings.python.display().to_string());
@@ -279,6 +293,7 @@ impl App {
         for (k, v) in [
             ("experiment", t.experiment.as_ref().map(|e| e.name.clone())),
             ("worktree", path(&t.worktree)),
+            ("code", t.code.as_ref().map(|c| c.version.clone())),
             ("run_dir", path(&t.run_dir)),
             ("config", path(&t.config)),
             ("ckpt", path(&t.ckpt)),
@@ -364,12 +379,14 @@ impl App {
     pub async fn run_job(&self, req: &JobRequest) -> Result<i64> {
         let (def, t, params, mut vars) = self.prepare_job(req).await?;
         let experiment = t.experiment.as_ref().map(|e| e.name.clone());
-        let same = |j: &crate::db::Job| j.kind == def.kind && j.experiment == experiment && j.params.as_ref() == Some(&params);
+        let same = |j: &crate::db::Job| {
+            j.kind == def.kind && j.experiment == experiment && j.params.as_ref() == Some(&params) && Self::job_spec(j).is_some_and(|s| s.code == t.code)
+        };
         if let Some(j) = self.db().detached_jobs()?.iter().find(|j| same(j)) {
             bail!("job {} ({}) with these parameters is already {}; wait for it or cancel it", j.id, j.kind, if j.started.is_some() { "running" } else { "queued" });
         }
         // The same request while its check runs (a busy mark, released when this returns)
-        let key = format!("job {} {} {params}", def.kind, experiment.as_deref().unwrap_or(""));
+        let key = format!("job {} {} {params} {}", def.kind, experiment.as_deref().unwrap_or(""), json!(t.code));
         let _checking = self.mark_busy(&key).map_err(|_| anyhow::anyhow!("a {} job with these parameters is being submitted already (its check runs)", def.kind))?;
         let cwd = self.job_cwd(&def, &t);
         let env = self.job_base_env(&t);
@@ -401,6 +418,7 @@ impl App {
                 executor: def.executor.clone(),
                 argv: expand_all(&def.argv, &vars)?,
                 cwd: cwd.clone(),
+                code: t.code.clone(),
                 env: env.clone(),
                 check: check.clone(),
                 params_path: Some(params_path),

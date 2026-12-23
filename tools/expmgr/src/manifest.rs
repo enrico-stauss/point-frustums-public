@@ -372,6 +372,7 @@ pub const PLACEHOLDERS: &[(&str, Scope)] = &[
     ("out", Scope::Global),
     ("experiment", Scope::Experiment),
     ("worktree", Scope::Experiment),
+    ("code", Scope::Experiment),
     ("run_dir", Scope::Experiment),
     ("config", Scope::Experiment),
     ("metrics_db", Scope::Experiment),

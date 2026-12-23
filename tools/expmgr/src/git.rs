@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use sha2::Digest;
 
 use crate::procs::{Output, run};
 
@@ -248,6 +249,18 @@ pub async fn refs(repo: &Path, limit: usize) -> Result<Vec<Ref>> {
             })
         })
         .collect())
+}
+
+/// The version of the code in a worktree: its commit, with a hash of the uncommitted changes to tracked files if it
+/// has any (as it may appear in a file name)
+pub async fn code_version(worktree: &Path) -> Result<String> {
+    let commit = git_ok(worktree, &["rev-parse", "--short=8", "HEAD"]).await?;
+    let patch = uncommitted_patch(worktree).await?;
+    if patch.is_empty() {
+        return Ok(commit);
+    }
+    let hash = sha2::Sha256::digest(patch.as_bytes());
+    Ok(format!("{commit}-{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2]))
 }
 
 /// Worktrees of the repository: (path, HEAD commit)
