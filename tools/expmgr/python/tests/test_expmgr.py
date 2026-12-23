@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 from expmgr.pointcloud import decode_points, encode_boxes, encode_points  # noqa: E402
-from expmgr.store import MetricsStore  # noqa: E402
+from expmgr.store import SCHEMA_VERSION, MetricsStore  # noqa: E402
 from toy import write_config  # noqa: E402
 
 
@@ -50,6 +51,67 @@ def test_store_buffers_until_flush_and_keeps_order(tmp_path):
     store.add_scalars({"a": 2.0}, step=4)
     store.close()
     assert rows(db, "SELECT COUNT(DISTINCT tag_id) FROM scalars") == [(2,)]
+
+
+def test_store_of_a_newer_expmgr_is_refused_and_unchanged(tmp_path):
+    """Ensure that a store with a higher schema version is not opened for writing, and one without a version is."""
+    db = str(tmp_path / "m.db")
+    MetricsStore(db).close()
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION + 1),))
+        con.execute("DROP TABLE images")  # opening it for writing would create the table again
+        con.commit()
+    with pytest.raises(RuntimeError, match="use the newer expmgr"):
+        MetricsStore(db)
+    assert rows(db, "SELECT value FROM meta WHERE key = 'schema_version'") == [(str(SCHEMA_VERSION + 1),)]
+    assert rows(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'images'") == [(0,)]
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute("DELETE FROM meta WHERE key = 'schema_version'")
+        con.commit()
+    MetricsStore(db).close()
+    assert rows(db, "SELECT value FROM meta WHERE key = 'schema_version'") == [(str(SCHEMA_VERSION),)]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs sqlite3.Connection.setconfig")
+def test_refusing_the_store_of_a_newer_expmgr_leaves_its_wal(tmp_path):
+    """Ensure that the last changes of a newer training that crashed are not moved from the `-wal` into the file."""
+    live, db = str(tmp_path / "live.db"), str(tmp_path / "m.db")
+    MetricsStore(live).close()
+    with contextlib.closing(sqlite3.connect(live)) as con:
+        con.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION + 1),))
+        con.commit()
+        for suffix in ("", "-wal"):
+            shutil.copyfile(live + suffix, db + suffix)
+
+    def content() -> list[bytes]:
+        return [(tmp_path / name).read_bytes() for name in ("m.db", "m.db-wal")]
+
+    before = content()
+    assert before[1], "the change is not in the -wal"
+    with pytest.raises(RuntimeError, match="use the newer expmgr"):
+        MetricsStore(db)
+    assert content() == before
+
+
+def test_importer_does_not_replace_the_store_of_a_newer_expmgr(tmp_path, capsys):
+    """Ensure that a re-import refuses a store with a higher schema version, whose rendered frames it would lose."""
+    from torch.utils.tensorboard import SummaryWriter
+
+    from expmgr.importer import main
+
+    writer = SummaryWriter(str(tmp_path / "logs" / "runC" / "lightning_logs" / "version_0"))
+    writer.add_scalar("loss", 1.0, 1)
+    writer.close()
+    argv = ["--logs", str(tmp_path / "logs"), "--out", str(tmp_path / "imported")]
+    assert main(argv) == 0
+    db = str(tmp_path / "imported" / "runC" / "metrics.db")
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION + 1),))
+        con.commit()
+    capsys.readouterr()
+    assert main(argv) == 0
+    assert "use the newer expmgr" in json.loads(capsys.readouterr().out)[0]["error"]
+    assert rows(db, "SELECT value FROM meta WHERE key = 'schema_version'") == [(str(SCHEMA_VERSION + 1),)]
 
 
 def test_pointcloud_roundtrip_and_subsampling():

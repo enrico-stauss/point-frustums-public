@@ -48,12 +48,12 @@ export async function comparePage(main, query) {
     box.innerHTML = "";
     const sel = names.map((n) => all.find((x) => x.name === n)).filter(Boolean);
     $("#c-table").innerHTML = sel.length ? `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th>${summaryDefs().map((d, k) => `<th class="n">${esc(summaryLabel(d))}</th>${k ? "" : `<th class="n">best</th>`}`).join("")}</tr></thead><tbody>
-      ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a></td><td>${badge(phaseOf(x))}</td>
+      ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a>${x.metrics_error ? ` <span class="badge stalled" title="${esc(x.metrics_error)}">metrics not shown</span>` : ""}</td><td>${badge(phaseOf(x))}</td>
         <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
         ${summaryDefs().map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
     if (!sel.length) return;
     // Every chart of any of the runs (the tags differ, e.g. the learning rate of other optimizers)
-    const tagLists = await Promise.all(sel.map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
+    const tagLists = await Promise.all(sel.filter((x) => !x.metrics_error).map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
     if (my !== token) return;
     const byName = new Map(tagLists.flat().map((t) => [t.name, t]));
     const g = groupTags([...byName.values()]);

@@ -273,6 +273,24 @@ that only reads, works); every page says
 "read-only preview". Pair its devices with a code of its own: `EXPMGR_TOKEN=$(cat <state>/preview/cli-key) expmgr
 pair --url http://127.0.0.1:8771`.
 
+### Updates, backups and rollback
+
+The central database (`<state>/expmgr.db`) carries the version of its schema (`PRAGMA user_version`). A server that
+starts with a newer binary migrates it, all or nothing. If that raises the version, it first writes a backup next to it,
+`expmgr.db.auto-backup-v<old version>-<date>-<time>` (UTC); without the backup (disk full) nothing is migrated and the
+server does not start. The newest 3 of these are kept; other files, such as your own `expmgr.db.bak-...`, are never
+touched. A read-only preview migrates its copy and makes no backup.
+
+A rollback to an older binary works as long as it knows the version of the database. If not, it refuses to start and
+leaves the database as it is: use the newer binary, or go back to the state before the migration (what happened since is
+lost): stop the server, move `expmgr.db`, `expmgr.db-wal` and `expmgr.db-shm` away, and copy the backup to `expmgr.db`.
+Binaries from before the versions do not check: do not start one on a migrated database.
+
+The runs' stores (`metrics.db`) have a version as well (`schema_version` in `meta`). The server does not show the
+progress, metrics and media of a store that a newer expmgr wrote, and says so on the run (`metrics_error`); how the run
+ended is still read from the store's `meta`, so its status stays right. The Python side does not write into such a store:
+a resume of the run with the older package fails with that reason, and a re-import keeps the newer store.
+
 Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
 
 ## Config viewer
@@ -617,7 +635,7 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, POST | `/experiments` | list with progress and key metrics (`metrics_error`: why they are missing, else null; `?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
@@ -699,7 +717,7 @@ tools/expmgr/
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
-training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/expmgr/        expmgr.db (and its expmgr.db.auto-backup-*), cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
 ```
 

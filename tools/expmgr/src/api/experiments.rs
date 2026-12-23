@@ -2,10 +2,11 @@
 
 use super::*;
 
-/// Key metrics of a run (the manifest's `[[summary]]`): the last and the best value of each
-pub(super) fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> Value {
-    let Some(path) = e.metrics_db.as_deref() else { return Value::Null };
-    let Ok(conn) = metrics::open(Path::new(path)) else { return Value::Null };
+/// Key metrics of a run (the manifest's `[[summary]]`): the last and the best value of each; null without a store, an
+/// error if its store cannot be read
+pub(super) fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> anyhow::Result<Value> {
+    let Some(path) = e.metrics_db.as_deref().map(Path::new).filter(|p| p.exists()) else { return Ok(Value::Null) };
+    let conn = metrics::open_known(path)?;
     let mut out = serde_json::Map::new();
     for def in defs {
         if let Ok(series) = metrics::scalars(&conn, &def.tag) {
@@ -19,7 +20,7 @@ pub(super) fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> Valu
             }
         }
     }
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, with_summary: bool) -> Value {
@@ -36,7 +37,10 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     v["busy"] = json!(app.is_busy(&e.name));
     v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
     if with_summary {
-        v["summary"] = summary(&app.manifest().summary, e);
+        let summary = summary(&app.manifest().summary, e);
+        // Why its progress and metrics are missing, e.g. a store of a newer expmgr
+        v["metrics_error"] = json!(summary.as_ref().err().map(|err| format!("{err:#}")));
+        v["summary"] = summary.unwrap_or(Value::Null);
     }
     v
 }

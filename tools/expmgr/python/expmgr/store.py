@@ -1,7 +1,9 @@
 """
 The metrics store of one run: a single SQLite file (WAL mode) written by the training process and read concurrently by
-the expmgr server. The schema is shared with the Rust reader (tools/expmgr/src/metrics.rs); bump SCHEMA_VERSION on
-incompatible changes.
+the expmgr server. The schema is shared with the Rust reader (tools/expmgr/src/metrics.rs); raise SCHEMA_VERSION in both
+on a change that an older reader or writer would misread: it then refuses the store instead. `meta` keeps its shape and
+the meaning of `schema_version`, `status`, `exit_code` and `config` in every version, since an older server still reads
+them to tell how a run ended.
 
 Tables
 - meta(key, value): JSON values (status, config, schedule: max_epochs, steps, ...)
@@ -46,11 +48,30 @@ CREATE INDEX IF NOT EXISTS pointclouds_tag_step ON pointclouds (tag, step);
 """
 
 
+def _checkpoint_on_close(db: sqlite3.Connection, on: bool) -> None:
+    if hasattr(db, "setconfig"):  # from Python 3.12 on
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, not on)
+
+
+def refuse_newer(db: sqlite3.Connection, path: str) -> None:
+    """Raise if a newer expmgr wrote the store. One without a version (old, or just being created) passes."""
+    # If it is refused, closing the connection must not move a `-wal` left behind into the file either
+    _checkpoint_on_close(db, False)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone():
+        row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row and json.loads(row[0]) > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"the metrics store {path} has schema version {row[0]}, but this expmgr writes version "
+                f"{SCHEMA_VERSION}: use the newer expmgr that wrote it, or move the file away to start a new store"
+            )
+    _checkpoint_on_close(db, True)
+
+
 class MetricsStore:
     """
     Buffered writer. Scalars and heartbeats are buffered and committed at most every `flush_secs` (and on flush()),
     everything else is committed immediately. Thread-safe (the DataLoader does not write, but callbacks may run from
-    other threads in some strategies).
+    other threads in some strategies). An existing store of a newer expmgr is refused and left as it is.
     """
 
     def __init__(self, path: str, flush_secs: float = 5.0):
@@ -59,6 +80,11 @@ class MetricsStore:
         self.flush_secs = flush_secs
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        try:
+            refuse_newer(self._db, path)
+        except BaseException:
+            self._db.close()
+            raise
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(SCHEMA)
