@@ -1,5 +1,6 @@
 /* expmgr web UI: The Compare page */
 import { $, api, badge, color, enc, ep, esc, num, onCleanup, phaseOf, shortOf, summaryDefs, summaryLabel } from "./core.js";
+import { environmentNotice } from "./environment.js";
 import { setLastHash } from "./main.js";
 import { fillCharts, groupTags } from "./metrics.js";
 
@@ -29,6 +30,7 @@ export async function comparePage(main, query) {
       <div class="card"><h3>Experiments</h3><input id="c-filter" placeholder="Filter…" style="width:100%;margin-bottom:6px">
         <div class="multi grouped" id="c-list" style="max-height:340px">${compareList(all, names)}</div></div>
       <div class="card" style="padding:0" id="c-table"></div></div>
+    <div id="c-env"></div>
     <div class="row section">
       <div class="seg" id="xaxis"><button data-x="epoch" class="on">Epochs</button><button data-x="step">Steps</button></div>
       <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
@@ -51,6 +53,9 @@ export async function comparePage(main, query) {
       ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a>${x.metrics_error ? ` <span class="badge stalled" title="${esc(x.metrics_error)}">metrics not shown</span>` : ""}</td><td>${badge(phaseOf(x))}</td>
         <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
         ${summaryDefs().map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>` : `<div class="empty" style="padding:14px">Select experiments on the left.</div>`;
+    const environment = await environmentNotice(sel.map((x) => x.name));
+    if (my !== token) return;
+    $("#c-env").innerHTML = environment;
     if (!sel.length) return;
     // Every chart of any of the runs (the tags differ, e.g. the learning rate of other optimizers)
     const tagLists = await Promise.all(sel.filter((x) => !x.metrics_error).map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));

@@ -22,7 +22,8 @@ TensorBoard's purge_step; for an ExpmgrLogger configured with a store of its own
 services (W&B, MLflow) continue their run by its recorded id (see external_runs.py).
 
 DDP: Lightning starts the ranks > 0 by running this module again (LOCAL_RANK set). Only the global rank 0 writes the
-run's records (launch meta, the resume truncation, the exit status); the other ranks only train.
+run's records (launch meta, its `environment` (environment.py), the resume truncation, the exit status); the other ranks
+only train.
 
 Meta `configs` holds every `--config` in order ({path, text}); meta `config` stays the text of the first one, the
 experiment's resolved config, so overlays passed after it (e.g. the hardware of a remote host) do not replace it.
@@ -36,7 +37,7 @@ import time
 
 from pytorch_lightning.cli import LightningCLI, SaveConfigCallback
 
-from . import external_runs, interrupt_on_break
+from . import environment, external_runs, interrupt_on_break
 from .lightning import ExpmgrCallback, ExpmgrLogger
 from .store import MetricsStore
 
@@ -228,6 +229,7 @@ def main(args: list[str] | None = None) -> int:
     store.set_meta("configs", configs)
     if configs and configs[0]["text"] is not None:
         store.set_meta("config", configs[0]["text"])
+    environment.record(store, key_packages=("torch",))
     # The record of an earlier launch of this run (a resume) must not describe this one
     store.delete_meta("exit_code")
     store.delete_meta("status")

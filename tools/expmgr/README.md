@@ -34,6 +34,14 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   `config.yaml` goes into the first logger's version directory (`lightning_logs/version_N`) whatever that logger is
   (`expmgr.launch.SaveConfigToLoggerDir`; Lightning alone would put it into the save_dir unless TensorBoard or CSV is
   first); `python -m point_frustums` uses the same callback when expmgr is importable.
+- **Each run records its environment.** Trainings on this machine share one Python environment, so a package upgrade
+  between two runs would otherwise be invisible. The launcher (rank 0, also on a host) writes the meta `environment`:
+  Python version, OS and machine, the sha256 of the worktree's `uv.lock`, and the installed packages with their
+  versions; no paths, user or host names. A resume in another environment warns in `run.log` and appends what changed to
+  the meta `environment_changes`. An experiment's Overview shows the environment, its difference to the group's baseline
+  and the changes on resumes; Compare names the selected runs whose environment differs from the first recorded one. A
+  run from before the record is "not recorded", never different. The lock is shown but not compared: it says what the
+  code asks for, not what is installed.
 - **TensorBoard import (core).** `importer.py` turns TensorBoard event files (scalars, images, merged resumed versions)
   into a metrics store: for runs from before expmgr and for runs that only logged to TensorBoard. Runs found in
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
@@ -641,7 +649,7 @@ All under `/api`, JSON unless noted:
 | Method | Path | |
 |---|---|---|
 | GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, or `{reason}` without one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
@@ -704,6 +712,7 @@ All under `/api`, JSON unless noted:
 | GET | `/refs` | branches and commits to create from |
 | GET | `/config-files` | the config files of the repository |
 | GET | `/compare` | `?names=a,b&tags=x,y` |
+| GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET | `/sessions` | paired devices and the CLI key |
 | DELETE | `/sessions/{id}` | end a device's session |
@@ -714,12 +723,12 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
-              runs), importer.py (TensorBoard events),
+              runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py

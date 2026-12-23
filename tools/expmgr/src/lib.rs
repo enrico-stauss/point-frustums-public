@@ -8,6 +8,7 @@ pub mod cli;
 pub mod configtree;
 pub mod datasets;
 pub mod db;
+pub mod environment;
 pub mod executor;
 pub mod files;
 pub mod git;

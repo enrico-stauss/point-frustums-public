@@ -99,11 +99,21 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experimen
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;
+        v["environment"] = environment_view(app, &e, meta.get("environment"))?;
         meta.remove("config");
         meta.remove("hparams");
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
     Ok((v, e))
+}
+
+/// The run's environment and what it differs in from the group's baseline; null if not recorded
+fn environment_view(app: &App, e: &Experiment, record: Option<&Value>) -> anyhow::Result<Value> {
+    let Some(env) = environment::parse(record) else { return Ok(Value::Null) };
+    let group = app.db().group(&e.group)?; // the DB lock is released before `get`
+    let baseline = group.and_then(|g| g.baseline).filter(|b| *b != e.name);
+    let theirs = baseline.as_deref().and_then(|b| app.get(b).ok()).and_then(|b| environment::of(&b));
+    Ok(environment::view(&env, baseline.as_deref().map(|b| (b, theirs.as_ref()))))
 }
 
 #[derive(Deserialize)]
