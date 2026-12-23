@@ -4,7 +4,9 @@
 //! Node paths (`trainer.callbacks[2].init_args.monitor`) are the keys of the parameter descriptions (see
 //! python/expmgr/configdocs.py). Lists of `class_path` entries (callbacks, loggers, augmentations) are matched by class
 //! (the k-th entry of a class with the k-th of the same class), so inserting an entry does not mark the following ones
-//! as changed.
+//! as changed. Several configs are compared side by side as a table of the keys that differ (`table`).
+
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -174,6 +176,70 @@ fn mark(node: &mut Node, status: &'static str) {
     }
 }
 
+/// A key that differs between several configs, with its value per config (by name; a config without the key is absent)
+#[derive(Serialize, Debug)]
+pub struct Row {
+    pub path: String,
+    pub values: BTreeMap<String, Json>,
+}
+
+/// The keys in which these configs differ, in the order of the first config that has them. Unlike `tree` it has no
+/// side to compare with, so a list entry with a `class_path` is named by its class: `callbacks[EMA].init_args.decay`
+pub fn table(configs: &[(String, Yaml)]) -> Vec<Row> {
+    let sides: Vec<_> = configs.iter().map(|(name, config)| (name.as_str(), config)).collect();
+    let mut rows = vec![];
+    collect_rows("", "", &sides, configs.len(), &mut rows);
+    rows
+}
+
+/// `sides`: the configs that have this node (of `n` in all)
+fn collect_rows(key: &str, path: &str, sides: &[(&str, &Yaml)], n: usize, rows: &mut Vec<Row>) {
+    let everywhere = sides.len() == n;
+    if everywhere && (OUTPUT_KEYS.contains(&key) || sides.iter().all(|(_, y)| equal(y, sides[0].1))) {
+        return;
+    }
+    let same_kind = sides.iter().all(|(_, y)| kind(y) == kind(sides[0].1));
+    let by_class = sides.iter().flat_map(|(_, y)| y.as_sequence().into_iter().flatten()).all(|x| class_of(x).is_some());
+    let mut children: Vec<(String, Vec<(&str, &Yaml)>)> = vec![];
+    for (name, y) in sides.iter().filter(|_| same_kind) {
+        for (label, child) in entries(y, by_class) {
+            match children.iter_mut().find(|(l, _)| *l == label) {
+                Some((_, holders)) => holders.push((*name, child)),
+                None => children.push((label, vec![(*name, child)])),
+            }
+        }
+    }
+    if children.is_empty() {
+        let values = sides.iter().map(|(name, y)| (name.to_string(), json(y))).collect();
+        rows.push(Row { path: path.into(), values });
+    }
+    let list = sides[0].1.is_sequence();
+    for (label, holders) in children {
+        let p = match (list, path.is_empty()) {
+            (true, _) => format!("{path}[{label}]"),
+            (false, true) => label.clone(),
+            (false, false) => format!("{path}.{label}"),
+        };
+        collect_rows(&label, &p, &holders, n, rows);
+    }
+}
+
+/// The entries of a mapping by key, of a list by position or (`by_class`) by class, the second of a class as `EMA 2`
+fn entries(y: &Yaml, by_class: bool) -> Vec<(String, &Yaml)> {
+    if let Yaml::Mapping(m) = y {
+        return m.iter().map(|(k, v)| (key_str(k), v)).collect();
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut label = |i: usize, x: &Yaml| {
+        let Some(class) = class_of(x).filter(|_| by_class) else { return i.to_string() };
+        let class = short_class(&class).to_string();
+        let nth = seen.entry(class.clone()).or_default();
+        *nth += 1;
+        if *nth == 1 { class } else { format!("{class} {nth}") }
+    };
+    y.as_sequence().into_iter().flatten().enumerate().map(|(i, x)| (label(i, x), x)).collect()
+}
+
 /// Pair list entries: entries with a class_path by class (k-th with k-th), others by position.
 /// Returns (unused, label, this, other, index for the path)
 type Pair<'a> = (usize, String, Option<&'a Yaml>, Option<&'a Yaml>, usize);
@@ -260,6 +326,39 @@ mod tests {
         let labels: Vec<_> = cb.c.iter().map(|c| (c.k.as_str(), c.s, c.n)).collect();
         assert_eq!(labels, [("[0] A", "same", 0), ("[1] New", "added", 1), ("[2] B", "same", 1), ("[–] Old", "removed", 1)]);
         assert_eq!(find(&n, "cb[2].init_args.m").s, "changed");
+    }
+
+    /// The rows of a table as `path: value | value | -`
+    fn rows(configs: &[&str]) -> Vec<String> {
+        let configs: Vec<_> = configs.iter().enumerate().map(|(i, c)| (i.to_string(), parse(c).unwrap())).collect();
+        let cell = |r: &Row, i: usize| r.values.get(&i.to_string()).map_or("-".into(), Json::to_string);
+        let line = |r: &Row| (0..configs.len()).map(|i| cell(r, i)).collect::<Vec<_>>().join(" | ");
+        table(&configs).iter().map(|r| format!("{}: {}", r.path, line(r))).collect()
+    }
+
+    #[test]
+    fn a_table_has_the_keys_that_differ_between_any_two() {
+        let a = "seed: 0\ntrainer: {default_root_dir: /a, lr: 1.0, max_epochs: 1}\n";
+        let b = "seed: 0\ntrainer: {default_root_dir: /b, lr: 1, max_epochs: 1}\n";
+        let c = "seed: 0\ntrainer: {default_root_dir: /c, lr: 1, max_epochs: 2, clip: null}\nnew: {x: [1, 2]}\n";
+        assert_eq!(rows(&[a, b]), Vec::<String>::new());
+        assert_eq!(
+            rows(&[a, b, c]),
+            ["trainer.max_epochs: 1 | 1 | 2", "trainer.clip: - | - | null", "new.x[0]: - | - | 1", "new.x[1]: - | - | 2"]
+        );
+        // One config, a changed structure, empty mappings and lists
+        assert_eq!(rows(&[a]), Vec::<String>::new());
+        assert_eq!(rows(&["a: 1", "a: {b: 1}", "a: {}"]), ["a: 1 | {\"b\":1} | {}"]);
+        assert_eq!(rows(&["a: {}\nb: []", "a: {c: 1}"]), ["a.c: - | 1", "b: [] | -"]);
+    }
+
+    #[test]
+    fn a_table_pairs_list_entries_by_class() {
+        let a = "cb:\n- class_path: x.A\n- {class_path: x.B, init_args: {m: 1}}\n- {class_path: x.B, init_args: {m: 5}}\n";
+        let b = "cb:\n- {class_path: x.B, init_args: {m: 2}}\n- {class_path: x.B, init_args: {m: 5}}\n- class_path: x.A\n";
+        assert_eq!(rows(&[a, b]), ["cb[B].init_args.m: 1 | 2"]);
+        assert_eq!(rows(&[a, "cb: []"])[2], "cb[B].init_args.m: 1 | -");
+        assert_eq!(rows(&[a, "cb: []"])[3], "cb[B 2].class_path: \"x.B\" | -");
     }
 
     #[test]
