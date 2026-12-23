@@ -1,20 +1,19 @@
-//! Experiment groups: list, create, change, delete, rebase
+//! Experiment groups: list, create, change, delete (empty, or with its experiments), rebase
 
 use super::*;
 
 pub(super) async fn groups(State(app): S) -> ApiResult<Json<Value>> {
     let db = app.db();
     let experiments = db.list(true)?;
-    let out: Vec<Value> = db
-        .groups()?
-        .into_iter()
-        .map(|g| {
-            let n = experiments.iter().filter(|e| e.group == g.name && !e.archived).count();
-            let mut v = serde_json::to_value(&g).unwrap();
-            v["count"] = json!(n);
-            v
-        })
-        .collect();
+    let mut out = vec![];
+    for g in db.groups()? {
+        let n = experiments.iter().filter(|e| e.group == g.name && !e.archived).count();
+        let mut v = serde_json::to_value(&g).unwrap();
+        v["count"] = json!(n);
+        // The job that deletes it now
+        v["deleting"] = json!(crate::app::group_deletion_job(&db, &g.name)?);
+        out.push(v);
+    }
     Ok(Json(Value::Array(out)))
 }
 
@@ -55,6 +54,26 @@ pub(super) async fn patch_group(State(app): S, UrlPath(group): UrlPath<String>, 
 pub(super) async fn delete_group(State(app): S, UrlPath(group): UrlPath<String>) -> ApiResult<Json<Value>> {
     app.db().delete_group(&group)?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// What deleting the group with its experiments would take, and the code that confirms it
+pub(super) async fn group_deletion(State(app): S, UrlPath(group): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(blocking(move || app.group_deletion(&group)).await?))
+}
+
+#[derive(Deserialize)]
+pub(super) struct GroupDeletionBody {
+    /// `confirm` of the GET: exactly the experiments listed there, in the state they had
+    confirm: String,
+    /// Also their run directories
+    #[serde(default)]
+    with_run: bool,
+}
+
+/// Delete the group with the experiments that were listed, in the background → {job}
+pub(super) async fn group_deletion_start(State(app): S, UrlPath(group): UrlPath<String>, Json(b): Json<GroupDeletionBody>) -> ApiResult<Json<Value>> {
+    let job = blocking(move || app.delete_group_job(&group, &b.confirm, b.with_run)).await?;
+    Ok(Json(json!({"job": job})))
 }
 
 pub(super) async fn rebase_group(State(app): S, UrlPath(group): UrlPath<String>, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
