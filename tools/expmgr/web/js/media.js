@@ -243,7 +243,7 @@ export async function imagesTab(el, e) {
       const best = pool.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), pool[0]);
       const unit = byEpoch() ? "epochs" : "steps";
       const off = progressOf(p, best) - target;
-      $(`#gal-cap${k2}`).textContent = `${same.length ? "" : "other sample · "}${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+      $(`#gal-cap${k2}`).textContent = `${same.length ? "" : "other sample · "}${pool.indexOf(best) + 1} / ${pool.length} ${same.length ? "of this sample" : sameKind.length ? "of this kind" : "images"} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
         (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
       put(k2, srcOf(p, best), best.tag);
     });

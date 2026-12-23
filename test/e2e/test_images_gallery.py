@@ -130,6 +130,7 @@ def web_server():
         yield f"http://127.0.0.1:{httpd.server_address[1]}"
     finally:
         httpd.shutdown()
+        httpd.server_close()
 
 
 def _when(selector: str, action: str, timeout: float = 30) -> dict:
@@ -174,7 +175,7 @@ def test_images_gallery_compares_the_same_sample(web_server, tmp_path):
     path = tmp_path / "script.json"
     path.write_text(json.dumps(steps), encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=600, check=False
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
     snaps = []
@@ -209,6 +210,7 @@ def test_images_gallery_compares_the_same_sample(web_server, tmp_path):
     assert "other sample" not in snaps[3]["caps"][1] and "other sample" in snaps[3]["caps"][2], snaps[3]["caps"]
 
     # Sample A at step 100: both panels take sample A's image, `other` at the same step and `third` at its closest,
-    # without a fallback hint
+    # without a fallback hint; the caption counts the images of that sample only
     assert (snaps[4]["lead"], snaps[4]["other"], snaps[4]["third"]) == (1, 11, 31), snaps[4]
     assert all("other sample" not in c for c in snaps[4]["caps"]), snaps[4]["caps"]
+    assert snaps[4]["caps"][1].startswith("1 / 2 of this sample · "), snaps[4]["caps"][1]
