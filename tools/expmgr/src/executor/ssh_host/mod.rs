@@ -272,6 +272,10 @@ impl SshHost {
         format!("{}/pylib/{}", self.workdir, self.pylib_key)
     }
 
+    fn agent_path(&self) -> String {
+        format!("{}/expmgr/remote.py", self.pylib_dir())
+    }
+
     /// The run directory on the host of a local one (`<experiments>/<group>/<name>/run`)
     fn remote_run_dir(&self, local_run_dir: &Path) -> Result<String> {
         let rel = local_run_dir.strip_prefix(&self.local.experiments).context("the run directory is not below the experiments")?;
@@ -304,7 +308,7 @@ impl SshHost {
     /// `agent` with `input` on its stdin
     async fn agent_input(&self, args: &[String], input: Option<&[u8]>) -> Result<Value> {
         self.ensure_agent().await?;
-        let mut argv = vec!["python3".to_string(), format!("{}/expmgr/remote.py", self.pylib_dir())];
+        let mut argv = vec!["python3".to_string(), self.agent_path()];
         argv.extend(args.iter().cloned());
         let what = args.first().map_or("", String::as_str);
         let answer = async {

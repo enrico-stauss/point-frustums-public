@@ -50,31 +50,15 @@ impl App {
     /// Wait while the executor cannot prepare the training (`Executor::waiting`, e.g. a colab host whose session
     /// does not run): the reason is the experiment's `error` meanwhile, so it shows where it waits. A recovery starts the
     /// executor's machine if it is down, again after a growing pause if that fails, and fails after `START_ATTEMPTS`.
-    /// False if it was stopped meanwhile (then it is stopped, without its pending resume). A server restart puts it back
-    /// into the queue (`recover`), and it waits again
-    pub(super) async fn wait_until_ready(&self, name: &str, x: &dyn Executor, recovering: bool) -> Result<bool> {
+    /// A Stop drops this wait (`stop_requested`). A server restart puts it back into the queue (`recover`), and it waits
+    /// again
+    pub(super) async fn wait_until_ready(&self, name: &str, x: &dyn Executor, recovering: bool) -> Result<()> {
         let tick = self.settings.tick.max(std::time::Duration::from_secs(1)) * 5;
         let (mut said, mut attempts, mut next_start) = (None, 0, std::time::Instant::now());
         while let Some(w) = x.waiting().await {
             let why = w.reason;
             {
                 let db = self.db();
-                let current = db.must_get(name)?;
-                if current.stop_requested {
-                    let mut options = current.options;
-                    drop_pending_resume(&mut options, false);
-                    let stopped = [
-                        ("status", s("stopped")),
-                        ("ended", f(now())),
-                        ("stop_requested", 0.into()),
-                        ("stop_requested_at", null()),
-                        ("stop_stage", 0.into()),
-                        ("error", null()),
-                        ("options", options.to_string().into()),
-                    ];
-                    db.update(name, &stopped)?;
-                    return Ok(false);
-                }
                 if said.as_ref() != Some(&why) {
                     tracing::info!("{name}: {why}");
                     db.update(name, &[("error", s(why.clone()))])?;
@@ -105,7 +89,7 @@ impl App {
         if said.is_some() {
             self.db().update(name, &[("error", null())])?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// A lost run queued for its recovery (in `finalize`'s transaction): its checkpoints are listed anew, and the

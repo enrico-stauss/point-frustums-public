@@ -35,7 +35,8 @@ impl App {
         // Every started training, whether this server or an earlier one launched it: finalize when gone. One failing
         // experiment does not stop the others from being polled
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        let started = active.into_iter().filter(|e| e.status != Status::Preparing).collect();
+        let (preparing, started): (Vec<_>, Vec<_>) = active.into_iter().partition(|e| e.status == Status::Preparing);
+        self.stop_abandoned(&preparing);
         for (e, state) in self.poll_all(started).await {
             match state {
                 // Finalize waits for the pull of its last and best checkpoints
@@ -162,8 +163,11 @@ impl App {
     }
 
     /// A launch that failed: with its error, and without its pending resume or recovery (a later resume by hand must not
-    /// start a billed machine; it chooses its checkpoint anew)
+    /// start a billed machine; it chooses its checkpoint anew). One that was asked to stop meanwhile is stopped
     fn launch_failed(&self, name: &str, error: &anyhow::Error) -> Result<()> {
+        if self.stop_before_spawn(name)? {
+            return Ok(());
+        }
         let db = self.db();
         let mut options = db.must_get(name)?.options;
         super::recovery::drop_pending_resume(&mut options, false);
