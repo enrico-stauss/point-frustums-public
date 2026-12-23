@@ -47,6 +47,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
   movable) and re-imported every 5 min while their training runs; that discovery is specific to this repository, the
   event import itself is not.
+- **Charts** (Metrics tab, Compare, Duel) are canvas line charts. In one with several curves, a click on a legend entry
+  fades the others for 3 s and draws the clicked one on top; another entry takes over with its own 3 s.
 - **Point clouds** are logged compactly (≤ 60k points, int16 cm + a byte per named channel, by default the intensity,
   ~220 kB per frame compressed) and rendered with WebGL; the browser inflates and uploads them to the GPU without
   per-point JavaScript. The viewer colours by any stored channel; a frame's optional annotated region (`region`, e.g.
