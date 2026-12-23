@@ -190,6 +190,12 @@ impl App {
         Ok(())
     }
 
+    /// Whether files of the run are being pulled or wait for it
+    pub(super) fn is_pulling(&self, name: &str) -> bool {
+        let working = self.pulls.working.lock().unwrap_or_else(|e| e.into_inner()).contains(name);
+        working || self.pull_state(name).is_some_and(|i| i["items"].as_array().is_some_and(|a| !a.is_empty()))
+    }
+
     /// The run's pull intent (what is to come, the last failure), for the API
     pub fn pull_state(&self, name: &str) -> Option<Value> {
         self.db().state(&intent_key(name)).ok().flatten()

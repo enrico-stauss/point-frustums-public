@@ -121,7 +121,7 @@ jobs:
       # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
       # run; fails on JavaScript errors
       - name: Web UI check
-        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle -- --ignored web_pages
+        run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked --test lifecycle --test group_delete -- --ignored web_pages
       # The Data page end to end: Sync and Remove through the page against a test server with a local stream and a
       # moto bucket (the data commands import point_frustums, hence the extension)
       - name: Data page end to end
