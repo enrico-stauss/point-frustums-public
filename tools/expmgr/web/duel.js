@@ -54,7 +54,7 @@
   }
 
   function DuelPage(main, query, h) {
-    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every } = h;
+    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText } = h;
     const st = {
       a: query.get("a") || "",
       b: query.get("b") || "",
@@ -75,7 +75,7 @@
     onCleanup(() => { charts.forEach((c) => c.destroy()); if (viewer) viewer.destroy(); if (cams) cams.destroy(); });
 
     const idOf = (l) => `${l.experiment}|${l.file}`;
-    const labelOf = (l) => `${l.experiment} · ${l.meta.ckpt} (epoch ${l.meta.epoch + 1}) · ${l.meta.split} ${l.meta.frames}${l.meta.probes ? " · probes" : ""}`;
+    const labelOf = (l) => `${l.experiment} · ${l.meta.ckpt} (epoch ${l.meta.epoch + 1}) · ${l.meta.split} ${l.meta.frames}${l.meta.probes ? " · probes" : ""} · ${codeText(l.meta.code)}`;
     const pct = (x, d = 1) => (isFinite(x) ? (100 * x).toFixed(d) + " %" : "–");
     const signed = (x, d = 1) => (isFinite(x) ? (x >= 0 ? "+" : "−") + Math.abs(100 * x).toFixed(d) : "–");
 
@@ -226,15 +226,15 @@
             ${producer ? `<div class="row wrap">
               <label class="field">Experiment <select id="b-exp">${exps.map((e) => `<option>${esc(e.name)}</option>`).join("")}</select></label>
               <label class="field">Checkpoint <select id="b-ckpt"></select></label>
-              <label class="field" id="b-code-wrap" hidden>Code <select id="b-code"></select></label>
+              <label class="field" title="The worktree this ledger is built with; the experiment keeps its own code">Code <select id="b-code"></select></label>
               <label class="field">Split <select id="b-split"><option>val</option><option>train</option></select></label>
               <label class="field">Frames <input id="b-frames" type="number" value="600" min="10" max="6100" step="50" style="width:90px"></label>
               <label class="check"><input type="checkbox" id="b-probes" checked> context probes</label>
               <button title="Run the checkpoint on the frames and record every object, detection and probe (a CPU job, ~20 min for 600 frames)" class="btn primary" id="b-go">Build</button>
-            </div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
+            </div><div class="small err-ink" id="b-why" style="margin:6px 0"></div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
             <div id="b-jobs" class="small"></div>
             ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
-              ${ledgers.map((l) => `<tr><td>${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
+              ${ledgers.map((l) => `<tr><td title="${esc(l.meta.code?.worktree)}">${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
                 <td><button title="Delete this ledger file (it can be built again)" class="icon danger" data-del-ledger="${esc(idOf(l))}">Delete</button></td></tr>`).join("")}</tbody></table></div>` : ""}
           </details>
           <div id="duel-body">${st.a && st.b ? `<div class="empty">Loading the ledgers…</div>` : `<div class="empty">Build two ledgers of the same frames to start a duel.</div>`}</div>
@@ -262,11 +262,13 @@
     async function bindBuild(exps) {
       const exp = $("#b-exp"), ck = $("#b-ckpt");
       const fill = async () => {
-        const [cks, info] = await Promise.all([api(`/experiments/${ep(exp.value)}/checkpoints`), api(`/experiments/${ep(exp.value)}/render-info`)]);
+        const [cks, info] = await Promise.all([api(`/experiments/${ep(exp.value)}/checkpoints`), api(`/experiments/${ep(exp.value)}/render-info`).catch((err) => ({ error: err.message }))]);
         ck.innerHTML = cks.map((c) => `<option value="${esc(c.path)}">${esc(c.path.split("/").pop())} · ${new Date(c.modified * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}</option>`).join("") || `<option value="">no checkpoint yet</option>`;
-        const imported = (info.worktrees || []).length > 0;
-        $("#b-code-wrap").hidden = !imported;
-        if (imported) $("#b-code").innerHTML = info.worktrees.map((w) => `<option ${w === info.code ? "selected" : ""}>${esc(w)}</option>`).join("");
+        const code = codeChoice(info, "ledger/v1"), choice = $("#b-code");
+        choice.innerHTML = code.options;
+        choice.onchange = () => { $("#b-go").disabled = code.must && !choice.value; };
+        choice.onchange();
+        $("#b-why").textContent = code.why;
       };
       exp.onchange = fill;
       const running = exps.find((e) => e.status === "running");
@@ -274,8 +276,7 @@
       fill().catch(() => {});
       $("#b-go").onclick = async () => {
         if (!ck.value) return toast("No checkpoint");
-        const body = { ckpt: ck.value, split: $("#b-split").value, frames: +$("#b-frames").value, probes: $("#b-probes").checked };
-        if (!$("#b-code-wrap").hidden) body.code = $("#b-code").value;
+        const body = { ckpt: ck.value, split: $("#b-split").value, frames: +$("#b-frames").value, probes: $("#b-probes").checked, code: $("#b-code").value };
         try {
           const { job } = await api(`/experiments/${ep(exp.value)}/ledgers`, { method: "POST", json: body });
           toast(`Ledger job ${job} started`);
@@ -346,8 +347,8 @@
       body.innerHTML = `
         ${warn.length ? `<div class="msg err">${warn.map(esc).join("<br>")}</div>` : ""}
         <div class="duel-meta faint small">
-          <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · precision ${pct(D.pA)}</span>
-          <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · precision ${pct(D.pB)}</span>
+          <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · ${esc(codeText(A.meta.code))} · precision ${pct(D.pA)}</span>
+          <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · ${esc(codeText(B.meta.code))} · precision ${pct(D.pB)}</span>
           <span>${D.rows.length} objects in ${A.meta.frames} frames · found = ${ruleOf(A.meta).rule === "center_distance" ? `matched within ${ruleOf(A.meta).max_distance_m} m` : `matched by ${esc(ruleOf(A.meta).rule)}`} at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
         </div>
         <div class="tiles">

@@ -317,8 +317,8 @@ type = "bool"
 default = false
 help = "Delete the chunks that the index does not reference (local streams only)"
 
-# The analysis of a checkpoint (point_frustums.analysis, CPU, in the experiment's code): the point cloud viewer's
-# Render and the Duel's ledgers start these by the data type they produce
+# The analysis of a checkpoint (point_frustums.analysis, CPU, in the experiment's code or a worktree chosen for the
+# job): the point cloud viewer's Render and the Duel's ledgers start these by the data type they produce
 [[jobs]]
 kind = "render"
 title = "Render point clouds"
@@ -348,7 +348,7 @@ title = "Build an object ledger"
 scope = "checkpoint"
 slot = "analysis"
 produces = "ledger/v1"
-out = "{run_dir}/ledgers/{ckpt_stem}-{param.split}-{param.frames}-{ckpt_mtime}.db"
+out = "{run_dir}/ledgers/{ckpt_stem}-{param.split}-{param.frames}-{ckpt_mtime}-{code}.db"
 argv = ["{python}", "-P", "-m", "point_frustums.analysis.ledger", "--config", "{config}", "--ckpt", "{ckpt}",
     "--out", "{out}", "--split", "{param.split}", "--frames", "{param.frames}", "--probes", "{param.probes}",
     "--experiment", "{experiment}"]
