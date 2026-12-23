@@ -2329,6 +2329,30 @@ async fn web_pages_have_no_errors() {
         rusqlite::params![meta.to_string(), points, boxes.to_string()],
     ).unwrap();
 
+    // Two copies of the run, the group's baseline trained in another environment and one from before the record; the
+    // run itself changed it on a resume. In the lists right after the run (created microseconds before it), so that the Compare
+    // page takes the three
+    let a = h.get("/api/experiments/g/a").await;
+    let env = json!({"python": "3.9.1", "platform": "Plan9 mips", "lock_sha256": null, "key_packages": [], "packages": {"<b>old</b>": "1.0"}});
+    for (i, (name, env)) in [("g-other", Some(env)), ("g-unrecorded", None)].into_iter().enumerate() {
+        let dir = repo.path().join("training_logs").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("metrics.db");
+        std::fs::copy(Path::new(&run).join("metrics.db"), &store).unwrap();
+        let conn = rusqlite::Connection::open(&store).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'environment'", []).unwrap();
+        if let Some(env) = env {
+            conn.execute("INSERT INTO meta VALUES ('environment', ?)", [env.to_string()]).unwrap();
+        }
+        let id = h.app.db().upsert_imported(name, &dir.display().to_string(), &store.display().to_string()).unwrap();
+        h.app.db().update(&id, &[("created", (a["created"].as_f64().unwrap() - 1e-6 * (i + 1) as f64).into())]).unwrap();
+    }
+    h.send(Method::PATCH, "/api/groups/g", json!({"baseline": "g/g-other"})).await;
+    // With a record of a form this page does not know, which must not break it
+    let resumes = json!([{"time": 2.0}, null, {"changes": []}, {"time": 1.0, "changes": [{"name": "toy-package", "from": "1.0", "to": "1.1"}]}]);
+    rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap()
+        .execute("INSERT INTO meta VALUES ('environment_changes', ?)", [resumes.to_string()]).unwrap();
+
     // A dataset with the chunk view at its full size (1,115 train chunks per copy)
     let stream = repo.path().join("litdata/nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
@@ -2361,6 +2385,18 @@ async fn web_pages_have_no_errors() {
     for l in differences {
         for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "n/a"] {
             assert!(l.contains(shown), "{shown} missing: {l}");
+        }
+    }
+    // The environments: Compare names the run that differs from the first one and the one without a record, a run's page
+    // its own, the difference to the baseline and what changed on a resume; package names are escaped
+    for (page, shown) in [
+        ("compare", ["differs from g/a: g/g-other", "Plan9 mips", "<b>old</b> 1.0 added", "not recorded: g/g-unrecorded"]),
+        ("overview", ["installed", "Against baseline", "python 3.9.1", "toy-package 1.0"]),
+    ] {
+        let lines: Vec<String> = stdout.lines().filter(|l| l.contains(&format!("environment on {page}: "))).map(|l| l.replace("\\n", " ")).collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        for l in lines {
+            assert!(shown.iter().all(|s| l.contains(s)), "{shown:?}: {l}");
         }
     }
     // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
