@@ -91,6 +91,7 @@ button, .btn {
 button:hover { border-color: var(--axis); }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.danger { color: var(--critical); }
+button.danger.solid { background: var(--critical); border-color: var(--critical); color: #fff; }
 button:disabled { opacity: .45; cursor: default; }
 button.icon { padding: 4px 8px; min-height: 28px; }
 button[data-key][aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
@@ -539,6 +540,10 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .disk-panel td { padding: 3px 6px; }
 .disk-legend tr, .disk-panel tr.click { cursor: pointer; }
 .disk-big { font-size: 22px; font-weight: 600; margin: 6px 0; }
+.gd-list { max-height: 30vh; flex-shrink: 0; }
+.gd-list td:first-child { white-space: normal; overflow-wrap: anywhere; }
+.gd-notes { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
+.gd-notes li { margin: 3px 0; }
 .disk-path { margin-top: 8px; font-size: 12px; }
 .disk-path pre { margin: 2px 0 0; padding: 6px 60px 6px 8px; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 #sys .grid2, #storage { margin-top: 16px; }

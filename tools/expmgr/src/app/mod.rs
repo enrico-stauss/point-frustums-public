@@ -26,6 +26,7 @@ mod extcache;
 mod legacy;
 mod analysis;
 mod storage;
+mod group_delete;
 mod runs;
 mod ckpts;
 mod hosts;
@@ -43,6 +44,7 @@ pub use ckpts::Listing;
 pub(crate) use runs::FinalSync;
 pub(crate) use runs::{build_log, run_log};
 pub use storage::tree_size;
+pub use group_delete::group_deletion_job;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
 
@@ -73,7 +75,7 @@ pub struct App {
     /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
     /// one twice; the stage itself follows from `stop_requested_at`, so a restart continues where it was
     stop_sent: Mutex<HashMap<String, usize>>,
-    /// Experiments with a creation, validation or preparation in flight
+    /// Experiments with a creation, validation, preparation or deletion in flight
     busy: Mutex<HashSet<String>>,
     /// Per host alias, what its executors share (its runs' watch, the backoff while it does not answer)
     host_states: Mutex<HashMap<String, Arc<crate::executor::ssh_host::HostState>>>,
@@ -124,6 +126,10 @@ fn null() -> rusqlite::types::Value {
 
 /// The scheduler state key of the queue hold (see Db::state)
 pub const QUEUE_HOLD: &str = "queue_hold";
+
+fn busy_message(name: &str) -> String {
+    format!("{name} is busy (creation, validation, preparation or deletion in progress); wait for its end")
+}
 
 pub(crate) struct BusyGuard<'a> {
     app: &'a App,
@@ -216,14 +222,14 @@ impl App {
 
     pub(super) fn mark_busy_for_task(self: &Arc<Self>, name: &str) -> Result<TaskBusy> {
         if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
-            bail!("{name} is busy (creation, validation or preparation in progress)");
+            bail!(busy_message(name));
         }
         Ok(TaskBusy { app: self.clone(), name: name.to_string() })
     }
 
     pub(crate) fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
         if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
-            bail!("{name} is busy (creation, validation or preparation in progress)");
+            bail!(busy_message(name));
         }
         Ok(BusyGuard { app: self, name: name.to_string() })
     }

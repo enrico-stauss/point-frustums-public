@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+mod group_delete;
 mod host;
 pub use host::HostCommand;
 
@@ -258,8 +259,20 @@ pub enum ClientCommand {
         #[arg(long, default_value = "")]
         description: String,
     },
-    /// Delete an empty group
-    GroupDelete { name: String },
+    /// Delete a group. One with experiments (archived ones included) is only listed, with a code; `--yes CODE` then
+    /// deletes exactly what was listed, one experiment after the other, and the group
+    GroupDelete {
+        name: String,
+        /// Also the run directories (logs, checkpoints, metrics)
+        #[arg(long)]
+        with_run: bool,
+        /// The code of the listing
+        #[arg(long, value_name = "CODE")]
+        yes: Option<String>,
+        /// Wait until it has ended
+        #[arg(long, requires = "yes")]
+        wait: bool,
+    },
     /// Disk use per experiment (worktree, run, checkpoints)
     Storage,
     /// Show a legacy run removed from expmgr again
@@ -737,7 +750,7 @@ impl ClientCommand {
             ClientCommand::GroupNew { name, description } => {
                 print(&c.send("POST", "/api/groups", Some(json!({"name": name, "description": description})))?)
             }
-            ClientCommand::GroupDelete { name } => print(&c.send("DELETE", &format!("/api/groups/{}", enc(&name)), None)?),
+            ClientCommand::GroupDelete { name, with_run, yes, wait } => group_delete::run(c, &name, with_run, yes.as_deref(), wait)?,
             ClientCommand::Storage => print(&c.get("/api/storage")?),
             ClientCommand::Restore { run } => print(&c.send("DELETE", &format!("/api/ignored-runs/{}", enc(&run)), None)?),
             ClientCommand::Ledgers { name } => match name {
