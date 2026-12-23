@@ -169,9 +169,9 @@ export async function pointcloudsTab(el, e) {
 // Images
 /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
    slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
-   shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
-   epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
-   current one. */
+   shown beside it: the slider drives this experiment, each other run shows its image of the same sample at the same
+   or the closest training progress (by epoch if all shown runs know their steps per epoch, else by step), and the
+   closest in progress when it has no image of that sample. An image is loaded before it replaces the current one. */
 export async function imagesTab(el, e) {
   const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
   const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
@@ -235,7 +235,10 @@ export async function imagesTab(el, e) {
       const k2 = n + 1, l = ofKind(p.list);
       if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
       const target = progressOf(lead, it);
-      const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+      // 1:1 comparison: the same sample at the same or the closest step; without one, the closest in progress
+      const same = l.filter((i) => sampleOf(i) === sampleOf(it));
+      const pool = same.length ? same : l;
+      const best = pool.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), pool[0]);
       const unit = byEpoch() ? "epochs" : "steps";
       const off = progressOf(p, best) - target;
       $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
