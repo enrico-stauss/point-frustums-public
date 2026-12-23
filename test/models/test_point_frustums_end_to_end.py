@@ -223,10 +223,10 @@ def test_share_weights():
             assert (l0 == l1) if share_weights else l0.isdisjoint(l1)
 
 
-# The transformer alone leaves parameters unused, see the test below
-@pytest.mark.parametrize("variant", [name for name in VARIANTS if name != "transformer"])
+@pytest.mark.parametrize("variant", VARIANTS)
 def test_training_step_reaches_every_parameter(variant):
-    """Ensure that all losses are finite and that every parameter gets a finite gradient that is not all zero."""
+    """Ensure that all losses are finite and that every parameter gets a finite gradient that is not all zero. DDP stops
+    at the second step if a parameter gets none."""
     module = make_module(**VARIANTS[variant]).train()
     losses = module.training_step(make_batch(), 0)["losses"]
     assert set(losses) == set(module.loss_ids())
@@ -236,17 +236,6 @@ def test_training_step_reaches_every_parameter(variant):
     assert [name for name, grad in gradients.items() if grad is None] == []
     assert [name for name, grad in gradients.items() if not grad.isfinite().all()] == []
     assert [name for name, grad in gradients.items() if not grad.any()] == []
-
-
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="FrustumEncoder builds ffn_vectorize also without symmetric functions"
-)
-def test_transformer_alone_has_no_unused_parameters():
-    """Ensure that the transformer encoder without symmetric functions leaves no parameter out of the loss (DDP stops
-    at the second step otherwise)."""
-    module = make_module(**VARIANTS["transformer"]).train()
-    module.training_step(make_batch(), 0)["loss"].backward()
-    assert [name for name, p in module.named_parameters() if p.grad is None] == []
 
 
 def without_targets(batch: dict, samples: tuple[int, ...]):
