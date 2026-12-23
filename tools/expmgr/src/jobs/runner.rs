@@ -278,6 +278,12 @@ impl App {
             return Ok(()); // the next tick ends it
         }
         let mut spec = Self::job_spec(&j).context("the job has no spec")?;
+        // Its results name the code it was submitted with
+        if let Some(c) = &spec.code {
+            ensure!(c.worktree.exists(), "the worktree {} was deleted while the job waited: start it again with other code", c.worktree.display());
+            let version = crate::git::code_version(&c.worktree).await?;
+            ensure!(version == c.version, "the code in {} changed while the job waited ({} is now {version}): start it again", c.worktree.display(), c.version);
+        }
         if let (Some(check), Some(params)) = (spec.check.clone(), spec.params_path.clone()) {
             let base: Vec<(String, String)> = spec.env.iter().filter(|(k, _)| !k.starts_with("EXPMGR_JOB") && k != "EXPMGR_PROGRESS" && k != "EXPMGR_RESULT").cloned().collect();
             let r = self.run_check(&check, &spec.cwd, &base, &params).await?;
@@ -348,6 +354,11 @@ impl App {
             }
             // Workers that outlived the job's process
             let _ = x.signal(h, Signal::Kill).await;
+        }
+        if status == "done" {
+            if let Err(e) = self.record_ledger_code(&spec).await {
+                tracing::warn!("job {}: {e:#}", j.id);
+            }
         }
         let result = read_json(&spec.result);
         self.db().job_finish(j.id, status, &log, result.as_ref())?;

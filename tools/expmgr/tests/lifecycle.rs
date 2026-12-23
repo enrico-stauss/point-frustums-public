@@ -864,6 +864,20 @@ type = "enum"
 choices = ["val", "train"]
 "#;
 
+/// Analysis jobs that run a module of the project
+const TOY_MODULE_ANALYSIS: &str = r#"
+[[jobs]]
+kind = "toy.ledger"
+scope = "checkpoint"
+produces = "ledger/v1"
+argv = ["{python}", "-m", "toy_project.analysis"]
+[[jobs]]
+kind = "toy.render"
+scope = "checkpoint"
+produces = "frames/v1"
+argv = ["{python}", "-m", "toy_project.analysis"]
+"#;
+
 /// The check of toy.checked: refuses n = 0, else replaces the command (and says what it writes)
 const TOY_CHECK: &str = r#"case "$(cat "$2")" in
   *'"n":0'*) echo '{"ok": false, "errors": ["n must not be 0"]}' ;;
@@ -2346,6 +2360,10 @@ async fn web_pages_have_no_errors() {
             .execute("UPDATE experiments SET status = ? WHERE name = ?", [status, &format!("g/{name}")])
             .unwrap();
     }
+    // The project gets its analysis now: the worktrees of a and b lack it
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_DATA_JOBS}{TOY_MODULE_ANALYSIS}")).unwrap();
+    std::fs::write(repo.path().join("toy_project/analysis.py"), "").unwrap();
+    h.send(Method::POST, "/api/reload", json!({})).await;
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
@@ -2448,6 +2466,9 @@ async fn web_pages_have_no_errors() {
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");
+    // Where the own code lacks the analysis, the render card and the Duel's build form say so and wait for a choice
+    let choice = |l: &str| l.contains("module toy_project.analysis") && l.contains("main checkout (suggested)") && l.contains("asked\\\":true") && l.contains("ready\\\":true");
+    assert_eq!(stdout.lines().filter(|l| l.contains("code choice: ") && choice(l)).count(), 4, "{stdout}");
     // The groups card: ten groups of one part each, all parts built; group 1 is held by the local copy, r2 holds one
     // of its 115 chunks (112 train, 3 val: a train chunk), the local copy lacks the train chunks of group 10. Per copy
     // the counts it holds per split

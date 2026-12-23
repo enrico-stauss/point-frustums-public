@@ -146,7 +146,8 @@ pub enum ClientCommand {
         indices: String,
         #[arg(long, default_value = "val")]
         split: String,
-        /// The worktree to run with (imported runs; default: the one the queue scripts name)
+        /// The worktree to run with, for this job only (default: the experiment's own; an imported run: the one chosen
+        /// before or named by the queue scripts)
         #[arg(long)]
         code: Option<String>,
     },
@@ -277,6 +278,9 @@ pub enum ClientCommand {
         /// Without the per-object probes
         #[arg(long)]
         no_probes: bool,
+        /// The worktree to run with, for this job only (default: as for `render`)
+        #[arg(long)]
+        code: Option<String>,
         /// Wait until it has been built
         #[arg(long)]
         wait: bool,
@@ -740,8 +744,8 @@ impl ClientCommand {
                 Some(name) => print(&c.get(&format!("/api/experiments/{}/ledgers", id_path(&name)))?),
                 None => print(&c.get("/api/ledgers")?),
             },
-            ClientCommand::Ledger { name, ckpt, split, frames, no_probes, wait } => {
-                let body = json!({"ckpt": ckpt, "split": split, "frames": frames, "probes": !no_probes});
+            ClientCommand::Ledger { name, ckpt, split, frames, no_probes, code, wait } => {
+                let body = json!({"ckpt": ckpt, "split": split, "frames": frames, "probes": !no_probes, "code": code});
                 let r = c.send("POST", &format!("/api/experiments/{}/ledgers", id_path(&name)), Some(body))?;
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
