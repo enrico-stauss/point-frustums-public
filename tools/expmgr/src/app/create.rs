@@ -356,7 +356,7 @@ impl App {
     pub fn start_refused(&self, name: &str, validate: bool) -> Result<()> {
         self.start_refusal(&self.get(name)?, validate)?;
         if self.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(name) {
-            bail!("{name} is busy (creation, validation or preparation in progress)");
+            bail!(busy_message(name));
         }
         Ok(())
     }
