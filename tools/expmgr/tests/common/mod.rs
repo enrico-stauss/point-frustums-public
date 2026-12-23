@@ -137,3 +137,30 @@ pub async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
     }
     panic!("timed out: {what}");
 }
+
+/// An imported run `<group>/<group>-<name>` that validated at the end of each of these epochs (0-based) with these
+/// scores (the tag Metric/NDS/val). Returns its id
+pub fn imported_run(h: &Harness, group: &str, name: &str, steps_per_epoch: i64, scores: &[(i64, f64)]) -> String {
+    let run = format!("{group}-{name}");
+    let dir = h.app.settings.repo.join("training_logs").join(&run);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("metrics.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+         CREATE TABLE scalars (tag_id INTEGER NOT NULL, step INTEGER NOT NULL, wall_time REAL NOT NULL, value REAL);
+         CREATE TABLE progress (wall_time REAL NOT NULL, step INTEGER NOT NULL, epoch INTEGER NOT NULL,
+                                phase TEXT NOT NULL, batch INTEGER, batches INTEGER);
+         CREATE TABLE events (wall_time REAL NOT NULL, kind TEXT NOT NULL, step INTEGER, epoch INTEGER, data TEXT);
+         INSERT INTO meta VALUES ('status', '\"imported\"'), ('schedule', '{\"max_epochs\": 20}');
+         INSERT INTO tags VALUES (1, 'epoch'), (2, 'Metric/NDS/val');",
+    )
+    .unwrap();
+    for (epoch, score) in scores {
+        let step = (epoch + 1) * steps_per_epoch - 1;
+        conn.execute("INSERT INTO scalars VALUES (1, ?1, 0, ?2), (2, ?1, 0, ?3)", rusqlite::params![step, epoch, score]).unwrap();
+        conn.execute("INSERT INTO progress VALUES (0, ?, ?, 'train', NULL, NULL)", [step, *epoch]).unwrap();
+    }
+    h.app.db().upsert_imported(&run, &dir.display().to_string(), &store.display().to_string()).unwrap()
+}

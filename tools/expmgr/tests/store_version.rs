@@ -10,7 +10,7 @@ use common::*;
 #[tokio::test]
 async fn a_newer_store_is_refused_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("expmgr.toml"), "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n").unwrap();
+    std::fs::write(dir.path().join("expmgr.toml"), "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n[[summary]]\nkey = \"a\"\ntag = \"a\"\n").unwrap();
     sh(dir.path(), &["git", "init", "-q", "-b", "main"]);
     let h = harness_tuned(dir.path(), None, |_| {}).await;
     for (name, version) in [("g/newer", Some(99)), ("g/known", Some(1)), ("g/none", None)] {
@@ -31,12 +31,15 @@ async fn a_newer_store_is_refused_with_the_reason() {
                  CREATE TABLE images (id INTEGER PRIMARY KEY, tag TEXT, step INTEGER, wall_time REAL, mime TEXT, data BLOB);
                  CREATE TABLE pointclouds (id INTEGER PRIMARY KEY, tag TEXT, step INTEGER, epoch INTEGER, wall_time REAL, source TEXT,
                                            sample TEXT, n_points INTEGER, meta TEXT, points BLOB, boxes TEXT);
+                 INSERT INTO tags VALUES (1, 'a');
+                 INSERT INTO scalars VALUES (1, 1, 0, 0.5);
                  INSERT INTO images VALUES (1, 'a', 1, 0, 'image/png', x'00');
                  INSERT INTO pointclouds VALUES (1, 'val/0', 1, 0, 0, 'val', NULL, 0, '{{}}', x'', '{{}}');"
             ))
             .unwrap();
     }
 
+    h.send(Method::PATCH, "/api/groups/g", json!({"baseline": "g/newer"})).await;
     let list = h.get("/api/experiments").await;
     let of = |name: &str| list.as_array().unwrap().iter().find(|e| e["name"] == name).unwrap().clone();
     let newer = of("g/newer");
@@ -45,6 +48,9 @@ async fn a_newer_store_is_refused_with_the_reason() {
     assert_eq!((&newer["status"], &newer["progress"], &newer["summary"]), (&json!("finished"), &Value::Null, &Value::Null));
     assert_eq!((&of("g/known")["metrics_error"], &of("g/known")["progress"]["phase"]), (&Value::Null, &json!("finished")));
     assert_eq!((&of("g/none")["metrics_error"], &of("g/none")["summary"]), (&Value::Null, &Value::Null));
+    // As the baseline it does not take the others' metrics away: they only cannot be compared with it
+    let known = &of("g/known")["summary"]["a"];
+    assert_eq!((&known["last"], &known["vs_baseline"]), (&json!(0.5), &json!({"reason": "the baseline has no readable value of it"})));
     // The run's own record is still shown
     assert_eq!(h.get("/api/experiments/g/newer").await["meta"]["status"], "finished");
 

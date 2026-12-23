@@ -161,6 +161,13 @@ def main() -> int:
                 }
             )
             steps.append({"shot": os.path.join(out, f"{device}-{label}.png")})
+            if label == "list":
+                # The history's differences to the baseline, for the caller to check
+                steps.append(
+                    {
+                        "eval": "'differences: ' + [...document.querySelectorAll('.delta')].map((d) => d.innerText + ' ' + d.classList[1]).join('; ')"
+                    }
+                )
             if label == "duel":
                 # The duel's warnings (two ledgers that differ in data, rule or classes), for the caller to check
                 steps.append(

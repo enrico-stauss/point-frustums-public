@@ -158,9 +158,12 @@ export function draftCard(e, hosts = []) {
       <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
 }
 
+const VERSUS_HINT = "@ep: the last epoch in which a run and the baseline both have a value; the difference is taken there (n/a: there is none). It is between single runs, so a small one may be noise.";
+
 /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
 export function historyGroups(history, all, groups, state) {
   const f = state.filter.toLowerCase();
+  const versus = (e) => Object.values(e.summary || {}).some((m) => m.vs_baseline);
   const rows = history.filter((e) => (!state.group || e.group === state.group) && (!f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f)));
   if (!rows.length) return `<div class="card empty">No runs.</div>`;
   const byGroup = new Map();
@@ -169,23 +172,28 @@ export function historyGroups(history, all, groups, state) {
   const order = [...byGroup.keys()].sort((a, b) => Math.max(...byGroup.get(b).map(last)) - Math.max(...byGroup.get(a).map(last)));
   return order.map((g) => {
     const info = groups.find((x) => x.name === g) || {};
-    const baseline = all.find((e) => e.name === info.baseline);
+    const baseline = info.baseline;
     return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
       <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
-        ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
+        ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline)}">${esc(shortOf(baseline))}</a></span>` : `<span class="faint small">no baseline</span>`}
         ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}
         <span class="grow"></span>${all.some((e) => e.group === g && e.behind && e.behind.commits > 0) ? `<button class="icon" data-act="rebase-group" data-name="${esc(g)}" title="Rebase every draft and queued experiment of the group onto main (a report per experiment)">Rebase drafts onto main</button>` : ""}<button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
+      ${byGroup.get(g).some(versus) ? `<div class="hgroup-hint">${VERSUS_HINT}</div>` : ""}
       ${historyTable(byGroup.get(g), state, baseline)}</details>`;
   }).join("");
 }
 
-/* A delta against the baseline in text ink with a sign glyph (never color alone) */
-export function delta(v, b, higherIsBetter, digits) {
-  if (v === null || v === undefined || b === null || b === undefined || !isFinite(v) || !isFinite(b)) return "";
-  const d = v - b;
-  if (Math.abs(d) < Math.pow(10, -digits) / 2) return `<span class="delta">±0</span>`;
-  const better = higherIsBetter ? d > 0 : d < 0;
-  return `<span class="delta ${better ? "better" : "worse"}">${d > 0 ? "▲" : "▼"}${Math.abs(d).toFixed(digits)}</span>`;
+/* The difference of a key metric to the group's baseline, as the server compared them (`vs_baseline`, src/summary.rs),
+   in text ink with a sign glyph (never color alone) */
+export function delta(vs, def) {
+  if (!vs) return "";
+  if (vs.reason) return `<span class="delta" title="No difference to the baseline: ${esc(vs.reason)}">n/a</span>`;
+  const d = vs.value - vs.baseline, epoch = vs.epoch + 1;
+  const same = Math.abs(d) < Math.pow(10, -def.digits) / 2;
+  const better = def.better === "min" ? d < 0 : d > 0;
+  const title = `Epoch ${epoch}, the last with a value in both runs: ${num(vs.value, def.digits)}, baseline ${num(vs.baseline, def.digits)}`;
+  const shown = same ? "±0" : (d > 0 ? "▲" : "▼") + Math.abs(d).toFixed(def.digits);
+  return `<span class="delta ${same ? "" : better ? "better" : "worse"}" title="${title}">${shown} <span class="faint">@ep ${epoch}</span></span>`;
 }
 
 export function historyTable(list, state, baseline) {
@@ -200,20 +208,19 @@ export function historyTable(list, state, baseline) {
   for (const d of defs) keys["s:" + d.key] = (e) => e.summary?.[d.key]?.last ?? (d.better === "min" ? Infinity : -Infinity);
   const key = keys[state.sort] || keys.ended;
   rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
-  if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
-  const b = baseline ? baseline.summary || {} : {};
+  const at = rows.findIndex((e) => e.name === baseline);
+  if (at > 0) rows.unshift(...rows.splice(at, 1));
   const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
   return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
     ${defs.map((d) => th("s:" + d.key, esc(summaryLabel(d)), "n")).join("")}</tr></thead><tbody>
     ${rows.map((e) => {
       const s = e.summary || {}, p = e.progress || {};
-      const isBase = baseline && e.name === baseline.name;
-      const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
+      const isBase = e.name === baseline;
       return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
         <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}</td>
         <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
         <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
-        ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${d(s[m.key]?.last, b[m.key]?.last, m.better !== "min", m.digits)}</td>`).join("")}</tr>`;
+        ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${delta(s[m.key]?.vs_baseline, m)}</td>`).join("")}</tr>`;
     }).join("")}</tbody></table></div>`;
 }
 
