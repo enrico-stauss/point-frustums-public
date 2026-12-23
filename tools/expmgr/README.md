@@ -771,6 +771,6 @@ are `[build]` in `expmgr.toml`.
 ```sh
 cargo test                                               # unit tests + end-to-end lifecycle with a toy model + ssh_host (a host over the Local transport)
 ../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
-python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors
+python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors and on cards or tables cut off or squeezed
 cargo test --test lifecycle -- --ignored web_pages       # the same against a test server with a finished toy run (needs Chrome; CI)
 ```
