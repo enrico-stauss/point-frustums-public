@@ -36,6 +36,13 @@ from point_frustums.dataloaders.sampling import (
     streaming_bytes,
     weighted_sampler,
 )
+from point_frustums.dataloaders.stream_config import (
+    BUILD_CONFIG_FILE,
+    build_differences,
+    check_stream_config,
+    format_differences,
+    read_build_config,
+)
 from point_frustums.geometry.boxes import transform_boxes
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.geometry.quaternion import quaternion_to_rotation_matrix
@@ -910,10 +917,28 @@ class NuScenesDataModule(LightningDataModule):
                         )
             else:
                 os.makedirs(self.streaming_data_root, exist_ok=True)
-                for split in splits:
-                    if not os.path.exists(split_dir := os.path.join(self.streaming_data_root, split)):
-                        # Create the optimized version of the split
-                        self.optimize_split(output_dir=split_dir, split=split)
+                missing = [s for s in splits if not os.path.exists(os.path.join(self.streaming_data_root, s))]
+                if missing and (differences := build_differences(self.streaming_data_root, self.dataset)):
+                    # Not raised: only rank 0 prepares the data, the other ranks would wait for it (see setup)
+                    logger.warning(
+                        f"Not adding the missing splits {missing} to {self.streaming_data_root}, which was built with "
+                        f"other dataset settings:{format_differences(differences)}"
+                    )
+                    return
+                if len(missing) < len(splits) and read_build_config(self.streaming_data_root) is None:
+                    logger.warning(
+                        f"Adding the missing splits {missing} to {self.streaming_data_root}, which has no "
+                        f"{BUILD_CONFIG_FILE}: cannot check that its other splits were built with the same settings"
+                    )
+                for split in missing:
+                    # Create the optimized version of the split
+                    self.optimize_split(output_dir=os.path.join(self.streaming_data_root, split), split=split)
+
+    def setup(self, stage: str) -> None:
+        super().setup(stage)
+        # Here and not in prepare_data, which runs on rank 0 only: every rank refuses the stream, none waits for another
+        if self.streaming_data_root is not None:
+            check_stream_config(self.streaming_data_root, self.dataset)
 
     def train_dataloader_standard(self) -> DataLoader:
         dataset = NuScenes(

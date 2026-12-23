@@ -55,7 +55,6 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from point_frustums.dataloaders.build_streaming import (
-    BUILD_CONFIG_FILE,
     INDEX_FILE,
     N_TRAINVAL_PARTS,
     SPLITS,
@@ -65,6 +64,7 @@ from point_frustums.dataloaders.build_streaming import (
     stream_datamodule,
 )
 from point_frustums.dataloaders.sampling import TARGET_COUNTS_FILE
+from point_frustums.dataloaders.stream_config import BUILD_CONFIG_FILE
 from point_frustums.utils import catalog, storage
 
 SCHEMA = "expmgr.dataset/1"

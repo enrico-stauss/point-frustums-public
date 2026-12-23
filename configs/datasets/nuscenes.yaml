@@ -8,6 +8,7 @@ init_args:
   # Relative to the working directory, or a bucket (s3://..., credentials from AWS_PROFILE). For a bucket, copy the
   # stream to a local disk first (python -m point_frustums.utils.stream_sync s3://... <dir>): weighted sampling reads
   # random items, so streaming directly needs a cache larger than the train split (a warning says so).
+  # The dataset settings below must be the ones the stream was built with (its build_config.yaml), except the version.
   streaming_data_root: litdata/nuscenes-trainval-lidar
   streaming_cache_size: 16GB  # per split; only used for a bucket
   streaming_cache_dir: null  # where the chunks of a bucket are cached (default: litdata's cache directory)
