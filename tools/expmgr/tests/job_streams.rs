@@ -48,6 +48,7 @@ if "AWS_PROFILE" in os.environ:
     config.read(os.environ["AWS_CONFIG_FILE"])
     profile = config["profile " + os.environ["AWS_PROFILE"]]
     print("endpoint", profile["endpoint_url"])
+    print("own keys", [os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL")])
     for _ in range(2):
         keys = json.loads(subprocess.check_output(shlex.split(profile["credential_process"])))
         print("key", keys["AccessKeyId"], "expires", "Expiration" in keys)
@@ -168,7 +169,7 @@ async fn else_a_job_reads_the_bucket_with_minted_credentials() {
     let id = submit(&h).await;
     let job = h.wait_done(id).await;
     let log = job["log"].as_str().unwrap();
-    for said in [&format!("root {ROOT}"), "endpoint https://acc123.r2.cloudflarestorage.com", "key TMPKEY1 expires True", "key TMPKEY2 expires True"] {
+    for said in [&format!("root {ROOT}"), "endpoint https://acc123.r2.cloudflarestorage.com", "own keys ['', '', '']", "key TMPKEY1 expires True", "key TMPKEY2 expires True"] {
         assert!(log.contains(said), "{said}:\n{log}");
     }
     assert_eq!(job["spec"]["reads"], json!([ROOT]));

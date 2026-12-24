@@ -68,6 +68,19 @@ fn local_copy(descriptors: &[Value], root: &str) -> Option<String> {
     copies.into_iter().filter(same).filter_map(|l| l["uri"].as_str()).find(local).map(String::from)
 }
 
+/// The variables that would win over the profile of the minted credentials if the job inherited them from the server
+/// (botocore ignores empty ones)
+const OVERRIDES: [&str; 4] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"];
+
+/// The words as a `credential_process`. botocore splits it without a shell, but another AWS client may run it in one:
+/// what a shell expands within double quotes is refused (the root comes from the run's config)
+fn command_line(words: &[&str]) -> Result<String> {
+    if let Some(w) = words.iter().find(|w| w.contains(['"', '\\', '$', '`', '\n', '\r'])) {
+        bail!("{w:?} cannot be part of the credential command: it has a quote, a backslash, a $, a backtick or a line break");
+    }
+    Ok(words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" "))
+}
+
 impl App {
     /// The bucket root of the stream in a config, if it has one
     fn bucket_root(&self, config: &Path) -> Option<String> {
@@ -99,6 +112,7 @@ impl App {
         }
         let scope = Scope::of(root).with_context(|| format!("{root} is no bucket"))?;
         if self.settings.r2_minter.available().await {
+            self.credential_process(root)?;
             return Ok(Source::Minted(scope));
         }
         ensure!(
@@ -122,7 +136,9 @@ impl App {
         let Some(mut stream) = spec.stream.clone() else { return Ok(None) };
         let source = self.stream_source(&stream.root).await?;
         let mut config = std::fs::read_to_string(&stream.config).with_context(|| format!("{}", stream.config.display()))?;
-        spec.env.retain(|(k, _)| !k.starts_with("AWS_"));
+        // An earlier start may have set the profile and then had to wait
+        let profile_env = crate::r2::profile_env(stream.copy.with_file_name("aws.config").display().to_string());
+        spec.env.retain(|(k, _)| !OVERRIDES.contains(&k.as_str()) && !profile_env.iter().any(|(p, _)| p == k));
         let note = match &source {
             Source::Local(uri) => {
                 let key = self.manifest().adapter.stream.as_ref().context("the manifest has no [adapter.stream] anymore")?.root.clone();
@@ -133,7 +149,8 @@ impl App {
                 let profile = stream.copy.with_file_name("aws.config");
                 let text = crate::r2::profile(&self.credential_process(&stream.root)?, &self.settings.r2_minter.endpoint().await?);
                 std::fs::write(&profile, text)?;
-                spec.env.extend(crate::r2::profile_env(profile.display().to_string()));
+                spec.env.extend(profile_env);
+                spec.env.extend(OVERRIDES.map(|k| (k.to_string(), String::new())));
                 format!("data: {} (no local copy with the same data; read-only credentials, profile {PROFILE})", stream.root)
             }
             Source::OwnAws => format!("data: {} (no local copy with the same data; the server's own AWS configuration)", stream.root),
@@ -151,9 +168,7 @@ impl App {
         let minter = &self.settings.r2_minter;
         let exe = self.settings.exe.display().to_string();
         let security = minter.security.display().to_string();
-        let words = [exe.as_str(), "r2-credentials", root, "--security", &security, "--api", &minter.api];
-        ensure!(!words.iter().any(|w| w.contains(['"', '\n'])), "a path of the credential command has a quote or a line break");
-        Ok(words.map(|w| format!("\"{w}\"")).join(" "))
+        command_line(&[&exe, "r2-credentials", root, "--security", &security, "--api", &minter.api])
     }
 
     /// What the forms say about the data of an experiment's jobs: null for a run that did not train from a bucket
@@ -181,6 +196,14 @@ mod tests {
             {"id": "local", "uri": local, "status": "ok", "splits": local_splits},
             {"id": "r2", "uri": "s3://b/p", "status": "ok", "splits": bucket_splits},
         ]}]})
+    }
+
+    #[test]
+    fn the_credential_command_has_nothing_a_shell_expands() {
+        assert_eq!(command_line(&["/the repo/expmgr", "s3://b/p"]).unwrap(), r#""/the repo/expmgr" "s3://b/p""#);
+        for root in ["s3://b/$(id)", "s3://b/`id`", "s3://b/$HOME", "s3://b/\"; id", "s3://b/p\\", "s3://b/p\nregion = x"] {
+            assert!(command_line(&["expmgr", root]).is_err(), "{root}");
+        }
     }
 
     #[test]
