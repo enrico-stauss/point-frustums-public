@@ -17,6 +17,7 @@ Uncaught exceptions and console errors of the page are printed at the end (and m
 """
 
 import base64
+import contextlib
 import json
 import os
 import shutil
@@ -182,6 +183,25 @@ class Page:
             self.call("Input.dispatchMouseEvent", type="mouseReleased", x=x1, y=y1, button="left", clickCount=1)
 
 
+def close(chrome: subprocess.Popen, profile: str):
+    """End Chrome and delete its profile (about 170 MB)"""
+    chrome.terminate()
+    try:
+        chrome.wait(10)
+    except subprocess.TimeoutExpired:
+        chrome.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            chrome.wait(10)
+    # Its helper processes end a moment later: until then they still write into the profile, or hold it open on Windows
+    deadline = time.monotonic() + 10
+    while os.path.exists(profile):
+        shutil.rmtree(profile, ignore_errors=True)
+        if time.monotonic() > deadline:
+            print(f"the Chrome profile {profile} could not be deleted", file=sys.stderr)
+            return
+        time.sleep(0.1)
+
+
 def main(steps: list) -> int:
     profile = tempfile.mkdtemp(prefix="expmgr-chrome-")
     # Port 0: Chrome picks a free one and names it in DevToolsActivePort. A fixed port let two checks at once (e.g.
@@ -249,7 +269,7 @@ def main(steps: list) -> int:
             print("ERROR", error)
         return 1 if page.errors else 0
     finally:
-        chrome.terminate()
+        close(chrome, profile)
 
 
 if __name__ == "__main__":
