@@ -522,6 +522,15 @@ async fn a_stopped_training_resumes_on_a_new_runtime() {
     h.send(Method::POST, "/api/experiments/g/p/stop", json!({})).await;
     h.wait_status("g/p", &["stopped"], 60).await;
     lose_runtime(&s, "g/p");
+    // A ledger or render reads the checkpoint pulled here: the runtime has none anymore, or does not say
+    let e = h.app.get("g/p").unwrap();
+    assert_eq!(h.app.fetch_checkpoint(&e, "ckpt/step=10.ckpt").await.unwrap(), kept);
+    let error = h.app.fetch_checkpoint(&e, "ckpt/step=11.ckpt").await.unwrap_err().to_string();
+    assert!(error.contains("is not a checkpoint of g/p"), "{error}");
+    let down = s.fakes.join("sessions.fail");
+    std::fs::write(&down, "").unwrap();
+    assert_eq!(h.app.fetch_checkpoint(&e, "ckpt/step=10.ckpt").await.unwrap(), kept);
+    std::fs::remove_file(&down).unwrap();
     let r = h.send(Method::POST, "/api/experiments/g/p/resume", json!({})).await;
     assert!(r["checkpoint"].as_str().unwrap().starts_with("ckpt/step="), "{r}");
     let waits = async || h.get("/api/experiments/g/p").await["error"].as_str().is_some_and(|e| e.contains("expmgr host start cb"));

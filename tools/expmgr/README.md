@@ -521,6 +521,7 @@ shared/<name>                    what the links point to: put the host's .data-r
   answers again.
 - **Stop** sends the same escalation through `remote.py stop` to the training's process group. **Checkpoints** are
   listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
+  With the host gone (a stopped colab runtime) or not answering, it uses the copy pulled before.
 - **Pulls** copy checkpoints (and with `tb` the adapter's `events` files) from the host into the same places of the
   local run directory: `expmgr pull NAME --ckpt last|best|all|<path> [--tb]`, the Download button of the checkpoint list,
   or `POST .../pull`. One pull per run at a time, in the background, rsync with `--partial-dir` at the host's
