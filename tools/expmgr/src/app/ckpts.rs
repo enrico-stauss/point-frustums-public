@@ -144,11 +144,18 @@ impl App {
     }
 
     /// A complete checkpoint entry of the run as a local path (fetched by its executor if it lies elsewhere). `rel` is
-    /// checked before anything is fetched: a relative path without `..`, inside the run directory
+    /// checked before anything is fetched: a relative path without `..`, inside the run directory. If the run's host does
+    /// not have it anymore (a colab runtime that was stopped) or does not answer, the copy pulled here counts, as in the
+    /// checkpoint list (`checkpoint_places`)
     pub async fn fetch_checkpoint(&self, e: &Experiment, rel: &str) -> Result<PathBuf> {
         ensure_inside(rel).with_context(|| format!("the checkpoint {rel:?} of {}", e.name))?;
         let run_dir = e.run_path()?;
-        let entry = self.checkpoints(e).await?.into_iter().find(|c| c.rel == rel).with_context(|| {
+        let listed = self.checkpoints(e).await;
+        let there = listed.as_ref().is_ok_and(|l| l.iter().any(|c| c.rel == rel));
+        if !there && self.runs_elsewhere(e) && self.local_entries(e).await.iter().any(|c| c.rel == rel && c.complete) {
+            return Ok(run_dir.join(rel));
+        }
+        let entry = listed?.into_iter().find(|c| c.rel == rel).with_context(|| {
             format!("{rel} is not a checkpoint of {} by the adapter's rule ([adapter.checkpoints]); pick one of \
                      GET /api/experiments/{}/checkpoints", e.name, e.name)
         })?;

@@ -209,7 +209,7 @@ impl App {
     }
 
     /// Whether the run lives elsewhere, so that its files come by a pull
-    fn runs_elsewhere(&self, e: &Experiment) -> bool {
+    pub(super) fn runs_elsewhere(&self, e: &Experiment) -> bool {
         matches!(self.run_of(e), Ok(Some((x, _))) if !x.runs_here()) || (Handle::of(e).is_some() && self.run_of(e).is_err())
     }
 
