@@ -1954,7 +1954,10 @@ writes = ["{repo}/elsewhere"]
     std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
     let build = run_job(&h, "toy.build", json!({})).await;
     wait_until("the build runs", async || root.join("building").exists()).await;
-    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    // Its process can write that file before the server has recorded the start
+    let shown = async || h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    wait_until("the build is recorded as started", async || shown().await["locations"][0]["locks"][0]["started"] == true).await;
+    let d = shown().await;
     assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
     assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
     h.wait_done(build).await;
@@ -2436,7 +2439,8 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let e = h.wait_status("n/a", &["running", "failed"], 60).await;
     assert_eq!(e["status"], "running", "{e}");
     let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
-    wait_until("a checkpoint", async || !h.get("/api/experiments/n/a/checkpoints").await.as_array().unwrap().is_empty()).await;
+    // Listed as incomplete until its commit marker is written
+    wait_until("a complete checkpoint", async || h.get("/api/experiments/n/a/checkpoints").await[0]["complete"] == true).await;
     let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
     assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
 
@@ -3145,6 +3149,8 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     assert_eq!(e["executor_state"], json!({"executor": "elsewhere", "started": 1.0, "slurm_job": 77}));
     wait_until("polled and synced", async || far.called("poll") > 0 && far.called("sync") > 0).await;
 
+    // The tick lists after its sync: until then a read may get the empty listing from before the launch
+    wait_until("listed", async || h.get("/api/experiments/g/r/checkpoints").await != json!([])).await;
     let ckpts = h.get("/api/experiments/g/r/checkpoints").await;
     let listed = json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true, "where": "local", "pulling": false}]);
     assert_eq!(ckpts, listed);
