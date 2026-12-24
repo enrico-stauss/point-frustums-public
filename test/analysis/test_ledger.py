@@ -149,3 +149,26 @@ def test_void_cloud_is_dropped_by_frustum_encoder_and_point_pillars():
         reduce=ConfigReduce(layers=(4,)),
     )
     assert fe.filter_fov(void).shape[0] == 0
+
+
+def test_a_ledger_of_a_bucket_stream_names_its_data(bucket):
+    """Ensure that the data of a bucket stream has the fingerprint that a local copy with the same chunks has."""
+    import hashlib
+    import json
+    import types
+
+    from point_frustums.analysis.ledger import dataset_identity
+    from point_frustums.utils import storage
+
+    dm = types.SimpleNamespace(
+        dataset=types.SimpleNamespace(name="NuScenes", version="v1.0-mini"), streaming_data_root=bucket
+    )
+    assert dataset_identity(dm, "val")["fingerprint"] is None
+    storage.write_bytes(b'{"chunks": []}', storage.join(bucket, "val", "index.json"))
+    assert dataset_identity(dm, "val")["fingerprint"] == "sha1:" + hashlib.sha1(b'{"chunks": []}').hexdigest()
+    cat = {"schema": 2, "config": {}, "dataset": {"id": "nuscenes/v1.0-trainval", "terms": None}, "builds": {},
+           "chunks": {"a.bin": {"sha256": "1", "group": "6"}}}  # fmt: skip
+    storage.write_bytes(json.dumps(cat).encode(), storage.join(bucket, "val", "catalog.json"))
+    ident = dataset_identity(dm, "val")
+    assert ident["id"] == "nuscenes/v1.0-trainval" and ident["stream"] == bucket
+    assert ident["fingerprint"] == "sha256:" + hashlib.sha256(b"a.bin 1").hexdigest()

@@ -192,6 +192,18 @@ for a render). Code that cannot run the job is refused before the job exists, wi
 changed meanwhile, since its results name the code: a ledger's meta and a rendered frame's meta hold `code`, and the
 file name of a ledger should hold `{code}`, so that a ledger built with other code does not replace it.
 
+A run on a host often trained from a bucket (`[adapter.stream] root` is `s3://...`). A job here with `{config}` in its
+command (a render, a ledger) then reads the data from, in this order (`src/jobs/stream.rs`):
+
+1. a local copy that has every split of the bucket copy with the same fingerprint, by the dataset descriptors as last
+   described (Refresh on the Data page describes them again): no credentials, no download;
+2. the bucket, with read-only credentials for the stream's prefix (R2 credentials, below);
+3. the bucket with the AWS configuration in the server's environment (`AWS_PROFILE` or `AWS_ACCESS_KEY_ID`).
+
+Without any of them the job is refused. The choice is made at submission and again right before the start; the job runs
+with a copy of the config in its directory (the run's own stays as it is), names its data in the first lines of its
+log, and declares it as read, so a sync into the copy waits. The forms say which data a job will read.
+
 `[[file_roots]]` names the files outside the repository that the views may load (`GET /camera-file?path=`, the camera
 images of a frame): `name`, `from_yaml` (a YAML file of the repository), `key` (its value: a root directory, a list or
 a mapping of them) and `allow` (the relative paths served, `*` and `?` within a component).
@@ -615,6 +627,9 @@ profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the t
 `AWS_PROFILE=expmgr-r2`. Without the Keychain item nothing is minted, the training gets none of these variables, and
 the host's own AWS configuration applies (said in the build log).
 
+A job on this machine gets the same profile, whose `credential_process` is the hidden command `expmgr r2-credentials`: it
+mints when the AWS client asks, so again when they expire, and nothing secret is stored.
+
 ## CLI (JSON output; for scripts and agents)
 
 ```sh
@@ -722,7 +737,7 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/images` | imported TensorBoard images |
 | GET | `/experiments/{group}/{name}/images/{id}` | one image |
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (the worktree to run with)}` → `{job}` |
-| GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}}` |
+| GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}, data (where they read the data of a run that trained from a bucket, else null: {source: "local", root, uri}, {source: "bucket", root, bytes: {split: n}} or {source: null, root, error})}` |
 | GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (the worktree to run with)}` → `{job}` |
 | GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections as columns / delete it |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |

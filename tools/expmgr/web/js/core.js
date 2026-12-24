@@ -93,6 +93,22 @@ export function codeChoice(info, type) {
     + worktrees.map((w, i) => `<option value="${esc(w)}">${esc(label(w))}${must && i === 0 ? " (suggested)" : ""}</option>`).join("");
   return { must, why, options };
 }
+/* Where an analysis job reads the data of a run that trained from a bucket (`info` = GET render-info; empty for the others) */
+export function dataLine(info, split) {
+  const d = info.data;
+  if (!d) return "";
+  if (d.error) return `<span class="err-ink">${esc(d.error)}</span>`;
+  if (d.source === "local") return `<span title="${esc(d.uri)}">Data: local copy, the same as in the run's bucket</span>`;
+  const bytes = d.bytes?.[split];
+  return `<span title="${esc(d.root)}: no local copy has the same data">Data: the run's bucket${bytes ? `, downloads up to ${size(bytes)}` : ""}</span>`;
+}
+/* Why a job failed, in one line: the last one of its log, or the exception before it (a warning can follow a traceback).
+   A line in parentheses is expmgr's own reason */
+export function failureOf(j) {
+  const lines = (j.log || "").split("\n").map((l) => l.trim()).filter((l) => l && !/^\(exit code -?\d+\)$/.test(l));
+  const last = lines.at(-1) || "no output";
+  return last.startsWith("(") ? last : lines.findLast((l) => /^[\w.]*(Error|Exception|Interrupt|Exit)\b/.test(l)) || last;
+}
 /* The code that made a result (`code` of a frame's or ledger's meta; none in results from before it was recorded) */
 export const codeText = (code) => (code ? `code ${code.version}` : "code not recorded");
 

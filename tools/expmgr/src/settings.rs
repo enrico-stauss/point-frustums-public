@@ -51,8 +51,10 @@ pub struct Settings {
     pub colab_cli: PathBuf,
     /// The user's ssh configuration, whose entries are offered as hosts
     pub ssh_config: PathBuf,
-    /// How R2 credentials for hosts are minted: the Keychain (`security`) and Cloudflare's API (tests: fakes)
+    /// How R2 credentials for hosts and jobs are minted: the Keychain (`security`) and Cloudflare's API (tests: fakes)
     pub r2_minter: crate::r2::Minter,
+    /// This binary: the command that prints a job's bucket credentials (tests run in another one)
+    pub exe: PathBuf,
     /// The project manifest (expmgr.toml) read at start; the server's current one is `App::manifest` (POST /reload)
     pub manifest: Manifest,
 }
@@ -105,6 +107,7 @@ impl Settings {
             ssh_config: crate::files::home_dir().unwrap_or_default().join(".ssh/config"),
             colab_cli: crate::files::home_dir().map(|h| h.join(".local/bin/colab")).filter(|p| p.exists()).unwrap_or_else(|| "colab".into()),
             r2_minter: crate::r2::Minter::default(),
+            exe: std::env::current_exe().unwrap_or_else(|_| "expmgr".into()),
             manifest,
             repo,
         }

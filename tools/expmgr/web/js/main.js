@@ -1,9 +1,9 @@
 /* expmgr web UI: Start: the router (hash routes #/, #/exp/<name>/<tab>, #/compare?names=... or ?running, #/data[/<family>/<version>], #/hosts, #/system, #/duel) and the header's scheduler state */
 import { comparePage } from "./compare.js";
-import { $, api, badge, codeChoice, codeText, color, dirtyCheck, ep, esc, every, jobProgress, morph, onCleanup, parseHash, project, runCleanups, setDirtyCheck, setProject, toast, waitJob } from "./core.js";
+import { $, api, badge, codeChoice, codeText, color, dataLine, dirtyCheck, ep, esc, every, failureOf, jobProgress, morph, onCleanup, parseHash, project, runCleanups, setDirtyCheck, setProject, toast, waitJob } from "./core.js";
 import { dataPage } from "./data.js";
 import { experimentPage } from "./experiment.js";
-import { experimentsPage } from "./experiments.js";
+import { experimentsPage, showError } from "./experiments.js";
 import { hostsPage } from "./hosts.js";
 import { systemPage } from "./system.js";
 import { fitTicker, tickerHtml } from "./ticker.js";
@@ -31,7 +31,7 @@ export async function route() {
     else if (parts[0] === "system") await systemPage(main);
     else if (parts[0] === "hosts") await hostsPage(main);
     else if (parts[0] === "data") await dataPage(main, parts);
-    else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText });
+    else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError });
     else await experimentsPage(main);
   } catch (e) {
     console.error(e); // shown on the page, and a failure for dev/ui_check.py

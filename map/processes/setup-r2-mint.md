@@ -2,7 +2,7 @@
 type: process
 universe: live
 status: verified
-description: Set up the macOS Keychain item (expmgr-r2-mint) so expmgr mints scoped read-only R2 credentials for remote trainings
+description: Set up the macOS Keychain item (expmgr-r2-mint) so expmgr mints scoped read-only R2 credentials for remote trainings and for local jobs on their data
 verified: 2026-12-22 @ 892236e
 consumes: [../objects/tooling/expmgr.md]
 produces: []
@@ -41,7 +41,7 @@ Cloudflare's `POST /accounts/{account_id}/r2/temp-access-credentials` separates 
 
 ## If you change this
 
-- **Hits:** remote trainings reading `s3://` stream roots (`tools/expmgr/src/r2.rs::KEYCHAIN_SERVICE`, `tools/expmgr/src/executor/ssh_host/credentials.rs::provide_credentials`).
+- **Hits:** remote trainings reading `s3://` stream roots (`tools/expmgr/src/r2.rs::KEYCHAIN_SERVICE`, `tools/expmgr/src/executor/ssh_host/credentials.rs::provide_credentials`), and local renders and ledgers of such runs without a local copy of the same data (`tools/expmgr/src/jobs/stream.rs::provide_stream`).
 - **Does not hit:** local trainings or hosts without the Keychain item (which fall back to the host's own AWS configuration).
 
 ## Surfaces

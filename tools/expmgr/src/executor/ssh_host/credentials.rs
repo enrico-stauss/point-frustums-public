@@ -16,10 +16,7 @@ use serde_json::{Value, json};
 
 use super::SshHost;
 use crate::executor::LaunchSpec;
-use crate::r2::{Scope, TTL_SECONDS};
-
-/// The profile of the minted credentials in their config file
-const PROFILE: &str = "expmgr-r2";
+use crate::r2::{PROFILE, Scope, TTL_SECONDS};
 
 /// The file in a run directory that names the scope of its credentials (its key: no secret)
 const RUN_SCOPE: &str = ".expmgr-r2-scope";
@@ -85,11 +82,7 @@ impl SshHost {
     async fn mint_into(&self, scope: &Scope) -> Result<f64> {
         let minted = self.minter.mint(scope).await?;
         self.write_secret(&format!("{}.json", scope.key()), minted.process_json.as_bytes()).await?;
-        let profile = format!(
-            "[profile {PROFILE}]\ncredential_process = cat {}\nendpoint_url = {}\nregion = auto\n",
-            self.scope_file(scope, "json"),
-            minted.endpoint
-        );
+        let profile = crate::r2::profile(&format!("cat {}", self.scope_file(scope, "json")), &minted.endpoint);
         self.write_secret(&format!("{}.config", scope.key()), profile.as_bytes()).await?;
         let record = json!({"bucket": scope.bucket, "prefix": scope.prefix, "expires": minted.expires});
         self.write_secret(&format!("{}.scope", scope.key()), record.to_string().as_bytes()).await?;
@@ -100,12 +93,7 @@ impl SshHost {
     /// if it minted none
     pub(super) fn credentials_env(&self, s: &LaunchSpec) -> Vec<(String, String)> {
         let Some(scope) = scope_of(s).filter(|sc| self.watch().minted.get(&s.experiment) == Some(&sc.key())) else { return vec![] };
-        vec![
-            ("AWS_CONFIG_FILE".into(), self.scope_file(&scope, "config")),
-            ("AWS_PROFILE".into(), PROFILE.into()),
-            // No other key of the host's own files may take precedence
-            ("AWS_SHARED_CREDENTIALS_FILE".into(), "/dev/null".into()),
-        ]
+        crate::r2::profile_env(self.scope_file(&scope, "config"))
     }
 
     /// Renew the credentials whose life is half gone, of the scopes the host's polled runs name (the host's status).
