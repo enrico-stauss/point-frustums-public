@@ -55,7 +55,7 @@ from expmgr.pointcloud import encode_points
 
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.logging.frames import dataset_id, denormalized_points
-from point_frustums.utils import catalog
+from point_frustums.utils import catalog, storage
 
 from .cameras import camera_views, coos_of
 from .loading import load
@@ -104,17 +104,21 @@ def dataset_identity(dm, split: str) -> dict:
     """
     ident = {"id": dataset_id(dm), "stream": None, "fingerprint": None}
     stream = getattr(dm, "streaming_data_root", None)
-    if stream and os.path.isdir(stream):
+    if stream and (storage.is_remote(stream) or os.path.isdir(stream)):
         ident["stream"] = stream
         entries = catalog.read_selection(stream, split, (getattr(dm, "selection", None) or {}).get(split))
         if entries is not None:
+            if storage.is_remote(stream):
+                # A bucket copy has no descriptor, and the config may name the metadata version instead of the data's
+                dataset = catalog.loads(storage.read_bytes(storage.join(stream, split, catalog.CATALOG_FILE)))[
+                    "dataset"
+                ]
+                ident["id"] = (dataset or ident)["id"]
             ident["fingerprint"] = catalog.fingerprint((name, e["sha256"]) for name, e in entries.items())
             return ident
-        try:
-            with open(os.path.join(stream, split, "index.json"), "rb") as fp:
-                ident["fingerprint"] = "sha1:" + hashlib.sha1(fp.read()).hexdigest()
-        except OSError:
-            pass
+        index = storage.join(stream, split, "index.json")
+        if storage.exists(index):
+            ident["fingerprint"] = "sha1:" + hashlib.sha1(storage.read_bytes(index)).hexdigest()
     return ident
 
 

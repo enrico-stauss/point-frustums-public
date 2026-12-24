@@ -29,6 +29,9 @@ use crate::manifest::{JobDef, Piece, Scope, param_text};
 use crate::procs;
 
 mod runner;
+mod stream;
+
+pub use stream::JobStream;
 
 /// The code a job of an experiment runs with, for its results to name
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +69,9 @@ pub struct JobSpec {
     pub writes: Vec<String>,
     #[serde(default)]
     pub disk: Vec<DiskNeed>,
+    /// Its run trained from a bucket: where it reads that data (see stream.rs)
+    #[serde(default)]
+    pub stream: Option<JobStream>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -376,7 +382,7 @@ impl App {
     /// Queue a job of the manifest (it starts when its slot is free); its check must pass first. The same request
     /// (kind, experiment, parameters) as a job that is queued or running, or whose check is in flight, is refused: a
     /// second click must not start the work twice
-    pub async fn run_job(&self, req: &JobRequest) -> Result<i64> {
+    pub async fn run_job(self: &Arc<Self>, req: &JobRequest) -> Result<i64> {
         let (def, t, params, mut vars) = self.prepare_job(req).await?;
         let experiment = t.experiment.as_ref().map(|e| e.name.clone());
         let same = |j: &crate::db::Job| {
@@ -401,6 +407,11 @@ impl App {
             }
             None => None,
         };
+        let config = t.config.as_ref().filter(|_| def.argv.iter().any(|a| a.contains("{config}")));
+        let mut stream = match config {
+            Some(c) => self.job_stream(c).await?,
+            None => None,
+        };
         let id = self.db().job_insert(experiment.as_deref(), &def.kind, def.slot.as_deref(), &def.executor, &params)?;
         let spec = (|| -> Result<JobSpec> {
             vars.insert("job_id".into(), id.to_string());
@@ -411,6 +422,10 @@ impl App {
             let params_path = self.job_dir(id).join("params.json");
             std::fs::create_dir_all(self.job_dir(id))?;
             std::fs::write(&params_path, serde_json::to_vec(&params)?)?;
+            if let Some(s) = &mut stream {
+                s.copy = self.job_dir(id).join("config.yaml");
+                vars.insert("config".into(), s.copy.display().to_string());
+            }
             let mut spec = JobSpec {
                 kind: def.kind.clone(),
                 experiment: experiment.clone(),
@@ -431,6 +446,8 @@ impl App {
             if let Some(r) = checked.clone() {
                 apply_check(&mut spec, r);
             }
+            spec.reads.extend(stream.iter().map(|s| s.source.clone()));
+            spec.stream = stream;
             let invalid: Vec<String> = spec.reads.iter().chain(&spec.writes).flat_map(|l| crate::locks::invalid(std::slice::from_ref(l))).collect();
             ensure!(invalid.is_empty(), "{}", invalid.join("; "));
             Ok(spec)

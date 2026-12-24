@@ -1,5 +1,5 @@
 /* expmgr web UI: The Point clouds and Images tabs */
-import { $, api, codeChoice, codeText, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
+import { $, api, codeChoice, codeText, dataLine, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
 import { panel } from "./data.js";
 import { showError } from "./experiments.js";
 import { route } from "./main.js";
@@ -66,6 +66,7 @@ export async function pointcloudsTab(el, e) {
           <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
             <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
           <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
+          <div class="small faint" id="r-data" style="margin-top:4px"></div>
           <div class="row" style="margin-top:8px"><button title="Run the checkpoint on these samples (CPU) and add the frames here" id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
       </div></div>
     <div id="pc-cams" hidden></div>`;
@@ -143,6 +144,11 @@ export async function pointcloudsTab(el, e) {
   $("#pc-vel").onchange = (ev) => { viewer.update({ velocity: ev.target.checked }); keepPc({ velocity: ev.target.checked }); };
   $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); keepPc({ minScore: +ev.target.value }); counts(); };
   const go = $("#r-go");
+  if (go) {
+    const data = () => { $("#r-data").innerHTML = dataLine(info, $("#r-split").value); };
+    $("#r-split").onchange = data;
+    data();
+  }
   if (go && code.must) {
     const choice = $("#r-code");
     choice.onchange = () => { go.disabled = !choice.value; };

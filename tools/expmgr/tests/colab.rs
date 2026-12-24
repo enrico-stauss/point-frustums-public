@@ -11,11 +11,10 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use common::{Harness, harness_tuned, sh, wait_until};
+use common::{FAKE_SECURITY, Harness, cloudflare, harness_tuned, script, sh, wait_until};
 use serde_json::{Value, json};
 
 const FAKE: &str = include_str!("data/fake_training.py");
@@ -72,16 +71,6 @@ elif cmd == "usage":
     print(f"Current balance: 194.5 compute units\nUsage rate: {1.18 * len(names):.2f}/hr\nActive assignments: {len(names)}")
 "#;
 
-/// macOS' `security`: no Keychain item while a file `security.fail` exists
-const FAKE_SECURITY: &str = r#"#!/bin/sh
-echo "$*" >> "$(dirname "$0")/security.argv"
-[ -e "$(dirname "$0")/security.fail" ] && { echo "security: The specified item could not be found in the keychain." >&2; exit 44; }
-case "$*" in
-  *-w*) echo "CF-API-TOKEN-SECRET" ;;
-  *) echo 'keychain: "/x/login.keychain-db"'; echo '    "acct"<blob>="acc123:PARENTKEY"' ;;
-esac
-"#;
-
 /// Every secret of the fakes: none may leave the secrets directory on the host
 const SECRETS: [&str; 5] = ["CF-API-TOKEN-SECRET", "TMP-SECRET-1", "TMP-SESSION-1", "TMP-SECRET-2", "TMP-SESSION-2"];
 
@@ -125,11 +114,6 @@ fn host_python() {
     });
 }
 
-fn script(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 fn setup(steps: u32, every: u32) -> Setup {
     host_python();
     let dir = tempfile::tempdir().unwrap();
@@ -161,34 +145,6 @@ fn setup(steps: u32, every: u32) -> Setup {
         sh(&repo, &args);
     }
     Setup { _dir: dir, repo, workdir, root, fakes }
-}
-
-/// What the fake Cloudflare API was asked: (path, Authorization header, body)
-type Mints = Arc<Mutex<Vec<(String, String, Value)>>>;
-
-/// Cloudflare's temp-access-credentials endpoint: the n-th answer holds TMP-SECRET-n and TMP-SESSION-n
-async fn cloudflare() -> (String, Mints) {
-    use axum::extract::{Json, Path as UrlPath};
-    let mints: Mints = Arc::default();
-    let seen = mints.clone();
-    let route = axum::routing::post(move |UrlPath(account): UrlPath<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| {
-        let seen = seen.clone();
-        async move {
-            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-            let n = {
-                let mut seen = seen.lock().unwrap();
-                seen.push((account, auth, body));
-                seen.len()
-            };
-            Json(json!({"success": true, "errors": [], "result": {
-                "accessKeyId": format!("TMPKEY{n}"), "secretAccessKey": format!("TMP-SECRET-{n}"), "sessionToken": format!("TMP-SESSION-{n}")}}))
-        }
-    });
-    let app = axum::Router::new().route("/client/v4/accounts/{account}/r2/temp-access-credentials", route);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}/client/v4"), mints)
 }
 
 /// A server whose hosts are reached through `Local`, with the colab host `cb` (session s1, T4)

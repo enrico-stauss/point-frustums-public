@@ -54,7 +54,7 @@
   }
 
   function DuelPage(main, query, h) {
-    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText } = h;
+    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError } = h;
     const st = {
       a: query.get("a") || "",
       b: query.get("b") || "",
@@ -231,7 +231,7 @@
               <label class="field">Frames <input id="b-frames" type="number" value="600" min="10" max="6100" step="50" style="width:90px"></label>
               <label class="check"><input type="checkbox" id="b-probes" checked> context probes</label>
               <button title="Run the checkpoint on the frames and record every object, detection and probe (a CPU job, ~20 min for 600 frames)" class="btn primary" id="b-go">Build</button>
-            </div><div class="small err-ink" id="b-why" style="margin:6px 0"></div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
+            </div><div class="small err-ink" id="b-why" style="margin:6px 0"></div><div class="small faint" id="b-data" style="margin:6px 0"></div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
             <div id="b-jobs" class="small"></div>
             ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
               ${ledgers.map((l) => `<tr><td title="${esc(l.meta.code?.worktree)}">${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
@@ -269,6 +269,9 @@
         choice.onchange = () => { $("#b-go").disabled = code.must && !choice.value; };
         choice.onchange();
         $("#b-why").textContent = code.why;
+        const data = () => { $("#b-data").innerHTML = dataLine(info, $("#b-split").value); };
+        $("#b-split").onchange = data;
+        data();
       };
       exp.onchange = fill;
       const running = exps.find((e) => e.status === "running");
@@ -282,7 +285,7 @@
           toast(`Ledger job ${job} started`);
           showJobs();
           waitJob(job).then((j) => {
-            const msg = { done: "Ledger ready", cancelled: "Ledger cancelled" }[j.status] || "Ledger failed: see the job log";
+            const msg = { done: "Ledger ready", cancelled: "Ledger cancelled" }[j.status] || `Ledger failed: ${failureOf(j)}`;
             toast(msg); showJobs(); if (j.status === "done") render();
           }).catch(() => {});
         } catch (err) { toast(err.message); }
@@ -297,9 +300,12 @@
       if (!el) return;
       const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === producer.kind).slice(0, 6);
       jobsRunning = jobs.some((j) => j.status === "running");
-      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
+      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}${j.status === "failed" ? `<div class="faint" style="white-space:normal; overflow-wrap:anywhere; margin:2px 0 4px">${esc(failureOf(j).slice(0, 300))}</div><button class="icon" data-log="${j.id}" title="Show the output of this job">Log</button>` : ""}</td>
         <td>${j.status === "running" ? jobProgress(j) || "running" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
         <td>${j.status === "running" ? `<button class="icon" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
+      el.querySelectorAll("[data-log]").forEach((b) => {
+        b.onclick = async () => showError(`Ledger job ${b.dataset.log}`, (await api(`/jobs/${b.dataset.log}/log`).catch((err) => ({ text: err.message }))).text || "(empty)");
+      });
       el.querySelectorAll("[data-cancel]").forEach((b) => {
         b.onclick = async () => {
           b.disabled = true;

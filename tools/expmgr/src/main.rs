@@ -79,6 +79,17 @@ enum Command {
     /// Log in the browser of this machine: opens the UI with a fresh pairing code
     #[command(alias = "url")]
     Open,
+    /// Print read-only credentials for a bucket prefix as an AWS `credential_process` does (jobs that read a run's bucket
+    /// stream call it; it prints a secret)
+    #[command(name = "r2-credentials", hide = true)]
+    R2Credentials {
+        /// s3://bucket/prefix
+        root: String,
+        #[arg(long)]
+        security: PathBuf,
+        #[arg(long)]
+        api: String,
+    },
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -103,6 +114,12 @@ async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "expmgr=info".into()))
         .init();
     let args = Args::parse();
+    // Needs no repository
+    if let Command::R2Credentials { root, security, api } = args.command {
+        let scope = expmgr::r2::Scope::of(&root).ok_or_else(|| anyhow::anyhow!("{root}: not an s3:// location"))?;
+        println!("{}", expmgr::r2::Minter { security, api }.mint(&scope).await?.process_json);
+        return Ok(());
+    }
     let cwd = std::env::current_dir()?;
     let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
     // The server refuses an invalid manifest; client commands only need the CLI key and go on with a warning
@@ -157,6 +174,7 @@ async fn run() -> Result<()> {
             }
             serve(settings, &bind, !no_import && !read_only).await
         }
+        Command::R2Credentials { .. } => unreachable!("handled above"),
         Command::Open => {
             let client = cli::Client::new(&args.url, &client_key(&settings)?);
             let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;

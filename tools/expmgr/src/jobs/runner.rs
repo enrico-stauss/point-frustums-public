@@ -289,6 +289,9 @@ impl App {
             let r = self.run_check(&check, &spec.cwd, &base, &params).await?;
             ensure!(r.ok, "the check before the start refused: {}", r.errors.join("; "));
             apply_check(&mut spec, r);
+        }
+        let data = self.provide_stream(&mut spec).await?;
+        if spec.check.is_some() || data.is_some() {
             // Persist the refreshed locations/disk before re-gating and spawning so concurrent gates see them
             let (app, updated) = (self.clone(), spec.clone());
             let go = tokio::task::spawn_blocking(move || app.regate_after_check(id, &updated))
@@ -307,7 +310,8 @@ impl App {
         if let Some(parent) = spec.out.as_ref().and_then(|o| o.parent()) {
             std::fs::create_dir_all(parent)?;
         }
-        let header = format!("cwd: {}\n$ {}\n", spec.cwd.display(), spec.argv.join(" "));
+        let data = data.map(|note| note + "\n").unwrap_or_default();
+        let header = format!("cwd: {}\n$ {}\n{data}", spec.cwd.display(), spec.argv.join(" "));
         std::fs::write(&spec.log, header)?;
         let proc = ProcSpec {
             argv: spec.argv.clone(),

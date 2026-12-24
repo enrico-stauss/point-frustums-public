@@ -65,10 +65,15 @@ impl App {
     }
 
     /// What the views need to offer a code choice: the default worktree of an experiment and, per data type of the
-    /// analysis jobs, what that code lacks to run the job (null: nothing) and the other worktrees that can run it
-    pub async fn analysis_info(&self, name: &str) -> Result<Value> {
+    /// analysis jobs, what that code lacks to run the job (null: nothing) and the other worktrees that can run it; and
+    /// where the jobs read the data of a run that trained from a bucket
+    pub async fn analysis_info(self: &Arc<Self>, name: &str) -> Result<Value> {
         let e = self.get(name)?;
         let own = if e.kind == "managed" { e.worktree.as_deref().map(PathBuf::from) } else { self.legacy_code_dir(&e) };
+        let data = match e.kind == "managed" {
+            true => self.stream_info(&self.config_path(&e)?).await?,
+            false => Value::Null,
+        };
         let (manifest, worktrees) = (self.manifest(), self.worktrees().await);
         let info = move || {
             let mut jobs = serde_json::Map::new();
@@ -78,7 +83,7 @@ impl App {
                 let lacks = own.as_ref().and_then(|w| lacks(&manifest, def, w));
                 jobs.insert(data_type.into(), json!({"lacks": lacks, "worktrees": others}));
             }
-            json!({"code": own, "main": worktrees.first(), "jobs": jobs})
+            json!({"code": own, "main": worktrees.first(), "jobs": jobs, "data": data})
         };
         Ok(tokio::task::spawn_blocking(info).await?)
     }

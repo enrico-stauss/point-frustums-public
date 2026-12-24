@@ -1,7 +1,8 @@
 //! Short-lived, read-only R2 credentials for one bucket prefix, minted on this machine for a training on a host
 //! (Cloudflare's temporary access credentials). The parent API token and access key id stay in this machine's Keychain
 //! (one item, `KEYCHAIN_SERVICE`); expmgr reads them per mint and never writes, logs or sends them anywhere but to
-//! Cloudflare's API. The minted credentials go to the host on stdin (`ssh_host/credentials.rs`).
+//! Cloudflare's API. The minted credentials go to the host on stdin (`ssh_host/credentials.rs`), or to a job on this
+//! machine from `expmgr r2-credentials` (`jobs/stream.rs`).
 //!
 //! Setup (once): an R2 API token with read access to the bucket (its Access Key ID is the parent), and a Cloudflare
 //! API token that may create temporary credentials; then
@@ -18,6 +19,24 @@ use serde_json::{Value, json};
 pub const KEYCHAIN_SERVICE: &str = "expmgr-r2-mint";
 /// How long minted credentials live (Cloudflare allows up to 7 days); renewed at half of it
 pub const TTL_SECONDS: u64 = 6 * 3600;
+
+/// The AWS profile that reads minted credentials
+pub const PROFILE: &str = "expmgr-r2";
+
+/// The AWS config file with that profile: `process` prints the credentials (`Minted::process_json`)
+pub fn profile(process: &str, endpoint: &str) -> String {
+    format!("[profile {PROFILE}]\ncredential_process = {process}\nendpoint_url = {endpoint}\nregion = auto\n")
+}
+
+/// The variables that select that profile in `config_file` (no secret)
+pub fn profile_env(config_file: String) -> Vec<(String, String)> {
+    vec![
+        ("AWS_CONFIG_FILE".into(), config_file),
+        ("AWS_PROFILE".into(), PROFILE.into()),
+        // No other key of the machine's own files may take precedence
+        ("AWS_SHARED_CREDENTIALS_FILE".into(), "/dev/null".into()),
+    ]
+}
 
 /// A bucket prefix that a training reads: `s3://bucket/prefix` of its stream root
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +108,12 @@ impl Minter {
         // A minute short of the real end, so that a client renews before Cloudflare refuses them
         let expires = started + TTL_SECONDS as f64 - 60.0;
         let process = json!({"Version": 1, "AccessKeyId": id, "SecretAccessKey": secret, "SessionToken": session, "Expiration": iso_utc(expires)});
-        Ok(Minted { process_json: process.to_string(), endpoint: format!("https://{account}.r2.cloudflarestorage.com"), expires })
+        Ok(Minted { process_json: process.to_string(), endpoint: endpoint(&account), expires })
+    }
+
+    /// The S3 endpoint of the account
+    pub async fn endpoint(&self) -> Result<String> {
+        Ok(endpoint(&self.keychain().await?.0))
     }
 
     /// The account id, the parent access key id and the API token of the Keychain item
@@ -115,6 +139,10 @@ impl Minter {
         ensure!(out.ok, "`security {}` failed", args[..2].join(" "));
         Ok(out.stdout)
     }
+}
+
+fn endpoint(account: &str) -> String {
+    format!("https://{account}.r2.cloudflarestorage.com")
 }
 
 /// POST `body` to Cloudflare with the token: the answer, or an error with Cloudflare's messages (never the token)
