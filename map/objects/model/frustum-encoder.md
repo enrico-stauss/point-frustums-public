@@ -18,7 +18,7 @@ A spherical grid matches how the lidar samples, so a frustum is never half empty
 
 ## Shape
 
-- Config: `discretize` (`n_splits_azi`, `n_splits_pol`, FOVs), `decorate` (per-point features relative to the frustum: `distance_to_mean`, `relative_angle`, `distance_to_mean_local`, `distance_to_min`), `vectorize` (per-point MLP), `symmetrize` (list of `max`/`mean`/`std`), `reduce` (MLP after pooling), optional TFE.
+- Config: `discretize` (`n_splits_azi`, `n_splits_pol`, FOVs), `decorate` (per-point features relative to the frustum: `distance_to_mean`, `relative_angle`, `distance_to_mean_local`, `distance_to_min`), `vectorize` (per-point MLP of the symmetric functions, not built without them), `symmetrize` (list of `max`/`mean`/`std`, empty for the TFE alone), `reduce` (MLP after pooling), optional TFE.
 - Symmetric functions: `symmetrize_max` (scatter `amax` onto a zero init, so negative maxima clip to 0 on `main`), `symmetrize_mean`, `symmetrize_std`.
 - TFE: self attention within each frustum via the segment-attention op, then a cross attention with one learned query per frustum row (`segment_softmax_pooling`).
 
