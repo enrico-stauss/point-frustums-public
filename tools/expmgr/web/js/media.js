@@ -169,9 +169,10 @@ export async function pointcloudsTab(el, e) {
 // Images
 /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
    slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
-   shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
-   epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
-   current one. */
+   shown beside it: the slider drives this experiment, each other run shows its image of the same sample at the same
+   or the closest training progress (by epoch if all shown runs know their steps per epoch, else by step). Without an
+   image of that sample it takes the closest in progress of the same image kind and says "other sample" in the
+   caption. An image is loaded before it replaces the current one. */
 export async function imagesTab(el, e) {
   const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
   const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
@@ -235,10 +236,14 @@ export async function imagesTab(el, e) {
       const k2 = n + 1, l = ofKind(p.list);
       if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
       const target = progressOf(lead, it);
-      const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+      // 1:1 comparison: the same sample at the same or the closest step; without one, the same image kind, else any
+      const same = l.filter((i) => sampleOf(i) === sampleOf(it));
+      const sameKind = l.filter((i) => kindOf(i) === kindOf(it));
+      const pool = same.length ? same : sameKind.length ? sameKind : l;
+      const best = pool.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), pool[0]);
       const unit = byEpoch() ? "epochs" : "steps";
       const off = progressOf(p, best) - target;
-      $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+      $(`#gal-cap${k2}`).textContent = `${same.length ? "" : "other sample · "}${pool.indexOf(best) + 1} / ${pool.length} ${same.length ? "of this sample" : sameKind.length ? "of this kind" : "images"} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
         (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
       put(k2, srcOf(p, best), best.tag);
     });
