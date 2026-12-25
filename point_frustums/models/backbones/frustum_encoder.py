@@ -176,6 +176,7 @@ SYMMETRIC_FUNCTIONS = {
 }
 
 
+# TEMPORARY: see map/temporary.md (the transformer moves to its own file)
 class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
     class FeedForward(nn.Module):
         def __init__(self, n_channels, expansion_factor: int = 4, dropout: float = 0.1):

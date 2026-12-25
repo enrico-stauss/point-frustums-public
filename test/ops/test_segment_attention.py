@@ -191,15 +191,41 @@ def _grid_layout(seed=0):
     return torch.nn.functional.pad(counts[i_unique].cumsum(0), (1, 0)), runs, pairs
 
 
-def test_grid_neighbor_runs_cover_the_cells_around_each_cell_once():
-    """Ensure that the runs of a cell hold the points of its 3x3 cells once each, across the seam and at the edges."""
-    cu_seqlens, runs, pairs = _grid_layout()
-    assert (runs[..., 0] <= runs[..., 1]).all()
-    attended = torch.zeros_like(pairs, dtype=torch.int64)
+def assert_valid_runs(runs, cu_seqlens):
+    """
+    What the backward pass needs of a table of runs: ranges within the points, no point twice in the runs of a segment,
+    and a symmetric relation. Returns which point attends to which [N, N].
+    """
+    n = int(cu_seqlens[-1])
+    assert ((runs[..., 0] >= 0) & (runs[..., 0] <= runs[..., 1]) & (runs[..., 1] <= n)).all(), "invalid range"
+    attended = torch.zeros((n, n), dtype=torch.int64)
     for i, segment in enumerate(segment_ids_from_cu_seqlens(cu_seqlens).tolist()):
         for begin, end in runs[segment].tolist():
             attended[i, begin:end] += 1
-    assert torch.equal(attended, pairs.long())
+    assert (attended <= 1).all(), "overlapping runs"
+    assert torch.equal(attended, attended.T), "asymmetric runs"
+    return attended.bool()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_grid_neighbor_runs_cover_the_cells_around_each_cell_once(seed):
+    """Ensure that the runs of a cell hold the points of its 3x3 cells once each, across the seam and at the edges."""
+    cu_seqlens, runs, pairs = _grid_layout(seed)
+    assert torch.equal(assert_valid_runs(runs, cu_seqlens), pairs)
+
+
+@pytest.mark.parametrize(
+    "runs, message",
+    [
+        ([[[0, 5]], [[2, 5]]], "asymmetric runs"),  # The first segment attends to the second one, but not back
+        ([[[0, 2], [1, 5]], [[0, 5], [5, 5]]], "overlapping runs"),
+        ([[[0, 6]], [[0, 6]]], "invalid range"),
+    ],
+)
+def test_invalid_relations_are_found(runs, message):
+    """Ensure that the check for tables of runs finds those that would give wrong gradients."""
+    with pytest.raises(AssertionError, match=message):
+        assert_valid_runs(torch.tensor(runs), torch.tensor([0, 2, 5]))
 
 
 def test_grid_neighbor_runs_of_degenerate_grids():
