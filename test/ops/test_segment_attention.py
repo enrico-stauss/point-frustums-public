@@ -6,6 +6,7 @@ import torch
 import point_frustums  # noqa: F401  # pylint: disable=unused-import  # loads the C++ extension
 from point_frustums.ops.segment_attention import (
     SegmentAttentionFunction,
+    grid_neighbor_runs,
     segment_attention,
     segment_attention_reference,
     segment_ids_from_cu_seqlens,
@@ -171,6 +172,111 @@ def test_needs_input_grad_partial(device, req):
         assert (t.grad is not None) == r
         if r:
             assert torch.isfinite(t.grad).all()
+
+
+N_ROWS, N_COLUMNS = 5, 7
+
+
+def _grid_layout(seed=0):
+    """Points on a grid with empty cells, the last points at the seam: cu_seqlens, the runs, and the pairs [N, N]."""
+    counts = torch.randint(0, 9, (N_ROWS * N_COLUMNS,), generator=torch.Generator().manual_seed(seed))
+    counts[[0, 9, 10, N_COLUMNS + 6]] = torch.tensor([4, 0, 0, 5])  # Points on both sides of the seam, a gap within
+    counts[2 * N_COLUMNS + 3] = 40
+    i_unique = counts.nonzero()[:, 0]
+    runs = grid_neighbor_runs(i_unique, counts[i_unique], n_columns=N_COLUMNS, n_rows=N_ROWS)
+    cell = torch.repeat_interleave(torch.arange(len(counts)), counts)
+    row, column = cell // N_COLUMNS, cell % N_COLUMNS
+    d_column = (column[:, None] - column[None]).abs()
+    pairs = ((row[:, None] - row[None]).abs() <= 1) & (torch.minimum(d_column, N_COLUMNS - d_column) <= 1)
+    return torch.nn.functional.pad(counts[i_unique].cumsum(0), (1, 0)), runs, pairs
+
+
+def test_grid_neighbor_runs_cover_the_cells_around_each_cell_once():
+    """Ensure that the runs of a cell hold the points of its 3x3 cells once each, across the seam and at the edges."""
+    cu_seqlens, runs, pairs = _grid_layout()
+    assert (runs[..., 0] <= runs[..., 1]).all()
+    attended = torch.zeros_like(pairs, dtype=torch.int64)
+    for i, segment in enumerate(segment_ids_from_cu_seqlens(cu_seqlens).tolist()):
+        for begin, end in runs[segment].tolist():
+            attended[i, begin:end] += 1
+    assert torch.equal(attended, pairs.long())
+
+
+def test_grid_neighbor_runs_of_degenerate_grids():
+    """Ensure that an empty grid gives no runs, a single row only itself, and too few columns are refused."""
+    empty = torch.zeros(0, dtype=torch.int64)
+    assert grid_neighbor_runs(empty, empty, n_columns=7, n_rows=5).shape == (0, 6, 2)
+    runs = grid_neighbor_runs(torch.arange(3), torch.tensor([2, 1, 4]), n_columns=3, n_rows=1)
+    assert torch.equal((runs[..., 1] - runs[..., 0]).sum(1), torch.tensor([7, 7, 7]))
+    with pytest.raises(ValueError, match="at least 3 columns"):
+        grid_neighbor_runs(torch.arange(2), torch.tensor([2, 1]), n_columns=2, n_rows=1)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("head_dim", [4, 16, 64])
+@pytest.mark.parametrize("p_drop", [0.0, 0.3])
+def test_neighbor_runs_match_dense_reference(device, head_dim, p_drop):
+    """Ensure that attention to the neighbor cells and all its gradients equal dense attention with a mask."""
+    cu_seqlens, runs, pairs = _grid_layout()
+    n, scale, seed = len(pairs), 0.25, 1234
+    q, k, v = _inputs(device, n, head_dim=head_dim)
+    segment_ids = segment_ids_from_cu_seqlens(cu_seqlens).to(device)
+    out = SegmentAttentionFunction.apply(
+        q, k, v, segment_ids, cu_seqlens.to(device), scale, p_drop, seed, runs.to(device)
+    )
+    grad_out = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), grad_out)
+
+    q_ref, k_ref, v_ref = (x.detach().cpu().double().requires_grad_() for x in (q, k, v))
+    scores = torch.einsum("ihd,jhd->hij", q_ref, k_ref) * scale
+    p = torch.softmax(scores.masked_fill(~pairs, -torch.inf), dim=-1)
+    if p_drop > 0:
+        h, i, j = torch.meshgrid(torch.arange(q.shape[1]), torch.arange(n), torch.arange(n), indexing="ij")
+        p = p * _dropout_scale(seed, h, i, j, p_drop)
+    ref = torch.einsum("hij,jhd->ihd", p, v_ref)
+    grads_ref = torch.autograd.grad(ref, (q_ref, k_ref, v_ref), grad_out.cpu().double())
+
+    torch.testing.assert_close(out.detach().cpu().double(), ref, atol=1e-5, rtol=1e-5)
+    for grad, grad_ref in zip(grads, grads_ref):
+        torch.testing.assert_close(grad.cpu().double(), grad_ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_runs_of_the_own_segment_equal_the_default(device):
+    """Ensure that a table with only the own segment, padded with empty runs, gives the attention without a table."""
+    cu_seqlens, n = _layout()
+    own = torch.stack((cu_seqlens[:-1], cu_seqlens[1:]), dim=1)
+    empty = torch.zeros_like(own)
+    results = []
+    for runs in (None, torch.stack((empty, own, empty), dim=1)):
+        q, k, v = _inputs(device, n)
+        generator = torch.Generator().manual_seed(3)
+        out = segment_attention(q, k, v, cu_seqlens, dropout_p=0.2, generator=generator, runs=runs)
+        results.append((out, *torch.autograd.grad((out * v.detach()).sum(), (q, k, v))))
+    for default, with_runs in zip(*results, strict=True):
+        torch.testing.assert_close(default, with_runs, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_no_points_with_runs(device):
+    """Ensure that an empty point cloud passes through with an empty table of runs."""
+    q, k, v = _inputs(device, 0)
+    runs = torch.zeros((0, 6, 2), dtype=torch.int64)
+    out = segment_attention(q, k, v, torch.zeros(1, dtype=torch.int64), runs=runs)
+    assert out.shape == (0, 2, 16)
+    assert all(g.shape == (0, 2, 16) for g in torch.autograd.grad(out.sum(), (q, k, v)))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_invalid_runs_are_refused(device):
+    """Ensure that a table of runs for another number of segments, or of another shape or type, is refused."""
+    cu_seqlens, n = _layout([3, 4])
+    q, k, v = (x.detach() for x in _inputs(device, n))
+    segment_ids = segment_ids_from_cu_seqlens(cu_seqlens).to(device)
+    for bad in (torch.zeros((3, 1, 2)).long(), torch.zeros((2, 2)).long(), torch.zeros((2, 1, 3)).long(),
+                torch.zeros((2, 1, 2))):  # fmt: skip
+        with pytest.raises((RuntimeError, ValueError), match="runs must be"):
+            SegmentAttentionFunction.apply(q, k, v, segment_ids, cu_seqlens.to(device), 0.25, 0.0, 0, bad.to(device))
 
 
 def test_segment_attention_csrc_rejects_invalid_inputs():

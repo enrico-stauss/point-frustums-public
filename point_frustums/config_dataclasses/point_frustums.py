@@ -241,6 +241,13 @@ class ConfigTransformerFrustumEncoder:
     # Rotary position encoding of the queries and keys of the self attention (per head, the first 2 x the number of
     # wavelengths channels): the attention between two points depends on their differences along these axes
     rope: list[ConfigRotaryAxis] | None = None
+    # What the points attend to in each encoder block: their own frustum, or also the (up to 8) neighbors around it on
+    # the grid, e.g. [frustum, neighbors, frustum]. None for the own frustum in all blocks
+    attention_scope: list[Literal["frustum", "neighbors"]] | None = None
+    # The rotary position encoding of the "neighbors" blocks. Its axes must mean the same in every frustum, hence
+    # input channels only ("azimuthal", "polar", "radial", "timestamp"), and the azimuthal wavelengths must divide the
+    # full circle (2 pi / n)
+    rope_neighbors: list[ConfigRotaryAxis] | None = None
     # Number of learnable readout queries per polar row in the cross-attention reduction (> 1 preserves multiple
     # depth surfaces per frustum; output dimension is n_queries * n_channels_projection)
     n_queries: int = 1
