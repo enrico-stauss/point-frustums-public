@@ -9,6 +9,8 @@ from point_frustums.analysis.loading import load, load_weights
 
 # pylint: disable=missing-class-docstring
 
+CATEGORIES = {"vehicle": ["moving"], "cycle": ["with_rider"]}
+
 
 class Encoder(torch.nn.Module):
     def __init__(self, width: int = 2, pooling: str = "max"):
@@ -24,9 +26,10 @@ class Model(LightningModule):
 
 
 class Data(LightningDataModule):
-    def __init__(self, num_workers: int = 0):
+    def __init__(self, num_workers: int = 0, categories: dict[str, list[str]] | None = None):
         super().__init__()
         self.num_workers = num_workers
+        self.categories = categories
         self.dataset = SimpleNamespace(annotations="annotations")
 
 
@@ -42,11 +45,11 @@ def fixture_run(tmp_path):
         config = {
             "trainer": {"accelerator": "mps", "callbacks": [{"class_path": "gone.Callback"}]},
             "model": model,
-            "data": {"class_path": f"{__name__}.Data", "init_args": {"num_workers": 4}},
+            "data": {"class_path": f"{__name__}.Data", "init_args": {"num_workers": 4, "categories": CATEGORIES}},
             "ckpt_path": None,
         }
         weights = Model(Encoder(2)).state_dict() if state_dict is None else state_dict
-        (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
         torch.save({"state_dict": weights, "epoch": 3, "global_step": 7}, tmp_path / "last.ckpt")
         return str(tmp_path / "config.yaml"), str(tmp_path / "last.ckpt")
 
@@ -62,6 +65,11 @@ def test_a_run_is_loaded_with_its_weights(run, capsys):
     assert model.encoder.pooling == "mean" and not model.training and model._trainer.current_epoch == 3
     assert model._annotations == "annotations" and dm.num_workers == 1 and checkpoint["global_step"] == 7
     assert "WARNING: the code" not in capsys.readouterr().err
+
+
+def test_the_order_of_the_config_is_kept(run):
+    """Ensure that a mapping of the config keeps its order, by which the attributes are numbered."""
+    assert list(load(*run({"width": 2, "pooling": "max"}))[1].categories) == list(CATEGORIES)
 
 
 def test_a_config_key_the_code_does_not_know_is_named(run):
