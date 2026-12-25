@@ -5,6 +5,9 @@ the set of points of one frustum. It computes the same thing as xFormers `memory
 `BlockDiagonalMask`, or flash attention "varlen". Unlike those, it runs on CPU, CUDA and MPS from one shared
 implementation.
 
+The points of a segment can also attend to a list of **runs**, i.e. ranges of points, instead of their own segment. The
+TFE uses this to let a frustum attend to its 8 neighbors on the grid as well (`attention_scope: neighbors`).
+
 ## Why a custom kernel
 
 The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has 4–9k non-empty frustums with
@@ -30,11 +33,21 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   - One thread per (head, point) row loops over the keys of its segment with an online softmax, as flash attention
     does.
   - It stores only the output and the log-sum-exp (LSE) per row.
+- **Runs** (`runs`, `[S, R, 2]`): the points of segment `s` attend to the points in `[runs[s, r, 0], runs[s, r, 1])`.
+  - As the points are sorted by frustum in row-major order, the three frustums of a row are one run. The 3×3 frustums
+    are three runs, and up to six at the seam in azimuth (`grid_neighbor_runs`). A run may be empty.
+  - Every kernel loops over runs. Without a table, the runs are the pairs of adjacent elements of `cu_seqlens`, so there
+    is one kernel for both cases.
+  - The runs of a segment must not overlap, and the relation must be symmetric. The backward pass of a key looks up the
+    queries that attend to it in the runs of its own segment, so an asymmetric table gives wrong gradients. This is not
+    checked.
 - **Backward:**
   - The probabilities are recomputed from the LSE; the attention matrix is never stored.
   - Two passes without atomics: one thread per query row computes `dQ`, and one thread per key row computes `dK`
     and `dV`.
   - `delta = rowsum(dO * O)` is precomputed.
+  - The CPU computes all three in one pass per segment, which takes about half the time. This needs each segment to
+    write to its own points only, so with runs it uses the two passes.
 - **Dropout** on the attention probabilities uses a counter-based hash of `(seed, head, i, j)`. The backward pass
   reproduces the mask without storing it.
 - **Rows are ordered head-major,** so the threads of a SIMD group or warp mostly belong to the same segment. They
@@ -53,7 +66,9 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
 **Correctness** (`test/ops/test_segment_attention.py`):
 - Forward and all gradients match a dense float64 reference to ~1e-6 on CPU and MPS, including with dropout (the
   mask is reproduced by a Python port of the hash).
-- CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`).
+- CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`), with runs too
+  (2026-12-25, `map/findings/2026-12-25-neighbor-attention-on-t4.md`).
+- MPS: the kernels with runs have not been run yet.
 
 **Performance:**
 - MPS, synthetic layout: 232k points, 7000 segments up to 650 points (Σn² = 22M), H = 2, D = 16.
@@ -68,6 +83,9 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   6–8 GB and ~1.6 s/step for the PointNet-like encoder.
 - CPU: 0.4 s forward, 2.5 s forward + backward for the synthetic layout. The extension is built without OpenMP on
   macOS, so `at::parallel_for` probably runs single-threaded; the CPU path is meant for testing.
+
+- CUDA with runs, T4, on the frustum sizes of real frames at 480×56 (253k points, at most 64 per frustum, D = 16):
+  28 ms forward + backward for the 3×3 frustums (31M pairs) against 8 ms for the own frustum (4.5M pairs).
 
 **Open points:**
 - CUDA, measured on a T4 for the synthetic layout above (D = 16): 2.4 ms forward, 12 ms forward + backward.

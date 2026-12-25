@@ -7,7 +7,8 @@ namespace {
 
 // Single-pass per-(segment, head) backward on CPU: computes dQ, dK and dV together without allocating a delta tensor or
 // recomputing scores, exponentials and dropout masks twice. Each (s, h) owns its disjoint range [start, end) of
-// grad_k/grad_v, so no atomics are needed.
+// grad_k/grad_v, so no atomics are needed. Only for segments that attend to themselves (without runs), where it takes
+// about half the time of the two passes over the rows.
 template <int D>
 void BackwardSegmentCpu(const float *SA_RESTRICT grad_out, const float *SA_RESTRICT q, const float *SA_RESTRICT k,
                         const float *SA_RESTRICT v, const float *SA_RESTRICT out, const float *SA_RESTRICT lse,
@@ -94,7 +95,8 @@ void BackwardSegmentCpu(const float *SA_RESTRICT grad_out, const float *SA_RESTR
 std::tuple<at::Tensor, at::Tensor> SegmentAttentionForwardCpu(const at::Tensor &q, const at::Tensor &k,
                                                               const at::Tensor &v, const at::Tensor &segment_ids,
                                                               const at::Tensor &cu_seqlens, const double scale,
-                                                              const double dropout_p, const int64_t seed) {
+                                                              const double dropout_p, const int64_t seed,
+                                                              const std::optional<at::Tensor> &runs) {
   const int64_t N = q.size(0), H = q.size(1), D = q.size(2);
   at::Tensor out = at::empty_like(q);
   at::Tensor lse = at::empty({N, H}, q.options());
@@ -103,6 +105,8 @@ std::tuple<at::Tensor, at::Tensor> SegmentAttentionForwardCpu(const at::Tensor &
   }
   const float *q_ = q.data_ptr<float>(), *k_ = k.data_ptr<float>(), *v_ = v.data_ptr<float>();
   const int64_t *segment = segment_ids.data_ptr<int64_t>(), *cu = cu_seqlens.data_ptr<int64_t>();
+  const int64_t *runs_ = runs.has_value() ? runs->data_ptr<int64_t>() : cu;
+  const int64_t n_runs = runs.has_value() ? runs->size(1) : 1, run_stride = runs.has_value() ? 2 * n_runs : 1;
   float *out_ = out.data_ptr<float>(), *lse_ = lse.data_ptr<float>();
   const float scale_ = static_cast<float>(scale), p_drop = static_cast<float>(dropout_p);
   const uint32_t seed_ = static_cast<uint32_t>(seed);
@@ -111,7 +115,8 @@ std::tuple<at::Tensor, at::Tensor> SegmentAttentionForwardCpu(const at::Tensor &
       for (int64_t row = begin; row < end; ++row) {
         const int64_t h = row / N, i = row % N;
         const int64_t s = segment[i];
-        segment_attention::ForwardRow<kD>(q_, k_, v_, out_, lse_, i, h, cu[s], cu[s + 1], H, scale_, p_drop, seed_);
+        segment_attention::ForwardRow<kD>(q_, k_, v_, out_, lse_, i, h, runs_ + s * run_stride, n_runs, H, scale_,
+                                          p_drop, seed_);
       }
     });
   });
@@ -122,7 +127,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor>
 SegmentAttentionBackwardCpu(const at::Tensor &grad_out, const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
                             const at::Tensor &out, const at::Tensor &lse, const at::Tensor &segment_ids,
                             const at::Tensor &cu_seqlens, const double scale, const double dropout_p,
-                            const int64_t seed) {
+                            const int64_t seed, const std::optional<at::Tensor> &runs) {
   const int64_t N = q.size(0), H = q.size(1), D = q.size(2);
   at::Tensor grad_q = at::empty_like(q), grad_k = at::empty_like(k), grad_v = at::empty_like(v);
   if (N == 0 || H == 0) {
@@ -136,6 +141,30 @@ SegmentAttentionBackwardCpu(const at::Tensor &grad_out, const at::Tensor &q, con
   float *dq_ = grad_q.data_ptr<float>(), *dk_ = grad_k.data_ptr<float>(), *dv_ = grad_v.data_ptr<float>();
   const float scale_ = static_cast<float>(scale), p_drop = static_cast<float>(dropout_p);
   const uint32_t seed_ = static_cast<uint32_t>(seed);
+  if (runs.has_value()) {
+    // The keys of a segment belong to the queries of several segments: one task per row as on CUDA, without atomics
+    const int64_t *segment = segment_ids.data_ptr<int64_t>(), *runs_ = runs->data_ptr<int64_t>();
+    const int64_t n_runs = runs->size(1);
+    at::Tensor delta = at::empty({N, H}, q.options());
+    float *delta_ = delta.data_ptr<float>();
+    SEGMENT_ATTENTION_DISPATCH_HEAD_DIM(D, [&] {
+      at::parallel_for(0, N * H, 64, [&](int64_t begin, int64_t end) {
+        for (int64_t row = begin; row < end; ++row) {
+          const int64_t h = row / N, i = row % N;
+          segment_attention::BackwardQueryRow<kD>(do_, q_, k_, v_, out_, lse_, delta_, dq_, i, h,
+                                                  runs_ + segment[i] * 2 * n_runs, n_runs, H, scale_, p_drop, seed_);
+        }
+      });
+      at::parallel_for(0, N * H, 64, [&](int64_t begin, int64_t end) {
+        for (int64_t row = begin; row < end; ++row) {
+          const int64_t h = row / N, j = row % N;
+          segment_attention::BackwardKeyValueRow<kD>(do_, q_, k_, v_, lse_, delta_, dk_, dv_, j, h,
+                                                     runs_ + segment[j] * 2 * n_runs, n_runs, H, scale_, p_drop, seed_);
+        }
+      });
+    });
+    return {grad_q, grad_k, grad_v};
+  }
   SEGMENT_ATTENTION_DISPATCH_HEAD_DIM(D, [&] {
     // Frustum grids always produce thousands of small segments (4k-9k), never a single large segment, so S * H tasks
     // saturate CPU cores while letting each task own its [start, end) slice of grad_k/grad_v without atomics.
