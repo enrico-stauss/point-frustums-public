@@ -68,7 +68,7 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   mask is reproduced by a Python port of the hash).
 - CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`), with runs too
   (2026-12-25, `map/findings/2026-12-25-neighbor-attention-on-t4.md`).
-- MPS: the kernels with runs have not been run yet.
+- MPS: the same tests pass, with runs too (2026-12-25).
 
 **Performance:**
 - MPS, synthetic layout: 232k points, 7000 segments up to 650 points (Σn² = 22M), H = 2, D = 16.
@@ -85,7 +85,7 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   macOS, so `at::parallel_for` probably runs single-threaded; the CPU path is meant for testing.
 
 - CUDA with runs, T4, on the frustum sizes of real frames at 480×56 (253k points, at most 64 per frustum, D = 16):
-  28 ms forward + backward for the 3×3 frustums (31M pairs) against 8 ms for the own frustum (4.5M pairs).
+  28 ms forward + backward for the 3×3 frustums (31M pairs) against 8 ms for the own frustum (4.5M pairs). On the Mac (MPS, next to a training) 32 ms against 9 ms.
 
 **Open points:**
 - CUDA, measured on a T4 for the synthetic layout above (D = 16): 2.4 ms forward, 12 ms forward + backward.

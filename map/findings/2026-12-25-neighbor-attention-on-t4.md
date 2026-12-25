@@ -25,18 +25,19 @@ superseded_by:
   - With checkpointing the forward pass runs twice, so a neighbor layer costs about 36 ms.
 - **Whole encoder** (32 channels, 3 blocks, 2 readout queries, checkpointed, batches of 4): 304 ms per frame with `[frustum, neighbors, frustum]` against 269 ms with the own frustum only. The peak memory is 2.50 instead of 2.42 GiB.
 - **Registers (ptxas):** nearly unchanged; at D = 16 64 / 95 / 124 (forward / query / key-value) against 64 / 94 / 127 before.
+- **Metal:** the 20 MPS cases of the same tests pass, and the encoder agrees with the CPU to 3e-4. Forward + backward takes 32 ms with the 3x3 frustums. Within the frustum it takes 9.3–9.7 ms against 9.1–9.4 ms before, so the loop over runs costs about 2–3 % of the kernel there.
 - **Rotary encoding with absolute azimuths:** angles up to 1508 rad in float32 give an error of the relative angle of at most 0.00012 rad on CUDA, the same as on the CPU. The angles don't need to be wrapped.
 
 ## How it was measured
 
 - Runs: Colab T4 through the Colab CLI. No training.
 - Code: branch `tfe-neighbor-attention`, compared with `tfe-multiquery` @ 4c23638a in the same session.
-- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `results-2026-12-25.txt`
+- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `results-2026-12-25.txt`
 
 ## Caveats
 
 - The points per frustum are real, the points themselves random; the times don't depend on the values.
-- One T4. The Metal kernels with runs have not been run.
+- One T4. The MPS times were measured while a training used the same GPU, old and new in turns (3 rounds).
 - This says nothing about the detection quality, which needs a training.
 
 ## Implies
