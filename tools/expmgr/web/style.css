@@ -462,6 +462,22 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 .duel-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; }
 @media (max-width: 900px) { .duel-grid { grid-template-columns: minmax(0, 1fr); } }
 .duel-charts { margin-bottom: 12px; }
+/* The share of each feature level in the predictions of the two runs */
+#d-levels-card { margin-bottom: 12px; }
+.lvl-panels { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px 28px; margin-top: 10px; }
+@media (max-width: 900px) { .lvl-panels { grid-template-columns: minmax(0, 1fr); } }
+.lvl-run { overflow-wrap: anywhere; }
+.lvl-legend { margin: 4px 0 8px; }
+.lvl-run .swatch { margin-left: 0; }
+.legend-row.lvl-legend i { width: 10px; height: 10px; }
+.lvl-row { display: grid; grid-template-columns: 126px minmax(0, 1fr) 46px; align-items: center; gap: 8px; height: 24px; font-size: 12px; }
+.lvl-row .n { text-align: right; font-variant-numeric: tabular-nums; }
+.lvl-name { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lvl-bar { display: flex; gap: 2px; height: 18px; }
+.lvl-bar.few { opacity: .4; }
+.lvl-bar span { flex: 1 1 0; min-width: 0; padding-left: 5px; border-radius: 3px; font-size: 11px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.lvl-bar span:empty { padding: 0; }
+.lvl-groups { margin-top: 8px; }
 svg.battle { width: 100%; max-width: 560px; display: block; margin: 0 auto; }
 svg.battle .cell { stroke: var(--surface); stroke-width: 1.5; cursor: pointer; }
 svg.battle .cell:hover { stroke: var(--ink-2); }

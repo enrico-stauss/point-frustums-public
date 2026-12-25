@@ -388,6 +388,11 @@ eye view: per range ring and direction the net share of objects only one run fin
 box and size, a per-class table, generated observations and the disputed objects, each opening in the 3D viewer with
 both runs' detections.
 
+If a ledger names the feature level of its detections (the optional column `level` of `dets`, an index into `names` of
+the meta key `levels` = `{names, rule}`), the page also shows the predictions by level: the share of each level in the
+matched predictions and the false positives, and per range or class. Which level a prediction comes from is the
+project's to say, since it depends on the architecture; `rule` states it in a few words and is shown next to the bars.
+
 Context probes (on by default) run each frame three more times: *ghost* without the points inside the (enlarged)
 annotated boxes (an object found anyway is detected from its surroundings), *solo* with only those points (the object's
 own points suffice), *void* without any points (the learned prior).
@@ -740,7 +745,7 @@ All under `/api`, JSON unless noted:
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (the worktree to run with)}` → `{job}` |
 | GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}, data (where they read the data of a run that trained from a bucket, else null: {source: "local", root, uri}, {source: "bucket", root, bytes: {split: n}} or {source: null, root, error})}` |
 | GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (the worktree to run with)}` → `{job}` |
-| GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections as columns / delete it |
+| GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections (centres; `level` if the ledger has it) as columns / delete it |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points` | its points (deflate) |
 | GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved) |

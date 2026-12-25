@@ -20,7 +20,7 @@ The thesis contribution is the output encoding in spherical coordinates: center,
 
 - Encoding pairs: `_encode_center`/`_decode_center`, `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity`.
 - Assignment: `_assign_target_index_to_features` builds the problems of all samples in one pass (`_optimal_transport_problems`, with the receptive-field pre-mapping, and the cost in `_assignment_cost`), solves all in one Sinkhorn call and decodes each plan (`_match_transport_plan`); `points_in_box` alternative `_assign_points_in_box`.
-- Losses: `get_losses`, vfl (`point_frustums/models/training/losses.py::vfl`). Detections: `get_detections`, scored with `score_vfl_factor`, then 3D NMS.
+- Losses: `get_losses`, vfl (`point_frustums/models/training/losses.py::vfl`). Detections: `get_detections`, scored with `score_vfl_factor`, then 3D NMS; `level` names the pyramid level of each (`detection_levels`: the names and what they mean; PointPillars: the backbone level that adds most to the class score, `point_frustums/models/point_pillars.py::dominant_level`, outside of the training only).
 - Optimizer: AdamW (wd 0.01) or Muon for the hidden weight matrices (`optimizer`), with OneCycle or warmup (`configure_optimizers`, `_warmup_factor`). OneCycle spans `trainer.estimated_stepping_batches` (per-rank batches under DDP, `accumulate_grad_batches`, `limit_train_batches`, `max_steps`; `test/models/test_ddp_cpu.py`).
 - DDP logging: the validation losses use `sync_dist`; the per-step train logs are written by rank 0 only; the NDS and the assignment counters are torchmetrics, gathered in `compute()`.
 

@@ -2376,6 +2376,10 @@ async fn web_pages_have_no_errors() {
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
+    rusqlite::Connection::open(Path::new(&run).join("ledgers/a.db")).unwrap().execute_batch(
+        r#"ALTER TABLE dets ADD COLUMN level INTEGER; UPDATE dets SET level = k;
+           INSERT INTO meta VALUES ('levels', '{"names": ["l0", "<b>l1</b>"], "rule": "the toy head"}');"#,
+    ).unwrap();
     duel_ledger(&Path::new(&run).join("ledgers/b.db"), &["bus", "car", "bicycle"], &[(1, 1.0, 2.0), (0, 5.0, 5.0), (2, 9.0, 9.0)]);
     // A frame with two named channels and an annotated region (a front-camera dataset): 4 points (x, y, z, intensity,
     // timestamp as from expmgr.pointcloud.encode_points), a target inside the region and a detection outside it
@@ -2492,6 +2496,10 @@ async fn web_pages_have_no_errors() {
     // (either ledger may be A)
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
     assert!(duel.contains(": bicycle") && !duel.contains("same frames"), "{stdout}");
+    // The level each prediction comes from, for the ledger that has levels (the names are text, not HTML)
+    let levels: Vec<_> = stdout.lines().filter(|l| l.contains("duel levels: ")).collect();
+    let shown = |l: &&str| l.contains("the toy head") && l.contains("<b>l1</b>") && l.contains("names no levels") && l.contains("car|l0: 100.0 % (1 of 1)");
+    assert!(levels.len() == 2 && levels.iter().all(shown), "{stdout}");
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");

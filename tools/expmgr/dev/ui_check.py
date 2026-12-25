@@ -211,6 +211,14 @@ TIME_KEPT = """(async () => {
   return 'time view: kept';
 })()"""
 
+# The duel's predictions by level, per class: the rule and the names of each run, and what its bars say
+DUEL_LEVELS = """(() => {
+  document.querySelector('#d-levels-by [data-by=class]').click();
+  const el = document.querySelector('#d-levels');
+  return 'duel levels: ' + el.innerText.replace(/\\s+/g, ' ') + ' | ' +
+    [...el.querySelectorAll('.lvl-bar span')].map((s) => s.title.replace(', ', '|')).join(' | ');
+})()"""
+
 # What the Log tab shows: the log's name in the switch (none without the switch), the note and the text
 LOG_TAB = """(() => {
   const files = document.querySelector('#log-file');
@@ -347,6 +355,8 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+                # The predictions by level, per class, for the caller to check
+                steps.append({"eval": DUEL_LEVELS})
             if label.startswith("log"):
                 steps.append({"eval": LOG_TAB % label})
             if label == "log-preparing":

@@ -7,7 +7,9 @@
 
    Context probes (if the ledgers have them): ghost = the frame without the points inside the annotated boxes
    (found anyway: detected from the surroundings), solo = only the points inside the boxes (own points suffice),
-   void = no points (the learned prior). */
+   void = no points (the learned prior).
+
+   Levels (if a ledger has them): the feature level each prediction comes from, as the project's job wrote it. */
 (function () {
   "use strict";
 
@@ -16,6 +18,7 @@
   const PTS_BINS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, Infinity];
   const SIZE_BINS = [0, 0.75, 1.5, 3, 5, 8, Infinity];
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
+  const LEVELS_HELP = "Which feature level of the model each prediction comes from, for the predictions above the operating thresholds. What 'comes from' means depends on the model and is written next to its name, so compare the two runs with care. Number on the right: predictions; faint: fewer than " + MIN_CELL + ". Follows the filter (class, cell).";
 
   /* The rule a ledger's scores were matched by. Ledgers of schema expmgr.ledger/1 carry none: they were matched by
      nuScenes centre distance (2 m) over their own classes, everywhere around the vehicle */
@@ -53,6 +56,60 @@
     return out;
   }
 
+  /* The predictions of a ledger that reach the operating threshold of their class, with the feature level they come
+     from; null for a ledger without levels */
+  function levelPredictions(L, thresholds) {
+    const d = L.dets;
+    if (!d.level || !L.meta.levels) return null;
+    const out = [];
+    for (let i = 0; i < d.cls.length; i++) {
+      if (d.level[i] === null || !(d.score[i] >= thresholds[d.cls[i]])) continue;
+      const x = d.x[i], y = d.y[i];
+      out.push({ c: d.cls[i], range: Math.hypot(x, y), az: Math.atan2(y, x), level: d.level[i], found: d.obj[i] >= 0 });
+    }
+    return out;
+  }
+
+  /* The levels are ordered: steps of the run's colour from the surface (the first, finest level) towards the ink */
+  function levelStyle(k, n, color) {
+    const t = n > 1 ? k / (n - 1) : 0;
+    const [share, other] = t < 0.5 ? [55 + 60 * t, "--surface"] : [150 - 100 * t, "--ink"];
+    return `background:color-mix(in oklab, ${color} ${Math.round(share)}%, var(${other}));color:var(${t < 0.5 ? "--ink" : "--surface"})`;
+  }
+
+  /* One bar of 100 %: the share of each level in the predictions */
+  function levelBar(label, preds, names, color, esc) {
+    const n = preds.length;
+    const parts = names.map((name, k) => {
+      const count = preds.filter((p) => p.level === k).length, share = (100 * count) / n;
+      const tip = `${label}, ${name}: ${share.toFixed(1)} % (${count} of ${n})`;
+      return count ? `<span style="flex-grow:${count};${levelStyle(k, names.length, color)}" title="${esc(tip)}">${share >= 12 ? Math.round(share) : ""}</span>` : "";
+    });
+    return `<div class="lvl-row"><span class="lvl-name">${esc(label)}</span><div class="lvl-bar${n < MIN_CELL ? " few" : ""}">${parts.join("")}</div><span class="n faint">${n.toLocaleString()}</span></div>`;
+  }
+
+  /* The level bars of a run: the matched predictions and the false positives, then the matched ones per group.
+     `groups`: [label, prediction -> bool] */
+  function levelPanel(L, preds, groups, color, esc) {
+    const head = `<div class="lvl-run"><span class="swatch" style="background:${color}"></span><b>${esc(L.experiment)}</b>`;
+    if (!preds) return `${head}</div><p class="faint small">This ledger names no levels: build it again with code that records them (and a model that has levels).</p>`;
+    const { names, rule } = L.meta.levels;
+    const found = preds.filter((p) => p.found);
+    const bars = (rows) => rows.filter(([, p]) => p.length).map(([label, p]) => levelBar(label, p, names, color, esc)).join("");
+    return `${head} <span class="faint small">${esc(rule)}</span></div>
+      <div class="legend-row small faint lvl-legend">${names.map((name, k) => `<span><i style="${levelStyle(k, names.length, color)}"></i>${esc(name)}</span>`).join("")}</div>
+      ${bars([["matched", found], ["false positives", preds.filter((p) => !p.found)]]) || `<p class="faint small">no predictions in this selection</p>`}
+      <div class="lvl-groups">${bars(groups.map(([label, test]) => [label, found.filter(test)]))}</div>`;
+  }
+
+  /* The name of the level that found object k of a frame ("" if the ledger has none or nothing claimed the object) */
+  function levelOfObject(L, frame, k) {
+    const d = L.dets;
+    if (!d.level || !L.meta.levels) return "";
+    const i = d.frame.findIndex((f, j) => f === frame && d.obj[j] === k);
+    return i < 0 || d.level[i] === null ? "" : L.meta.levels.names[d.level[i]] ?? "";
+  }
+
   function DuelPage(main, query, h) {
     const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError } = h;
     const st = {
@@ -64,6 +121,7 @@
       cls: -1,
       cell: null,
       dots: true,
+      levelsBy: "range",
     };
     let ledgers = [];
     let producer = null; // the job kind that builds ledgers
@@ -388,6 +446,9 @@
           <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span> <button class="ci chart-info" data-help="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." title="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." aria-label="What this shows">i</button></div><div class="chart-host" id="c-size"></div></div>
           ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span> <button class="ci chart-info" data-help="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." title="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." aria-label="What this shows">i</button></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
         </div>
+        ${A.dets.level || B.dets.level ? `<div class="card" id="d-levels-card"><div class="row wrap"><h3 style="margin:0">Predictions by level <button class="ci chart-info" data-help="${LEVELS_HELP}" title="${LEVELS_HELP}" aria-label="What this shows">i</button></h3><span class="grow"></span>
+          <div class="seg" id="d-levels-by"><button title="The matched predictions per distance from the sensor" data-by="range" class="${st.levelsBy === "range" ? "on" : ""}">by range</button><button title="The matched predictions per class" data-by="class" class="${st.levelsBy === "class" ? "on" : ""}">by class</button></div></div>
+          <div class="lvl-panels" id="d-levels"></div></div>` : ""}
         <div class="duel-grid">
           <div class="card">
             <div class="row wrap"><h3 style="margin:0">Disputed objects <button class="ci chart-info" data-help="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." title="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." aria-label="What this shows">i</button></h3><span class="grow"></span>
@@ -408,8 +469,24 @@
         $("#d-who").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
         drawList();
       }));
+      $("#d-levels-by")?.querySelectorAll("button").forEach((b) => (b.onclick = () => {
+        st.levelsBy = b.dataset.by;
+        $("#d-levels-by").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+        drawLevels();
+      }));
       classProbes = hasProbes;
       refreshFiltered();
+    }
+
+    function drawLevels() {
+      const el = $("#d-levels");
+      if (!el) return;
+      const groups = st.levelsBy === "range"
+        ? RANGE_BINS.slice(0, -1).map((lo, i) => [`${lo}–${RANGE_BINS[i + 1]} m`, (p) => p.range >= lo && p.range < RANGE_BINS[i + 1]])
+        : A.meta.classes.map((name, c) => [name.replace(/_/g, " "), (p) => p.c === c]);
+      const selected = (p) => (st.cls < 0 || p.c === st.cls) && (!st.cell || cellOf(p) === st.cell);
+      const panel = (L, thr, col) => `<div>${levelPanel(L, levelPredictions(L, thr)?.filter(selected), groups, col, esc)}</div>`;
+      el.innerHTML = panel(A, D.tA, color(0)) + panel(B, D.tB, color(1));
     }
 
     /* The class table, restricted to the selected battle map cell */
@@ -435,6 +512,7 @@
       drawClasses();
       drawMap();
       drawCharts();
+      drawLevels();
       drawList();
     }
 
@@ -657,7 +735,8 @@
       viewer.update({ minScore: 0, classes: null });
       viewer.focus(r.x, r.y, Math.max(14, Math.min(40, 6 + r.range * 0.4)));
       $("#d-ov").textContent = "";
-      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${r.sA.toFixed(2)} (thr ${D.tA[r.c].toFixed(2)}) · B ${r.sB.toFixed(2)} (thr ${D.tB[r.c].toFixed(2)})` +
+      const score = (L, i, frame, s, t) => `${s.toFixed(2)} (${["thr " + t.toFixed(2), esc(levelOfObject(L, frame, L.objects.k[i]))].filter(Boolean).join(", ")})`;
+      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${score(A, r.i, r.frameA, r.sA, D.tA[r.c])} · B ${score(B, r.j, r.frameB, r.sB, D.tB[r.c])}` +
         (r.gA !== undefined ? ` · ghost ${r.gA ? "A" : ""}${r.gB ? "B" : ""}${!r.gA && !r.gB ? "–" : ""} · solo ${r.oA ? "A" : ""}${r.oB ? "B" : ""}${!r.oA && !r.oB ? "–" : ""}` : "") +
         ` · <span class="mono">${esc(r.sample || "")}</span>`;
     }

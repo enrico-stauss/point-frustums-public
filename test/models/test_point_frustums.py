@@ -72,6 +72,7 @@ def _runtime_mock() -> Mock:
     m._evaluate_receptive_fields = partial(PointFrustums._evaluate_receptive_fields, self=m)
     m.register_buffer = partial(setattr, m)
     m.featuremap_parametrization = PointFrustums._register_featuremap_parametrization(m)
+    PointFrustums._register_featuremap_bounds(m)
     m.feature_vectors_angular_centers = m.feat_center_pol_azi
     m.device = torch.device("cpu")
     m.annotations.n_classes, m.annotations.n_attributes = 3, 2
@@ -289,6 +290,20 @@ class TestPointFrustumsAutograd:
         assert len(detections) == 1 and detections[0]["score"].numel() > 0
         for key, tensor in detections[0].items():
             assert not tensor.requires_grad and tensor.grad_fn is None, f"detection[{key!r}] built autograd graph"
+
+    def test_detections_name_the_level_that_predicted_them(self):
+        """Ensure that a detection's level is the pyramid level of the feature vector it comes from."""
+        m = _runtime_mock()
+        m.predictions = Predictions(score_threshold=0.1, top_k=10, n_detections=10, nms_threshold=1.0)
+        m.n_detections = torch.tensor(10)
+        output = {head: {k: v.detach() for k, v in levels.items()} for head, levels in self._sample_output().items()}
+        for head in ("class", "vfl"):
+            output[head] = {k: torch.full_like(v, -10) for k, v in output[head].items()}
+        # The last feature vector of l0 (index 7) and the first of l1 (index 8), each as a class of its own
+        output["class"]["l0"][0, 0, 1, 3] = 2.0
+        output["class"]["l1"][0, 1, 0, 0] = 1.0
+        detections = PointFrustums.get_detections(m, output=output, ego_velocities=[torch.zeros(3)])[0]
+        assert dict(zip(detections["class"].tolist(), detections["level"].tolist(), strict=True)) == {0: 0, 1: 1}
 
     def test_get_losses_decodes_boxes_without_autograd_and_preserves_loss_gradients(self, monkeypatch):
         """Ensure that get_losses decodes boxes for assignment and IoU without autograd while keeping loss gradients."""

@@ -122,6 +122,42 @@ def test_training_reduces_the_loss_and_detects(seed):
         assert (detections["center"][top][same] - t["center"][j]).norm(dim=-1).min() < 0.3
 
 
+def test_detections_name_the_level_that_adds_most_to_their_score():
+    """Ensure that the parts of the levels add up to the class logits, that a detection's level is the largest part of
+    its anchor, and that a training step does not evaluate levels."""
+    torch.manual_seed(0)
+    m = module().eval()
+    lidar, ego = {"LIDAR_TOP": [torch.randn(200, 8) * 4]}, [torch.zeros(3)]
+    n_up, head = 8, m.model.head
+    with torch.no_grad():
+        x = m.model.backbone(m.model.pillars(lidar["LIDAR_TOP"]))
+        output = m.model(lidar)
+        mean = x.mean(dim=(2, 3), keepdim=True).expand_as(x)
+        # The logits with only one level's features, the others at their mean over the frame
+        background = head(mean)["class"]
+        alone = []
+        for level in range(2):
+            only = mean.clone()
+            only[:, level * n_up : (level + 1) * n_up] = x[:, level * n_up : (level + 1) * n_up]
+            alone.append(head(only)["class"] - background)
+    parts = torch.stack(alone)
+    assert torch.allclose(parts.sum(dim=0) + background, output["class"], atol=1e-4)
+    assert set(output["level"].unique().tolist()) == {0, 1}
+    clear = (parts[0] - parts[1]).abs() > 1e-4
+    assert torch.equal(output["level"][clear], parts.argmax(dim=0)[clear])
+
+    detections = m.get_detections(output, ego)[0]
+    anchors = [
+        int(torch.nonzero((output["class"][0].sigmoid() == s) & (m.anchors_class == c))[0, 0])
+        for s, c in zip(detections["score"], detections["class"], strict=True)
+    ]
+    assert len(anchors) > 0 and detections["level"].tolist() == output["level"][0, anchors].tolist()
+    assert m.detection_levels["names"] == ["l0", "l1"]
+
+    output = m.train().model(lidar)
+    assert "level" not in output and "level" not in m.get_detections(output, ego)[0]
+
+
 @pytest.mark.parametrize("optimizer", ["adamw", "muon"])
 def test_configure_optimizers(optimizer):
     """The optimizer setup shared with PointFrustums works for PointPillars, with AdamW and with Muon; Muon gets the
