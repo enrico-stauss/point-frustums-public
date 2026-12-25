@@ -241,3 +241,6 @@ class ConfigTransformerFrustumEncoder:
     # Rotary position encoding of the queries and keys of the self attention (per head, the first 2 x the number of
     # wavelengths channels): the attention between two points depends on their differences along these axes
     rope: list[ConfigRotaryAxis] | None = None
+    # Number of learnable readout queries per polar row in the cross-attention reduction (> 1 preserves multiple
+    # depth surfaces per frustum; output dimension is n_queries * n_channels_projection)
+    n_queries: int = 1

@@ -208,6 +208,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         qk_norm: bool = True,
         pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
         rope: Sequence[Mapping] | None = None,
+        n_queries: int = 1,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
@@ -249,6 +250,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             point along the axis of the pair; the logit of two points then depends on the differences of their
             positions only. The positions are passed to forward(); only the self attention is rotated (the row queries
             of the cross attention have no position).
+        :param n_queries: The learnable queries per row of the cross attention, each gives n_channels_projection
+            channels. With more than one, each has a learnable depth preference (a bias on the logits, linear in the
+            distance to the closest point of the frustum), so that they can keep surfaces at different depths apart.
         """
         super().__init__()
 
@@ -266,6 +270,11 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.max_points_per_frustum = max_points_per_frustum
         self.forward_expansion = forward_expansion
         self.dropout = dropout
+        assert n_queries >= 1, f"n_queries must be >= 1, got {n_queries}."
+        assert not pooling or n_queries == 1, (
+            f"n_queries: {n_queries} has no effect with pooling: {list(pooling)}; unset one of them."
+        )
+        self.n_queries = n_queries
 
         assert self.n_channels_embedding % self.n_heads == 0, "Embedding dimension not divisible by `n_heads`."
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
@@ -301,6 +310,8 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             self.q_norm_self_attention.append(nn.LayerNorm(self.n_channels_per_head) if qk_norm else nn.Identity())
             self.k_norm_self_attention.append(nn.LayerNorm(self.n_channels_per_head) if qk_norm else nn.Identity())
 
+        # The depth preference of the row queries, only with more than one of them
+        self.query_depth_scale = None
         self.pooling = list(pooling) if pooling else None
         if self.pooling is not None:
             for function in self.pooling:
@@ -311,14 +322,26 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             self.projection_pooling = nn.Linear(self.n_channels_embedding, self.n_channels_projection)
         else:
             self.norm_cross_attention = nn.LayerNorm(self.n_channels_embedding)
-            self.kv_cross_attention = nn.Linear(self.n_channels_embedding, 2 * self.n_channels_projection)
+            self.kv_cross_attention = nn.Linear(
+                self.n_channels_embedding, 2 * self.n_queries * self.n_channels_projection
+            )
             self.q_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
             self.k_norm_cross_attention = nn.LayerNorm(self.n_channels_projection) if qk_norm else nn.Identity()
-            # One learnable query per row of the featuremap (the encoding is azimuth invariant)
-            self.decoder = nn.Parameter(torch.empty(self.n_splits_pol, self.n_channels_projection))
+            # One or more learnable queries per row of the featuremap (azimuth invariant)
+            decoder_shape = (
+                (self.n_splits_pol, self.n_channels_projection)
+                if self.n_queries == 1
+                else (self.n_splits_pol, self.n_queries, self.n_channels_projection)
+            )
+            self.decoder = nn.Parameter(torch.empty(decoder_shape))
             nn.init.normal_(self.decoder, std=0.02)
+            if self.n_queries > 1:
+                # Learnable depth preference per query (breaks symmetry: query 0 prefers near, last prefers far)
+                self.query_depth_scale = nn.Parameter(torch.linspace(-0.5, 0.5, self.n_queries))
             self.ffn_cross_attention = self.FeedForward(
-                self.n_channels_projection, expansion_factor=forward_expansion, dropout=dropout
+                self.n_queries * self.n_channels_projection,
+                expansion_factor=forward_expansion,
+                dropout=dropout,
             )
 
         if zero_init_residual:
@@ -435,19 +458,24 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         i_inv: torch.Tensor,
         counts: torch.Tensor,
         positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        radial_raw: torch.Tensor | None = None,
+        return_radial: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Enrich the pointcloud with the local context and then apply a reduction to the pseudo-image by performing cross
-        attention with the decoder query parameter.
+        attention with the decoder query parameter(s).
         :param pc: The (decorated) pointcloud, sorted by frustum [N, F]
         :param i_unique: The indices of the nonempty frustums [I]
         :param i_inv: The index into i_unique for each point [N]
         :param counts: The number of points per nonempty frustum [I]
         :param positions: The positions of the points along the axes of the rotary encoding [N, A] (required with rope)
-        :return: The featuremap [M, L] (M = n_splits)
+        :param radial_raw: Optional raw spherical radial distance (meters) per point [N]
+        :param return_radial: When True (and pooling is None), also return the attention-weighted radial anchor [M]
+            from query 0 (0.0 for empty frustums)
+        :return: The featuremap [M, K * L], or ([M, K * L], [M]) when return_radial=True
         """
         # For brevity, the comments use:
-        #   N := n_points, I := n_nonempty_frustums, M := n_frustums
+        #   N := n_points, I := n_nonempty_frustums, M := n_frustums, K := n_queries
         #   H := n_heads, D := n_channels_per_head, E := n_channels_embedding, L := n_channels_projection
         if self.fc_pre is not None:
             pc = self.fc_pre(pc)
@@ -455,8 +483,14 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         if pc.shape[0] == 0:
             # No points (e.g. all of them outside the field of view): every frustum gets the features of an empty one
             if self.pooling is not None:
-                return pc.new_zeros((self.n_splits, self.n_channels_projection * len(self.pooling)))
-            return self.ffn_cross_attention(pc.new_zeros((self.n_splits, self.n_channels_projection)))
+                feats = pc.new_zeros((self.n_splits, self.n_channels_projection * len(self.pooling)))
+            else:
+                feats = self.ffn_cross_attention(
+                    pc.new_zeros((self.n_splits, self.n_queries * self.n_channels_projection))
+                )
+            if return_radial:
+                return feats, pc.new_zeros((self.n_splits,))
+            return feats
 
         x, segment_ids = pc, i_inv
         if self.max_points_per_frustum is not None and int(counts.max()) > self.max_points_per_frustum:
@@ -464,6 +498,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             x, segment_ids = pc[point_index], i_inv[point_index]
             counts = counts.clamp(max=self.max_points_per_frustum)
             positions = positions[point_index] if positions is not None else None
+            radial_raw = radial_raw[point_index] if radial_raw is not None else None
         n_points, n_frustums = x.shape[0], counts.shape[0]
         cu_seqlens = torch.nn.functional.pad(torch.cumsum(counts, dim=0), (1, 0))
         dropout_p = self.dropout if self.training else 0.0
@@ -480,15 +515,40 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 x = self._encoder_block(x, cu_seqlens, segment_ids, i_encoder, dropout_p, rotation)
 
         if self.pooling is not None:
-            return self._pool(x, segment_ids=segment_ids, i_unique=i_unique, counts=counts)
+            feats = self._pool(x, segment_ids=segment_ids, i_unique=i_unique, counts=counts)
+            if return_radial:
+                r_anchor = pc.new_zeros((self.n_splits,))
+                if radial_raw is not None:
+                    r_min = radial_raw.new_zeros((n_frustums,)).scatter_reduce(
+                        0, segment_ids, radial_raw, reduce="amin", include_self=False
+                    )
+                    r_anchor[i_unique] = r_min
+                return feats, r_anchor
+            return feats
 
-        # CROSS ATTENTION (THE ROW QUERY ATTENDS TO THE ENRICHED POINTS OF EACH FRUSTUM)
-        # [N, 2L] -> 2 x [N, 1, L]
-        k, v = self.kv_cross_attention(self.norm_cross_attention(x)).reshape(n_points, 2, 1, -1).unbind(1)
-        # The query of each nonempty frustum is the one of its row [I, 1, L]
-        query = self.decoder[torch.div(i_unique, self.n_splits_azi, rounding_mode="floor")][:, None, :]
+        # CROSS ATTENTION (THE ROW QUERIES ATTEND TO THE ENRICHED POINTS OF EACH FRUSTUM)
+        # [N, 2*K*L] -> 2 x [N, K, L]
+        k, v = (
+            self.kv_cross_attention(self.norm_cross_attention(x))
+            .reshape(n_points, 2, self.n_queries, self.n_channels_projection)
+            .unbind(1)
+        )
+        # The query of each nonempty frustum is the one of its row [I, K, L]
+        row_idx = torch.div(i_unique, self.n_splits_azi, rounding_mode="floor")
+        query = self.decoder[row_idx]
+        if self.n_queries == 1:
+            query = query[:, None, :]
+
+        logit_bias = None
+        if self.query_depth_scale is not None and radial_raw is not None:
+            r_min = radial_raw.new_zeros((n_frustums,)).scatter_reduce(
+                0, segment_ids, radial_raw, reduce="amin", include_self=False
+            )
+            r_rel = ((radial_raw - r_min[segment_ids]) / 5.0).clamp(max=10.0).to(k.dtype)
+            logit_bias = r_rel[:, None] * self.query_depth_scale[None, :]
+
         # The normalization applies to the logits only, the residual connection adds the unnormalized query
-        attention = segment_softmax_pooling(
+        pooled = segment_softmax_pooling(
             self.q_norm_cross_attention(query),
             self.k_norm_cross_attention(k),
             v,
@@ -496,12 +556,26 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             n_segments=n_frustums,
             dropout_p=dropout_p,
             training=self.training,
+            logit_bias=logit_bias,
+            return_weights=return_radial,
         )
+        if return_radial:
+            attention, weights = pooled
+        else:
+            attention, weights = pooled, None
 
-        feats = pc.new_zeros((self.n_splits, self.n_channels_projection))
-        feats[i_unique, :] = (attention + query)[:, 0, :]
+        feats = pc.new_zeros((self.n_splits, self.n_queries * self.n_channels_projection))
+        feats[i_unique, :] = (attention + query).reshape(n_frustums, self.n_queries * self.n_channels_projection)
         # Apply feed forward network (norm, fully connected network, residual connection, dropout)
-        return self.ffn_cross_attention(feats)
+        feats = self.ffn_cross_attention(feats)
+        if return_radial:
+            r_anchor = pc.new_zeros((self.n_splits,))
+            if radial_raw is not None and weights is not None:
+                # Differentiable attention-weighted depth of query 0 (foreground query when n_queries > 1)
+                r_hat = weights.new_zeros((n_frustums,)).index_add(0, segment_ids, weights[:, 0] * radial_raw)
+                r_anchor[i_unique] = r_hat
+            return feats, r_anchor
+        return feats
 
 
 def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -694,8 +768,8 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         # Determine how many symmetric functions are applied to the vectorized pointcloud
         n_symmetric_functions = len(self.symmetrize)
         if self.tfe is not None:
-            # The cross attention gives one reduction, the pooling one per symmetric function
-            n_symmetric_functions += len(self.tfe.pooling) if self.tfe.pooling else 1
+            # The cross attention gives one reduction per query, the pooling one per symmetric function
+            n_symmetric_functions += len(self.tfe.pooling) if self.tfe.pooling else self.tfe.n_queries
         stages["squashed"] *= n_symmetric_functions
 
         # Determine the output dimensionality of the dimension reduction
@@ -735,6 +809,28 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         indices, sorting_indices = torch.sort(indices)
         pc = pc[sorting_indices, :]
         return pc, indices
+
+    def _raw_radial(self, pc: torch.Tensor) -> torch.Tensor:
+        """Recover raw spherical radial distance (meters) from unnormalized (x, y, polar)."""
+        r_xy = torch.hypot(pc[:, self.channels_in.index("x")], pc[:, self.channels_in.index("y")])
+        return r_xy / torch.sin(pc[:, self.channels_in.index("polar")]).clamp(min=1e-3)
+
+    @torch.no_grad()
+    def compute_radial_map(self, batch: list[torch.Tensor]) -> torch.Tensor:
+        """Per-frustum minimum raw spherical radial distance (meters), [B, 1, H, W], 0.0 where empty."""
+        batch_size = len(batch)
+        radial_map = batch[0].new_zeros((batch_size, self.discretize.n_splits))
+        for i, pc in enumerate(batch):
+            pc = self.filter_fov(pc)
+            if pc.shape[0] == 0:
+                continue
+            i_frustum = self.get_frustum_index(pc)
+            r_raw = self._raw_radial(pc)
+            frustum_min = pc.new_zeros((self.discretize.n_splits,))
+            radial_map[i] = torch.scatter_reduce(
+                input=frustum_min, dim=0, index=i_frustum, reduce="amin", src=r_raw, include_self=False
+            )
+        return radial_map.view(batch_size, 1, self.discretize.n_splits_pol, self.discretize.n_splits_azi)
 
     def get_frustum_stats(self, indices):
         i_unique, i_inv, counts = indices.unique_consecutive(return_inverse=True, return_counts=True)
@@ -873,7 +969,9 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         counts: torch.Tensor,
         counts_padded: torch.Tensor,
         positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        radial_raw: torch.Tensor | None = None,
+        return_radial: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # If the number of symmetric functions (other than the TFE is nonzero, apply vectorization and symmetric fn
         featuremap = []
         if len(self.symmetrize) > 0:
@@ -888,15 +986,58 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
                     counts_padded=counts_padded,
                 )
             )
+        r_anchor = None
         if self.tfe is not None:
             # Apply the TFE to the pc to enrich points with local context and project to output dimension
-            featuremap.append(self.tfe(pc=pc, i_unique=i_unique, i_inv=i_inv, counts=counts, positions=positions))
+            tfe_out = self.tfe(
+                pc=pc,
+                i_unique=i_unique,
+                i_inv=i_inv,
+                counts=counts,
+                positions=positions,
+                radial_raw=radial_raw,
+                return_radial=return_radial,
+            )
+            if return_radial:
+                tfe_feats, r_anchor = tfe_out
+                featuremap.append(tfe_feats)
+            else:
+                featuremap.append(tfe_out)
 
-        return torch.cat(featuremap, dim=1)
+        squashed = torch.cat(featuremap, dim=1)
+        if return_radial:
+            if r_anchor is None:
+                r_anchor = pc.new_zeros((self.discretize.n_splits,))
+                if radial_raw is not None and radial_raw.numel() > 0:
+                    r_anchor = torch.scatter_reduce(
+                        input=r_anchor, dim=0, index=i_frustum, reduce="amin", src=radial_raw, include_self=False
+                    )
+            return squashed, r_anchor
+        return squashed
+
+    def forward_with_radial(self, batch: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass that also returns the per-frustum radial anchor map [B, 1, H, W] (learned when TFE is used)."""
+        features, radial_maps = self._encode(batch, return_radial=True)
+        radial_map = torch.stack(radial_maps, dim=0).view(
+            len(batch), 1, self.discretize.n_splits_pol, self.discretize.n_splits_azi
+        )
+        return features, radial_map
 
     def forward(self, batch: list[torch.Tensor]) -> torch.Tensor:
+        return self._encode(batch, return_radial=False)[0]
+
+    def _encode(self, batch: list[torch.Tensor], return_radial: bool) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """
+        Encode every point cloud of the batch to the pseudo image.
+        :param batch:
+        :param return_radial: Whether to compute the radial anchors
+        :return: The features [B, F, H, W] and the radial anchors, one [H * W] per point cloud (none if not requested)
+        """
         batch_size = len(batch)
         features = batch[0].new_empty((batch_size, self.discretize.n_splits, self.n_channels["squashed"]))
+        radial_maps = []
+        needs_radial = return_radial or (self.tfe is not None and self.tfe.query_depth_scale is not None)
+        needs_radial = needs_radial and all(c in self.channels_in for c in ("x", "y", "polar"))
 
         for i, pc in enumerate(batch):
             pc = self.filter_fov(pc)
@@ -914,9 +1055,22 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             # Squash irregular number of points to regular array by applying symmetric function
             # PyTorch automatically assigns tensors C-contiguous which matches the creation of the global index
             positions = self.rope_positions(pc, i_frustum) if self.tfe is not None and self.tfe.rope_axes else None
-            features[i, :, :] = self.vectorize_and_squash(
-                decorated, i_frustum, i_unique, i_inv, counts, counts_padded, positions=positions
+            radial_raw = self._raw_radial(pc) if needs_radial and pc.shape[0] > 0 else None
+            squashed = self.vectorize_and_squash(
+                decorated,
+                i_frustum,
+                i_unique,
+                i_inv,
+                counts,
+                counts_padded,
+                positions=positions,
+                radial_raw=radial_raw,
+                return_radial=return_radial,
             )
+            if return_radial:
+                squashed, radial_map = squashed
+                radial_maps.append(radial_map)
+            features[i, :, :] = squashed
 
         # Apply dimension reduction to the featuremap
         features = self.ffn_reduce(features)
@@ -927,4 +1081,4 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             self.discretize.n_splits_pol,
             self.discretize.n_splits_azi,
         )
-        return features
+        return features, radial_maps
