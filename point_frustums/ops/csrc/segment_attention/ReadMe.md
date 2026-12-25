@@ -39,8 +39,8 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   - Every kernel loops over runs. Without a table, the runs are the pairs of adjacent elements of `cu_seqlens`, so there
     is one kernel for both cases.
   - The runs of a segment must not overlap, and the relation must be symmetric. The backward pass of a key looks up the
-    queries that attend to it in the runs of its own segment, so an asymmetric table gives wrong gradients. This is not
-    checked.
+    queries that attend to it in the runs of its own segment, so an asymmetric table gives wrong gradients. The kernels
+    don't check this; `assert_valid_runs` in `test/ops/test_segment_attention.py` does, for the test of a new table.
 - **Backward:**
   - The probabilities are recomputed from the LSE; the attention matrix is never stored.
   - Two passes without atomics: one thread per query row computes `dQ`, and one thread per key row computes `dK`

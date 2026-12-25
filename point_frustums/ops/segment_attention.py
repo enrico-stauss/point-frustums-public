@@ -44,8 +44,6 @@ class SegmentAttentionFunction(torch.autograd.Function):  # pylint: disable=abst
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):  # pylint: disable=arguments-differ
-        if not any(ctx.needs_input_grad[:3]):
-            return (None,) * 9
         q, k, v, out, lse, segment_ids, cu_seqlens, runs = ctx.saved_tensors
         grad_q, grad_k, grad_v = _backward(
             grad_out.contiguous(), q, k, v, out, lse, segment_ids, cu_seqlens, *ctx.hyper, runs
@@ -123,7 +121,9 @@ def segment_attention(  # pylint: disable=too-many-arguments
     :param generator: Used to draw the seed of the dropout mask
     :param runs: The ranges [begin, end) of points that the points of each segment attend to [S, R, 2], e.g. from
         grid_neighbor_runs. The runs of a segment must not overlap, and the relation must be symmetric (if a segment
-        attends to another one, then also the other way round), else the gradients are wrong; this is not checked.
+        attends to another one, then also the other way round), else the gradients are wrong. This is not checked here, as
+        it would cost time in every layer: test a new source of runs with assert_valid_runs of
+        test/ops/test_segment_attention.py.
     :return: [N, H, D]
     """
     if scale is None:
