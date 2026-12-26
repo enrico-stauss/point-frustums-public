@@ -128,6 +128,22 @@ def test_neighbor_blocks_encode_positions_across_frustums():
     assert not torch.allclose(moved[i_unique], out[i_unique], atol=1e-3)
 
 
+def test_neighbor_blocks_alone_need_no_frame_of_the_frustum():
+    """Ensure that without a 'frustum' block nothing is computed for one, neither its rotation nor its frame (x, y)."""
+    encoder = make_encoder(scope=["neighbors"] * 3, rope=None)
+    pc = random_point_cloud()
+    rotation, scopes = encoder.tfe._rotation, []
+    encoder.tfe._rotation = lambda scope, *args: scopes.append(scope) or rotation(scope, *args)
+    assert torch.isfinite(encoder([pc])).all()
+    assert scopes == ["neighbors"]
+
+    positions = encoder.rope_positions(pc, encoder.get_frustum_index(pc), ROPE_NEIGHBORS)
+    encoder.channels_in = encoder.channels_in[2:]
+    without_xy = pc[:, 2:]
+    i_frustum = encoder.get_frustum_index(without_xy)
+    assert torch.equal(encoder.rope_positions(without_xy, i_frustum, ROPE_NEIGHBORS), positions)
+
+
 def test_checkpointing_and_point_cap_give_the_same_gradients():
     """Ensure that recomputing the blocks repeats the mixed scopes, with a point cap, dropout and an empty cloud."""
     batch = [random_point_cloud(600), random_point_cloud(0)]
@@ -161,9 +177,11 @@ def test_scopes_keep_the_parameters_and_the_default():
     "kwargs, message",
     [
         ({"scope": ["frustum", "neighbors"]}, "for each of the 3 encoder blocks"),
+        ({"scope": []}, "for each of the 3 encoder blocks"),
         ({"scope": ["frustum", "grid", "frustum"]}, "must name 'frustum' or 'neighbors'"),
         ({"rope_neighbors": None}, "set rope_neighbors"),
         ({"scope": None}, "rope_neighbors has no effect"),
+        ({"scope": ["neighbors"] * 3}, "rope has no effect"),
         ({"rope_neighbors": ROPE}, "cannot use longitudinal"),
         ({"rope_neighbors": [ConfigRotaryAxis(axis="azimuthal", wavelengths=[0.01309])]}, "use 0.0130899694"),
         ({"rope_neighbors": [ConfigRotaryAxis(axis="range", wavelengths=[1.0])]}, "Invalid rotary axis range"),

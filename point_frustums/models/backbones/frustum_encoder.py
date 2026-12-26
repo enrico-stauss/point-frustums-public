@@ -290,7 +290,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
 
-        self.attention_scope = list(attention_scope) if attention_scope else ["frustum"] * self.n_encoders
+        self.attention_scope = ["frustum"] * self.n_encoders if attention_scope is None else list(attention_scope)
         self._check_attention_scope(rope, rope_neighbors)
 
         # Rotary position encoding: the frequency and the axis of each rotation pair
@@ -373,6 +373,10 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         assert len(self.attention_scope) == self.n_encoders and {*self.attention_scope} <= {"frustum", "neighbors"}, (
             f"attention_scope must name 'frustum' or 'neighbors' for each of the {self.n_encoders} encoder blocks, got "
             f"{self.attention_scope}."
+        )
+        assert not rope or "frustum" in self.attention_scope, (
+            "rope has no effect without a 'frustum' block in attention_scope: unset it (the 'neighbors' blocks use "
+            "rope_neighbors)."
         )
         if "neighbors" not in self.attention_scope:
             assert not rope_neighbors, "rope_neighbors has no effect without a 'neighbors' block in attention_scope."
@@ -562,7 +566,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         cu_seqlens = torch.nn.functional.pad(torch.cumsum(counts, dim=0), (1, 0))
         dropout_p = self.dropout if self.training else 0.0
         # The rotation and the runs of the blocks of each scope (without runs, the points attend to their own frustum)
-        per_scope = {"frustum": (self._rotation("frustum", positions, cu_seqlens[:-1][segment_ids]), None)}
+        per_scope = {}
+        if "frustum" in self.attention_scope:
+            per_scope["frustum"] = (self._rotation("frustum", positions, cu_seqlens[:-1][segment_ids]), None)
         if "neighbors" in self.attention_scope:
             per_scope["neighbors"] = (
                 self._rotation("neighbors", positions_neighbors, None),
@@ -917,10 +923,11 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         """
         if not axes:
             return None
-        i_azi = torch.remainder(i_frustum, self.discretize.n_splits_azi)
-        azimuth = self.discretize.fov_azi[0] + (i_azi.to(pc.dtype) + 0.5) * self.discretize.delta_azi
-        cos, sin = torch.cos(azimuth), torch.sin(azimuth)
-        x, y = pc[:, self.channels_in.index("x")], pc[:, self.channels_in.index("y")]
+        if any(axis.axis in ("longitudinal", "lateral") for axis in axes):
+            i_azi = torch.remainder(i_frustum, self.discretize.n_splits_azi)
+            azimuth = self.discretize.fov_azi[0] + (i_azi.to(pc.dtype) + 0.5) * self.discretize.delta_azi
+            cos, sin = torch.cos(azimuth), torch.sin(azimuth)
+            x, y = pc[:, self.channels_in.index("x")], pc[:, self.channels_in.index("y")]
         columns = []
         for axis in axes:
             if axis.axis == "longitudinal":
