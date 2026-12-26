@@ -97,7 +97,8 @@ def load(
         augmentations["train"] = augmentations["val"]
     init_args["num_workers"] = 1
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fp:
-        yaml.safe_dump(config, fp)
+        # The order of some keys counts (`category_to_attributes` numbers the attributes)
+        yaml.safe_dump(config, fp, sort_keys=False)
         path = fp.name
     argv, sys.argv = sys.argv, sys.argv[:1]
     try:

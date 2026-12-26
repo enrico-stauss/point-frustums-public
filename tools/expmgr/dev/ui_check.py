@@ -211,6 +211,23 @@ TIME_KEPT = """(async () => {
   return 'time view: kept';
 })()"""
 
+# The duel's predictions by level: what the cells of the grids say, then a click on a cell: the numbers it shows, the
+# filter of the page and the battle map cells it marks; a second click clears it (none if neither ledger has levels)
+DUEL_LEVELS = """(() => {
+  const cell = () => document.querySelector('#d-levels .lvl-cell:not(.none)');
+  if (!cell()) return 'duel levels: none';
+  const el = document.querySelector('#d-levels');
+  const cells = [...el.querySelectorAll('.lvl-cell:not(.none)')].map((b) => b.title).join(' | ');
+  const top = el.getBoundingClientRect().top;
+  cell().click();
+  const moved = Math.abs(el.getBoundingClientRect().top - top) > 1 ? 'moved' : 'in place';
+  const filter = document.querySelector('#d-filter').innerText;
+  const marked = document.querySelectorAll('svg.battle .cell.sel').length;
+  const numbers = el.innerText.replace(/\\s+/g, ' ');
+  cell().click();
+  return ['duel levels: ' + cells, numbers, filter, 'marked ' + marked, moved, 'then ' + document.querySelector('#d-filter').innerText].join(' | ');
+})()"""
+
 # What the Log tab shows: the log's name in the switch (none without the switch), the note and the text
 LOG_TAB = """(() => {
   const files = document.querySelector('#log-file');
@@ -311,7 +328,7 @@ def main() -> int:
     ledgers = call("/ledgers")
     if len(ledgers) >= 2:
         a, b = (urllib.parse.quote(f"{led['experiment']}|{led['file']}", safe="") for led in ledgers[:2])
-        pages += [("duel", f"#/duel?a={a}&b={b}")]
+        pages += [("duel", f"#/duel?a={a}&b={b}"), ("duel-same", f"#/duel?a={b}&b={b}")]
     steps = []
     for device in ("phone", "desktop"):
         steps.append({"device": device})
@@ -347,6 +364,9 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+            if label.startswith("duel"):
+                # The predictions by level, for the caller to check
+                steps.append({"eval": DUEL_LEVELS})
             if label.startswith("log"):
                 steps.append({"eval": LOG_TAB % label})
             if label == "log-preparing":

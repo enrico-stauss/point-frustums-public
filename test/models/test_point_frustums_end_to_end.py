@@ -292,7 +292,7 @@ def test_detections_of_an_untrained_model(threshold):
     n = module.predictions.n_detections if threshold == 0 else 0
     for sample in detections:
         shapes = {"score": (n,), "class": (n,), "attribute": (n,), "center": (n, 3), "wlh": (n, 3)}
-        shapes |= {"orientation": (n, 3, 3), "velocity": (n, 2)}
+        shapes |= {"orientation": (n, 3, 3), "velocity": (n, 2), "level": (n,)}
         assert {key: tuple(value.shape) for key, value in sample.items()} == shapes
         assert all(value.isfinite().all() for value in sample.values())
         assert ((sample["score"] > 0) & (sample["score"] < 1)).all()

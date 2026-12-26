@@ -1,6 +1,6 @@
 from abc import ABCMeta, abstractmethod
 from collections.abc import MutableMapping
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 from pytorch_lightning import LightningModule
@@ -20,6 +20,14 @@ class Detection3DRuntime(LightningModule, metaclass=ABCMeta):
         """
         super().__init__(*args, **kwargs)
         self.model = model
+
+    @property
+    def detection_levels(self) -> Optional[dict[Literal["names", "rule"], list[str] | str]]:
+        """
+        The feature levels that the `level` of a detection counts through (`names`) and what it means for a detection to
+        come from one of them (`rule`, this depends on the architecture), None if the detections have no `level`
+        """
+        return None
 
     def forward(  # pylint: disable=arguments-differ
         self,

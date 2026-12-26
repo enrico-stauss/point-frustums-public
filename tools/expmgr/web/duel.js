@@ -7,7 +7,9 @@
 
    Context probes (if the ledgers have them): ghost = the frame without the points inside the annotated boxes
    (found anyway: detected from the surroundings), solo = only the points inside the boxes (own points suffice),
-   void = no points (the learned prior). */
+   void = no points (the learned prior).
+
+   Levels (if a ledger has them): the feature level each prediction comes from (levels.js). */
 (function () {
   "use strict";
 
@@ -16,6 +18,7 @@
   const PTS_BINS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, Infinity];
   const SIZE_BINS = [0, 0.75, 1.5, 3, 5, 8, Infinity];
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
+  const LEVELS_HELP = "The feature level of the model that most of the found objects of a class come from, per distance: the same label along a row means that the distance does not matter. What 'comes from' means depends on the model and is written next to its name, so compare the two runs with care. Click a cell, a class or a distance to see its numbers and to filter the whole duel to it; click it again to clear. The grid itself always shows everything, at the operating thresholds.";
 
   /* The rule a ledger's scores were matched by. Ledgers of schema expmgr.ledger/1 carry none: they were matched by
      nuScenes centre distance (2 m) over their own classes, everywhere around the vehicle */
@@ -63,7 +66,7 @@
       fixed: +(query.get("t") || 0.3),
       who: "B",
       cls: -1,
-      cell: null,
+      cell: null, // a battle map cell "ring|sector", or a whole ring "ring|*"
       dots: true,
     };
     let ledgers = [];
@@ -166,7 +169,7 @@
         rows.push(r);
       }
       const scenes = new Map(A.frames.idx.map((idx, i) => [idx, A.frames.scene[i]]));
-      return { rows, tA, tB, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
+      return { rows, tA, tB, shared, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
     }
 
     function stats(rows) {
@@ -191,8 +194,23 @@
       return ri < 0 ? null : `${ri}|${si}`;
     }
 
-    function selectedRows() {
-      return D.rows.filter((r) => (st.cls < 0 || r.c === st.cls) && (!st.cell || cellOf(r) === st.cell));
+    /* Whether the selected cell or ring covers a cell of the battle map */
+    const covers = (cell) => Boolean(cell) && (cell === st.cell || `${cell.split("|")[0]}|*` === st.cell);
+    const inCell = (r) => !st.cell || covers(cellOf(r));
+    const selected = (r) => (st.cls < 0 || r.c === st.cls) && inCell(r);
+    const selectedRows = () => D.rows.filter(selected);
+
+    const className = (c) => A.meta.classes[c].replace(/_/g, " ");
+    const ringLabel = (ring) => `${RANGE_BINS[ring]}–${RANGE_BINS[ring + 1]}`;
+    /* What the page is filtered to ("": nothing) */
+    const filterLabel = () => [st.cls >= 0 && className(st.cls), st.cell && cellLabel(st.cell)].filter(Boolean).join(" · ");
+
+    /* Filter the page to a class (-1: all) and a cell or ring (null: all); the filter it already has is cleared */
+    function toggleFilter(cls, cell) {
+      const same = st.cls === cls && st.cell === cell;
+      st.cls = same ? -1 : cls;
+      st.cell = same ? null : cell;
+      refreshFiltered();
     }
 
     // --- page -----------------------------------------------------------------------------------------------------------
@@ -394,6 +412,9 @@
           <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span> <button class="ci chart-info" data-help="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." title="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." aria-label="What this shows">i</button></div><div class="chart-host" id="c-size"></div></div>
           ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span> <button class="ci chart-info" data-help="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." title="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." aria-label="What this shows">i</button></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
         </div>
+        ${Levels.has(A) || Levels.has(B) ? `<div class="card" id="d-levels-card"><div class="row wrap"><h3 style="margin:0">Predictions by level <button class="ci chart-info" data-help="${LEVELS_HELP}" title="${LEVELS_HELP}" aria-label="What this shows">i</button></h3></div>
+          <p class="faint small">The level that finds most of a class at a distance. Click a cell, a class or a distance for its numbers and to filter the whole duel to it.</p>
+          <div class="lvl-panels" id="d-levels"></div></div>` : ""}
         <div class="duel-grid">
           <div class="card">
             <div class="row wrap"><h3 style="margin:0">Disputed objects <button class="ci chart-info" data-help="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." title="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." aria-label="What this shows">i</button></h3><span class="grow"></span>
@@ -418,6 +439,47 @@
       refreshFiltered();
     }
 
+    function drawLevels() {
+      const el = $("#d-levels");
+      if (!el) return;
+      const view = {
+        classes: classesBySize().map((c) => [c, className(c)]),
+        rings: RANGE_BINS.slice(0, -1).map((_, ring) => ringLabel(ring)),
+        cls: st.cls,
+        ring: st.cell ? +st.cell.split("|")[0] : -1,
+        label: filterLabel(),
+        selected,
+      };
+      // Only the classes both have, as everywhere in the duel
+      const preds = (L, thr) => Levels.predictions(L, thr)?.filter((p) => D.shared.has(p.c))
+        .map((p) => ({ ...p, ring: binIndex(RANGE_BINS, p.range) }));
+      const panel = (L, thr, col) => `<div>${Levels.panel(L, preds(L, thr), view, col, esc)}</div>`;
+      el.innerHTML = panel(A, D.tA, color(0)) + panel(B, D.tB, color(1));
+      el.querySelectorAll(".lvl-grid button").forEach((b) => (b.onclick = () => {
+        const { c, ring } = b.dataset;
+        keepInPlace(el, () => toggleFilter(+c, +ring < 0 ? null : `${ring}|*`));
+      }));
+      el.querySelectorAll("[data-clear]").forEach((a) => (a.onclick = () => keepInPlace(el, () => toggleFilter(st.cls, st.cell))));
+    }
+
+    /* The classes both ledgers have objects of, the smallest first */
+    function classesBySize() {
+      const sizes = new Map(); // class -> [sum, count]
+      for (const r of D.rows) {
+        const [sum, n] = sizes.get(r.c) || [0, 0];
+        sizes.set(r.c, [sum + r.size, n + 1]);
+      }
+      const mean = (c) => sizes.get(c)[0] / sizes.get(c)[1];
+      return [...sizes.keys()].sort((a, b) => mean(a) - mean(b));
+    }
+
+    /* Redraw without moving `el` on the screen: what is above it (the class table) changes its height with the filter */
+    function keepInPlace(el, redraw) {
+      const top = el.getBoundingClientRect().top;
+      redraw();
+      window.scrollBy(0, el.getBoundingClientRect().top - top);
+    }
+
     /* The class table, restricted to the selected battle map cell */
     function drawClasses() {
       $("#d-class-rows").innerHTML = classRows(A.meta.classes, classProbes);
@@ -432,15 +494,14 @@
     }
 
     function refreshFiltered() {
-      const parts = [];
-      if (st.cls >= 0) parts.push(A.meta.classes[st.cls]);
-      if (st.cell) parts.push(cellLabel(st.cell));
-      $("#d-filter").innerHTML = parts.length ? `filter: ${esc(parts.join(" · "))} <a href="javascript:void 0" id="d-clear">clear</a>` : "all objects";
+      const filter = filterLabel();
+      $("#d-filter").innerHTML = filter ? `filter: ${esc(filter)} <a href="javascript:void 0" id="d-clear">clear</a>` : "all objects";
       const clear = $("#d-clear");
-      if (clear) clear.onclick = () => { st.cls = -1; st.cell = null; refreshFiltered(); };
+      if (clear) clear.onclick = () => toggleFilter(st.cls, st.cell);
       drawClasses();
       drawMap();
       drawCharts();
+      drawLevels();
       drawList();
     }
 
@@ -451,7 +512,7 @@
     function classRows(classes, hasProbes) {
       const out = [];
       classes.forEach((name, c) => {
-        const rows = D.rows.filter((r) => r.c === c && (!st.cell || cellOf(r) === st.cell));
+        const rows = D.rows.filter((r) => r.c === c && inCell(r));
         if (!rows.length) return;
         const s = stats(rows);
         const d = s.rB - s.rA;
@@ -502,11 +563,12 @@
     }
 
     function cellLabel(cell) {
-      const [ri, si] = cell.split("|").map(Number);
+      const [ri, si] = cell.split("|").map(Number); // the sector of a whole ring: NaN
+      if (isNaN(si)) return `${ringLabel(ri)} m`;
       const az = Math.round((si * 360) / SECTORS);
       const deg = az > 180 ? az - 360 : az;
       const names = ["front", "front-left", "left", "rear-left", "rear", "rear-right", "right", "front-right"];
-      return `${RANGE_BINS[ri]}–${RANGE_BINS[ri + 1]} m, ${names[Math.round(((deg + 360) % 360) / 45) % 8]} (${deg}°)`;
+      return `${ringLabel(ri)} m, ${names[Math.round(((deg + 360) % 360) / 45) % 8]} (${deg}°)`;
     }
 
     // The battle map: polar cells around the sensor, x forward = up, y left = left
@@ -527,7 +589,8 @@
       }
       const dA = 2 * Math.PI / SECTORS;
       const paths = [];
-      for (const [k, v] of cells) {
+      // The selected cells last: the edges of their neighbours would cover their outline
+      for (const [k, v] of [...cells].sort(([a], [b]) => covers(a) - covers(b))) {
         const [ri, si] = k.split("|").map(Number);
         const r0 = RANGE_BINS[ri], r1 = Math.min(R, RANGE_BINS[ri + 1]);
         const a0 = si * dA - dA / 2, a1 = a0 + dA;
@@ -539,7 +602,7 @@
         const faint = v.n < MIN_CELL;
         const d = `M${x0},${y0} L${x1},${y1} A${r1 * scale},${r1 * scale} 0 0 0 ${x2},${y2} L${x3},${y3} ${r0 > 0 ? `A${r0 * scale},${r0 * scale} 0 0 1 ${x0},${y0}` : ""} Z`;
         const tip = `${cellLabel(k)}: ${v.n} objects · A ${pct(v.a / v.n, 0)} · B ${pct(v.b / v.n, 0)} · only A ${v.onlyA} · only B ${v.onlyB}`;
-        paths.push(`<path d="${d}" data-k="${k}" class="cell${st.cell === k ? " sel" : ""}" style="fill:${fill};opacity:${faint ? 0.35 : 1}"><title>${esc(tip)}</title></path>`);
+        paths.push(`<path d="${d}" data-k="${k}" class="cell${covers(k) ? " sel" : ""}" style="fill:${fill};opacity:${faint ? 0.35 : 1}"><title>${esc(tip)}</title></path>`);
       }
       const rings = RANGE_BINS.slice(1).map((r) => `<circle cx="${c0}" cy="${c0}" r="${r * scale}" class="ring"/><text x="${c0 + 3}" y="${c0 - r * scale + 11}" class="rl">${r} m</text>`).join("");
       let dots = "";
@@ -664,7 +727,8 @@
       viewer.update({ minScore: 0, classes: null });
       viewer.focus(r.x, r.y, Math.max(14, Math.min(40, 6 + r.range * 0.4)));
       $("#d-ov").textContent = "";
-      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${r.sA.toFixed(2)} (thr ${D.tA[r.c].toFixed(2)}) · B ${r.sB.toFixed(2)} (thr ${D.tB[r.c].toFixed(2)})` +
+      const score = (L, i, frame, s, t) => `${s.toFixed(2)} (${["thr " + t.toFixed(2), esc(Levels.ofObject(L, frame, L.objects.k[i]))].filter(Boolean).join(", ")})`;
+      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${score(A, r.i, r.frameA, r.sA, D.tA[r.c])} · B ${score(B, r.j, r.frameB, r.sB, D.tB[r.c])}` +
         (r.gA !== undefined ? ` · ghost ${r.gA ? "A" : ""}${r.gB ? "B" : ""}${!r.gA && !r.gB ? "–" : ""} · solo ${r.oA ? "A" : ""}${r.oB ? "B" : ""}${!r.oA && !r.oB ? "–" : ""}` : "") +
         ` · <span class="mono">${esc(r.sample || "")}</span>`;
     }

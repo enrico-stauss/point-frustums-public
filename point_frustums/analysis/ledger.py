@@ -25,16 +25,17 @@ without points) logs a warning and leaves its scores empty (NULL); the ledger co
 the frames per probe.
 
 The ledger is a SQLite file:
-- meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, probes, dataset, evaluation,
-  created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
+- meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, levels, probes, dataset,
+  evaluation, created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
   ledgers may order them differently). `dataset` = {id, stream, fingerprint} names the data the frames come from;
   `evaluation` = {rule, max_distance_m, classes, class_map, region} the rule the scores were matched by. Two ledgers are
   comparable if their dataset, split, frame count and evaluation agree (schema expmgr.ledger/2; ledgers without these
   keys are expmgr.ledger/1, matched by the same rule on nuScenes). expmgr adds `code` = {worktree, version} when the job
-  ends.
+  ends. `levels` = {names, rule}: the feature levels that `dets.level` counts through and what it means that a detection
+  comes from one, as the model states it (`detection_levels`); null, like every `level`, for a model without levels.
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
 - objects(frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, det, score_ghost, score_solo, score_void)
-- dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj): obj = the claimed object's k, -1 for a false positive
+- dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj, level): obj = the claimed object's k, -1 for a false positive
 - cameras(frame, views): JSON, the camera images on disk and their projections (cameras.camera_views)
 """
 
@@ -69,7 +70,7 @@ CREATE TABLE IF NOT EXISTS objects (frame INTEGER NOT NULL, k INTEGER NOT NULL, 
     score_ghost REAL, score_solo REAL, score_void REAL, PRIMARY KEY (frame, k));
 CREATE TABLE IF NOT EXISTS cameras (frame INTEGER PRIMARY KEY, views TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dets (frame INTEGER NOT NULL, k INTEGER NOT NULL, cls INTEGER NOT NULL, score REAL,
-    x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, obj INTEGER, PRIMARY KEY (frame, k));
+    x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, obj INTEGER, level INTEGER, PRIMARY KEY (frame, k));
 """
 
 MATCH_DISTANCE = 2.0
@@ -181,6 +182,27 @@ def detect(model, batch, lidar=None):
     return {k: v[keep] for k, v in d.items()}
 
 
+def det_rows(frame: int, d: dict[str, np.ndarray], obj_of: np.ndarray) -> list[tuple]:
+    """The rows of `dets` of a frame; `level` stays empty (NULL) if the model does not name one per detection"""
+    if not len(d["score"]):
+        return []
+    yaw = yaw_of(d["orientation"])
+    return [
+        (
+            frame,
+            k,
+            int(d["class"][k]),
+            float(d["score"][k]),
+            *map(float, d["center"][k]),
+            *map(float, d["wlh"][k]),
+            float(yaw[k]),
+            int(obj_of[k]),
+            int(d["level"][k]) if "level" in d else None,
+        )
+        for k in range(len(d["score"]))
+    ]
+
+
 def void_cloud(raw: torch.Tensor, metadata: dict) -> torch.Tensor:
     """One lidar point outside both PointPillars' xy grid and FrustumEncoder's polar FOV, with consistent spherical
     channels and the sample's Normalize transform applied."""
@@ -237,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         "frames": len(indices),
         "frame_stride": step,
         "classes": classes,
+        "levels": model.detection_levels,
         "probes": args.probes,
         "dataset": dataset_identity(dm, args.split),
         "evaluation": evaluation_rule(classes),
@@ -321,22 +344,8 @@ def main(argv: list[str] | None = None) -> int:
                     for k in range(len(o_cls))
                 ],
             )
-            d_yaw = yaw_of(d["orientation"]) if len(d["score"]) else []
             db.executemany(
-                "INSERT INTO dets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        index,
-                        k,
-                        int(d["class"][k]),
-                        float(d["score"][k]),
-                        *map(float, d["center"][k]),
-                        *map(float, d["wlh"][k]),
-                        float(d_yaw[k]),
-                        int(obj_of[k]),
-                    )  # fmt: skip
-                    for k in range(len(d["score"]))
-                ],
+                "INSERT INTO dets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", det_rows(index, d, obj_of)
             )
             if n % 5 == 0:
                 db.commit()

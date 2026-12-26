@@ -1075,6 +1075,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         sample_mask[score.argsort(descending=True)[top_k:]] = False
         return sample_mask
 
+    @property
+    def detection_levels(self) -> dict[Literal["names", "rule"], list[str] | str]:
+        return {"names": list(self.strides), "rule": "the pyramid level whose head predicted the box"}
+
     @torch.no_grad()
     def get_detections(
         self,
@@ -1082,7 +1086,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             Literal["class", "attribute", "center", "wlh", "orientation", "velocity", "vfl"], dict[str, torch.Tensor]
         ],
         ego_velocities: list[torch.Tensor],
-    ) -> list[dict[Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity"], torch.Tensor]]:
+    ) -> list[
+        dict[Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity", "level"], torch.Tensor]
+    ]:
         """
         Select confident outputs are detections and transform to the coordinate system of the training targets.
         :param output:
@@ -1117,6 +1123,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         n_per_sample = [torch.eq(indices[0], i).count_nonzero() for i, _ in enumerate(ego_velocities)]
         ego_velocity = torch.cat([v[None, :].repeat(n, 1) for v, n in zip(ego_velocities, n_per_sample)], dim=0)
         velocity = self._decode_velocity(output["velocity"], ego_velocity=ego_velocity, idx_feat=indices[1])
+        level = torch.ge(indices[1][:, None], self._fm_idx_bounds_upper).sum(dim=-1)
 
         # Subset and flatten the score, now corresponds to the columns of indices
         score = score[indices]
@@ -1155,6 +1162,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             sample_detections["wlh"] = wlh[sample_mask, ...]
             sample_detections["orientation"] = orientation[sample_mask, ...]
             sample_detections["velocity"] = velocity[sample_mask, ...]
+            sample_detections["level"] = level[sample_mask]
 
             batch_detections.append(sample_detections)
 
