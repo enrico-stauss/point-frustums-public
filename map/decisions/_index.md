@@ -29,3 +29,4 @@
 - [Feedback on a PR goes on the PR](2026-12-21-feedback-goes-on-the-pr.md) - Feedback on a PR is posted on the PR as a review, not written out in the chat (active)
 - [A finished feature opens its PR without asking](2026-12-21-finished-feature-opens-its-pr.md) - An agent that finishes a feature commits, pushes and opens its PR without asking; merging stays with the user (active)
 - [The model names the level of a prediction, expmgr shows it](2026-12-25-ledger-level-comes-from-the-model.md) - A ledger holds one feature level per prediction; the project's model fills it in, expmgr only stores and shows it (active)
+- [Python goes through uv, with one main environment and overrides per worktree](2026-12-26-python-through-uv.md) - Python runs through uv, with one shared main .venv and a worktree's own only where the change needs other packages (active)

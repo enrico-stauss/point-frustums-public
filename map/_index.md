@@ -5,4 +5,5 @@
 - [effects - what a change hits](effects/CONTEXT.md)
 - [findings - measured results and their evidence](findings/CONTEXT.md)
 - [objects - one card per noun of the code](objects/CONTEXT.md)
+- [Temporary by intent](temporary.md)
 - [uncertainties - open questions and how to close them](uncertainties/CONTEXT.md)
