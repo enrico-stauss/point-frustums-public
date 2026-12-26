@@ -33,7 +33,7 @@ export async function route() {
     else if (parts[0] === "system") await systemPage(main);
     else if (parts[0] === "hosts") await hostsPage(main);
     else if (parts[0] === "data") await dataPage(main, parts);
-    else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError });
+    else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, leftPage, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError });
     else await experimentsPage(main);
   } catch (e) {
     if (left()) return; // it failed on elements that went with it: the page shown now is another one

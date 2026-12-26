@@ -21,6 +21,7 @@ export async function loadFrame(name, id) {
 export async function pointcloudsTab(el, e) {
   const left = leftPage();
   const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
+  if (left()) return;
   const byTag = new Map();
   for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
   const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -190,6 +191,7 @@ export async function imagesTab(el, e) {
   const kindOf = (i) => i.tag.split(":")[0];
   const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
   let list = await load(e.name);
+  if (left()) return;
   if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
   const [allList, groups] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
   if (left()) return;

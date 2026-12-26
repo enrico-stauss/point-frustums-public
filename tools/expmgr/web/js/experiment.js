@@ -108,6 +108,7 @@ export async function overviewTab(el, e) {
   // The project's jobs that run on an experiment or one of its checkpoints; the producers of the point clouds and the
   // ledgers are started from their views (Point clouds tab, Duel)
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
+  if (left()) return;
   const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
   let ckpts = await checkpoints();
   if (left()) return;
@@ -518,7 +519,9 @@ export const ERR = { ATE: "translation error: centre distance in the ground plan
   AOE: "orientation error: yaw difference (rad)", AVE: "velocity error: L2 of the velocity difference (m/s)", AAE: "attribute error: 1 − attribute accuracy" };
 // Code
 export async function codeTab(el, e) {
+  const left = leftPage();
   const d = await api(`/experiments/${ep(e.name)}/diff`);
+  if (left()) return;
   el.innerHTML = `
     <p class="muted small">Changes against the base <span class="mono">${esc(e.base_ref || "")} ${esc((d.base_commit || "").slice(0, 10))}</span>, including uncommitted work in <span class="mono">${esc(e.worktree || "")}</span>. ${e.snapshot_commit ? "At start, everything was committed to the experiment branch." : "Everything is committed to the experiment branch when it starts."}</p>
     <pre class="diff">${d.code ? diffHtml(d.code) : "(no code changes)"}</pre>

@@ -135,9 +135,12 @@ export const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
 /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
    added to `instances` (destroyed by the caller). st: {x: epoch|step|time, smooth, robust, log?: {chart key: true},
    setLog?: (chart key, on) => … (keeps the log scale of a chart for other run sets and x axes)} */
-export async function fillCharts(container, charts, names, st, instances) {
+/* The charts in `container`, new ones added to `instances` for the page to destroy. `left` is the page's leftPage: no
+   chart is made once its cleanup ran, nor in a container that was replaced meanwhile */
+export async function fillCharts(container, charts, names, st, instances, left) {
   const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
   const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}${st.x === "time" ? "&time=true" : ""}`);
+  if (left() || !container.isConnected) return [];
   noteTimes(st.x, data);
   // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
   //   position; charts that are gone are removed at the end
@@ -388,6 +391,7 @@ export async function metricsTab(el, e) {
   const left = leftPage();
   let tags;
   try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
+  if (left()) return;
   if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
   // The train / val sibling of each tag: a run without a validation yet still shows the validation of the runs it
   //   is compared with (their series are fetched by tag; a run without the tag has no points)
@@ -424,7 +428,7 @@ export async function metricsTab(el, e) {
   async function fill(container, charts) {
     // Marked first: a group opened again while its charts load is not filled twice
     loaded.set(container, { charts, made: [] });
-    const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances);
+    const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances, left);
     loaded.set(container, { charts, made });
   }
 
@@ -434,6 +438,7 @@ export async function metricsTab(el, e) {
     const metrics = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"];
     const tagsWanted = g.classes.flatMap((c) => metrics.map((m) => `Metric/${m}/${c}`)).filter(g.has);
     const data = await api(`/experiments/${ep(e.name)}/scalars?tags=${tagsWanted.map(enc).join(",")}&max_points=0`);
+    if (left()) return;
     const last = (t) => { const s = data[t]; return s && s.length ? s[s.length - 1][2] : null; };
     body.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Class</th>${metrics.map((m) => `<th class="n">${m}</th>`).join("")}</tr></thead><tbody>
       ${g.classes.map((c) => `<tr><td>${esc(c)}</td>${metrics.map((m) => `<td class="n">${num(last(`Metric/${m}/${c}`), 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
@@ -463,6 +468,7 @@ export async function metricsTab(el, e) {
     const containers = [...loaded.keys()];
     loaded.clear();
     for (const c of containers) {
+      if (left()) return;
       const charts = c === keyEl ? g.key : g.groups.get(c.parentElement.dataset.group);
       await fill(c, charts);
     }

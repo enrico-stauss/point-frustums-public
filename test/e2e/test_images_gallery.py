@@ -65,6 +65,17 @@ FRAME = {"id": 1, "tag": "val/A", "step": 100, "epoch": 0, "sample": "A", "n_poi
 # the Point clouds tab at once: opened while the Overview loads, it is drawn and waits for its points when the Overview
 # goes on
 DELAYS = {"job-kinds": 1, "checkpoints": 1, "points": 2.5}
+# What the pages without state of their own here ask for
+EMPTY = {
+    "/api/job-kinds": [],
+    "/api/environments": {},
+    "/api/datasets": [],
+    "/api/jobs": [],
+    "/api/ledgers": [],
+    "/api/sessions": {"sessions": [], "allow": [], "can_pair": False},
+    "/api/storage": {"experiments": [], "ignored_runs": [], "disk_free": 0},
+    "/api/compare": {"group/lead": {"series": {"lr-Adam": [[0, 0, 1.0], [1, 1, 0.5]]}, "steps_per_epoch": None}},
+}
 
 
 def _chrome():
@@ -102,11 +113,18 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
     def _api(self, path):
         parts = path.strip("/").split("/")[2:]  # without api and the group
         time.sleep(DELAYS.get(path.rsplit("/", 1)[-1], 0))
-        if path == "/api/job-kinds":
-            return self._json([])
+        if path in EMPTY:
+            return self._json(EMPTY[path])
         if path == "/api/system":
             return self._json(
-                {"project": "e2e", "queue": [], "active": [], "interrupted": [], "external_processes": []}
+                {
+                    "project": {"summary": [], "jobs": []},
+                    "queue": [],
+                    "active": [],
+                    "interrupted": [],
+                    "external_processes": [],
+                    "legacy_running": [],
+                }
             )
         if path == "/api/groups":
             return self._json([])
@@ -120,6 +138,10 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json(EXPERIMENTS[name])
             if parts[2] == "view":
                 return self._json({"compare": COMPARE.get(name, [])})
+            if parts[2] == "tags":
+                return self._json([{"name": "lr-Adam"}])
+            if parts[2] == "diff":
+                return self._json({"code": "", "config": "", "base_commit": ""})
             if parts[2] == "checkpoints":
                 return self._json([])
             if parts[2] == "render-info":
@@ -253,3 +275,55 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
     evals = [line[len("eval: ") :] for line in result.stdout.splitlines() if line.startswith("eval: ")]
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(json.loads(evals[-1])) == {"error": None, "tab": "Point clouds", "modes": 4}, result.stdout
+
+
+# Leaves each page for the Code tab (which has no timers and no charts) at several moments of its loading, and lists what
+# went on afterwards: another page drawn over the tab, timers, chart observers. Every answer takes 100 ms, so that pages
+# with several rounds of requests are left within each of them
+LEAVE = """(async () => {
+  const timers = new Set(), charts = new Set(), wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const { fetch, setInterval, clearInterval } = window;
+  window.fetch = async (...args) => { const r = await fetch(...args); await wait(100); return r; };
+  window.setInterval = (...args) => { const id = setInterval(...args); timers.add(id); return id; };
+  window.clearInterval = (id) => { timers.delete(id); clearInterval(id); };
+  window.ResizeObserver = class extends ResizeObserver {
+    observe(...args) { charts.add(this); super.observe(...args); }
+    disconnect() { charts.delete(this); super.disconnect(); }
+  };
+  const found = [];
+  let most = 0;
+  for (const page of PAGES) for (const ms of [50, 170, 290, 410, 530]) {
+    location.hash = page;
+    await wait(ms);
+    most = Math.max(most, charts.size);
+    location.hash = '#/exp/group/lead/code';
+    await wait(900);
+    const tab = document.querySelector('.tabs a.active')?.innerText;
+    if (tab !== 'Code' || location.hash !== '#/exp/group/lead/code' || timers.size || charts.size)
+      found.push(`${page} left after ${ms} ms: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts`);
+    timers.forEach((id) => window.clearInterval(id));
+    charts.forEach((c) => c.disconnect());
+  }
+  return JSON.stringify({ found, most });
+})()"""
+PAGES = ["#/", "#/data", "#/hosts", "#/system", "#/duel", "#/compare?names=group/lead", "#/exp/group/lead/metrics"]
+
+
+def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
+    """Ensure that a page left at any moment of its loading neither draws over the next one nor leaves it a timer or a
+    chart."""
+    monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/code", "settle": 2},
+        {"eval": LEAVE.replace("PAGES", json.dumps(PAGES))},
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(steps), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    seen = json.loads(json.loads(result.stdout.splitlines()[0][len("eval: ") :]))
+    assert seen["most"] > 0, "no page drew a chart: the test does not see them"
+    assert not seen["found"], "\n".join(seen["found"])
