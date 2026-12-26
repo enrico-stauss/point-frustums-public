@@ -139,6 +139,7 @@ function metricsTab(side, cmp, below) {
     </div>
     <div id="c-charts"></div>`;
   const box = $("#c-charts"), envBox = $("#c-env");
+  const left = leftPage();
   const instances = [];
   let loaded = new Map(); // container -> charts
   let token = 0;
@@ -169,7 +170,7 @@ function metricsTab(side, cmp, below) {
       ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
     const fill = async (container, charts) => {
       loaded.set(container, charts);
-      await fillCharts(container, charts, ids, st, instances);
+      await fillCharts(container, charts, ids, st, instances, left);
     };
     box.querySelectorAll("details[data-group]").forEach((det) => det.addEventListener("toggle", () => {
       if (det.open && !loaded.has(det.lastElementChild)) fill(det.lastElementChild, g.groups.get(det.dataset.group));
@@ -177,7 +178,10 @@ function metricsTab(side, cmp, below) {
     await fill(box.querySelector("#c-key"), g.key);
   };
   const refill = async () => {
-    for (const [container, charts] of loaded) await fillCharts(container, charts, selectedRuns(cmp).map((x) => x.name), st, instances);
+    for (const [container, charts] of loaded) {
+      if (left()) return;
+      await fillCharts(container, charts, selectedRuns(cmp).map((x) => x.name), st, instances, left);
+    }
   };
   const axes = below.querySelectorAll("#xaxis button");
   axes.forEach((b) => (b.onclick = () => {

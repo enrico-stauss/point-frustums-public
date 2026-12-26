@@ -370,5 +370,6 @@ export async function hostsPage(main) {
   };
   $("#add-host").onclick = () => hostDialog(null, draw);
   await draw();
+  if (left()) return;
   every(10000, () => { if (!document.querySelector("dialog[open]")) draw(); });
 }

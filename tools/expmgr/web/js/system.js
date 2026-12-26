@@ -1,13 +1,15 @@
 /* expmgr web UI: The System page: devices, storage, jobs of the project */
-import { $, api, badge, clock, dur, enc, ep, esc, every, jobBadge, jobForm, jobProgress, now, num, project, shortOf, toast } from "./core.js";
+import { $, api, badge, clock, dur, enc, ep, esc, every, jobBadge, jobForm, jobProgress, leftPage, now, num, project, shortOf, toast } from "./core.js";
 import { panel } from "./data.js";
 import { action, copyBlock, showError } from "./experiments.js";
 import { deleteGroupDialog } from "./groupdelete.js";
 
 // --- system --------------------------------------------------------------------------------------------------------------
 export async function systemPage(main) {
+  const left = leftPage();
   const draw = async () => {
     const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
+    if (left()) return;
     const globalKinds = (s.project.jobs || []).filter((k) => k.scope === "global");
     if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
     const root = $("#sys");
@@ -66,20 +68,22 @@ export async function systemPage(main) {
     <div id="disk" class="section"></div><div id="sys"></div><div id="storage" class="section"></div>`;
   $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
   await draw();
+  if (left()) return;
   every(8000, draw);
-  storageViews($("#disk"), $("#storage"));
+  storageViews($("#disk"), $("#storage"), left);
 }
 
 export const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(0) + " MB" : b ? (b / 1e3).toFixed(0) + " kB" : "–");
 
 /* Disk use: a donut (inner ring: groups, one colour each; outer ring: their experiments in the group's colour) with
    a panel for the hovered/tapped slice (sizes, paths, actions), and the table of all experiments below. Measured on
-   demand (walks the run directories), not with the periodic refresh. */
-export async function storageViews(top, bottom) {
+   demand (walks the run directories), not with the periodic refresh. `left`: the page's leftPage */
+export async function storageViews(top, bottom, left) {
   top.innerHTML = `<div class="card"><h3>Disk use</h3><div class="empty">Measuring…</div></div>`;
   bottom.innerHTML = "";
   const [st, groups] = await Promise.all([api("/storage"), api("/groups")]);
-  const refresh = () => storageViews(top, bottom);
+  if (left()) return;
+  const refresh = () => storageViews(top, bottom, left);
   const rows = st.experiments.filter((r) => r.total > 0);
   const total = rows.reduce((a, r) => a + r.total, 0);
   // Groups by size; colours in that fixed order (beyond 8 groups the rest share the last colour)

@@ -52,6 +52,7 @@ export async function experimentsPage(main) {
     $("#cmp-btn").onclick = () => { location.hash = "#/compare?names=" + [...state.selected].map(enc).join(","); };
   };
   await draw();
+  if (left()) return;
   refreshSched();
   every(5000, () => { if (!document.querySelector(".queue li.dragging") && !document.querySelector("dialog[open]")) draw(); });
 }

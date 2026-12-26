@@ -54,7 +54,8 @@
   }
 
   function DuelPage(main, query, h) {
-    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError } = h;
+    const { api, esc, ep, color, toast, waitJob, onCleanup, leftPage, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError } = h;
+    const left = leftPage();
     const st = {
       a: query.get("a") || "",
       b: query.get("b") || "",
@@ -196,11 +197,15 @@
 
     // --- page -----------------------------------------------------------------------------------------------------------
     async function render() {
+      if (left()) return; // called when a ledger job ends, which can be long after
       main.innerHTML = `<div class="empty">Loading…</div>`;
       ledgers = await api("/ledgers");
+      if (left()) return;
       // The project's job that builds ledgers (expmgr.toml: produces = "ledger/v1")
       producer = (await api("/job-kinds").catch(() => [])).find((k) => k.produces === "ledger/v1");
+      if (left()) return;
       const exps = (await api("/experiments")).filter((e) => e.run_dir);
+      if (left()) return;
       if (ledgers.length > 1 && !st.a) st.a = idOf(ledgers[1]);
       if (ledgers.length > 1 && !st.b) st.b = idOf(ledgers[0]);
       const opts = (sel) => ledgers.map((l) => `<option value="${esc(idOf(l))}" ${idOf(l) === sel ? "selected" : ""}>${esc(labelOf(l))}</option>`).join("");
@@ -324,6 +329,7 @@
       if (!st.a || !st.b) return;
       body.innerHTML = `<div class="empty">Loading the ledgers…</div>`;
       [A, B] = await Promise.all([loadLedger(st.a), loadLedger(st.b)]);
+      if (left()) return;
       bClass = alignClasses(A, B);
       recompute();
     }
@@ -649,6 +655,7 @@
         }
       }
       const points = await res.arrayBuffer();
+      if (left()) return;
       viewer.setFrame({ points, boxes: { gt, det }, meta: { classes: A.meta.classes } });
       if (!cams) {
         cams = new CameraViews($("#d-cams"));
