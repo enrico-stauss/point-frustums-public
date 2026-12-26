@@ -1258,12 +1258,16 @@ async fn manifest_is_exposed_and_reloaded() {
     assert_eq!(p["build"]["key_paths"], json!([]));
     assert_eq!(p["summary"][0], json!({"key": "loss", "tag": "Loss/sum/val", "label": null, "better": "min", "digits": 3}));
     assert_eq!(p["summary"][1]["label"], "Score");
+    assert_eq!(p["charts"], json!([]), "a project need not describe its charts");
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml", "overlays-a/longer.yaml"]));
 
-    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"")).unwrap();
+    let charts = "[[charts]]\nmatch = \"Score/*/*\"\nkind = \"table\"\ntitle = \"Per class\"\ncolumns = [\"AP\"]\n";
+    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"") + charts).unwrap();
     let r = h.send(Method::POST, "/api/reload", json!({})).await;
     assert_eq!((r["reloaded"].as_bool(), r["restart_needed"].as_bool()), (Some(true), Some(false)));
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml"]));
+    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"]});
+    assert_eq!(h.get("/api/system").await["project"]["charts"], json!([table]));
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("name = \"toy\"", "name = \"toy2\"\npython = \"other/python\"")).unwrap();
     assert_eq!(h.send(Method::POST, "/api/reload", json!({})).await["restart_needed"], true);
 

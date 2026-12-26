@@ -70,6 +70,104 @@ label = "Val loss"
 better = "min"
 digits = 3
 
+# What the charts of the metrics show, by their name (the tag without /train, /val, _step, _epoch), and the tags that are
+# drawn together (kind); `*` is one part of a name, the first entry that fits counts (tools/expmgr/README.md, Charts)
+[[charts]]
+match = "Metric/NDS"
+help = "nuScenes detection score, the main metric (higher is better): ½·mAP + ½·mean over the five true-positive errors of (1 − min(1, error)). Train: on the training batches (augmented), val: on the validation set."
+[[charts]]
+match = "Metric/mAP"
+help = "Mean average precision over the 10 classes (higher is better). A detection matches an annotation by the distance of their centres in the ground plane (averaged over 0.5, 1, 2 and 4 m), not by IoU."
+[[charts]]
+match = "Metric/mATE"
+help = "Mean translation error: centre distance in the ground plane (m) over the classes, measured on the matched detections (lower is better; part of the NDS)."
+[[charts]]
+match = "Metric/mASE"
+help = "Mean scale error: 1 − IoU of the aligned boxes over the classes, measured on the matched detections (lower is better; part of the NDS)."
+[[charts]]
+match = "Metric/mAOE"
+help = "Mean orientation error: yaw difference (rad) over the classes, measured on the matched detections (lower is better; part of the NDS)."
+[[charts]]
+match = "Metric/mAVE"
+help = "Mean velocity error: L2 of the velocity difference (m/s) over the classes, measured on the matched detections (lower is better; part of the NDS)."
+[[charts]]
+match = "Metric/mAAE"
+help = "Mean attribute error: 1 − attribute accuracy over the classes, measured on the matched detections (lower is better; part of the NDS)."
+[[charts]]
+match = "Metric/*/*"
+kind = "table"
+title = "Per class"
+columns = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"]
+help = "last validation"
+
+[[charts]]
+match = "Loss/sum"
+help = "The weighted sum of all loss terms that is optimized (lower is better). Train: smoothed over the steps; val: the mean over the validation set. A val loss rising while train falls means overfitting."
+[[charts]]
+match = "Loss/class"
+help = "Classification loss of the class scores. Train and validation are overlaid."
+[[charts]]
+match = "Loss/vfl"
+help = "Varifocal loss: the class score trained towards the IoU of the box (quality-aware score). Train and validation are overlaid."
+[[charts]]
+match = "Loss/attribute"
+help = "Attribute classification loss (moving, parked, with rider, …). Train and validation are overlaid."
+[[charts]]
+match = "Loss/center_radial"
+help = "Box centre error along the ray (distance from the sensor). Train and validation are overlaid."
+[[charts]]
+match = "Loss/center_polar"
+help = "Box centre error in the polar (vertical) angle. Train and validation are overlaid."
+[[charts]]
+match = "Loss/center_azimuthal"
+help = "Box centre error in the azimuth (horizontal) angle. Train and validation are overlaid."
+[[charts]]
+match = "Loss/wlh"
+help = "Box size error (width, length, height). Train and validation are overlaid."
+[[charts]]
+match = "Loss/orientation"
+help = "Yaw error of the box. Train and validation are overlaid."
+[[charts]]
+match = "Loss/velocity"
+help = "Velocity error (m/s). Train and validation are overlaid."
+[[charts]]
+match = "Loss/*"
+help = "A loss term (lower is better). Train and validation are overlaid."
+
+[[charts]]
+match = "TargetAssignments/Level *"
+kind = "counters"
+title = "TargetAssignments/Positives per level (share)"
+label = "level *"
+help = "Of all positive anchors assigned so far, the share on each feature-pyramid level (level 0 is the finest)."
+[[charts]]
+match = "TargetAssignments/Dynamic k"
+help = "Mean number of anchors assigned to a target (dynamic k of the optimal transport assignment)."
+[[charts]]
+match = "TargetAssignments/IoU of Positives"
+help = "Mean IoU between the boxes predicted at the positive anchors and their targets."
+[[charts]]
+match = "TargetAssignments/Positives per Target"
+help = "Mean number of positive anchors per target."
+[[charts]]
+match = "TargetAssignments/Missed Targets"
+help = "Targets that received no positive anchor."
+[[charts]]
+match = "TargetAssignments/Number of Outflows"
+help = "Outflows counted by the optimal transport assignment (see its implementation)."
+[[charts]]
+match = "TargetAssignments/*"
+help = "A statistic of the target assignment."
+
+[[charts]]
+match = "Sampling/class_share/*"
+kind = "stack"
+title = "Sampling/Targets per class (share)"
+help = "The class mix of the targets in the training batches, stacked to 100 %."
+[[charts]]
+match = "Sampling/targets_per_frame"
+help = "Mean number of annotated targets per training frame."
+
 # The dataset descriptors (expmgr.dataset/1) of the Data page, and the command that writes them: run by expmgr as the
 # job datasets.describe (slot meta) on Refresh and after a job that wrote a stream a descriptor names
 [datasets]

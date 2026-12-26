@@ -272,9 +272,11 @@ export function parseHash() {
   return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), query: new URLSearchParams(query || "") };
 }
 
-/* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) */
+/* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) and what
+   the charts show ([[charts]]) */
 export let project = null;
 export const summaryDefs = () => (project && project.summary) || [];
+export const chartDefs = () => (project && project.charts) || [];
 export const summaryLabel = (d) => d.label || d.key;
 
 

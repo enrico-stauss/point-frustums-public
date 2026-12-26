@@ -4,6 +4,7 @@ pub mod adapter;
 pub mod api;
 pub mod app;
 pub mod auth;
+pub mod charts;
 pub mod cli;
 pub mod configtree;
 pub mod data_jobs;
