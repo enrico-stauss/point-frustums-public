@@ -17,7 +17,6 @@ use tower::ServiceExt;
 mod common;
 use common::*;
 
-const TOY: &str = include_str!("../python/tests/toy.py");
 /// A file that exists outside every test repository
 const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
 
@@ -34,61 +33,6 @@ const SH: &str = if cfg!(windows) { "sh" } else { "/bin/sh" };
 /// A path as the fake shell scripts, TOML and JSON strings of these tests take it (forward slashes: no escapes)
 fn fwd(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
-}
-
-/// The toy project's manifest: its own module, base config and overlay directories, a linked machine-local file, no
-/// extension to build, its own key metrics
-const TOY_MANIFEST: &str = r#"
-[project]
-name = "toy"
-[train]
-module = "toy_project"
-base_config = "configs/toy.yaml"
-overlay_dirs = ["configs", "overlays-*"]
-[worktree]
-link = [".local.yaml"]
-[build]
-key_paths = []
-[external]
-patterns = ["toy_project fit"]
-[[summary]]
-key = "loss"
-tag = "Loss/sum/val"
-better = "min"
-digits = 3
-[[summary]]
-key = "score"
-tag = "Metric/NDS/val"
-label = "Score"
-"#;
-
-fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path();
-    std::fs::create_dir_all(p.join("toy_project")).unwrap();
-    std::fs::create_dir_all(p.join("configs")).unwrap();
-    std::fs::create_dir_all(p.join("overlays-a")).unwrap();
-    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n.local.yaml\n").unwrap();
-    std::fs::write(p.join("expmgr.toml"), TOY_MANIFEST).unwrap();
-    std::fs::write(p.join(".local.yaml"), "data_root: /nowhere\n").unwrap();
-    std::fs::write(p.join("overlays-a/longer.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
-    std::fs::write(p.join("toy_project/__init__.py"), "").unwrap();
-    std::fs::write(
-        p.join("toy_project/__main__.py"),
-        "from pytorch_lightning.cli import LightningCLI\nLightningCLI(parser_kwargs={'parser_mode': 'omegaconf'})\n",
-    )
-    .unwrap();
-    std::fs::write(p.join("toy.py"), TOY).unwrap();
-    std::fs::write(
-        p.join("configs/toy.yaml"),
-        "seed_everything: 0\ntrainer:\n  accelerator: cpu\n  max_epochs: 1\n  log_every_n_steps: 2\n  enable_progress_bar: false\n  \
-         enable_model_summary: false\n  default_root_dir: /tmp/expmgr-should-be-rewritten\n  logger:\n  - class_path: pytorch_lightning.loggers.TensorBoardLogger\n    \
-         init_args:\n      save_dir: /tmp/expmgr-should-be-rewritten\nmodel:\n  class_path: toy.ToyModel\ndata:\n  class_path: toy.ToyData\n",
-    )
-    .unwrap();
-    std::fs::write(p.join("overlay.yaml"), "trainer:\n  max_epochs: 2\n").unwrap();
-    git_init(p);
-    dir
 }
 
 async fn harness(repo: &Path) -> Harness {
@@ -2569,8 +2513,8 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
     }
 }
 
-/// The numpy loop is launched, checkpointed, stopped (with the adapter's signal) and resumed from its newest complete
-/// checkpoint (an incomplete newer one is skipped), and finishes by its exit code, every step logged once
+/// What the numpy loop has beyond tests/conformance.rs: its config is stored as given, nothing combines configs, and its
+/// checkpoints are directories, of which an incomplete newer one is not resumed from
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn argv_adapter_runs_a_numpy_loop() {
     let dir = numpy_project();
@@ -2593,15 +2537,11 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
     assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
 
-    assert!(h.send(Method::POST, "/api/experiments/n/a/stop", json!({})).await.to_string().contains("SIGTERM"));
+    h.send(Method::POST, "/api/experiments/n/a/stop", json!({})).await;
     let e = h.wait_status("n/a", &["stopped", "failed", "finished"], 30).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get("/api/experiments/n/a/events").await;
-    let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
-    // The adapter's stop signal; on Windows a console break, which Python sees as SIGBREAK (21)
-    let received = if cfg!(windows) { 21 } else { Signal::Term.number() };
-    assert_eq!(stopped["data"]["signal"], received, "the adapter's stop signal");
-    let at = stopped["step"].as_i64().unwrap();
+    let at = events.as_array().unwrap().iter().find(|x| x["kind"] == "fit_end").unwrap_or_else(|| panic!("{events}"))["step"].clone();
     // A newer checkpoint still being written (no marker) is not resumed from
     std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
     std::fs::write(run_dir.join("ckpt/step_999/weights.npy"), "partial").unwrap();
@@ -2610,11 +2550,6 @@ async fn argv_adapter_runs_a_numpy_loop() {
     assert_eq!(resumed["checkpoint"], format!("ckpt/step_{at}"), "{resumed}");
     let e = h.wait_status("n/a", &["finished", "failed", "interrupted"], 60).await;
     assert_eq!(e["status"], "finished", "{e}");
-    let events = h.get("/api/experiments/n/a/events").await;
-    assert!(events.as_array().unwrap().iter().any(|x| x["kind"] == "resume" && x["step"] == at), "{events}");
-    let scalars = h.get("/api/experiments/n/a/scalars?tags=loss").await;
-    let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
-    assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
 }
 
 /// A launch cut short by a reboot (spawn wrote `.waiter`, then machine died before handle was stored): the next server

@@ -1,6 +1,7 @@
 """
 Lightning integration: `ExpmgrLogger` (scalars, hyperparameters, images and point clouds into the run's MetricsStore)
-and `ExpmgrCallback` (progress heartbeats, fit/epoch/validation events, the schedule for the ETA).
+and `ExpmgrCallback` (progress heartbeats, fit/epoch/validation events, the schedule for the ETA), which tells the run's
+record (record.py) what the trainer does.
 
 Both can be configured (`trainer.logger`, `trainer.callbacks`); `expmgr.launch` adds each one the config lacks, so the
 experiment's code needs no changes. Both are generic: expmgr does not extract frames from a model or a batch. A project
@@ -11,8 +12,6 @@ callback of its own; without one the UI shows progress and scalars only.
 import functools
 import os
 import sys
-import time
-import traceback
 from argparse import Namespace
 from collections.abc import Sequence
 from typing import Any
@@ -24,6 +23,7 @@ from pytorch_lightning.loggers import Logger
 from pytorch_lightning.utilities import rank_zero_only
 
 from .pointcloud import encode_boxes, encode_points
+from .record import Run, store_path
 from .rundata import litdata_datasets, record_datasets
 from .store import MetricsStore
 
@@ -54,7 +54,7 @@ class ExpmgrLogger(Logger):
         # Fixed now, before any logger creates its version directory: a TensorBoardLogger in the same directory picks
         # the next free version lazily, the two agree as long as both choose before either directory exists
         self._version = _next_version(os.path.join(self._save_dir, name)) if version is None else version
-        self._path = path or _expmgr_db() or os.path.join(self.log_dir, "metrics.db")
+        self._path = path or store_path() or os.path.join(self.log_dir, "metrics.db")
         self._flush_secs = flush_secs
         self._store: _LazyStore | None = None
 
@@ -197,14 +197,6 @@ class _LazyStore:
 SQLiteLogger = ExpmgrLogger  # the name before it became configurable, kept for one release
 
 
-def _expmgr_db() -> str | None:
-    if os.environ.get("EXPMGR_DB"):
-        return os.environ["EXPMGR_DB"]
-    if os.environ.get("EXPMGR_RUN_DIR"):
-        return os.path.join(os.path.abspath(os.environ["EXPMGR_RUN_DIR"]), "metrics.db")
-    return None
-
-
 def _next_version(root: str) -> int:
     """The next free version_N in root, as the TensorBoardLogger numbers them"""
     try:
@@ -247,20 +239,15 @@ def _jsonable(value: Any, depth: int = 0) -> Any:
     return str(value)
 
 
-def _executor_record(trainer: Trainer) -> dict:
-    """Where the run trains (A11, the cost record): the executor that launched it, the accelerator and the number and
-    type of the GPUs it uses (none on a CPU); on a host also its alias, its driver and CUDA toolkit (as its last check
-    found them, passed by the server) and the CUDA torch was built for"""
+def _hardware(trainer: Trainer) -> dict:
+    """What the run trains on (A11, the cost record): the accelerator, the number and type of the GPUs it uses (none on a
+    CPU) and the CUDA torch was built for"""
     device = trainer.strategy.root_device
     gpus = 0 if device.type == "cpu" else trainer.num_devices * trainer.num_nodes
-    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else None
-    record = {"name": os.environ.get("EXPMGR_EXECUTOR", "local"), "accelerator": device.type, "gpus": gpus,
-              "gpu_name": gpu_name}  # fmt: skip
-    host = {"host_alias": "EXPMGR_HOST_ALIAS", "driver": "EXPMGR_GPU_DRIVER", "cuda": "EXPMGR_CUDA"}
-    record.update({key: os.environ[var] for key, var in host.items() if os.environ.get(var)})
+    hardware = {"accelerator": device.type, "gpus": gpus, "gpu_name": None}
     if device.type == "cuda":
-        record["torch_cuda"] = torch.version.cuda
-    return record
+        hardware.update(gpu_name=torch.cuda.get_device_name(device), torch_cuda=torch.version.cuda)
+    return hardware
 
 
 def _global_zero_only(hook):
@@ -293,7 +280,7 @@ class ExpmgrCallback(Callback):
         self._store = store
         self._logger: ExpmgrLogger | None = None
         self.heartbeat_secs = heartbeat_secs
-        self._last_beat = 0.0
+        self._record: Run | None = None
 
     @property
     def store(self) -> MetricsStore:
@@ -303,7 +290,14 @@ class ExpmgrCallback(Callback):
             return self._logger.experiment
         return self._store
 
+    @property
+    def record(self) -> Run:
+        if self._record is None:
+            self._record = Run(self.store, self.heartbeat_secs)
+        return self._record
+
     def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str):
+        self._record = None  # of an earlier fit, whose logger may have been another
         if self._store is None:
             self._logger = next((lg for lg in trainer.loggers if isinstance(lg, ExpmgrLogger)), None)
             if self._logger is None:
@@ -312,11 +306,7 @@ class ExpmgrCallback(Callback):
     # --- schedule and events ----------------------------------------------------------------------------------------
     @_global_zero_only
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule):
-        self.store.set_meta("status", "running")
-        self.store.set_meta("pid", os.getpid())
-        self.store.set_meta("started", time.time())
-        self.store.set_meta("executor", _executor_record(trainer))
-        self.store.add_event("fit_start", trainer.global_step, trainer.current_epoch)
+        self.record.started(trainer.global_step, trainer.current_epoch, _hardware(trainer))
 
     @_global_zero_only
     def on_train_start(self, trainer: Trainer, pl_module: LightningModule):
@@ -379,25 +369,15 @@ class ExpmgrCallback(Callback):
     @_global_zero_only
     def on_fit_end(self, trainer: Trainer, pl_module: LightningModule):
         status = "interrupted" if trainer.interrupted else "finished"
-        self.store.add_event("fit_end", trainer.global_step, trainer.current_epoch, {"status": status})
-        self.store.set_meta("status", status)
-        self.store.set_meta("ended", time.time())
+        self.record.ended(status, trainer.global_step, trainer.current_epoch)
 
     @_global_zero_only
     def on_exception(self, trainer: Trainer, pl_module: LightningModule, exception: BaseException):
-        status = "interrupted" if isinstance(exception, KeyboardInterrupt) else "failed"
-        self.store.add_event("exception", trainer.global_step, trainer.current_epoch,
-                             {"type": type(exception).__name__, "message": str(exception)[:2000],
-                              "traceback": "".join(traceback.format_exception(exception))[-8000:]})  # fmt: skip
-        self.store.set_meta("status", status)
-        self.store.set_meta("ended", time.time())
+        self.record.failed(exception, trainer.global_step, trainer.current_epoch)
 
     # --- heartbeats ---------------------------------------------------------------------------------------------------
-    def _beat(self, trainer: Trainer, phase: str, batch_idx: int, batches: int | None, force: bool = False):
-        now = time.time()
-        if force or now - self._last_beat >= self.heartbeat_secs:
-            self._last_beat = now
-            self.store.add_progress(trainer.global_step, trainer.current_epoch, phase, batch_idx, batches, now)
+    def _beat(self, trainer: Trainer, phase: str, batch_idx: int, batches: int | None):
+        self.record.beat(trainer.global_step, trainer.current_epoch, phase, batch_idx, batches)
 
     @_global_zero_only
     def on_train_batch_end(self, trainer: Trainer, pl_module: LightningModule, outputs, batch, batch_idx: int):

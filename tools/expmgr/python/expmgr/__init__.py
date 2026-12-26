@@ -1,8 +1,13 @@
-"""Python side of expmgr: the metrics store, the Lightning logger and callback, the launcher, the TensorBoard importer
-and the on-demand point cloud renderer. Loaded via PYTHONPATH by the expmgr server, independent of the experiment's
+"""Python side of expmgr: `expmgr.run`, which records any training loop, the metrics store, the Lightning logger, callback
+and launcher, the TensorBoard importer. Loaded via PYTHONPATH by the expmgr server, independent of the experiment's
 branch."""
 
 import signal
+
+# No module may be named `run`: its import would replace this function
+from .record import run
+
+__all__ = ["interrupt_on_break", "run"]
 
 
 def interrupt_on_break() -> None:
