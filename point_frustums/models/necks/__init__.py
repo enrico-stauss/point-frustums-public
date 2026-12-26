@@ -1,6 +1,5 @@
+from collections.abc import Mapping
 from typing import Optional
-from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass
 
 import torch
 from torch import nn, Tensor
@@ -52,9 +51,10 @@ class PointFrustumsNeck(Neck):
         lidar: dict[str, Tensor],
         camera: Optional[dict[str, Tensor]] = None,
         radar: Optional[dict[str, Tensor]] = None,
+        radial_maps: Optional[dict[str, Tensor]] = None,
     ) -> dict[str, Tensor]:
         featuremap = [lidar[self.target_sensor]]
         # TODO: Implement the mapping in case multiple LiDAR sensors are used
         # TODO: Implement the fusion functions; have to be executed for each sensor
         featuremap = torch.cat(featuremap, dim=-1)
-        return self.fpn(featuremap)
+        return self.fpn(featuremap, radial_maps=radial_maps)

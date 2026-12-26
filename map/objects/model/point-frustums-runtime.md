@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: PointFrustums LightningModule - box encoding in spherical coordinates, losses, detections, optimizer
-verified: 2026-12-12 @ logging-callbacks
+verified: 2026-12-25 @ tfe-multiquery
 entity: point_frustums/models/point_frustums.py
 ---
 
@@ -19,6 +19,7 @@ The thesis contribution is the output encoding in spherical coordinates: center,
 ## Shape
 
 - Encoding pairs: `_encode_center`/`_decode_center`, `_encode_wlh`, `_encode_orientation` (6D rotation), `_encode_velocity`.
+- `PointFrustumsModel.radial_anchor`: `none` (default), `min` (closest point per frustum) or `tfe` (learned, from the encoder); the head then predicts the radial center relative to it. Empty frustums are filled from their neighbors (`radial_anchor_fill_steps`). The loss adds the anchor to the prediction, so `tfe` gets gradients from it.
 - Assignment: `_assign_target_index_to_features` builds the problems of all samples in one pass (`_optimal_transport_problems`, with the receptive-field pre-mapping, and the cost in `_assignment_cost`), solves all in one Sinkhorn call and decodes each plan (`_match_transport_plan`); `points_in_box` alternative `_assign_points_in_box`.
 - Losses: `get_losses`, vfl (`point_frustums/models/training/losses.py::vfl`). Detections: `get_detections`, scored with `score_vfl_factor`, then 3D NMS; `level` names the pyramid level of each (`detection_levels`: the names and what they mean; PointPillars: the backbone level that adds most to the class score, `point_frustums/models/point_pillars.py::dominant_level`, outside of the training only).
 - Optimizer: AdamW (wd 0.01) or Muon for the hidden weight matrices (`optimizer`), with OneCycle or warmup (`configure_optimizers`, `_warmup_factor`). OneCycle spans `trainer.estimated_stepping_batches` (per-rank batches under DDP, `accumulate_grad_batches`, `limit_train_batches`, `max_steps`; `test/models/test_ddp_cpu.py`).
