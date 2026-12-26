@@ -134,6 +134,21 @@ async fn log_of(h: &Harness, name: &str) -> String {
     h.get(&format!("/api/experiments/{name}/log")).await["text"].as_str().unwrap_or_default().to_string()
 }
 
+/// Until the training's log has `text` (30 s at most). A training that ended without it fails at once, with its log
+#[cfg(unix)]
+async fn wait_log(h: &Harness, name: &str, text: &str) {
+    for left in (0..300).rev() {
+        // The status before the log: what an ended training wrote is all there
+        let status = h.get(&format!("/api/experiments/{name}")).await["status"].clone();
+        let log = log_of(h, name).await;
+        if log.contains(text) {
+            return;
+        }
+        assert!(status == "running" && left > 0, "{name} ({status}): no {text:?} in its log:\n{log}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[cfg(unix)]
 fn run_dir_on_host(s: &Setup, name: &str) -> String {
     format!("{}/experiments/{name}/run", s.workdir.display())
@@ -572,9 +587,7 @@ async fn a_pulled_checkpoint_resumes_here_when_the_host_is_gone() {
     let e = h.wait_status("g/m", &["running", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("running"), Some("local")), "{e}");
     assert_eq!(e["placement"], "local", "it stays here once its resume started: {e}");
-    wait_until("resumed here", async || log_of(&h, "g/m").await.contains(&format!("resumed from {}/ckpt", e["run_dir"].as_str().unwrap()))).await;
-    let log = log_of(&h, "g/m").await;
-    assert!(log.contains(&format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())), "{log}");
+    wait_log(&h, "g/m", &format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())).await;
     h.send(Method::POST, "/api/experiments/g/m/stop", json!({})).await;
     h.wait_status("g/m", &["stopped", "failed"], 30).await;
 }

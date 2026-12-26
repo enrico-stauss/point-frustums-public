@@ -55,6 +55,14 @@ def credentials() -> None:
     )
 
 
+def save(run: str, name: str, step: int) -> None:
+    """Write a checkpoint in one step: a stop between opening and writing it would leave an empty one, the newest"""
+    path = os.path.join(run, "ckpt", name)
+    with open(path + ".tmp", "w", encoding="utf-8") as fp:
+        fp.write(str(step))
+    os.replace(path + ".tmp", path)
+
+
 def main() -> int:
     config = load(sys.argv[1])
     if "cache_dir" in config:
@@ -83,11 +91,9 @@ def main() -> int:
         step += 1
         store.add_scalars({"loss": 1.0 / step}, step)
         if config.get("rolling") and step % config["rolling"] == 0:
-            with open(os.path.join(run, "ckpt", "rolling.ckpt"), "w", encoding="utf-8") as fp:
-                fp.write(str(step))
+            save(run, "rolling.ckpt", step)
         if step % config["every"] == 0:
-            with open(os.path.join(run, "ckpt", f"step={step}.ckpt"), "w", encoding="utf-8") as fp:
-                fp.write(str(step))
+            save(run, f"step={step}.ckpt", step)
         time.sleep(config["sleep"])
     store.close()
     print("done", flush=True)
