@@ -7,6 +7,10 @@ export const xAxis = (x) => (Object.hasOwn(AXES, x) ? x : "epoch");
 export const xAxisHtml = (x) => `<div class="seg" id="xaxis">${Object.entries(AXES).map(([k, label]) =>
   `<button data-x="${k}" class="${k === x ? "on" : ""}">${label}</button>`).join("")}</div><span class="small faint" id="xaxis-note" hidden></span>`;
 
+/* The axis the charts are drawn on: a run without epochs has only its steps in common with the others */
+const noEpochs = (data) => Object.keys(data).filter((n) => data[n].without_epochs);
+export const drawnAxis = (axis, data) => (axis === "epoch" && noEpochs(data).length ? "step" : axis);
+
 /* A chart point of a stored point [step, wall_time, value, elapsed] of run `d` (GET /compare, `elapsed` with time=true): [x, y], over time with the
    epoch or step as the tooltip's note; null if the point has no usable time */
 export function xPoint(d, axis) {
@@ -46,14 +50,15 @@ export function elapsedTicks(lo, hi, count) {
   return out;
 }
 
-/* Says under the switch for which runs the time is not what it seems */
-export function noteTimes(axis, data) {
+/* Says under the switch for which runs the time is not what it seems, and why there are no epochs */
+export function noteAxis(axis, data) {
   const el = $("#xaxis-note");
   if (!el) return;
-  const names = (from) => Object.keys(data).filter((n) => data[n].time_from === from).join(", ");
+  const names = (from) => Object.keys(data).filter((n) => axis === "time" && data[n].time_from === from).join(", ");
   const guessed = names("first_point"), none = names(null), notes = [];
   if (guessed) notes.push(`No launch recorded, time since the first logged point with any pauses: ${guessed}`);
   if (none) notes.push(`Not shown, logged without times: ${none}`);
-  el.hidden = axis !== "time" || !notes.length;
+  if (drawnAxis(axis, data) !== axis) notes.push(`Drawn over steps, trained without epochs: ${noEpochs(data).join(", ")}`);
+  el.hidden = !notes.length;
   el.textContent = notes.join(". ");
 }

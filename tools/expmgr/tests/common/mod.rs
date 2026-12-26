@@ -222,6 +222,13 @@ pub fn imported_run(h: &Harness, group: &str, name: &str, steps_per_epoch: i64, 
     h.app.db().upsert_imported(&run, &dir.display().to_string(), &store.display().to_string()).unwrap()
 }
 
+/// Make an imported run one that trained without epochs
+pub fn without_epochs(h: &Harness, name: &str, total_steps: i64) {
+    let conn = rusqlite::Connection::open(h.app.get(name).unwrap().metrics_db.unwrap()).unwrap();
+    conn.execute_batch("DELETE FROM scalars WHERE tag_id = 1; DELETE FROM tags WHERE id = 1; UPDATE progress SET epoch = -1").unwrap();
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schedule'", [json!({"total_steps": total_steps}).to_string()]).unwrap();
+}
+
 /// macOS' `security`: no Keychain item while a file `security.fail` exists
 pub const FAKE_SECURITY: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/security.argv"

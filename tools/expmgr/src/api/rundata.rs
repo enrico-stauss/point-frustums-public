@@ -68,7 +68,9 @@ pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> Api
             out.insert(
                 name.to_string(),
                 json!({
-                    "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
+                    "steps_per_epoch": progress.as_ref().and_then(|p| p.steps_per_epoch),
+                    // Known once it trains: a run that starts up has no schedule yet
+                    "without_epochs": progress.is_some_and(|p| p.step.is_some() && p.steps_per_epoch.is_none()),
                     "time_from": clock.from,
                     "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800), |s| clock.stamp(s))?,
                 }),
