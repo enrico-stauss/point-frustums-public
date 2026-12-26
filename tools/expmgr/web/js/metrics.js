@@ -1,37 +1,28 @@
 /* expmgr web UI: Metrics: chart groups, the per-experiment view settings, Compare-with controls, the Metrics tab */
-import { $, api, color, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
+import { $, api, chartDefs, color, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { panel } from "./data.js";
-import { ERR } from "./experiment.js";
 import { noteTimes, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
 
-export function chartHelp(title) {
-  let m;
-  if (title === "Metric/NDS") return "nuScenes detection score, the main metric (higher is better): ½·mAP + ½·mean over the five true-positive errors of (1 − min(1, error)). Train: on the training batches (augmented), val: on the validation set.";
-  if (title === "Metric/mAP") return "Mean average precision over the 10 classes (higher is better). A detection matches an annotation by the distance of their centres in the ground plane (averaged over 0.5, 1, 2 and 4 m), not by IoU.";
-  if ((m = title.match(/^Metric\/m(ATE|ASE|AOE|AVE|AAE)$/))) return `Mean ${ERR[m[1]]} over the classes, measured on the matched detections (lower is better; part of the NDS).`;
-  if ((m = title.match(/^Metric\/(ATE|ASE|AOE|AVE|AAE)$/))) return `Per class: ${ERR[m[1]]} (lower is better), on the validation set.`;
-  if (title === "Metric/AP") return "Average precision per class on the validation set (higher is better; centre-distance matching as in mAP).";
-  if (title === "Loss/sum") return "The weighted sum of all loss terms that is optimized (lower is better). Train: smoothed over the steps; val: the mean over the validation set. A val loss rising while train falls means overfitting.";
-  if ((m = title.match(/^Loss\/(.+)$/))) return ({
-    class: "Classification loss of the class scores.", vfl: "Varifocal loss: the class score trained towards the IoU of the box (quality-aware score).",
-    attribute: "Attribute classification loss (moving, parked, with rider, …).", center_radial: "Box centre error along the ray (distance from the sensor).",
-    center_polar: "Box centre error in the polar (vertical) angle.", center_azimuthal: "Box centre error in the azimuth (horizontal) angle.",
-    wlh: "Box size error (width, length, height).", orientation: "Yaw error of the box.", velocity: "Velocity error (m/s).",
-  }[m[1]] || "A loss term (lower is better)") + " Train and validation are overlaid.";
-  if (title === "Learning rate") return "The learning rate per optimizer parameter group, as the scheduler sets it.";
-  if (title === "TargetAssignments/Positives per level (share)") return "Of all positive anchors assigned so far, the share on each feature-pyramid level (level 0 is the finest).";
-  if ((m = title.match(/^TargetAssignments\/(.+)$/))) return ({
-    "Dynamic k": "Mean number of anchors assigned to a target (dynamic k of the optimal transport assignment).",
-    "IoU of Positives": "Mean IoU between the boxes predicted at the positive anchors and their targets.",
-    "Positives per Target": "Mean number of positive anchors per target.",
-    "Missed Targets": "Targets that received no positive anchor.",
-    "Number of Outflows": "Outflows counted by the optimal transport assignment (see its implementation).",
-  }[m[1]] || "A statistic of the target assignment.");
-  if (title === "Sampling/Targets per class (share)") return "The class mix of the targets in the training batches, stacked to 100 %.";
-  if (title === "Sampling/targets_per_frame") return "Mean number of annotated targets per training frame.";
-  return "";
+/* Whether a pattern of the project's [[charts]] fits a name: `*` stands for one part of it, returned as a group */
+const fit = (pattern, name) => name.match(new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "([^/]+)")}$`));
+
+/* What a chart shows, for the (i) next to its title: the first entry of the project's [[charts]] that fits */
+function chartHelp(title) {
+  const def = chartDefs().find((d) => (d.kind ? d.title === title : fit(d.match, title)));
+  return def?.help || (title === "Learning rate" ? "The learning rate per optimizer parameter group, as the scheduler sets it." : "");
 }
 
+/* The first of the project's [[charts]] that draws a tag in its kind, with the parts of the tag its `*` stand for */
+function drawnBy(tag) {
+  for (const def of chartDefs()) {
+    const parts = def.kind && fit(def.match, tag)?.slice(1);
+    if (parts && (def.kind !== "table" || def.columns.includes(parts[0]))) return { def, parts };
+  }
+  return {};
+}
+
+/* The charts of a set of tags: the key metrics' first, the others per group (the prefix before `/`), and the project's
+   tables ({title, help, columns, rows: class -> column -> tag}) */
 export function groupTags(tags) {
   const names = tags.map((t) => t.name);
   const set = new Set(names);
@@ -40,18 +31,22 @@ export function groupTags(tags) {
     if (!charts.has(key)) charts.set(key, { key, title, kind, tags: [] });
     charts.get(key).tags.push({ tag, split });
   };
+  const tables = new Map(), inTable = new Set();
   for (const n of names) {
     if (n === "epoch") continue;
     let m;
+    const { def, parts } = drawnBy(n);
     if (n.startsWith("lr-")) {
       // LearningRateMonitor: lr-<optimizer>[/pg<i>] (the optimizers differ between runs)
       add("lr", "Learning rate", "line", n, n.slice(3));
-    } else if ((m = n.match(/^TargetAssignments\/Level (\d+)$/))) {
-      // Cumulative positives per featuremap level: their share, all levels in one chart
-      add("TargetAssignments/Level", "TargetAssignments/Positives per level (share)", "levels", n, `level ${m[1]}`);
-    } else if ((m = n.match(/^(.*)\/class_share\/([^/]+)$/))) {
-      // Share of the targets per class: stacked to 100 %
-      add(`${m[1]}/class_share`, `${m[1]}/Targets per class (share)`, "stack", n, m[2]);
+    } else if (def?.kind === "table") {
+      const [column, row] = parts;
+      if (!tables.has(def)) tables.set(def, { ...def, rows: Object.create(null) }); // a class may have any name
+      (tables.get(def).rows[row] ??= {})[column] = n;
+      inTable.add(n);
+      add(n, n, "line", n, null); // drawn only if it is a key metric
+    } else if (def) {
+      add(def.title, def.title, def.kind, n, (def.label || "*").replace("*", () => parts[0]));
     } else if ((m = n.match(/^(.*)\/(train|val)$/))) {
       add(m[1], m[1], "line", n, m[2]);
     } else if ((m = n.match(/^(.*)_(step|epoch)$/)) && set.has(`${m[1]}_${m[2] === "step" ? "epoch" : "step"}`)) {
@@ -61,22 +56,20 @@ export function groupTags(tags) {
       add(n, n, "line", n, null);
     }
   }
-  for (const c of charts.values()) if (c.kind === "levels") c.tags.sort((a, b) => parseInt(a.split.slice(6)) - parseInt(b.split.slice(6)));
+  for (const c of charts.values()) if (c.kind === "counters") c.tags.sort((a, b) => a.split.localeCompare(b.split, undefined, { numeric: true }));
   const key = [];
   // The charts of the key metrics first, in the order of the manifest
   for (const d of summaryDefs()) for (const c of charts.values()) if (!key.includes(c) && c.tags.some((t) => t.tag === d.tag)) key.push(c);
   if (charts.has("lr")) key.push(charts.get("lr"));
   const used = new Set(key.map((c) => c.key));
   const groups = new Map();
-  const perClass = /^Metric\/(AP|ATE|ASE|AOE|AVE|AAE)\/[^/]+$/;
   for (const c of charts.values()) {
-    if (used.has(c.key) || perClass.test(c.key)) continue;
+    if (used.has(c.key) || inTable.has(c.key)) continue;
     const g = c.key.includes("/") ? c.key.split("/")[0] : "Other";
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(c);
   }
-  const classes = [...new Set(names.filter((n) => perClass.test(n)).map((n) => n.split("/")[2]))].sort();
-  return { key, groups, classes, has: (t) => set.has(t) };
+  return { key, groups, tables: [...tables.values()] };
 }
 
 /* One stored point per step that any of the series has, those without a place on the x axis left out (point: xPoint) */
@@ -84,12 +77,12 @@ function stepRows(series, point) {
   return [...new Map(series.flat().map((p) => [p[0], p])).values()].filter((p) => point(p)).sort((a, b) => a[0] - b[0]);
 }
 
-/* The share of the positives per featuremap level from the cumulative counters (a counter restarts at 0 when a
-   run is resumed): per logged interval, the increment of each level over the sum of the increments */
-export function levelShares(c, d, point) {
-  const levels = c.tags.map(({ tag, split }) => ({ split, pts: d.series[tag] || [] }));
-  const rows = stepRows(levels.map((l) => l.pts), point);
-  const incr = levels.map((l) => {
+/* The share of each cumulative counter in what was counted (a counter restarts at 0 when a run is resumed): per logged
+   interval, the increment of the counter over the sum of the increments */
+function counterShares(c, d, point) {
+  const counters = c.tags.map(({ tag, split }) => ({ split, pts: d.series[tag] || [] }));
+  const rows = stepRows(counters.map((l) => l.pts), point);
+  const incr = counters.map((l) => {
     const out = new Map();
     let prev = null;
     for (const [step, , v] of l.pts) {
@@ -100,7 +93,7 @@ export function levelShares(c, d, point) {
     return out;
   });
   const total = rows.map(([s]) => incr.reduce((a, m) => a + (m.get(s) || 0), 0));
-  return levels.map((l, k) => ({
+  return counters.map((l, k) => ({
     split: l.split,
     points: rows.map((p, i) => point(p, total[i] > 0 && incr[k].has(p[0]) ? incr[k].get(p[0]) / total[i] : null)).filter((p, i) => i > 0 || total.length === 1),
   }));
@@ -193,24 +186,24 @@ export async function fillCharts(container, charts, names, st, instances, left) 
       });
       continue;
     }
-    if (c.kind === "levels") {
-      const shares = names.map((n) => (data[n] ? levelShares(c, data[n], xPoint(data[n], st.x)) : []));
+    if (c.kind === "counters") {
+      const shares = names.map((n) => (data[n] ? counterShares(c, data[n], xPoint(data[n], st.x)) : []));
       const opts = { yFormat: pct, ...xOptions(st.x), robust: false, sync: key(`zoom|${st.x}`) };
       const show = (card, series) => {
         chartIn(card, { ...opts, ...logOf(`${c.key}|${card.dataset.title}`), series, stateKey: key(`${c.key}|${card.dataset.title}`) });
       };
       if (names.length === 1) {
-        // All levels of this run in one chart
+        // All counters of this run in one chart
         show(newCard(c.title), shares[0].map(({ split, points }, k) => ({
           label: split, color: color(k), points: Charts.smooth(points, st.smooth), noMarkers: true,
         })));
       } else {
-        // Compared runs: a chart per level, the runs in their colors as in the other charts
+        // Compared runs: a chart per counter, the runs in their colors as in the other charts
         c.tags.forEach(({ split }, k) => {
           const series = [];
           names.forEach((n, ni) => {
-            const level = shares[ni].find((l) => l.split === split);
-            if (level) series.push({ label: n, tip: `${n} · ${split}`, color: color(ni), points: Charts.smooth(level.points, st.smooth), noMarkers: true });
+            const share = shares[ni].find((l) => l.split === split);
+            if (share) series.push({ label: n, tip: `${n} · ${split}`, color: color(ni), points: Charts.smooth(share.points, st.smooth), noMarkers: true });
           });
           if (series.length) show(newCard(`${c.title.replace(" (share)", "")}: ${split} (share)`), series);
         });
@@ -387,6 +380,14 @@ export function bindCompareControls(root, name, baseline, onChange) {
   counts();
 }
 
+/* A table of the project's [[charts]] (from groupTags): the last value of the run per class and column */
+async function classTable(name, { columns, rows }) {
+  const tags = Object.values(rows).flatMap(Object.values);
+  const data = await api(`/experiments/${ep(name)}/scalars?tags=${tags.map(enc).join(",")}&max_points=0`);
+  return `<div class="table-wrap"><table><thead><tr><th>Class</th>${columns.map((c) => `<th class="n">${esc(c)}</th>`).join("")}</tr></thead><tbody>
+      ${Object.keys(rows).sort().map((r) => `<tr><td>${esc(r)}</td>${columns.map((c) => `<td class="n">${num(data[rows[r][c]]?.at(-1)?.[2], 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
 export async function metricsTab(el, e) {
   const left = leftPage();
   let tags;
@@ -419,7 +420,7 @@ export async function metricsTab(el, e) {
       ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare, e.group)}
     </div>
     <div class="charts" id="key"></div>
-    ${g.classes.length ? `<details class="group" id="perclass" ${open.has("Per class") ? "open" : ""}><summary>Per class <span class="faint">(last validation)</span></summary><div class="card" style="padding:0" id="perclass-body"></div></details>` : ""}
+    ${g.tables.map((t, i) => `<details class="group" data-table="${i}" ${open.has(t.title) ? "open" : ""}><summary>${esc(t.title)}${t.help ? ` <span class="faint">(${esc(t.help)})</span>` : ""}</summary><div class="card" style="padding:0"></div></details>`).join("")}
     ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}" ${open.has(name) ? "open" : ""}><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
   const instances = [];
   onCleanup(() => instances.forEach((c) => c.destroy()));
@@ -430,18 +431,6 @@ export async function metricsTab(el, e) {
     loaded.set(container, { charts, made: [] });
     const made = await fillCharts(container, charts, [e.name, ...st.compare], st, instances, left);
     loaded.set(container, { charts, made });
-  }
-
-  async function perClass() {
-    const body = $("#perclass-body");
-    if (!body) return;
-    const metrics = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"];
-    const tagsWanted = g.classes.flatMap((c) => metrics.map((m) => `Metric/${m}/${c}`)).filter(g.has);
-    const data = await api(`/experiments/${ep(e.name)}/scalars?tags=${tagsWanted.map(enc).join(",")}&max_points=0`);
-    if (left()) return;
-    const last = (t) => { const s = data[t]; return s && s.length ? s[s.length - 1][2] : null; };
-    body.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Class</th>${metrics.map((m) => `<th class="n">${m}</th>`).join("")}</tr></thead><tbody>
-      ${g.classes.map((c) => `<tr><td>${esc(c)}</td>${metrics.map((m) => `<td class="n">${num(last(`Metric/${m}/${c}`), 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
   }
 
   const keyEl = $("#key");
@@ -458,11 +447,15 @@ export async function metricsTab(el, e) {
     det.addEventListener("toggle", () => { keepOpen(det.dataset.group, det.open); fillGroup(det); });
     fillGroup(det);
   });
-  const pc = $("#perclass");
-  if (pc) {
-    pc.addEventListener("toggle", () => { keepOpen("Per class", pc.open); if (pc.open) perClass(); });
-    if (pc.open) perClass();
-  }
+  el.querySelectorAll("details.group[data-table]").forEach((det) => {
+    const table = g.tables[+det.dataset.table];
+    const fillTable = async () => {
+      const html = await classTable(e.name, table);
+      if (!left()) det.lastElementChild.innerHTML = html;
+    };
+    det.addEventListener("toggle", () => { keepOpen(table.title, det.open); if (det.open) fillTable(); });
+    if (det.open) fillTable();
+  });
 
   const refill = async () => {
     const containers = [...loaded.keys()];

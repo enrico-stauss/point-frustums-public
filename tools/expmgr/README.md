@@ -112,11 +112,42 @@ What expmgr knows about the project lives in `expmgr.toml` at the root of the ma
 state paths (`[project]`), the training module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
-experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors and jobs (`[datasets]`, see
-Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
+experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits), what the charts show (`[[charts]]`, see Charts) and
+the dataset descriptors and jobs (`[datasets]`, see Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
 names the uv dependency groups a training's environment on a host needs (ssh-host). Every other key is optional and
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
+
+An unknown key refuses the whole manifest, at start and at reload, so a server does not start on the manifest of a newer
+version. For a change that adds keys (as `[[charts]]` did): deploy the new server first, then update the main checkout,
+then `expmgr reload`. A newer server reads an older manifest.
+
+### Charts (`[[charts]]`)
+
+Without any entry the Metrics tab and Compare draw a chart per logged tag: the key metrics and the learning rate first,
+the others grouped by their prefix before `/`, `/train` with `/val` and `_step` with `_epoch` in one chart. The project's
+entries add a help text (the (i) of a chart) or draw several tags together:
+
+```toml
+[[charts]]                       # a help text, for the chart of Loss/box/train and Loss/box/val
+match = "Loss/box"
+help = "Error of the box centre (m)."
+
+[[charts]]                       # a table: the newest value of Metric/<column>/<row>
+match = "Metric/*/*"
+kind = "table"
+title = "Per class"
+columns = ["AP", "Recall"]
+```
+
+| Key | What |
+|---|---|
+| `match` | the name of a chart (the tag without `/train`, `/val`, `_step`, `_epoch`), with a `kind` the tags it draws; `*` stands for one or more characters except `/`. The first entry that fits counts, so a catch-all like `Loss/*` comes last |
+| `help` | what the chart shows; for a table a few words beside its title. Required without a `kind` |
+| `kind` | `table`: the first `*` is the column, the second the row, tags of other columns stay charts. `stack`: shares that add up to 1, stacked. `counters`: cumulative counters, drawn as the share of each in what was counted since the previous point. Both have one `*`, which names the curve |
+| `title` | the name of the chart or table (required with a `kind`); a chart belongs to the group before its `/` |
+| `columns` | a table's columns, in their order (required) |
+| `label` | the name of a curve of `stack` or `counters`, with `*` as in `match` (default `*`) |
 
 ### The framework adapter (`[adapter]`)
 
@@ -824,7 +855,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 ```
 tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
-              progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow

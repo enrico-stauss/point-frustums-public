@@ -513,10 +513,6 @@ export function showDiff(title, text) {
   d.showModal();
 }
 
-// Metrics
-/* What a metrics chart shows (by its title), for the (i) next to the title */
-export const ERR = { ATE: "translation error: centre distance in the ground plane (m)", ASE: "scale error: 1 − IoU of the aligned boxes",
-  AOE: "orientation error: yaw difference (rad)", AVE: "velocity error: L2 of the velocity difference (m/s)", AAE: "attribute error: 1 − attribute accuracy" };
 // Code
 export async function codeTab(el, e) {
   const left = leftPage();

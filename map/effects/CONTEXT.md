@@ -27,7 +27,7 @@ A catalog: if you are changing X, open these cards before you start. First-order
 
 Nothing in the tree names these; they break silently.
 
-- expmgr (`tools/expmgr`, configured by `expmgr.toml`): the extension cache keyed by the git hashes of `point_frustums/ops/csrc` and `setup.py`; the base config `configs/point_frustums.yaml`; the logged tag names (`Metric/NDS/val`, `Loss/sum/val`, `TargetAssignments/...`); outside trainings found by the manifest's `[external]` patterns.
+- expmgr (`tools/expmgr`, configured by `expmgr.toml`): the extension cache keyed by the git hashes of `point_frustums/ops/csrc` and `setup.py`; the base config `configs/point_frustums.yaml`; the logged tag names (`Metric/NDS/val`, `Loss/sum/val`, `TargetAssignments/...`), which `[[summary]]` and `[[charts]]` match; outside trainings found by the manifest's `[external]` patterns.
 - Analysis scripts under `training_logs/` (`ot-screen/`, `nms-eval/`, `fpn-eval/`, `layer-usage/`, `object-errors/`, `attention-probe/probe.py`): import `point_frustums` from a pinned worktree and call private methods of `PointFrustums` and the TFE.
 - Imported legacy runs: render only with their `training_logs/code-*` worktree.
 - expmgr's render and ledger run `python -m point_frustums.analysis.{render,ledger}` in the experiment's worktree (named in `expmgr.toml`) or in one chosen for the job; for worktrees from before the move, which lack the module, one has to be chosen.
