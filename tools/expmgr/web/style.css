@@ -467,17 +467,32 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 .lvl-panels { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px 28px; margin-top: 10px; }
 @media (max-width: 900px) { .lvl-panels { grid-template-columns: minmax(0, 1fr); } }
 .lvl-run { overflow-wrap: anywhere; }
-.lvl-legend { margin: 4px 0 8px; }
+.lvl-legend { margin: 4px 0; }
 .lvl-run .swatch { margin-left: 0; }
 .legend-row.lvl-legend i { width: 10px; height: 10px; }
 .lvl-row { display: grid; grid-template-columns: 126px minmax(0, 1fr) 46px; align-items: center; gap: 8px; height: 24px; font-size: 12px; }
 .lvl-row .n { text-align: right; font-variant-numeric: tabular-nums; }
 .lvl-name { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lvl-bar { display: flex; gap: 2px; height: 18px; }
-.lvl-bar.few { opacity: .4; }
 .lvl-bar span { flex: 1 1 0; min-width: 0; padding-left: 5px; border-radius: 3px; font-size: 11px; line-height: 18px; font-variant-numeric: tabular-nums; }
 .lvl-bar span:empty { padding: 0; }
-.lvl-groups { margin-top: 8px; }
+.lvl-numbers { margin-top: 12px; font-size: 13px; }
+/* The level that finds most of a class (row) at a distance (column); every cell and label sets the duel's filter */
+.lvl-grid { display: grid; grid-template-columns: max-content repeat(var(--rings), minmax(0, 1fr)); gap: 2px; margin-top: 8px; font-size: 12px; }
+.lvl-axis { grid-column: 2 / -1; text-align: center; font-size: 11px; }
+.lvl-grid button { justify-content: center; min-width: 0; min-height: 26px; padding: 0; border: 0; border-radius: 3px; overflow: hidden; background: none; font-size: 11px; font-weight: 600; }
+.lvl-grid .lvl-ring, .lvl-grid .lvl-class { color: var(--ink-2); font-weight: 500; }
+.lvl-grid .lvl-class { justify-content: flex-start; padding-right: 8px; font-size: 12px; }
+.lvl-grid .lvl-cell.none { color: var(--ink-3); }
+.lvl-grid button:hover { box-shadow: inset 0 0 0 1px var(--ink-2); }
+.lvl-grid .lvl-cell.sel { box-shadow: inset 0 0 0 2px var(--ink), inset 0 0 0 3px var(--surface); }
+.lvl-grid .lvl-ring.sel, .lvl-grid .lvl-class.sel { color: var(--ink); font-weight: 700; }
+@media (max-width: 600px) {
+  .lvl-grid { grid-template-columns: 82px repeat(var(--rings), minmax(0, 1fr)); }
+  .lvl-grid button { min-height: 30px; }
+  .lvl-grid .lvl-class { padding-right: 4px; white-space: normal; text-align: left; line-height: 1.15; }
+  .lvl-grid .lvl-ring { letter-spacing: -0.02em; }
+}
 svg.battle { width: 100%; max-width: 560px; display: block; margin: 0 auto; }
 svg.battle .cell { stroke: var(--surface); stroke-width: 1.5; cursor: pointer; }
 svg.battle .cell:hover { stroke: var(--ink-2); }

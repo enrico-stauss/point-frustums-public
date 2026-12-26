@@ -31,7 +31,7 @@ What a level is depends on the architecture, which expmgr must not know (rule 11
 
 ## Consequences
 
-- The two models' levels answer different questions; the Duel prints each rule next to its bars.
+- The two models' levels answer different questions; the Duel prints each rule next to the run's name.
 - For PointPillars one level per prediction hides the smaller parts: per class the largest part is nearly always the same
   level (all cars l1, 93 % of the buses l2), although l1 adds only 79 % to a car's score and l2 54 % to a bus's.
 - Ledgers from before have no levels and must be built again, with code that has this change and still builds the model.

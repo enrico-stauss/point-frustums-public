@@ -38,6 +38,8 @@ pub(super) const VIEWER_JS: &str = include_str!("../../web/viewer.js");
 
 pub(super) const DUEL_JS: &str = include_str!("../../web/duel.js");
 
+pub(super) const LEVELS_JS: &str = include_str!("../../web/levels.js");
+
 pub(super) const CAMERAS_JS: &str = include_str!("../../web/cameras.js");
 
 /// CodeMirror 5 (MIT; the config editor), see web/vendor

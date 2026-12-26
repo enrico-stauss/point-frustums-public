@@ -389,9 +389,11 @@ box and size, a per-class table, generated observations and the disputed objects
 both runs' detections.
 
 If a ledger names the feature level of its detections (the optional column `level` of `dets`, an index into `names` of
-the meta key `levels` = `{names, rule}`), the page also shows the predictions by level: the share of each level in the
-matched predictions and the false positives, and per range or class. Which level a prediction comes from is the
-project's to say, since it depends on the architecture; `rule` states it in a few words and is shown next to the bars.
+the meta key `levels` = `{names, rule}`), the page also shows the predictions by level: per class and distance the level
+most of the matched predictions come from. A click on a cell, a class or a distance filters the whole duel to it (the
+battle map marks the ring) and shows the share of each level in its matched predictions and false positives. Which level
+a prediction comes from is the project's to say, since it depends on the architecture; `rule` states it in a few words
+and is shown next to the run's name.
 
 Context probes (on by default) run each frame three more times: *ghost* without the points inside the (enlarged)
 annotated boxes (an object found anyway is detected from its surroundings), *solo* with only those points (the object's

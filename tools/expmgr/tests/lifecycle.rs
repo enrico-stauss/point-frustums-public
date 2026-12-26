@@ -2499,10 +2499,12 @@ async fn web_pages_have_no_errors() {
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
     assert!(duel.contains(": bicycle") && !duel.contains("same frames"), "{stdout}");
     // The level each prediction comes from, for the ledger that has levels (the names are text, not HTML) and the classes
-    // both have; no card at all in the duel of two ledgers without levels
+    // both have; a click on a cell filters the page to its class and distance, a second one clears it. No card at all in
+    // the duel of two ledgers without levels
     let levels: Vec<_> = stdout.lines().filter(|l| l.contains("duel levels: ")).collect();
     let shown = |l: &&&str| l.contains("the toy head") && l.contains("<b>l1</b>") && l.contains("names no levels")
-        && l.contains("car|l0: 100.0 % (1 of 1)") && l.contains("matched|l0: 50.0 % (1 of 2)") && !l.contains("bicycle");
+        && l.contains(" m: l0 100 %, <b>l1</b> 0 % (n = 1)") && !l.contains("bicycle")
+        && l.contains("filter: car \\u00b7 0\\u201310 m clear") && l.contains("in place | then all objects");
     let none = levels.iter().filter(|l| l.contains("duel levels: none")).count();
     assert!(levels.len() == 4 && levels.iter().filter(shown).count() == 2 && none == 2, "{stdout}");
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)

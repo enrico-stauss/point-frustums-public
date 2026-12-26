@@ -145,6 +145,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
         .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
+        .route("/levels.js", get(|| async { asset("levels.js", LEVELS_JS, "text/javascript") }))
         .route("/cameras.js", get(|| async { asset("cameras.js", CAMERAS_JS, "text/javascript") }))
         .route("/vendor/codemirror.js", get(|| async { asset("vendor/codemirror.js", CODEMIRROR_JS, "text/javascript") }))
         .route("/vendor/codemirror.css", get(|| async { asset("vendor/codemirror.css", CODEMIRROR_CSS, "text/css") }))
