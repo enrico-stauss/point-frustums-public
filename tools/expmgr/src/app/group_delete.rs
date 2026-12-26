@@ -113,7 +113,7 @@ impl App {
             for dir in entries.map(|d| d.path()).filter(|p| p.is_dir() && !p.ends_with("code") && !p.ends_with("run")) {
                 runs += 1;
                 bytes += tree_size(&dir, &|_| true).0;
-                ckpts += self.manifest().adapter.checkpoints.list(&dir).len();
+                ckpts += self.entries_in(e, &dir).len();
             }
         }
         let own = row["worktree"].as_u64().unwrap_or(0) + row["store"].as_u64().unwrap_or(0);

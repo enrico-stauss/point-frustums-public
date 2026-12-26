@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use common::{Harness, harness_of, imported_run, sh, wait_until};
-use expmgr::api;
+use common::{Harness, git_init, harness_of, imported_run, listen, sh, wait_until};
 use expmgr::jobs::JobSpec;
 use serde_json::{Value, json};
 
@@ -31,17 +30,7 @@ fn project() -> tempfile::TempDir {
     std::fs::write(repo.join(".gitignore"), "training_logs/\n").unwrap();
     std::fs::write(repo.join("expmgr.toml"), MANIFEST).unwrap();
     std::fs::write(repo.join("config.json"), "{}").unwrap();
-    for args in [
-        vec!["git", "init", "-q", "-b", "main"],
-        vec!["git", "config", "user.email", "test@example.com"],
-        vec!["git", "config", "user.name", "Test"],
-        vec!["git", "config", "commit.gpgsign", "false"],
-        vec!["git", "config", "core.autocrlf", "false"],
-        vec!["git", "add", "."],
-        vec!["git", "commit", "-q", "-m", "init"],
-    ] {
-        sh(repo, &args);
-    }
+    git_init(repo);
     dir
 }
 
@@ -464,15 +453,6 @@ async fn a_run_removed_during_an_import_does_not_come_back() {
     import.await.unwrap().unwrap();
     assert!(names(&h).await.is_empty() && !group_exists(&h, "old").await);
     assert!(!h.app.settings.imported_dir().join("old-tb").exists(), "its new store goes too");
-}
-
-/// A server on a TCP port, for the CLI and the browser
-async fn listen(h: &Harness) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
-    url
 }
 
 /// `expmgr group-delete`: an empty group goes at once; one with experiments is listed first, with the command that

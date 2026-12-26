@@ -7,6 +7,10 @@ use super::*;
 pub const SERVER_OPTIONS: [&str; 9] =
     ["resume_from", "recover", "recoveries", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
+/// What a validation says when the adapter has no command for it
+const NOT_CHECKED: &str = "not checked: this project names no command that checks a config; set [adapter].validate in expmgr.toml, and \
+    every config is checked before it is queued";
+
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {
     for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -245,7 +249,7 @@ impl App {
             }
         } else {
             let files: Vec<&str> = config_files.iter().map(String::as_str).collect();
-            self.resolve_config(worktree, true, &files).await?.check("resolving the config")?.stdout
+            self.resolve_config(worktree, &files).await?.check("resolving the config")?.stdout
         };
         let config = self.manifest().adapter.rewrite_paths(&config, run_dir, repo);
         let path = worktree.join(config_rel);
@@ -302,7 +306,7 @@ impl App {
                 let worktree = e.worktree_dir()?;
                 // Only files of the repository (its worktrees included): the path ends up in the trainer's command line
                 let path = repo_config_file(&self.settings.repo, file)?.display().to_string();
-                self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config")?.stdout
+                self.resolve_config(&worktree, &[&path]).await?.check("resolving the config")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
         };
@@ -341,14 +345,21 @@ impl App {
         Ok(value)
     }
 
-    /// Validate the config with the adapter's resolver (LightningCLI's --print_config parses and type-checks all of it;
-    /// without a resolver the config is only read)
-    pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
+    /// Whether the config is valid by the adapter's `validate` command (LightningCLI's --print_config parses and
+    /// type-checks all of it), and the reason if not. None: the adapter names no command, so nothing checked it
+    pub async fn validate(&self, name: &str) -> Result<(Option<bool>, String)> {
         let e = self.get(name)?;
         let worktree = e.worktree_dir()?;
-        let config = self.config_path(&e)?.display().to_string();
-        let out = self.resolve_config(&worktree, false, &[&config]).await?;
-        Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
+        let config = self.config_path(&e)?;
+        let manifest = self.manifest();
+        let Some(command) = &manifest.adapter.validate else {
+            std::fs::read_to_string(&config).with_context(|| format!("read the config {}", config.display()))?;
+            return Ok((None, NOT_CHECKED.into()));
+        };
+        let mut vars = self.adapter_vars(&worktree);
+        vars.insert("config".into(), config.display().to_string());
+        let out = self.run_in(&worktree, &crate::jobs::expand_all(command, &vars)?).await?;
+        Ok((Some(out.ok), if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
     }
 
     /// Why `name` cannot be started now, by validation first (`validate`) or directly: checked before a start writes
@@ -399,18 +410,17 @@ impl App {
             {
                 let db = app.db();
                 match result {
-                    Ok((true, log)) => {
-                        let _ = db.job_end(job, true, &log, Some(&json!({"valid": true})));
-                        if then_enqueue {
+                    Ok((valid, log)) => {
+                        // A config that nothing checked (null) is queued too: only an invalid one is refused
+                        let refused = valid == Some(false);
+                        let _ = db.job_end(job, !refused, &log, Some(&json!({"valid": valid})));
+                        if then_enqueue && !refused {
                             if let Ok(e) = db.must_get(&name) {
                                 if e.status.editable() && e.status != Status::Queued {
                                     let _ = db.enqueue(&name);
                                 }
                             }
                         }
-                    }
-                    Ok((false, log)) => {
-                        let _ = db.job_end(job, false, &log, Some(&json!({"valid": false})));
                     }
                     Err(e) => {
                         let _ = db.job_end(job, false, &format!("{e:#}"), None);

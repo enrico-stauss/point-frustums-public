@@ -4,12 +4,18 @@
 //! how a resume passes one, which signal asks the training to stop, and how the neutral multi-process environment
 //! and a hardware placement map onto the framework. `kind` picks the defaults; every other key overrides one.
 //! `lightning-cli` is today's behaviour (the default); `argv` is a plain command (a numpy or JAX loop, Hydra, ...).
+//!
+//! An experiment stores the whole adapter it starts with (`experiments.adapter`), and everything about its run reads
+//! that copy (`App::adapter_of`): an edit of the manifest changes later starts only. A stored copy outlives binaries:
+//! a key it lacks takes its default, and one this binary does not know is ignored, so a rollback keeps its runs. A new
+//! key that an older binary must not ignore needs a higher `SCHEMA_VERSION` (db/version.rs).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 use crate::executor::{Ckpt, Signal};
 use crate::manifest::{glob_match, placeholders};
@@ -23,16 +29,19 @@ pub enum Kind {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Adapter {
     pub kind: Kind,
     /// The training (argv, run in the worktree): `{python}`, `{module}`, `{config}`, `{run_dir}`, `{worktree}`
     pub train: Vec<String>,
     /// Resolves config files in order into one complete config on stdout, or fails with the reason on stderr. The
     /// argument `{configs}` stands for `config_arg` once per file. None: a config is stored as given, a single file
-    /// at a time, and validation only reads it
+    /// at a time
     #[serde(default)]
     pub resolve: Option<Vec<String>>,
+    /// Checks an experiment's config (`{config}`, run in the worktree): exit code 0, or fails with the reason on
+    /// stderr. None: its configs are not checked, which is said and not taken for valid
+    #[serde(default)]
+    pub validate: Option<Vec<String>>,
     /// The arguments of one file in `{configs}` (`{file}`)
     pub config_arg: Vec<String>,
     /// Config keys that name output directories (`key: value` lines): pointed at the run directory at creation
@@ -65,7 +74,6 @@ pub struct Adapter {
 /// Config keys (`key: value` lines) of a streamed dataset: where it is read from, where its chunks are cached, and the
 /// cache's size limit
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct StreamKeys {
     pub root: String,
     pub cache_dir: String,
@@ -74,7 +82,6 @@ pub struct StreamKeys {
 
 /// What a checkpoint of a run is (entries found below the run directory)
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Checkpoints {
     /// The name of an entry (`*` and `?`); empty: the training writes none
     pub pattern: String,
@@ -124,7 +131,6 @@ impl StopSignal {
 /// Variable names for the neutral description of a multi-process launch (one member per process the executor starts:
 /// a node for Lightning, a host for JAX)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemberEnv {
     pub coordinator: Option<String>,
     pub port: Option<String>,
@@ -169,6 +175,7 @@ impl Adapter {
                 kind,
                 train: strings(&["{python}", "-P", "-m", "expmgr.launch", "fit", "--config", "{config}"]),
                 resolve: Some(strings(&["{python}", "-P", "-m", "{module}", "fit", "{configs}", "--print_config"])),
+                validate: Some(strings(&["{python}", "-P", "-m", "{module}", "fit", "--config", "{config}", "--print_config"])),
                 config_arg: strings(&["--config", "{file}"]),
                 output_keys: strings(&["default_root_dir", "save_dir"]),
                 path_keys: vec![],
@@ -198,6 +205,7 @@ impl Adapter {
                 kind,
                 train: vec![],
                 resolve: None,
+                validate: None,
                 config_arg: strings(&["{file}"]),
                 output_keys: vec![],
                 path_keys: vec![],
@@ -221,6 +229,11 @@ impl Adapter {
         }
     }
 
+    /// The copy an experiment stored at its start
+    pub fn from_stored(text: &str) -> Result<Self> {
+        Ok(over_defaults(serde_json::from_str(text)?)?)
+    }
+
     pub fn validate(&self, module: &str) -> Result<()> {
         ensure!(!self.train.is_empty(), "adapter.train is empty: name the command that runs a training");
         ensure!(self.kind != Kind::LightningCli || !module.is_empty(), "train.module is empty (the lightning-cli adapter runs it)");
@@ -236,12 +249,16 @@ impl Adapter {
         let common = ["python", "module", "worktree"];
         known("train", &self.train, &[&common[..], &["config", "run_dir"]].concat())?;
         known("resolve", self.resolve.as_deref().unwrap_or_default(), &[&common[..], &["configs"]].concat())?;
+        known("validate", self.validate.as_deref().unwrap_or_default(), &[&common[..], &["config"]].concat())?;
         known("config_arg", &self.config_arg, &["file"])?;
         known("resume_args", &self.resume_args, &["ckpt", "step"])?;
         known("resume_env", &self.resume_env.values().cloned().collect::<Vec<_>>(), &["ckpt", "step"])?;
         known("hardware_args", &self.hardware_args, &["accelerator", "devices", "nodes", "overlay"])?;
         if let Some(resolve) = &self.resolve {
             ensure!(resolve.iter().any(|a| a == "{configs}"), "adapter.resolve: no {{configs}} argument for the files");
+        }
+        if let Some(validate) = &self.validate {
+            ensure!(validate.iter().any(|a| placeholders(a).contains(&"config")), "adapter.validate: no argument names the {{config}} to check");
         }
         let c = &self.checkpoints;
         ensure!(c.complete.is_none() || c.directory, "adapter.checkpoints.complete: a marker needs directory entries");
@@ -413,28 +430,46 @@ fn resolve_relative_yaml_path(raw: &str, base: &Path) -> Option<String> {
     Some(if resolved.contains([' ', ':', '#']) { format!("{resolved:?}") } else { resolved })
 }
 
-/// `[adapter]` of a manifest: the defaults of its `kind` with the given keys over them (tables merged key by key)
+/// `[adapter]` of a manifest: the defaults of its `kind` with the given keys over them; an unknown key is refused
 pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Adapter, D::Error> {
     use serde::de::Error;
-    let given = toml::Table::deserialize(d)?;
-    let kind = match given.get("kind") {
-        Some(k) => Kind::deserialize(k.clone()).map_err(D::Error::custom)?,
-        None => Kind::default(),
-    };
-    let mut merged = toml::Table::try_from(Adapter::defaults(kind)).map_err(D::Error::custom)?;
-    merge(&mut merged, given);
-    toml::Value::Table(merged).try_into().map_err(D::Error::custom)
+    let given = Map::deserialize(d)?;
+    let adapter = over_defaults(given.clone()).map_err(D::Error::custom)?;
+    match unknown_key(&given, &serde_json::to_value(&adapter).map_err(D::Error::custom)?) {
+        Some(key) => Err(D::Error::custom(format!("adapter.{key}: no such key (README, The framework adapter, lists them)"))),
+        None => Ok(adapter),
+    }
 }
 
-fn merge(base: &mut toml::Table, over: toml::Table) {
-    for (k, v) in over {
-        match (base.get_mut(&k), v) {
-            (Some(toml::Value::Table(b)), toml::Value::Table(o)) if k != "resume_env" => merge(b, o),
-            (_, v) => {
-                base.insert(k, v);
+/// The defaults of the given `kind` with the given keys over them (tables merged key by key); unknown keys are ignored
+fn over_defaults(given: Map<String, Value>) -> serde_json::Result<Adapter> {
+    let kind = given.get("kind").map_or(Ok(Kind::default()), Kind::deserialize)?;
+    let mut merged = serde_json::to_value(Adapter::defaults(kind))?;
+    merge(&mut merged, Value::Object(given));
+    serde_json::from_value(merged)
+}
+
+fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (k, v) in over {
+                match base.get_mut(&k) {
+                    Some(b) if k != "resume_env" => merge(b, v),
+                    _ => drop(base.insert(k, v)),
+                }
             }
         }
+        (base, over) => *base = over,
     }
+}
+
+/// The first key of `given` that the adapter read from it does not have
+fn unknown_key(given: &Map<String, Value>, read: &Value) -> Option<String> {
+    given.iter().find_map(|(k, v)| match (read.get(k), v) {
+        (None, _) => Some(k.clone()),
+        (Some(read), Value::Object(v)) => unknown_key(v, read).map(|key| format!("{k}.{key}")),
+        _ => None,
+    })
 }
 
 impl Checkpoints {
@@ -522,11 +557,36 @@ mod tests {
         let vars = HashMap::from([("python".to_string(), "py".to_string()), ("module".into(), "m".into())]);
         let argv = a.resolve_argv(&vars, &["base.yaml", "/o.yaml"]).unwrap().unwrap();
         assert_eq!(argv.join(" "), "py -P -m m fit --config base.yaml --config /o.yaml --print_config");
+        assert_eq!(a.validate.unwrap().join(" "), "{python} -P -m {module} fit --config {config} --print_config");
         let err = |t: &str| format!("{:#}", parse(t).unwrap_err());
         assert!(err("[adapter]\nkind = \"argv\"\n").contains("adapter.train is empty"));
         assert!(err("[adapter]\nstop_signal = \"USR1\"\n").contains("USR1"));
         assert!(err("[adapter]\ntrain = [\"{nope}\"]\n").contains("unknown placeholder {nope}"));
-        assert!(err("[adapter]\nlogs = 1\n").contains("logs"), "unknown keys are refused");
+        for (text, key) in [("[adapter]\nlogs = 1\n", "adapter.logs"), ("[adapter.checkpoints]\nsize = 1\n", "adapter.checkpoints.size")] {
+            assert!(err(text).contains(&format!("{key}: no such key")), "unknown keys are refused: {}", err(text));
+        }
+        assert!(err("[adapter]\nvalidate = [\"{python}\", \"check.py\"]\n").contains("adapter.validate: no argument names the {config}"));
+        assert!(err("[adapter]\nvalidate = [\"{config}\", \"{run_dir}\"]\n").contains("unknown placeholder {run_dir}"));
+        assert_eq!(parse("[adapter]\nkind = \"argv\"\ntrain = [\"t\"]\n").unwrap().validate, None);
+    }
+
+    /// A stored adapter is read by older and newer binaries: a key it lacks takes the default of its kind, one that is
+    /// not known here is ignored at every depth, and a value that is not known is an error
+    #[test]
+    fn stored_adapters_of_other_versions_are_read() {
+        let a = parse("[adapter]\nkind = \"argv\"\ntrain = [\"t\"]\nresume_env = { CKPT = \"{ckpt}\" }\n[adapter.stream]\nroot = \"r\"\ncache_dir = \"d\"\ncache_size = \"s\"\n").unwrap();
+        let mut stored = serde_json::to_value(&a).unwrap();
+        assert_eq!(Adapter::from_stored(&stored.to_string()).unwrap(), a);
+        stored["later"] = serde_json::json!({"x": 1});
+        stored["checkpoints"]["later"] = serde_json::json!(true);
+        stored["stream"]["later"] = serde_json::json!(true);
+        stored.as_object_mut().unwrap().remove("validate");
+        stored["checkpoints"].as_object_mut().unwrap().remove("newest");
+        assert_eq!(Adapter::from_stored(&stored.to_string()).unwrap(), a);
+        let lightning = Adapter::from_stored(r#"{"checkpoints": {"prefer": null}}"#).unwrap();
+        assert_eq!((lightning.validate, lightning.checkpoints.prefer), (Adapter::defaults(Kind::LightningCli).validate, None));
+        stored["stop_signal"] = serde_json::json!("USR1");
+        assert!(Adapter::from_stored(&stored.to_string()).unwrap_err().to_string().contains("USR1"));
     }
 
     #[cfg(windows)]

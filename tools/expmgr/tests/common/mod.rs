@@ -33,6 +33,55 @@ pub fn sh(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Make the directory a repository with everything in it committed. The identity is in the repository's config, not per
+/// command: expmgr's own commits (the start snapshot) need it too, and a CI runner has no global one
+pub fn git_init(repo: &Path) {
+    for args in [
+        vec!["git", "init", "-q", "-b", "main"],
+        vec!["git", "config", "user.email", "test@example.com"],
+        vec!["git", "config", "user.name", "Test"],
+        vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
+        vec!["git", "add", "."],
+        vec!["git", "commit", "-q", "-m", "init"],
+    ] {
+        sh(repo, &args);
+    }
+}
+
+/// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
+/// directory checkpoints that are complete once their marker exists and a resume by step
+pub const NUMPY_MANIFEST: &str = r#"
+[project]
+name = "numpy-toy"
+[train]
+base_config = "toy.json"
+[build]
+key_paths = []
+[adapter]
+kind = "argv"
+train = ["{python}", "-P", "loop.py", "--config", "{config}"]
+resume_args = ["--resume-step", "{step}"]
+stop_signal = "TERM"
+[adapter.checkpoints]
+pattern = "step_*"
+directory = true
+complete = "COMMITTED"
+step_after = "step_"
+newest = "step"
+"#;
+
+pub fn numpy_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n__pycache__/\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
+    std::fs::write(p.join("loop.py"), include_str!("../../python/tests/numpy_loop.py")).unwrap();
+    std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
+    git_init(p);
+    dir
+}
+
 pub struct Harness {
     pub app: Arc<App>,
     pub router: axum::Router,
@@ -126,6 +175,14 @@ pub async fn harness_of(repo: &Path, executors: Vec<Arc<dyn Executor>>, tune: im
     Harness { router: api::router(app.clone()), app, token }
 }
 
+/// A server on a TCP port, for the CLI and the browser
+pub async fn listen(h: &Harness) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    url
+}
 
 /// Until `f` holds (30 s at most)
 pub async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {

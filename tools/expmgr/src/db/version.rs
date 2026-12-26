@@ -188,7 +188,7 @@ mod tests {
         let schema = schema(&db.conn);
         assert_eq!(
             (SCHEMA_VERSION, crate::auth::hash(&schema).as_str()),
-            (1, "585578ec77c64a28c7f596d3da02a9c29d401b652aa7c3aa82c39c453e459b0a"),
+            (1, "d9ea2d6fc54f0829caf5f158496ac473b48f7b086cd890a75bb6dfb3b276af10"),
             "the schema changed: read the rule at SCHEMA_VERSION, raise it if an older binary would misread the new schema, \
              then pin the new version and hash here\n{schema}"
         );

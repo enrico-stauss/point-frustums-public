@@ -87,17 +87,7 @@ fn project() -> tempfile::TempDir {
     )
     .unwrap();
     std::fs::write(p.join("overlay.yaml"), "trainer:\n  max_epochs: 2\n").unwrap();
-    for args in [
-        vec!["git", "init", "-q", "-b", "main"],
-        vec!["git", "config", "user.email", "test@example.com"],
-        vec!["git", "config", "user.name", "Test"],
-        vec!["git", "config", "commit.gpgsign", "false"],
-        vec!["git", "config", "core.autocrlf", "false"],
-        vec!["git", "add", "."],
-        vec!["git", "commit", "-q", "-m", "init"],
-    ] {
-        sh(p, &args);
-    }
+    git_init(p);
     dir
 }
 
@@ -2565,52 +2555,12 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
     }
 }
 
-/// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
-/// directory checkpoints that are complete once their marker exists and a resume by step
-const NUMPY_MANIFEST: &str = r#"
-[project]
-name = "numpy-toy"
-[train]
-base_config = "toy.json"
-[build]
-key_paths = []
-[adapter]
-kind = "argv"
-train = ["{python}", "-P", "loop.py", "--config", "{config}"]
-resume_args = ["--resume-step", "{step}"]
-stop_signal = "TERM"
-[adapter.checkpoints]
-pattern = "step_*"
-directory = true
-complete = "COMMITTED"
-step_after = "step_"
-newest = "step"
-"#;
-
 /// The numpy loop is launched, checkpointed, stopped (with the adapter's signal) and resumed from its newest complete
 /// checkpoint (an incomplete newer one is skipped), and finishes by its exit code, every step logged once
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn argv_adapter_runs_a_numpy_loop() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path();
-    std::fs::write(p.join(".gitignore"), "training_logs/\n__pycache__/\n").unwrap();
-    std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
-    std::fs::write(p.join("loop.py"), include_str!("../python/tests/numpy_loop.py")).unwrap();
-    std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
-    for args in [
-        vec!["git", "init", "-q", "-b", "main"],
-        // In the repository's config, not per command: expmgr's own commits (the start snapshot) need it too, and a CI
-        // runner has no global identity
-        vec!["git", "config", "user.email", "test@example.com"],
-        vec!["git", "config", "user.name", "Test"],
-        vec!["git", "config", "commit.gpgsign", "false"],
-        vec!["git", "config", "core.autocrlf", "false"],
-        vec!["git", "add", "."],
-        vec!["git", "commit", "-q", "-m", "init"],
-    ] {
-        sh(p, &args);
-    }
-    let h = harness(p).await;
+    let dir = numpy_project();
+    let h = harness(dir.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": "a"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
     // Stored as given (the response is the file's text, here JSON)

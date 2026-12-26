@@ -20,6 +20,11 @@ pub(super) fn drop_pending_resume(options: &mut Value, fresh: bool) -> bool {
     resume || recover
 }
 
+/// Whether the next launch continues a run (a resume, or a recovery) rather than starting one
+pub(super) fn resumes(options: &Value) -> bool {
+    options.get("resume_from").is_some() || options.get("recover").is_some()
+}
+
 /// What the restart policy asks of a lost run
 #[derive(Debug, PartialEq)]
 pub(super) enum Recovery {
@@ -103,9 +108,9 @@ impl App {
     /// The checkpoint a recovery resumes from: the newest complete one pulled into the run directory here (prepare
     /// uploads it to the new machine). Chosen before the machine is started, so that a recovery without one starts none
     pub(super) async fn recovery_checkpoint(&self, e: &Experiment) -> Result<String> {
-        let rule = self.manifest().adapter.checkpoints.clone();
+        let rule = self.adapter_of(e)?.checkpoints;
         let ckpt = rule
-            .newest(self.local_entries(e).await)
+            .newest(self.local_entries(e, &rule).await)
             .with_context(|| format!("{}: no complete checkpoint to recover from (none pulled here)", e.name))?;
         tracing::info!("{}: recovers from {} (pulled here)", e.name, ckpt.rel);
         Ok(ckpt.rel)

@@ -1,5 +1,5 @@
 /* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
-import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, leftPage, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, leftPage, morph, now, num, phaseOf, queuedText, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { refreshSched } from "./main.js";
 import { newExperimentDialog } from "./newexp.js";
@@ -246,7 +246,7 @@ export async function action(act, name, after) {
       toast(`Validating the config of ${name}, then queueing it…`);
       if (after) after();
       const job = await waitJob(r.job);
-      if (job.status === "done") toast(`${name} is queued`);
+      if (job.status === "done") toast(queuedText(name, job));
       else showError(`The config of ${name} is invalid — not started`, job.log);
     } else if (act === "rebase" || act === "rebase-group") {
       const what = act === "rebase" ? name : `the drafts and queued experiments of ${name}`;

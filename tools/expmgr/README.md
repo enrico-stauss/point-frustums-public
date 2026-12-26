@@ -13,7 +13,7 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
 - **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
   metric differences to it, taken at the last epoch both runs have a value for (`@ep`; of several values in an epoch
   the last one counts), and the config viewer compares with it by default.
-- **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
+- **Nothing runs until Start.** Start checks the config (LightningCLI: `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One training runs at a time on this
   machine, and on each host as many as it has slots (see Trainings on a host).
 - **Trainings outside of expmgr hold back the trainings placed on this machine** (the command lines of `[external]`
@@ -128,7 +128,8 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | Key | lightning-cli default | What |
 |---|---|---|
 | `train` | `{python} -P -m expmgr.launch fit --config {config}` | the training, run in the worktree (`{python}`, `{module}`, `{config}`, `{run_dir}`, `{worktree}`); required for `argv` |
-| `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time, and validation only reads it |
+| `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time |
+| `validate` | `{python} -P -m {module} fit --config {config} --print_config` | checks the config of an experiment before it is queued, run in the worktree (`{python}`, `{module}`, `{worktree}`, `{config}`): exit code 0 is valid, else the end of its stderr is the reason; none (`argv`): the config is queued as "not checked" (`{"valid": null}` in the job's result), never as valid |
 | `config_arg` | `--config {file}` | the arguments of one file |
 | `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
 | `path_keys` | *(none)* | config keys whose relative local paths resolve against the repository root at creation (so trainings run in a worktree read the repository's data and locks see absolute locations) |
@@ -137,11 +138,17 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | `resume_args`, `resume_env` | env `EXPMGR_RESUME = "{ckpt}"` | how a resume passes the checkpoint: `{ckpt}` (absolute path) or `{step}` |
 | `stop_signal` | `INT` | `INT`, `TERM` or `HUP`: asks the training to checkpoint and exit; SIGTERM and SIGKILL follow after the grace periods |
 | `members` | `MASTER_ADDR`, `MASTER_PORT`, `NODE_RANK` | variable names for a multi-process launch (`coordinator`, `port`, `count`, `id`): declared for the remote executor, not used yet |
-| `hardware_args` | `--config {overlay}` | how a placement reaches the training (lightning-cli writes a `trainer` overlay file): declared, not used yet |
+| `hardware_args` | `--config {overlay}` | how a placement reaches the training (lightning-cli writes a `trainer` overlay file): the GPUs of a host it runs on (Trainings on a host); a training on this machine gets none |
+
+A run keeps the adapter it started with: its launch stores the effective adapter with the experiment (`adapter` in `expmgr show`), and
+its checkpoints are listed, and it is stopped, resumed and rendered by that copy, however `[adapter]` changes afterwards. A
+change reaches drafts and queued experiments, and a run only through Restart. Runs from before this keep the adapter the
+manifest had when the server was upgraded. A stored adapter that this version cannot read is not replaced by the manifest's:
+the actions of that experiment fail and say what to do.
 
 A training without the launcher records no status in its store: it finishes by its exit code (0), and a stop is
 `stopped` whatever the code. The store (`python/expmgr/store.py`) imports no framework. Example: the numpy loop
-`python/tests/numpy_loop.py` with its manifest in `tests/lifecycle.rs` (`argv_adapter_runs_a_numpy_loop`).
+`python/tests/numpy_loop.py` with its manifest `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is such a `validate`.
 
 ### Jobs
 
@@ -411,8 +418,8 @@ own points suffice), *void* without any points (the learned prior).
    experiment to a newer commit. Uncommitted code changes stay uncommitted (a temporary commit is rebased along, no
    stash), the config is not changed. On a conflict the rebase is aborted and nothing changes; else the report lists
    the default config values that changed between the bases (`configs/point_frustums.yaml` resolved with the
-   experiment's code before and after) and the validation: a queued experiment keeps its place if its config is still
-   valid, else it goes back to draft. Saving a changed config of a queued experiment takes it out of the queue
+   experiment's code before and after) and the validation: a queued experiment keeps its place unless its config is no longer
+   valid (then it goes back to draft). Saving a changed config of a queued experiment takes it out of the queue
    (back to draft: it was validated with the old config); queue it again.
 3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends the adapter's stop signal (SIGINT: Lightning shuts down gracefully), escalating to SIGTERM
    and SIGKILL. Stopped while it is preparing, the experiment is `stopped` at once: the running step (a build, an upload,
@@ -721,10 +728,10 @@ All under `/api`, JSON unless noted:
 | Method | Path | |
 |---|---|---|
 | GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, or `{reason}` without one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
-| POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
+| POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}`, whose result is `{"valid": true \| false \| null}` (null: the adapter names no check) |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS`, `local` or `any-remote`: where it runs, kept) |
 | POST | `/experiments/{group}/{name}/place` | `{on: ALIAS \| local \| any-remote}`: where a draft or queued one runs (`placement` in its JSON; `executor`: where it runs or ran) |
 | POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age; preparing: ends the preparation, no training starts |
