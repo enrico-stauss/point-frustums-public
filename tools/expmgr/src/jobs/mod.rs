@@ -231,7 +231,7 @@ impl App {
         let (own, config) = if e.kind == "managed" {
             (Some(e.worktree_dir()?), Some(self.config_path(&e)?))
         } else {
-            // The config LightningCLI saved next to the checkpoints of this version
+            // The config the training saved next to the checkpoints of this version
             let config = ckpt.as_ref().and_then(|c| c.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file()));
             (self.legacy_code_dir(&e), config)
         };

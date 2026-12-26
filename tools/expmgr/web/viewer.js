@@ -94,7 +94,7 @@
     precision mediump float; varying vec4 vColor;
     void main() { gl_FragColor = vColor; }`;
 
-  // pytorch3d corner order: 0-3 bottom (z=0), 4-7 top; x forward
+  // Corner order: 0-3 bottom (z=0), 4-7 top; x forward
   const MIN_SPEED = 0.2; // m/s: slower boxes get no velocity arrow
   const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7],
     [1, 6], [2, 5]]; // the last two: a cross on the front face (x = 1) marks the heading

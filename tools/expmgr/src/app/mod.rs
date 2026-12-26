@@ -281,7 +281,7 @@ impl App {
         let mut env = vec![
             ("PYTHONPATH", path_list(&[worktree, &self.settings.pylib])),
             ("PYTHONUNBUFFERED", "1".to_string()),
-            // The main checkout (its .data-root.yaml locates the nuScenes data, e.g. the camera images)
+            // The main checkout (its untracked files locate the data, e.g. the camera images)
             ("EXPMGR_REPO", self.settings.repo.display().to_string()),
         ];
         if let Some(run) = run_dir {

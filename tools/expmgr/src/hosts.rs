@@ -19,13 +19,13 @@ pub struct Host {
     pub workdir: String,
     /// How many GPUs a training there uses (as given; None: not set)
     pub gpus: Option<i64>,
-    /// The GPUs' compute capabilities found by the last check, as `TORCH_CUDA_ARCH_LIST` ("7.5", "8.0;9.0")
+    /// The GPUs' compute capabilities found by the last check ("7.5", "8.0;9.0")
     pub cuda_arch: Option<String>,
     /// The last successful check
     pub last_seen: Option<f64>,
     /// What the last check found (see `parse_probe`), or `{"error": ...}`
     pub last_status: Option<Value>,
-    /// Set for the build of the extension there (besides TORCH_CUDA_ARCH_LIST from `cuda_arch`), e.g. FORCE_CUDA=1
+    /// Set for the build of the extension there (besides `cuda_arch`), e.g. FORCE_CUDA=1
     pub build_env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub costs: Costs,
@@ -398,8 +398,8 @@ fn version(text: &str, marker: &[&str]) -> Option<String> {
     words[at + marker.len()..].iter().find_map(head)
 }
 
-/// The probe's output as the host's status: GPUs (name, compute capability, memory, utilization in %), the driver, `cuda_arch` for
-/// `TORCH_CUDA_ARCH_LIST`, the tool versions (null: missing) and the free disk of the workdir
+/// The probe's output as the host's status: GPUs (name, compute capability, memory, utilization in %), the driver, `cuda_arch`
+/// for the build of the extension, the tool versions (null: missing) and the free disk of the workdir
 pub fn parse_probe(stdout: &str) -> Value {
     let mut sections = std::collections::HashMap::new();
     for part in stdout.split("@@ ").skip(1) {

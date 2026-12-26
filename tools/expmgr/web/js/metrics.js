@@ -50,7 +50,7 @@ export function groupTags(tags) {
     } else if ((m = n.match(/^(.*)\/(train|val)$/))) {
       add(m[1], m[1], "line", n, m[2]);
     } else if ((m = n.match(/^(.*)_(step|epoch)$/)) && set.has(`${m[1]}_${m[2] === "step" ? "epoch" : "step"}`)) {
-      // Lightning's on_step/on_epoch pair of the same value
+      // One value logged at every step and as the mean of an epoch
       add(m[1], m[1], "line", n, m[2]);
     } else {
       add(n, n, "line", n, null);

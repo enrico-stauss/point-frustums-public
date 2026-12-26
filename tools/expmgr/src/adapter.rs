@@ -3,7 +3,7 @@
 //! output directories, what a checkpoint is (a file or a directory, when it is complete, its step, the newest one),
 //! how a resume passes one, which signal asks the training to stop, and how the neutral multi-process environment
 //! and a hardware placement map onto the framework. `kind` picks the defaults; every other key overrides one.
-//! `lightning-cli` is today's behaviour (the default); `argv` is a plain command (a numpy or JAX loop, Hydra, ...).
+//! `lightning-cli` is today's behaviour (the default); `argv` is a plain command (any training loop).
 //!
 //! An experiment stores the whole adapter it starts with (`experiments.adapter`), and everything about its run reads
 //! that copy (`App::adapter_of`): an edit of the manifest changes later starts only. A stored copy outlives binaries:
@@ -85,7 +85,7 @@ pub struct StreamKeys {
 pub struct Checkpoints {
     /// The name of an entry (`*` and `?`); empty: the training writes none
     pub pattern: String,
-    /// Entries are directories (Orbax `<step>/`), not files
+    /// Entries are directories (`<step>/`), not files
     pub directory: bool,
     /// A directory entry is complete once this file exists in it (a commit marker); files are complete
     #[serde(default)]
@@ -128,8 +128,8 @@ impl StopSignal {
     }
 }
 
-/// Variable names for the neutral description of a multi-process launch (one member per process the executor starts:
-/// a node for Lightning, a host for JAX)
+/// Variable names for the neutral description of a multi-process launch (one member per process the executor starts,
+/// which is a node or a host, as the framework calls it)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MemberEnv {
     pub coordinator: Option<String>,

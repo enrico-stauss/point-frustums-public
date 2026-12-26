@@ -1,6 +1,6 @@
-/* Camera views of a frame: the six nuScenes images (loaded from /api/camera-file) with the frame's boxes and, optionally,
+/* Camera views of a frame: its camera images (loaded from /api/camera-file) with the frame's boxes and, optionally,
    its lidar points projected onto them. A view is {sensor, file, width, height, projection: 12 numbers (3 x 4, row-major:
-   point cloud coordinates in m -> pixels)}. Boxes use the viewer's format (24 corner coordinates in cm, pytorch3d order,
+   point cloud coordinates in m -> pixels)}. Boxes use the viewer's format (24 corner coordinates in cm, in its order,
    `c` class, `s` score of detections, optional `col`). Edges are clipped at the near plane, so boxes beside or behind a
    camera draw correctly. Click a tile to enlarge it. */
 (function () {

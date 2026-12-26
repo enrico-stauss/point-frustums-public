@@ -345,8 +345,8 @@ impl App {
         Ok(value)
     }
 
-    /// Whether the config is valid by the adapter's `validate` command (LightningCLI's --print_config parses and
-    /// type-checks all of it), and the reason if not. None: the adapter names no command, so nothing checked it
+    /// Whether the config is valid by the adapter's `validate` command (lightning-cli: it parses and type-checks
+    /// all of it), and the reason if not. None: the adapter names no command, so nothing checked it
     pub async fn validate(&self, name: &str) -> Result<(Option<bool>, String)> {
         let e = self.get(name)?;
         let worktree = e.worktree_dir()?;

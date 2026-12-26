@@ -138,7 +138,7 @@ export function metricLine(e) {
 /* What the Stop button of an active experiment does in its status */
 export function stopTitle(e) {
   return e.status === "preparing" ? "Stop the preparation: its running step is ended and no training starts"
-    : "Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)";
+    : "Stop the training: it is asked to end by itself, and can be resumed from its checkpoint";
 }
 
 export function runningCard(e) {
@@ -266,7 +266,7 @@ export async function action(act, name, after) {
       showError(job.status === "done" ? `Rebased ${what} onto main` : `Rebase of ${what}: not (all) done`, job.log);
     } else if (act === "stop") {
       const { status } = await api(`/experiments/${ep(name)}`);
-      if (!confirm(status === "preparing" ? `Stop the preparation of ${name}? No training starts.` : `Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
+      if (!confirm(status === "preparing" ? `Stop the preparation of ${name}? No training starts.` : `Stop ${name}? The training is asked to end by itself.`)) return;
       const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
       toast(`${name}: ${r.result}`);
     } else if (act === "archive-group") {
