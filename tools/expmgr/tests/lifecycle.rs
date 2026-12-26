@@ -1906,13 +1906,17 @@ async fn runs_show_the_datasets_they_trained_on() {
     };
     let (on, untracked) = {
         let h = harness(repo.path()).await;
-        let (d, m) = run("on", Some(json!([{"id": null, "stream": null, "uri": stream, "splits": {"train": fp(8617), "val": fp(1828)}, "weight": 1.0}])));
+        // And one the project declared by its id alone, which no descriptor describes: it is shown, without a page
+        let (d, m) = run("on", Some(json!([{"id": null, "stream": null, "uri": stream, "splits": {"train": fp(8617), "val": fp(1828)}, "weight": 0.5},
+                                           {"id": "toy/files", "stream": null, "uri": null, "splits": {"train": "sha256:0"}, "weight": 0.5}])));
         let on = h.app.db().upsert_imported("on", &d, &m).unwrap();
         let (d, m) = run("untracked", None);
         let untracked = h.app.db().upsert_imported("untracked", &d, &m).unwrap();
         let e = h.get(&format!("/api/experiments/{on}")).await;
         assert_eq!((&e["datasets"][0]["id"], &e["datasets"][0]["resolved"]), (&json!("nuscenes/v1.0-trainval"), &json!(true)), "{e}");
         assert_eq!(e["datasets"][0]["current"], json!({"train": true, "val": true}));
+        assert_eq!([&e["datasets"][0]["described"], &e["datasets"][1]["described"]], [&json!(true), &json!(false)], "{e}");
+        assert_eq!((&e["datasets"][1]["id"], &e["datasets"][1]["current"]), (&json!("toy/files"), &json!({"train": null})), "{e}");
         assert!(h.get(&format!("/api/experiments/{untracked}")).await["datasets"].is_null(), "not recorded");
         (on, untracked)
     };

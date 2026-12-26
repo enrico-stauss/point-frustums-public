@@ -24,7 +24,7 @@ from pytorch_lightning.loggers import Logger
 from pytorch_lightning.utilities import rank_zero_only
 
 from .pointcloud import encode_boxes, encode_points
-from .rundata import datasets_record
+from .rundata import litdata_datasets, record_datasets
 from .store import MetricsStore
 
 
@@ -339,23 +339,21 @@ class ExpmgrCallback(Callback):
         self._record_datasets(trainer)
 
     def _record_datasets(self, trainer: Trainer):
-        """Meta `datasets`: the streams of the config's data block (`expmgr.rundata`), with the chunks of a selection if
-        the data module names them (`selected_chunks()`). A resume keeps the record of the first start; if the data
-        changed since, an event `datasets_changed` holds what it continues on"""
+        """The datasets of the run (`rundata.record_datasets`): what the data module declares by `recorded_datasets()`
+        (None: nothing declared), else the litdata streams of the config's data block, with the chunks of a selection if
+        it names them by `selected_chunks()`. A failure is reported and does not end the training"""
+
+        def ask(name: str):
+            method = getattr(trainer.datamodule, name, None)
+            return method() if callable(method) else None
+
         try:
-            selected_chunks = getattr(trainer.datamodule, "selected_chunks", None)
-            selected = selected_chunks() if callable(selected_chunks) else None
-            record = datasets_record(self.store.get_meta("config"), selected=selected)
+            datasets = ask("recorded_datasets")
+            if datasets is None:
+                datasets = litdata_datasets(self.store.get_meta("config"), selected=ask("selected_chunks"))
+            record_datasets(self.store, datasets, trainer.global_step, trainer.current_epoch)
         except Exception as error:  # pylint: disable=broad-except
             print(f"expmgr: the datasets of the run are not recorded: {error!r}", file=sys.stderr)
-            return
-        if not record:
-            return
-        before = self.store.get_meta("datasets")
-        if before is None:
-            self.store.set_meta("datasets", record)
-        elif before != record:
-            self.store.add_event("datasets_changed", trainer.global_step, trainer.current_epoch, {"datasets": record})
 
     @_global_zero_only
     def on_train_epoch_start(self, trainer: Trainer, pl_module: LightningModule):

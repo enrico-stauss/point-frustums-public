@@ -276,12 +276,35 @@ and locks would hold it behind the build it reports on). It prints the paths of 
 for their remote copies, it gets that as `AWS_PROFILE` (a name; credentials come from the AWS configuration). A copy
 that a job writes, or waits to write, shows that job; the page warns while it runs, the locks decide.
 
-A run records the datasets it trains on: at train start the `ExpmgrCallback` (rank 0) writes the store meta
-`datasets`, `[{"id", "stream", "uri", "splits": {"<split>": "sha1:<index.json>"}, "weight"}]` (`expmgr/rundata.py`).
-It finds the streams without project code: every string of the resolved config's `data` block that names a local
-directory with litdata splits (`<dir>/<split>/index.json`); id and stream come from a descriptor `<dir>/dataset.json`
-that names the directory, else the server resolves them by fingerprint. A remote (`s3://`) stream is not recorded. A
-resume keeps the first record; if the data changed since, the event `datasets_changed` holds the new one. The
+A run records the datasets it trains on at train start, as the store meta `datasets`:
+`[{"id", "stream", "uri", "splits": {"<split>": "<algorithm>:<digest>"}, "weight"}]` (`expmgr/rundata.py`). Any loop
+with a `MetricsStore` declares them; `id` or `uri` and the fingerprints of the splits are required, the weights default
+to equal shares, and a wrong entry is refused by its position:
+
+```python
+from expmgr.rundata import files_fingerprint, record_datasets
+
+def split_files(split):  # what defines a split of KITTI: its list of frames, their labels and calibrations
+    listing = f"ImageSets/{split}.txt"
+    frames = open(f"{root}/{listing}").read().split()
+    return [listing] + [f"training/{part}/{frame}.txt" for frame in frames for part in ("label_2", "calib")]
+
+splits = {split: files_fingerprint(root, split_files(split)) for split in ("train", "val")}
+record_datasets(store, [{"id": "kitti/3d-object", "uri": root, "splits": splits}], step, epoch)
+```
+
+`files_fingerprint` hashes the paths below the root and the contents, so two copies of a dataset are equal wherever they
+lie. It reads every byte at every start: about 2 s for 15,000 small files, but another second per 1.5 GB even on a fast
+disk. Give it the files that define a split, not the sensor files; a change in one of those then goes unnoticed.
+
+With Lightning the `ExpmgrCallback` (rank 0) records them. A data module declares its datasets by a method
+`recorded_datasets()` that returns such a list (`None`: not declared). For one that does not, the callback looks for
+litdata streams (`litdata_datasets`): every string of the resolved config's `data` block that names a local directory with
+splits (`<dir>/<split>/index.json`); id and stream come from a descriptor `<dir>/dataset.json` that names the directory,
+else the server resolves them by fingerprint, and a remote (`s3://`) stream is not recorded. A failure is reported on
+stderr and the training goes on.
+
+A resume keeps the first record; if the data changed since, the event `datasets_changed` holds the new one. The
 experiment's Overview shows the datasets with short fingerprints and whether each split is still the dataset's current
 snapshot ("Not recorded" for older runs); a dataset's snapshot table lists the runs that trained on each snapshot.
 
@@ -808,7 +831,7 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+  python/expmgr/  store.py (SQLite schema), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
