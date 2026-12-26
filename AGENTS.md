@@ -20,12 +20,26 @@
 | starting a task of more than a few tool calls, or briefing a subagent | [token-efficiency](map/processes/token-efficiency.md) | its two steps |
 | about to commit or open a PR | [code-quality](map/processes/code-quality.md) | its checklist |
 | asked to review a PR or give feedback on one | [code-quality](map/processes/code-quality.md), Reviewing a PR | the review posted on the PR |
+| reading or writing on GitHub: PRs, reviews, CI results | [use-github](map/processes/use-github.md) | its step for your case |
+| running Python, or needing a package or another torch | [run-python](map/processes/run-python.md) | the lowest layer that has what you need |
 | orienting, or changing code | [map/AGENTS.md](map/AGENTS.md) | the card for the thing you change |
 | about to change X and asking what else moves | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | the cards it names |
 | asking "why is it like this?" or "was this tried?" | [map/decisions/_index.md](map/decisions/_index.md), [map/findings/_index.md](map/findings/_index.md) | the one record that answers |
 | proposing an experiment | [map/uncertainties/_index.md](map/uncertainties/_index.md), then [run-experiment](map/processes/run-experiment.md) | the user's go |
 | writing PyTorch code or tests | [map/_shared/upstream-agent-docs.md](map/_shared/upstream-agent-docs.md) | the relevant section |
 | finishing a task that produced a result, a decision or an open question | [map/CONTEXT.md](map/CONTEXT.md), Maintenance | the record written |
+
+## Tools that are not on the PATH
+
+On the development Mac an agent's shell starts with a bare PATH: "command not found" for one of these does not mean that it is missing. Do not search for it or install it; call it by its full path.
+
+| Tool | Where | Note |
+|---|---|---|
+| `cargo`, `rustc` | `~/.cargo/bin/cargo` | for `tools/expmgr`; `cargo fmt` and `cargo clippy` are not installed, and CI runs neither |
+| `gh` | `/opt/homebrew/bin/gh` | logged in; how to use it: [use-github](map/processes/use-github.md) |
+| `uv`, for all Python (`pytest`, `pre-commit`, `ruff`) | `/opt/homebrew/bin/uv` | `uv run --no-project --python 3.14 python ...` uses the main checkout's `.venv`. Never a plain `uv run` or `uv sync` on it: trainings run from it. Other packages, an own `.venv`, kernels: [run-python](map/processes/run-python.md) |
+
+For a script that calls one by its bare name, set the PATH in the same command (an `export` may not last until the next one): `PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin" <command>`.
 
 ## Hard rules
 

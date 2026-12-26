@@ -35,7 +35,7 @@ Not worth a record: transient run status (expmgr shows it), anything personal, s
 
 ## Check (after every write)
 
-Run from the repo root with Python >= 3.10 (the repo `.venv`; macOS's system `python3` is too old for `index.py`).
+Run from the repo root with Python >= 3.10: `python` below is `/opt/homebrew/bin/uv run --no-project --python 3.14 python` (macOS's system `python3` is too old for `index.py`).
 
 1. `python -I map/_tools/index.py map/decisions map/findings map/uncertainties map/processes map/objects/model map/objects/ops map/objects/data map/objects/tooling` (never edit an `_index.md` by hand).
 2. `python -I map/_tools/links.py map` and `python -I map/_tools/cites.py map` print no broken entries and exit 0 (`cites.py` checks that each cited file still holds its symbol).

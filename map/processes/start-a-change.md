@@ -40,8 +40,8 @@ carved out as a patch).
 5. Make it runnable: copy the gitignored `.data-root.yaml` from the main checkout into the worktree root (the
    dataloaders read the data roots from there), and provide `point_frustums/_C*.so` as in
    [test-and-build](test-and-build.md).
-6. Work, test and commit only in that worktree. Run Python from it with `PYTHONPATH=$PWD`, so the worktree's package
-   is imported and not the main checkout's. Before each commit, check the change against
+6. Work, test and commit only in that worktree. Run Python from it through uv ([run-python](run-python.md)) with
+   `PYTHONPATH=$PWD`, so the worktree's package is imported and not the main checkout's. Before each commit, check the change against
    [code-quality](code-quality.md). A feature: once you judge it complete (tests and checks pass, code-quality met),
    commit, push and open its PR without asking, then report it. Anything else: commit only when asked, open a PR only
    after the user's go. Never merge.

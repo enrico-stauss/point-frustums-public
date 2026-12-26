@@ -83,7 +83,7 @@ fit`, `--print_config`) whose config names `expmgr.lightning.ExpmgrLogger` needs
 environment; it has no dependencies of its own (the Lightning modules use the environment's torch and Lightning):
 
 ```sh
-.venv/bin/python -m pip install -e tools/expmgr/python    # from the repository root; editable, follows the checkout
+uv pip install -e tools/expmgr/python                    # from the repository root; editable, follows the checkout
 .venv/bin/python -c "import expmgr.lightning"            # check
 ```
 
