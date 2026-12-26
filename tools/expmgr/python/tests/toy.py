@@ -5,6 +5,7 @@ import os
 import time
 
 import torch
+from expmgr.rundata import files_fingerprint
 from pytorch_lightning import Callback, LightningDataModule, LightningModule
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -57,6 +58,14 @@ class ToyData(LightningDataModule):
         return DataLoader(self.data, batch_size=self.batch_size)
 
 
+class DeclaredData(ToyData):
+    """A datamodule that declares its dataset: the split files below `stream`"""
+
+    def recorded_datasets(self) -> list[dict]:
+        splits = {split: files_fingerprint(self.stream, [f"{split}.txt"]) for split in ("train", "val")}
+        return [{"id": "toy/files", "splits": splits}]
+
+
 class ToyFrames(Callback):
     """A project's own frame callback: pushes the first validation batch through every logger's media API"""
 
@@ -93,9 +102,10 @@ TOY_FRAMES = """  callbacks:
 
 
 def write_config(path: str, run_dir: str, max_epochs: int = 2, sleep: float = 0.0, fail_at_step: int = -1,
-                 loggers: str = TENSORBOARD, callbacks: str = "", stream: str | None = None) -> str:  # fmt: skip
+                 loggers: str = TENSORBOARD, callbacks: str = "", stream: str | None = None,
+                 data: str = "toy.ToyData") -> str:  # fmt: skip
     """:param loggers: the entries of trainer.logger (TENSORBOARD, EXPMGR_LOGGER), :param callbacks: trainer.callbacks,
-    :param stream: data.init_args.stream"""
+    :param stream: data.init_args.stream, :param data: the class of the datamodule"""
     with open(path, "w", encoding="utf-8") as fp:
         fp.write(
             f"""seed_everything: 0
@@ -113,7 +123,7 @@ trainer:
     sleep: {sleep}
     fail_at_step: {fail_at_step}
 data:
-  class_path: toy.ToyData
+  class_path: {data}
 """
             + (f"  init_args:\n    stream: {stream}\n" if stream else "")
         )

@@ -75,13 +75,13 @@ export async function experimentPage(main, name, tab) {
 }
 
 // Overview
-/* The datasets the run trained on (recorded at train start): id, splits with short fingerprints and whether each is
-   still the dataset's current snapshot, weight */
+/* The datasets the run trained on (recorded at train start): id (a link if a descriptor of it was read here), splits with
+   short fingerprints and whether each is still the dataset's current snapshot, weight */
 function dataBlock(ds) {
   if (!ds) return `<div class="faint small">Not recorded.</div>`;
-  const fp = (f) => esc(String(f || "").replace(/^sha1:/, "").slice(0, 10));
+  const fp = (f) => esc(String(f || "").replace(/^\w+:/, "").slice(0, 10));
   const flag = (c) => (c === true ? `<span class="faint">current</span>` : c === false ? `<span class="tag" title="the dataset has another snapshot of this split now">changed since</span>` : `<span class="faint">unknown</span>`);
-  return ds.map((d) => `<div class="small" style="margin-bottom:4px">${d.id ? `<a href="#/data/${ep(d.id)}">${esc(d.id)}</a>` : `<span class="mono">${esc(d.uri || "?")}</span>`}${d.stream ? ` <span class="faint">${esc(d.stream)}</span>` : ""} · weight ${num(d.weight, 2)}
+  return ds.map((d) => `<div class="small" style="margin-bottom:4px">${d.described ? `<a href="#/data/${ep(d.id)}">${esc(d.id)}</a>` : d.id ? esc(d.id) : `<span class="mono">${esc(d.uri || "?")}</span>`}${d.stream ? ` <span class="faint">${esc(d.stream)}</span>` : ""} · weight ${num(d.weight, 2)}
     ${Object.entries(d.splits || {}).map(([s, f]) => `<div>${esc(s)} <span class="mono" title="${esc(f)}">${fp(f)}</span> ${flag(d.current?.[s])}</div>`).join("")}</div>`).join("");
 }
 

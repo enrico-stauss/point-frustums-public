@@ -11,8 +11,8 @@
 //!   It declares no reads or writes: the descriptor is informational, and locks would make it wait for the very build
 //!   whose progress it shows. The files it reports are read at once.
 //! - Locks: a copy that a job writes (or waits to write) shows that job; the page warns, the locks decide (locks.rs).
-//! - Runs: the ExpmgrCallback records the streams a run trains on (store meta `datasets`: id, stream, splits with their
-//!   fingerprints, weight; `expmgr/rundata.py`). They are resolved here, on request: an entry without id by its
+//! - Runs: a run records the datasets it trains on (store meta `datasets`: id, stream, splits with their fingerprints,
+//!   weight; `expmgr/rundata.py`). They are resolved here, on request: an entry without id by its
 //!   fingerprints, each split with whether it is still the current snapshot of the dataset. Nothing is stored.
 
 use std::path::{Path, PathBuf};
@@ -384,17 +384,16 @@ impl App {
         Ok((current, seen))
     }
 
-    /// The snapshots of the descriptors as they are now, and every snapshot seen so far
-    fn snapshot_sets(&self) -> Result<(Vec<DatasetSnapshot>, Vec<DatasetSnapshot>)> {
+    /// A run's datasets as shown (see `run_datasets`), from the meta of its store; `described`: the dataset has a page
+    pub fn run_datasets(&self, record: Option<&Value>) -> Result<Value> {
         self.datasets_scan(&[])?;
         let rows = self.db().datasets()?;
-        self.snapshot_sets_from(&rows)
-    }
-
-    /// A run's datasets as shown (see `run_datasets`), from the meta of its store
-    pub fn run_datasets(&self, record: Option<&Value>) -> Result<Value> {
-        let (current, seen) = self.snapshot_sets()?;
-        Ok(run_datasets(record, &current, &seen))
+        let (current, seen) = self.snapshot_sets_from(&rows)?;
+        let mut shown = run_datasets(record, &current, &seen);
+        for e in shown.as_array_mut().into_iter().flatten() {
+            e["described"] = json!(rows.iter().any(|r| r.id.as_ref().is_some_and(|id| e["id"] == **id)));
+        }
+        Ok(shown)
     }
 
     /// One run's `datasets` meta entry, opened read-only and cached per metrics-store stamp
