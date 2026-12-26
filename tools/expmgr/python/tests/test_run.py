@@ -325,6 +325,32 @@ def test_a_store_of_a_newer_expmgr_is_not_written(db):
             pytest.fail("the loop ran")
 
 
+@pytest.mark.parametrize("name", ["total_steps", "steps_per_epoch", "eval_every_steps"])
+@pytest.mark.parametrize("value", [0, -5, float("nan"), float("inf")])
+def test_a_schedule_that_cannot_be_is_refused(db, name, value):
+    """Ensure that a wrong number of steps ends the training before it begins, and is not recorded."""
+    with pytest.raises(ValueError, match=f"{name} is a number above 0, or None if it is not known, not {value}"):
+        with expmgr.run(**{name: value}):
+            pytest.fail("the loop ran")
+    assert not os.path.exists(db)
+
+
+def test_a_record_that_cannot_begin_closes_its_store(db, monkeypatch):
+    """Ensure that an error before the loop is raised and leaves no open connection to the store."""
+    closed = []
+    close = MetricsStore.close
+    monkeypatch.setattr(MetricsStore, "close", lambda store: (closed.append(store.path), close(store)))
+
+    def full(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("expmgr.record.environment.record", full)
+    with pytest.raises(OSError, match="disk full"):
+        with expmgr.run():
+            pytest.fail("the loop ran")
+    assert closed == [db]
+
+
 def test_no_module_shadows_run():
     """Ensure that `expmgr.run` stays the function: importing a submodule of that name would replace it."""
     assert importlib.util.find_spec("expmgr.run") is None

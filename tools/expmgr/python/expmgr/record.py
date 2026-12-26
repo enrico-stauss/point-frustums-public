@@ -279,6 +279,10 @@ def _stop_signals(run: Run) -> Iterator[None]:
 
 
 def _schedule(total_steps: int | None, steps_per_epoch: float | None, eval_every_steps: int | None) -> dict:
+    given = {"total_steps": total_steps, "steps_per_epoch": steps_per_epoch, "eval_every_steps": eval_every_steps}
+    for name, value in given.items():
+        if value is not None and not 0 < value < math.inf:
+            raise ValueError(f"expmgr.run: {name} is a number above 0, or None if it is not known, not {value!r}")
     schedule: dict[str, float] = {}
     if total_steps:
         schedule["total_steps"] = int(total_steps)
@@ -306,22 +310,23 @@ def run(total_steps: int | None = None, *, steps_per_epoch: float | None = None,
     :param main: whether this process records; the others only train. Default: the global rank 0 by the launcher's
         variables (RANK, LOCAL_RANK, NODE_RANK); without such variables e.g. `jax.process_index() == 0`
     :param path: the store of a run outside expmgr
+    :raise ValueError: for a number of steps that is not above 0, before anything is recorded
     """
+    schedule = _schedule(total_steps, steps_per_epoch, eval_every_steps)
     path = store_path() or path
     recording = path is not None and (is_global_zero() if main is None else main)
-    store = MetricsStore(path, _seconds("EXPMGR_FLUSH_SECS")) if recording else _NoStore()
-    record = Run(store, _seconds("EXPMGR_HEARTBEAT_SECS"), total_steps, steps_per_epoch)  # type: ignore[arg-type]
-    if recording:
-        record.launched()
-        store.set_meta("schedule", _schedule(total_steps, steps_per_epoch, eval_every_steps))
-        record.started()
-    error: BaseException | None = None
-    try:
-        with _stop_signals(record):
-            yield record
-    except BaseException as caught:
-        error = caught
-        raise
-    finally:
-        record.closed(error)
-        store.close()
+    with contextlib.closing(MetricsStore(path, _seconds("EXPMGR_FLUSH_SECS")) if recording else _NoStore()) as store:
+        record = Run(store, _seconds("EXPMGR_HEARTBEAT_SECS"), total_steps, steps_per_epoch)  # type: ignore[arg-type]
+        if recording:
+            record.launched()
+            store.set_meta("schedule", schedule)
+            record.started()
+        error: BaseException | None = None
+        try:
+            with _stop_signals(record):
+                yield record
+        except BaseException as caught:
+            error = caught
+            raise
+        finally:
+            record.closed(error)
