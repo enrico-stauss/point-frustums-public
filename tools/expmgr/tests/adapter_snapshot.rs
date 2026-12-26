@@ -62,7 +62,7 @@ async fn stopped_by_its_own_signal(h: &Harness, name: &str) -> i64 {
     let e = h.wait_status(&format!("n/{name}"), &["stopped", "failed", "finished"], 30).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get(&format!("/api/experiments/n/{name}/events")).await;
-    let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
+    let stopped = events.as_array().unwrap().iter().rfind(|x| x["kind"] == "fit_end").unwrap_or_else(|| panic!("{events}"));
     // On Windows a console break, which Python sees as SIGBREAK (21)
     assert_eq!(stopped["data"]["signal"], if cfg!(windows) { 21 } else { Signal::Term.number() });
     stopped["step"].as_i64().unwrap()
@@ -247,8 +247,7 @@ async fn an_unreadable_adapter_stops_only_its_own_experiment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_config_is_checked_or_said_not_to_be() {
     let repo = numpy_project();
-    let checked = NUMPY_MANIFEST.replace("[adapter]\n", "[adapter]\nvalidate = [\"{python}\", \"-P\", \"loop.py\", \"--config\", \"{config}\", \"--check\"]\n");
-    std::fs::write(repo.path().join("expmgr.toml"), checked).unwrap();
+    std::fs::write(repo.path().join("expmgr.toml"), numpy_manifest_checked()).unwrap();
     let h = serve(repo.path()).await;
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     create(&h, "v").await;

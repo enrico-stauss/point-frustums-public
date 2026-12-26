@@ -49,8 +49,63 @@ pub fn git_init(repo: &Path) {
     }
 }
 
+/// The manifest of the Lightning toy (python/tests/toy.py): its own module, base config and overlay directories, a linked
+/// machine-local file, no extension to build, its own key metrics
+pub const TOY_MANIFEST: &str = r#"
+[project]
+name = "toy"
+[train]
+module = "toy_project"
+base_config = "configs/toy.yaml"
+overlay_dirs = ["configs", "overlays-*"]
+[worktree]
+link = [".local.yaml"]
+[build]
+key_paths = []
+[external]
+patterns = ["toy_project fit"]
+[[summary]]
+key = "loss"
+tag = "Loss/sum/val"
+better = "min"
+digits = 3
+[[summary]]
+key = "score"
+tag = "Metric/NDS/val"
+label = "Score"
+"#;
+
+pub fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("toy_project")).unwrap();
+    std::fs::create_dir_all(p.join("configs")).unwrap();
+    std::fs::create_dir_all(p.join("overlays-a")).unwrap();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n.local.yaml\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), TOY_MANIFEST).unwrap();
+    std::fs::write(p.join(".local.yaml"), "data_root: /nowhere\n").unwrap();
+    std::fs::write(p.join("overlays-a/longer.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
+    std::fs::write(p.join("toy_project/__init__.py"), "").unwrap();
+    std::fs::write(
+        p.join("toy_project/__main__.py"),
+        "from pytorch_lightning.cli import LightningCLI\nLightningCLI(parser_kwargs={'parser_mode': 'omegaconf'})\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("toy.py"), include_str!("../../python/tests/toy.py")).unwrap();
+    std::fs::write(
+        p.join("configs/toy.yaml"),
+        "seed_everything: 0\ntrainer:\n  accelerator: cpu\n  max_epochs: 1\n  log_every_n_steps: 2\n  enable_progress_bar: false\n  \
+         enable_model_summary: false\n  default_root_dir: /tmp/expmgr-should-be-rewritten\n  logger:\n  - class_path: pytorch_lightning.loggers.TensorBoardLogger\n    \
+         init_args:\n      save_dir: /tmp/expmgr-should-be-rewritten\nmodel:\n  class_path: toy.ToyModel\ndata:\n  class_path: toy.ToyData\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("overlay.yaml"), "trainer:\n  max_epochs: 2\n").unwrap();
+    git_init(p);
+    dir
+}
+
 /// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
-/// directory checkpoints that are complete once their marker exists and a resume by step
+/// directory checkpoints that are complete once their marker exists and a resume by checkpoint and step
 pub const NUMPY_MANIFEST: &str = r#"
 [project]
 name = "numpy-toy"
@@ -58,10 +113,15 @@ name = "numpy-toy"
 base_config = "toy.json"
 [build]
 key_paths = []
+[[summary]]
+key = "loss"
+tag = "loss"
+better = "min"
 [adapter]
 kind = "argv"
 train = ["{python}", "-P", "loop.py", "--config", "{config}"]
 resume_args = ["--resume-step", "{step}"]
+resume_env = { EXPMGR_RESUME = "{ckpt}" }
 stop_signal = "TERM"
 [adapter.checkpoints]
 pattern = "step_*"
@@ -71,6 +131,11 @@ step_after = "step_"
 newest = "step"
 "#;
 
+/// NUMPY_MANIFEST with a command that checks a config
+pub fn numpy_manifest_checked() -> String {
+    NUMPY_MANIFEST.replace("[adapter]\n", "[adapter]\nvalidate = [\"{python}\", \"-P\", \"loop.py\", \"--config\", \"{config}\", \"--check\"]\n")
+}
+
 pub fn numpy_project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
@@ -78,6 +143,7 @@ pub fn numpy_project() -> tempfile::TempDir {
     std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
     std::fs::write(p.join("loop.py"), include_str!("../../python/tests/numpy_loop.py")).unwrap();
     std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
+    std::fs::write(p.join("train.txt"), "1 2 3 4\n").unwrap();
     git_init(p);
     dir
 }

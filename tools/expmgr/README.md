@@ -28,9 +28,10 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
 - **Metrics in SQLite.** `expmgr.lightning.ExpmgrLogger` (scalars, hyperparameters, and a media API `log_image` /
   `log_pointcloud`) and `ExpmgrCallback` (progress heartbeats for an exact ETA, fit/epoch/validation events) write into
   `run/metrics.db`. Both can be listed in the config (`trainer.logger`, `trainer.callbacks`); the launcher appends each
-  one the config lacks (TensorBoard keeps working). Both are generic: frames are pushed by the project through the
-  logger's media API (point-frustums: `point_frustums.logging.LogFrames`); without such a callback a run shows
-  progress and scalars only. Under DDP only the global rank 0 writes (launcher records, logger, callback). Meta
+  one the config lacks (TensorBoard keeps working). A training without Lightning records itself by `expmgr.run` (see A
+  plain training loop). Both are generic: frames are pushed by the project through the logger's media API
+  (point-frustums: `point_frustums.logging.LogFrames`); without such a callback a run shows progress and scalars only.
+  Under DDP only the global rank 0 writes (launcher records, logger, callback). Meta
   `configs` holds every `--config` of the launch in order, `config` the first one (the experiment's). The saved
   `config.yaml` goes into the first logger's version directory (`lightning_logs/version_N`) whatever that logger is
   (`expmgr.launch.SaveConfigToLoggerDir`; Lightning alone would put it into the save_dir unless TensorBoard or CSV is
@@ -179,9 +180,48 @@ change reaches drafts and queued experiments, and a run only through Restart. Ru
 manifest had when the server was upgraded. A stored adapter that this version cannot read is not replaced by the manifest's:
 the actions of that experiment fail and say what to do.
 
-A training without the launcher records no status in its store: it finishes by its exit code (0), and a stop is
-`stopped` whatever the code. The store (`python/expmgr/store.py`) imports no framework. Example: the numpy loop
-`python/tests/numpy_loop.py` with its manifest `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is such a `validate`.
+### A plain training loop (`expmgr.run`)
+
+A loop in any framework (none is imported) records itself with a context manager (`python/expmgr/record.py`; the
+Lightning launcher and callback write the same record from their hooks). With `kind = "argv"` and, to be resumable, the
+checkpoints it writes and `resume_env = { EXPMGR_RESUME = "{ckpt}" }`:
+
+```python
+import expmgr
+
+with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
+    state = load(run.resume) if run.resume else init()
+    if run.resume:
+        run.resumed(state.step)                       # drops from the record what is logged again
+    run.datasets([{"id": "toy/v1", "splits": splits}])  # see Datasets
+    while state.step < n and not run.should_stop:     # the adapter's stop signal, or Ctrl+C
+        state, loss = update(state, next(batches))
+        run.log({"loss/train": loss}, state.step)     # float() of each value, and the heartbeat
+        if state.step % m == 0:
+            with run.evaluating(state.step):
+                run.log({"loss/val": evaluate(state)}, state.step)
+    save(state)
+```
+
+- **What it records**: the config, environment, schedule, start and end; the end is finished, interrupted (stopped before
+  its last step) or failed with the exception, which is raised again. The process may still fail after the block: its exit
+  code counts. A process that is killed leaves no end, which makes the run resumable.
+- **Steps** count the updates done, the current one included. `steps_per_epoch` is optional: without it the run has no
+  epochs, and the UI shows and compares it by its steps. Lightning numbers steps from 0 (its validation after 1,000 steps
+  is at step 999), so a loop to be compared with a Lightning run needs `steps_per_epoch`: epochs match, steps do not.
+  `eval_every_steps` puts the evaluations into the ETA.
+- **Several processes**: only the global rank 0 records (`RANK`, `LOCAL_RANK`, `NODE_RANK`); a launcher that sets none of
+  them needs e.g. `main=jax.process_index() == 0`. The stop signal reaches every process of the run, not all at the same
+  step: a loop whose processes wait for each other agrees on `should_stop` itself.
+- **Stop**: the first signal only sets `should_stop`, a second one acts as without expmgr. Forked data workers get the
+  signal too: they go on after `INT` (the default `stop_signal`) but end on `TERM`, so keep `INT` for a loop that has them.
+- **Outside expmgr** nothing is recorded and the loop runs as it is; `path="run.db"` names a store to write. Images, point
+  clouds and events of its own go through `run.store` (`python/expmgr/store.py`).
+
+A training that records nothing still runs: it finishes by its exit code (0), a stop is `stopped` whatever the code, and
+there are no metrics, progress or ETA. Example: the numpy loop `python/tests/numpy_loop.py` with its manifest
+`NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is a `validate`. `tests/conformance.rs` puts it and a Lightning
+training through the same scenario.
 
 ### Jobs
 
@@ -311,7 +351,7 @@ that a job writes, or waits to write, shows that job; the page warns while it ru
 
 A run records the datasets it trains on at train start, as the store meta `datasets`:
 `[{"id", "stream", "uri", "splits": {"<split>": "<algorithm>:<digest>"}, "weight"}]` (`expmgr/rundata.py`). Any loop
-with a `MetricsStore` declares them; `id` or `uri` and the fingerprints of the splits are required, the weights default
+declares them (`run.datasets([...])` in `expmgr.run`, or `record_datasets` with a `MetricsStore`); `id` or `uri` and the fingerprints of the splits are required, the weights default
 to equal shares, and a wrong entry is refused by its position:
 
 ```python
@@ -867,7 +907,7 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+  python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)

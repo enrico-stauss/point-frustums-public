@@ -154,8 +154,9 @@ itself does not change. Hardware (devices, strategy, nodes) is a launch overlay,
 Decided ahead, not built yet:
 
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
-  adapter-defined entries (a file or a directory, with a completeness marker and a step), the store writer imports no
-  framework, and a numpy loop runs, stops and resumes in the tests. A run is read by the adapter stored at its start, not by
+  adapter-defined entries (a file or a directory, with a completeness marker and a step), and a training reports itself
+  through one contract, `expmgr.run` (status, schedule, scalars, resume, stop), which imports no framework and which the
+  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario. A run is read by the adapter stored at its start, not by
   today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
   (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
 - **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled
@@ -186,5 +187,5 @@ map.
 | Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`, the project's chart descriptions: `src/charts.rs`; writer `python/expmgr/store.py` |
-| Training side | `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
+| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
 | Web UI | `web/js/` (one module per page) |

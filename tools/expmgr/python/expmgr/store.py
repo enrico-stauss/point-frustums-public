@@ -6,10 +6,11 @@ the meaning of `schema_version`, `status`, `exit_code` and `config` in every ver
 them to tell how a run ended.
 
 Tables
-- meta(key, value): JSON values (status, config, schedule: max_epochs, steps, ...)
+- meta(key, value): JSON values (status, config, schedule, ...: see record.py)
 - tags(id, name): scalar tag names
 - scalars(tag_id, step, wall_time, value)
-- progress(wall_time, step, epoch, phase, batch, batches): heartbeats (throttled), the basis of speed and ETA
+- progress(wall_time, step, epoch, phase, batch, batches): heartbeats (throttled), the basis of speed and ETA;
+  the epoch is -1 in a training without epochs
 - events(wall_time, kind, step, epoch, data): fit/epoch/validation boundaries and exceptions
 - images(id, tag, step, wall_time, mime, data)
 - pointclouds(id, tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes): `points` is a zlib

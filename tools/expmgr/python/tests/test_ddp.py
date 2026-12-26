@@ -10,8 +10,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-from expmgr.launch import config_args, is_global_zero  # noqa: E402
 from expmgr.lightning import ExpmgrCallback  # noqa: E402
+from expmgr.record import config_args, is_global_zero  # noqa: E402
 from test_expmgr import rows  # noqa: E402
 from test_logger import SCALARS_PER_TAG_STEP  # noqa: E402
 from toy import EXPMGR_LOGGER, write_config  # noqa: E402
