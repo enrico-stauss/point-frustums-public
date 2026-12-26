@@ -56,11 +56,15 @@
     return out;
   }
 
+  /* Whether a ledger names the feature levels of its detections. The column alone does not tell: it is there, but empty,
+     for a model without levels */
+  const hasLevels = (L) => Boolean(L.dets.level && L.meta.levels);
+
   /* The predictions of a ledger that reach the operating threshold of their class, with the feature level they come
      from; null for a ledger without levels */
   function levelPredictions(L, thresholds) {
+    if (!hasLevels(L)) return null;
     const d = L.dets;
-    if (!d.level || !L.meta.levels) return null;
     const out = [];
     for (let i = 0; i < d.cls.length; i++) {
       if (d.level[i] === null || !(d.score[i] >= thresholds[d.cls[i]])) continue;
@@ -104,8 +108,8 @@
 
   /* The name of the level that found object k of a frame ("" if the ledger has none or nothing claimed the object) */
   function levelOfObject(L, frame, k) {
+    if (!hasLevels(L)) return "";
     const d = L.dets;
-    if (!d.level || !L.meta.levels) return "";
     const i = d.frame.findIndex((f, j) => f === frame && d.obj[j] === k);
     return i < 0 || d.level[i] === null ? "" : L.meta.levels.names[d.level[i]] ?? "";
   }
@@ -223,7 +227,7 @@
         rows.push(r);
       }
       const scenes = new Map(A.frames.idx.map((idx, i) => [idx, A.frames.scene[i]]));
-      return { rows, tA, tB, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
+      return { rows, tA, tB, shared, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
     }
 
     function stats(rows) {
@@ -446,7 +450,7 @@
           <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span> <button class="ci chart-info" data-help="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." title="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." aria-label="What this shows">i</button></div><div class="chart-host" id="c-size"></div></div>
           ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span> <button class="ci chart-info" data-help="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." title="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." aria-label="What this shows">i</button></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
         </div>
-        ${A.dets.level || B.dets.level ? `<div class="card" id="d-levels-card"><div class="row wrap"><h3 style="margin:0">Predictions by level <button class="ci chart-info" data-help="${LEVELS_HELP}" title="${LEVELS_HELP}" aria-label="What this shows">i</button></h3><span class="grow"></span>
+        ${hasLevels(A) || hasLevels(B) ? `<div class="card" id="d-levels-card"><div class="row wrap"><h3 style="margin:0">Predictions by level <button class="ci chart-info" data-help="${LEVELS_HELP}" title="${LEVELS_HELP}" aria-label="What this shows">i</button></h3><span class="grow"></span>
           <div class="seg" id="d-levels-by"><button title="The matched predictions per distance from the sensor" data-by="range" class="${st.levelsBy === "range" ? "on" : ""}">by range</button><button title="The matched predictions per class" data-by="class" class="${st.levelsBy === "class" ? "on" : ""}">by class</button></div></div>
           <div class="lvl-panels" id="d-levels"></div></div>` : ""}
         <div class="duel-grid">
@@ -484,7 +488,8 @@
       const groups = st.levelsBy === "range"
         ? RANGE_BINS.slice(0, -1).map((lo, i) => [`${lo}–${RANGE_BINS[i + 1]} m`, (p) => p.range >= lo && p.range < RANGE_BINS[i + 1]])
         : A.meta.classes.map((name, c) => [name.replace(/_/g, " "), (p) => p.c === c]);
-      const selected = (p) => (st.cls < 0 || p.c === st.cls) && (!st.cell || cellOf(p) === st.cell);
+      // Only the classes both have, as everywhere in the duel
+      const selected = (p) => D.shared.has(p.c) && (st.cls < 0 || p.c === st.cls) && (!st.cell || cellOf(p) === st.cell);
       const panel = (L, thr, col) => `<div>${levelPanel(L, levelPredictions(L, thr)?.filter(selected), groups, col, esc)}</div>`;
       el.innerHTML = panel(A, D.tA, color(0)) + panel(B, D.tB, color(1));
     }

@@ -211,9 +211,12 @@ TIME_KEPT = """(async () => {
   return 'time view: kept';
 })()"""
 
-# The duel's predictions by level, per class: the rule and the names of each run, and what its bars say
+# The duel's predictions by level, per class: the rule and the names of each run, and what its bars say (none if neither
+# ledger has levels)
 DUEL_LEVELS = """(() => {
-  document.querySelector('#d-levels-by [data-by=class]').click();
+  const byClass = document.querySelector('#d-levels-by [data-by=class]');
+  if (!byClass) return 'duel levels: none';
+  byClass.click();
   const el = document.querySelector('#d-levels');
   return 'duel levels: ' + el.innerText.replace(/\\s+/g, ' ') + ' | ' +
     [...el.querySelectorAll('.lvl-bar span')].map((s) => s.title.replace(', ', '|')).join(' | ');
@@ -319,7 +322,7 @@ def main() -> int:
     ledgers = call("/ledgers")
     if len(ledgers) >= 2:
         a, b = (urllib.parse.quote(f"{led['experiment']}|{led['file']}", safe="") for led in ledgers[:2])
-        pages += [("duel", f"#/duel?a={a}&b={b}")]
+        pages += [("duel", f"#/duel?a={a}&b={b}"), ("duel-same", f"#/duel?a={b}&b={b}")]
     steps = []
     for device in ("phone", "desktop"):
         steps.append({"device": device})
@@ -355,6 +358,7 @@ def main() -> int:
                 steps.append(
                     {"eval": "'duel warnings: ' + (document.querySelector('#duel-body .msg.err')?.innerText || 'none')"}
                 )
+            if label.startswith("duel"):
                 # The predictions by level, per class, for the caller to check
                 steps.append({"eval": DUEL_LEVELS})
             if label.startswith("log"):
