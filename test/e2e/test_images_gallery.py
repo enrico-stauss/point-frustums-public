@@ -264,7 +264,7 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
         {"device": "phone"},
         {"goto": f"{web_server}/index.html#/exp/group/lead/overview", "settle": 0},
         _when(".tabs a[href$=pointclouds]", "el.click(); return 1;"),
-        {"wait": 6},
+        _when("#pc-counts:not(:empty)", "return 1;"),  # the frame is shown
         {"eval": page},
     ]
     path = tmp_path / "script.json"
@@ -277,40 +277,60 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
     assert json.loads(json.loads(evals[-1])) == {"error": None, "tab": "Point clouds", "modes": 4}, result.stdout
 
 
-# Leaves each page for the Code tab (which has no timers and no charts) at several moments of its loading, and lists what
-# went on afterwards: another page drawn over the tab, timers, chart observers. Every answer takes 100 ms, so that pages
-# with several rounds of requests are left within each of them
+# Leaves each page for the Code tab (which has no timers and no charts), first with its first round of requests, then with
+# its second and so on, and last once it is loaded. Lists what went on afterwards: another page drawn over the tab,
+# timers, chart observers. The page is left as it asks, not after a time, so a slow machine leaves it at the same points
 LEAVE = """(async () => {
+  const CODE = '#/exp/group/lead/code';
   const timers = new Set(), charts = new Set(), wait = (ms) => new Promise((done) => setTimeout(done, ms));
   const { fetch, setInterval, clearInterval } = window;
-  window.fetch = async (...args) => { const r = await fetch(...args); await wait(100); return r; };
+  let round = 0, leaveAt = 0, asking = false, pending = 0, last = 0;
+  window.fetch = async (...args) => {
+    if (!asking) { // the requests sent together are one round
+      asking = true;
+      setTimeout(() => { asking = false; }, 0);
+      if (++round === leaveAt) location.hash = CODE;
+    }
+    pending++;
+    try { const r = await fetch(...args); await wait(50); return r; } finally { pending--; last = performance.now(); }
+  };
   window.setInterval = (...args) => { const id = setInterval(...args); timers.add(id); return id; };
   window.clearInterval = (id) => { timers.delete(id); clearInterval(id); };
   window.ResizeObserver = class extends ResizeObserver {
     observe(...args) { charts.add(this); super.observe(...args); }
     disconnect() { charts.delete(this); super.disconnect(); }
   };
-  const found = [];
+  const open = async (hash) => {
+    last = performance.now();
+    location.hash = hash;
+    do await wait(20); while (pending || performance.now() - last < 300);
+  };
+  const found = [], rounds = {};
   let most = 0;
-  for (const page of PAGES) for (const ms of [50, 170, 290, 410, 530]) {
-    location.hash = page;
-    await wait(ms);
-    most = Math.max(most, charts.size);
-    location.hash = '#/exp/group/lead/code';
-    await wait(900);
+  for (const page of PAGES) for (let k = 1, loaded = false; !loaded; k++) {
+    round = 0;
+    leaveAt = k;
+    await open(page);
+    loaded = location.hash !== CODE;
+    if (loaded) {
+      most = Math.max(most, charts.size);
+      rounds[page] = k - 1;
+      leaveAt = 0;
+      await open(CODE);
+    }
     const tab = document.querySelector('.tabs a.active')?.innerText;
-    if (tab !== 'Code' || location.hash !== '#/exp/group/lead/code' || timers.size || charts.size)
-      found.push(`${page} left after ${ms} ms: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts`);
+    if (tab !== 'Code' || location.hash !== CODE || timers.size || charts.size)
+      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts`);
     timers.forEach((id) => window.clearInterval(id));
     charts.forEach((c) => c.disconnect());
   }
-  return JSON.stringify({ found, most });
+  return JSON.stringify({ found, most, rounds });
 })()"""
 PAGES = ["#/", "#/data", "#/hosts", "#/system", "#/duel", "#/compare?names=group/lead", "#/exp/group/lead/metrics"]
 
 
 def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
-    """Ensure that a page left at any moment of its loading neither draws over the next one nor leaves it a timer or a
+    """Ensure that a page left in any round of its requests neither draws over the next one nor leaves it a timer or a
     chart."""
     monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
     steps = [
