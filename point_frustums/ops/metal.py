@@ -282,7 +282,8 @@ kernel void segment_attention_backward_query(
   }
   const long h = row / N, i = row % N;
   const long s = segment_ids[i];
-  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, runs + s * run_stride, n_runs, H, scale, p_drop, static_cast<uint>(seed));
+  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, runs + s * run_stride,
+                                                n_runs, H, scale, p_drop, static_cast<uint>(seed));
 }
 
 kernel void segment_attention_backward_key_value(
