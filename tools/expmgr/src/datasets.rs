@@ -1,7 +1,7 @@
 //! Datasets: the descriptors (`expmgr.dataset/1`, see schema/dataset-1.json) that the project's describe command
 //! writes, one per dataset version. expmgr only reads and shows them: it knows no dataset and touches no bucket.
 //!
-//! - Discovery: the files `[datasets].descriptors` names (default `litdata/*/dataset.json`) and every file read before.
+//! - Discovery: the files `[datasets].descriptors` names and every file read before.
 //! - A file is read again when its mtime or size changed, on request (no polling). One with an unknown major version
 //!   (or that is no JSON, or gone) is listed with the reason; its last valid content stays.
 //! - Every split of a stream copy that a descriptor reports as read (`status: ok`) is a snapshot (its fingerprint, the

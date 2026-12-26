@@ -142,7 +142,7 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         ckpt: String,
-        /// Dataset indices, nuScenes sample tokens or `random` (comma separated); default: a random sample
+        /// Dataset indices, the dataset's sample tokens or `random` (comma separated); default: a random sample
         #[arg(long, default_value = "")]
         indices: String,
         #[arg(long, default_value = "val")]

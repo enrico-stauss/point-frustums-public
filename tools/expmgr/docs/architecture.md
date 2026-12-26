@@ -156,7 +156,8 @@ Decided ahead, not built yet:
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
   adapter-defined entries (a file or a directory, with a completeness marker and a step), and a training reports itself
   through one contract, `expmgr.run` (status, schedule, scalars, resume, stop), which imports no framework and which the
-  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario. A run is read by the adapter stored at its start, not by
+  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario, and
+  another refuses framework and dataset names in the server and the UI. A run is read by the adapter stored at its start, not by
   today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
   (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
 - **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled

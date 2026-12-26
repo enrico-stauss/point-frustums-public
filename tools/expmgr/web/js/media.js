@@ -66,7 +66,7 @@ export async function pointcloudsTab(el, e) {
           <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("")}</select></label>
           <label class="field" style="margin-top:6px" title="The worktree this render runs with; the experiment keeps its own code">Code <select id="r-code">${code.options}</select></label>
           ${code.why ? `<div class="small err-ink" id="r-why" style="margin-top:4px">${esc(code.why)}</div>` : ""}
-          <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
+          <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, the dataset's sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
             <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
           <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
           <div class="small faint" id="r-data" style="margin-top:4px"></div>
