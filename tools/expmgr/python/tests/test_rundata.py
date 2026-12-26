@@ -36,7 +36,7 @@ def toy_stream(root, splits=("train", "val"), descriptor=True) -> dict[str, str]
 def write_files(root, files: dict[str, str]):
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_text(text)
+        (root / name).write_text(text, newline="\n")  # the same bytes on Windows
 
 
 # A training loop that has nothing but the store: these imports would fail
@@ -170,10 +170,11 @@ def test_the_record_of_litdata_streams_keeps_its_form(tmp_path):
     record_datasets(store, litdata_datasets(f"data: [{tmp_path / 'a'}, {tmp_path / 'b'}]"))
     store.close()
     chunks = "sha256:" + hashlib.sha256(b"a.bin 1").hexdigest()
+    uri_a, uri_b = (json.dumps(str(tmp_path / name)) for name in "ab")  # a Windows path has backslashes to escape
     assert rows(str(tmp_path / "metrics.db"), "SELECT value FROM meta WHERE key = 'datasets'") == [
         (
-            f'[{{"id": "toy/v1", "stream": "lidar", "uri": "{tmp_path}/a", "splits": {{"train": "{sha1}"}}, "weight": 0.5}}, '
-            f'{{"id": null, "stream": null, "uri": "{tmp_path}/b", "splits": {{"train": "{chunks}"}}, "weight": 0.5, '
+            f'[{{"id": "toy/v1", "stream": "lidar", "uri": {uri_a}, "splits": {{"train": "{sha1}"}}, "weight": 0.5}}, '
+            f'{{"id": null, "stream": null, "uri": {uri_b}, "splits": {{"train": "{chunks}"}}, "weight": 0.5, '
             '"chunks": {"train": [["a.bin", "1"]]}}]',
         )
     ]
