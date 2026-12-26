@@ -8,7 +8,7 @@ import torch
 import yaml
 
 from point_frustums import ROOT_DIR
-from point_frustums.dataloaders import build_jobs, build_streaming
+from point_frustums.dataloaders import build_jobs, build_streaming, stream_config
 from point_frustums.dataloaders.sampling import write_target_counts
 from point_frustums.utils import catalog, storage, stream_sync
 
@@ -37,7 +37,7 @@ def _stream(path, parts: dict, groups: dict | None = None):
     state = {"schema": 1, "parts_done": [int(p) for key in parts for p in key.split("-")], "parts": parts}
     state["totals"] = build_streaming.stream_totals(str(path))
     (path / build_streaming.STATE_FILE).write_text(json.dumps(state))
-    (path / build_streaming.BUILD_CONFIG_FILE).write_text("dataset: {version: v1.0-trainval}\n")
+    (path / stream_config.BUILD_CONFIG_FILE).write_text("dataset: {version: v1.0-trainval}\n")
     for split, labels in (groups or {"train": ["1", "2"], "val": ["1"]}).items():
         index = (path / split / "index.json").read_bytes()
         counts = torch.load(path / split / "target_counts.pt", weights_only=True)
@@ -155,7 +155,7 @@ def test_check_build_chunk_size_and_keep_raw(tmp_path, check_env):
     assert not build_jobs.check_build({**params, "chunk_bytes": "1GB"})["ok"]
 
     # A stream pinned to 64MB takes no other size
-    (output / build_streaming.BUILD_CONFIG_FILE).write_text(yaml.safe_dump({"chunk_bytes": "64MB"}))
+    (output / stream_config.BUILD_CONFIG_FILE).write_text(yaml.safe_dump({"chunk_bytes": "64MB"}))
     assert build_jobs.check_build({**params, "chunk_bytes": "64MB"})["ok"]
     refused = build_jobs.check_build({**params, "chunk_bytes": "128MB"})
     assert not refused["ok"] and "is built with chunk_bytes 64MB" in refused["errors"][0]

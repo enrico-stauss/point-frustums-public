@@ -149,3 +149,55 @@ def test_void_cloud_is_dropped_by_frustum_encoder_and_point_pillars():
         reduce=ConfigReduce(layers=(4,)),
     )
     assert fe.filter_fov(void).shape[0] == 0
+
+
+def test_a_ledger_of_a_bucket_stream_names_its_data(bucket):
+    """Ensure that the data of a bucket stream has the fingerprint that a local copy with the same chunks has."""
+    import hashlib
+    import json
+    import types
+
+    from point_frustums.analysis.ledger import dataset_identity
+    from point_frustums.utils import storage
+
+    dm = types.SimpleNamespace(
+        dataset=types.SimpleNamespace(name="NuScenes", version="v1.0-mini"), streaming_data_root=bucket
+    )
+    assert dataset_identity(dm, "val")["fingerprint"] is None
+    storage.write_bytes(b'{"chunks": []}', storage.join(bucket, "val", "index.json"))
+    assert dataset_identity(dm, "val")["fingerprint"] == "sha1:" + hashlib.sha1(b'{"chunks": []}').hexdigest()
+    cat = {"schema": 2, "config": {}, "dataset": {"id": "nuscenes/v1.0-trainval", "terms": None}, "builds": {},
+           "chunks": {"a.bin": {"sha256": "1", "group": "6"}}}  # fmt: skip
+    storage.write_bytes(json.dumps(cat).encode(), storage.join(bucket, "val", "catalog.json"))
+    ident = dataset_identity(dm, "val")
+    assert ident["id"] == "nuscenes/v1.0-trainval" and ident["stream"] == bucket
+    assert ident["fingerprint"] == "sha256:" + hashlib.sha256(b"a.bin 1").hexdigest()
+
+
+def test_the_ledger_stores_the_level_the_model_names():
+    """Ensure that the level of a detection reaches the ledger, and stays empty for a model that names none."""
+    import sqlite3
+
+    from point_frustums.analysis.ledger import SCHEMA, det_rows
+
+    d = {
+        "class": np.array([1.0, 0.0]),
+        "score": np.array([0.9, 0.4]),
+        "center": np.zeros((2, 3)),
+        "wlh": np.ones((2, 3)),
+        "orientation": np.stack([rz(0.0), rz(1.0)]),
+        "level": np.array([2.0, 0.0]),
+    }
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA)
+    without = {k: v for k, v in d.items() if k != "level"}
+    empty = {k: v[:0] for k, v in d.items()}
+    for frame, detections in ((3, d), (4, without), (5, empty)):
+        rows = det_rows(frame, detections, np.array([0, -1]))
+        db.executemany("INSERT INTO dets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    assert db.execute("SELECT frame, k, cls, obj, level FROM dets ORDER BY frame, k").fetchall() == [
+        (3, 0, 1, 0, 2),
+        (3, 1, 0, -1, 0),
+        (4, 0, 1, 0, None),
+        (4, 1, 0, -1, None),
+    ]

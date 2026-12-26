@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, CreateRequest};
 use crate::db::{Experiment, Status};
-use crate::{git, metrics, procs};
+use crate::{environment, git, metrics, procs};
 
 mod assets;
 mod access;
@@ -99,8 +99,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/config-from", get(config_from))
         .route("/experiments/{group}/{name}/config-docs", get(config_docs))
         .route("/config-tree", post(config_tree))
+        .route("/config-table", get(config_table))
         .route("/groups", get(groups).post(create_group))
         .route("/groups/{group}", axum::routing::patch(patch_group).delete(delete_group))
+        .route("/groups/{group}/deletion", get(group_deletion).post(group_deletion_start))
         .route("/groups/{group}/rebase", post(rebase_group))
         .route("/storage", get(storage))
         .route("/datasets", get(datasets))
@@ -118,8 +120,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/job-kinds", get(job_kinds))
         .route("/job-kinds/{kind}/check", post(job_check))
         .route("/hosts", get(hosts_list).post(host_add))
+        .route("/ssh-entries", get(ssh_entries))
         .route("/hosts/{alias}", axum::routing::patch(host_patch).delete(host_delete))
         .route("/hosts/{alias}/check", post(host_check))
+        .route("/hosts/{alias}/start", post(host_start))
+        .route("/hosts/{alias}/stop", post(host_stop))
         .route("/import", post(import))
         .route("/system", get(system))
         .route("/events", get(events_feed))
@@ -127,6 +132,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/refs", get(refs))
         .route("/config-files", get(config_files))
         .route("/compare", get(compare))
+        .route("/environments", get(environments))
         .route("/pair", post(pair))
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", axum::routing::delete(revoke))
@@ -139,6 +145,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/charts.js", get(|| async { asset("charts.js", CHARTS_JS, "text/javascript") }))
         .route("/viewer.js", get(|| async { asset("viewer.js", VIEWER_JS, "text/javascript") }))
         .route("/duel.js", get(|| async { asset("duel.js", DUEL_JS, "text/javascript") }))
+        .route("/levels.js", get(|| async { asset("levels.js", LEVELS_JS, "text/javascript") }))
         .route("/cameras.js", get(|| async { asset("cameras.js", CAMERAS_JS, "text/javascript") }))
         .route("/vendor/codemirror.js", get(|| async { asset("vendor/codemirror.js", CODEMIRROR_JS, "text/javascript") }))
         .route("/vendor/codemirror.css", get(|| async { asset("vendor/codemirror.css", CODEMIRROR_CSS, "text/css") }))

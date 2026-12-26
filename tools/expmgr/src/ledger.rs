@@ -47,6 +47,13 @@ pub fn meta(conn: &Connection) -> Result<Map<String, Value>> {
     Ok(out)
 }
 
+/// Record the code that built a ledger in its meta (the job's own code may predate that key)
+pub fn set_code(path: &Path, code: &Value) -> Result<()> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('code', ?)", [code.to_string()])?;
+    Ok(())
+}
+
 /// The finished ledgers of a run directory (files still being written end in `.partial`)
 pub fn list(run_dir: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(dir(run_dir)) else { return vec![] };
@@ -91,16 +98,18 @@ fn columns(conn: &Connection, sql: &str, digits: i32) -> Result<Value> {
     Ok(Value::Object(names.into_iter().zip(cols.into_iter().map(Value::Array)).collect()))
 }
 
-/// Everything the duel needs: the meta, the frames, all objects and the detections (without their boxes)
+/// Everything the duel needs: the meta, the frames, all objects and the detections (their centres only). The feature
+/// level of the detections is what the project's job wrote: the names and their meaning are in the meta (`levels`)
 pub fn load(path: &Path) -> Result<Value> {
     let conn = open(path)?;
     let has_void = conn.prepare("SELECT score_void FROM objects LIMIT 1").is_ok();
     let void = if has_void { ", score_void" } else { "" };
+    let level = if conn.prepare("SELECT level FROM dets LIMIT 1").is_ok() { ", level" } else { "" };
     Ok(json!({
         "meta": meta(&conn)?,
         "frames": columns(&conn, "SELECT idx, sample, scene, n_points FROM frames ORDER BY idx", 3)?,
         "objects": columns(&conn, &format!("SELECT frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, score_ghost, score_solo{void} FROM objects ORDER BY frame, k"), 3)?,
-        "dets": columns(&conn, "SELECT frame, cls, score, obj FROM dets ORDER BY frame, k", 3)?,
+        "dets": columns(&conn, &format!("SELECT frame, cls, score, x, y, obj{level} FROM dets ORDER BY frame, k"), 3)?,
     }))
 }
 
@@ -162,11 +171,28 @@ mod tests {
         assert_eq!(l["objects"]["x"][0], 1.235);
         assert_eq!(l["objects"]["score_void"][0], Value::Null);
         assert_eq!(l["dets"]["obj"], json!([0, -1]));
+        assert_eq!(l["dets"]["x"], json!([1.0, 9.0]));
+        assert!(l["dets"].get("level").is_none(), "a ledger from before the levels loads without them");
         assert_eq!(l["frames"]["sample"][0], "tok");
         let f = frame(&path, 7).unwrap();
         assert_eq!(f["dets"]["cls"], json!([1, 2]));
         assert!(frame(&path, 8).is_err());
         assert_eq!(points(&path, 7).unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn load_passes_the_levels_of_the_detections_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = ledger(tmp.path());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"ALTER TABLE dets ADD COLUMN level INTEGER; UPDATE dets SET level = 3 WHERE k = 0;
+               INSERT INTO meta VALUES ('levels', '{"names": ["l0"], "rule": "r"}');"#,
+        )
+        .unwrap();
+        let l = load(&path).unwrap();
+        assert_eq!(l["dets"]["level"], json!([3, null]));
+        assert_eq!(l["meta"]["levels"]["names"][0], "l0");
     }
 
     #[test]

@@ -5,18 +5,23 @@ use super::*;
 pub(super) const INDEX: &str = include_str!("../../web/index.html");
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 12] = [
+const JS_MODULES: [(&str, &str); 17] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
     ("newexp.js", include_str!("../../web/js/newexp.js")),
     ("experiment.js", include_str!("../../web/js/experiment.js")),
     ("metrics.js", include_str!("../../web/js/metrics.js")),
+    ("xaxis.js", include_str!("../../web/js/xaxis.js")),
     ("media.js", include_str!("../../web/js/media.js")),
     ("compare.js", include_str!("../../web/js/compare.js")),
+    ("comparetabs.js", include_str!("../../web/js/comparetabs.js")),
+    ("ticker.js", include_str!("../../web/js/ticker.js")),
+    ("environment.js", include_str!("../../web/js/environment.js")),
     ("data.js", include_str!("../../web/js/data.js")),
     ("chunks.js", include_str!("../../web/js/chunks.js")),
     ("system.js", include_str!("../../web/js/system.js")),
+    ("groupdelete.js", include_str!("../../web/js/groupdelete.js")),
     ("hosts.js", include_str!("../../web/js/hosts.js")),
 ];
 
@@ -32,6 +37,8 @@ pub(super) const CHARTS_JS: &str = include_str!("../../web/charts.js");
 pub(super) const VIEWER_JS: &str = include_str!("../../web/viewer.js");
 
 pub(super) const DUEL_JS: &str = include_str!("../../web/duel.js");
+
+pub(super) const LEVELS_JS: &str = include_str!("../../web/levels.js");
 
 pub(super) const CAMERAS_JS: &str = include_str!("../../web/cameras.js");
 

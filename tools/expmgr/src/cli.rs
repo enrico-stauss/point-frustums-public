@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+mod group_delete;
 mod host;
 pub use host::HostCommand;
 
@@ -125,9 +126,12 @@ pub enum ClientCommand {
         #[arg(long, default_value_t = 500)]
         max_points: usize,
     },
-    /// The tail of the console log
+    /// The tail of the console log, or of the log of the preparation before it
     Log {
         name: String,
+        /// The preparation (the extension's build, the host's setup): why no training started
+        #[arg(long)]
+        build: bool,
         #[arg(long, default_value_t = 20000)]
         bytes: u64,
     },
@@ -143,17 +147,21 @@ pub enum ClientCommand {
         indices: String,
         #[arg(long, default_value = "val")]
         split: String,
-        /// The worktree to run with (imported runs; default: the one the queue scripts name)
+        /// The worktree to run with, for this job only (default: the experiment's own; an imported run: the one chosen
+        /// before or named by the queue scripts)
         #[arg(long)]
         code: Option<String>,
     },
     /// List the checkpoints of a run
     Checkpoints { name: String },
-    /// Set description / archived flag
+    /// Set description, options or archived flag
     Edit {
         name: String,
         #[arg(long)]
         description: Option<String>,
+        /// Set an option KEY=VALUE, or remove it with KEY= (not while it runs); the others are kept
+        #[arg(long = "option")]
+        options: Vec<String>,
         #[arg(long)]
         archive: bool,
         #[arg(long)]
@@ -251,8 +259,20 @@ pub enum ClientCommand {
         #[arg(long, default_value = "")]
         description: String,
     },
-    /// Delete an empty group
-    GroupDelete { name: String },
+    /// Delete a group. One with experiments (archived ones included) is only listed, with a code; `--yes CODE` then
+    /// deletes exactly what was listed, one experiment after the other, and the group
+    GroupDelete {
+        name: String,
+        /// Also the run directories (logs, checkpoints, metrics)
+        #[arg(long)]
+        with_run: bool,
+        /// The code of the listing
+        #[arg(long, value_name = "CODE")]
+        yes: Option<String>,
+        /// Wait until it has ended
+        #[arg(long, requires = "yes")]
+        wait: bool,
+    },
     /// Disk use per experiment (worktree, run, checkpoints)
     Storage,
     /// Show a legacy run removed from expmgr again
@@ -271,6 +291,9 @@ pub enum ClientCommand {
         /// Without the per-object probes
         #[arg(long)]
         no_probes: bool,
+        /// The worktree to run with, for this job only (default: as for `render`)
+        #[arg(long)]
+        code: Option<String>,
         /// Wait until it has been built
         #[arg(long)]
         wait: bool,
@@ -464,6 +487,11 @@ fn id_path(id: &str) -> String {
     id.split('/').map(enc).collect::<Vec<_>>().join("/")
 }
 
+fn log_path(name: &str, build: bool, bytes: u64) -> String {
+    let file = if build { "build" } else { "run" };
+    format!("/api/experiments/{}/log?file={file}&bytes={bytes}", id_path(name))
+}
+
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -556,11 +584,7 @@ impl ClientCommand {
                     Some((g, n)) => (Some(g.to_string()), n.to_string()),
                     None => (group, name),
                 };
-                let mut opts = serde_json::Map::new();
-                for o in options {
-                    let (k, v) = o.split_once('=').context("options are KEY=VALUE")?;
-                    opts.insert(k.to_string(), Value::String(v.to_string()));
-                }
+                let opts = parse_options(&options)?;
                 let r = c.send(
                     "POST",
                     "/api/experiments",
@@ -656,8 +680,8 @@ impl ClientCommand {
                 id_path(&name),
                 enc(&tags)
             ))?),
-            ClientCommand::Log { name, bytes } => {
-                let r = c.get(&format!("/api/experiments/{}/log?bytes={bytes}", id_path(&name)))?;
+            ClientCommand::Log { name, build, bytes } => {
+                let r = c.get(&log_path(&name, build, bytes))?;
                 println!("{}", r["text"].as_str().unwrap_or(""));
             }
             ClientCommand::Diff { name } => {
@@ -678,10 +702,16 @@ impl ClientCommand {
                 print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
             }
             ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", id_path(&name)))?),
-            ClientCommand::Edit { name, description, archive, unarchive } => {
+            ClientCommand::Edit { name, description, options, archive, unarchive } => {
                 let mut body = serde_json::Map::new();
                 if let Some(d) = description {
                     body.insert("description".into(), json!(d));
+                }
+                if !options.is_empty() {
+                    let mut opts = parse_options(&options)?;
+                    // An empty value removes the option (null in the PATCH)
+                    opts.values_mut().filter(|v| *v == "").for_each(|v| *v = Value::Null);
+                    body.insert("options".into(), Value::Object(opts));
                 }
                 if archive || unarchive {
                     body.insert("archived".into(), json!(archive));
@@ -720,15 +750,15 @@ impl ClientCommand {
             ClientCommand::GroupNew { name, description } => {
                 print(&c.send("POST", "/api/groups", Some(json!({"name": name, "description": description})))?)
             }
-            ClientCommand::GroupDelete { name } => print(&c.send("DELETE", &format!("/api/groups/{}", enc(&name)), None)?),
+            ClientCommand::GroupDelete { name, with_run, yes, wait } => group_delete::run(c, &name, with_run, yes.as_deref(), wait)?,
             ClientCommand::Storage => print(&c.get("/api/storage")?),
             ClientCommand::Restore { run } => print(&c.send("DELETE", &format!("/api/ignored-runs/{}", enc(&run)), None)?),
             ClientCommand::Ledgers { name } => match name {
                 Some(name) => print(&c.get(&format!("/api/experiments/{}/ledgers", id_path(&name)))?),
                 None => print(&c.get("/api/ledgers")?),
             },
-            ClientCommand::Ledger { name, ckpt, split, frames, no_probes, wait } => {
-                let body = json!({"ckpt": ckpt, "split": split, "frames": frames, "probes": !no_probes});
+            ClientCommand::Ledger { name, ckpt, split, frames, no_probes, code, wait } => {
+                let body = json!({"ckpt": ckpt, "split": split, "frames": frames, "probes": !no_probes, "code": code});
                 let r = c.send("POST", &format!("/api/experiments/{}/ledgers", id_path(&name)), Some(body))?;
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
@@ -793,9 +823,42 @@ impl ClientCommand {
     }
 }
 
+/// The `--option KEY=VALUE` arguments as a JSON object
+fn parse_options(options: &[String]) -> Result<serde_json::Map<String, Value>> {
+    let pair = |o: &String| {
+        let pair = o.split_once('=').filter(|(k, _)| !k.is_empty());
+        let (k, v) = pair.with_context(|| format!("{o}: options are KEY=VALUE"))?;
+        Ok((k.to_string(), Value::String(v.to_string())))
+    };
+    options.iter().map(pair).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::Subcommand;
+    use clap::{FromArgMatches, Subcommand};
+
+    #[test]
+    fn log_asks_for_the_training_or_its_preparation() {
+        for (args, query) in [
+            (vec!["log", "g/a b"], "file=run&bytes=20000"),
+            (vec!["log", "g/a b", "--build"], "file=build&bytes=20000"),
+            (vec!["log", "--build", "--bytes", "5", "g/a b"], "file=build&bytes=5"),
+        ] {
+            let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr").no_binary_name(true));
+            let parsed = super::ClientCommand::from_arg_matches(&cmd.try_get_matches_from(args).unwrap()).unwrap();
+            let super::ClientCommand::Log { name, build, bytes } = parsed else { panic!("another command") };
+            assert_eq!(super::log_path(&name, build, bytes), format!("/api/experiments/g/a%20b/log?{query}"));
+        }
+    }
+
+    #[test]
+    fn options_are_pairs() {
+        let of = |o: &[&str]| super::parse_options(&o.iter().map(|o| o.to_string()).collect::<Vec<_>>());
+        assert_eq!(serde_json::Value::Object(of(&["a=1", "b=x=y", "c="]).unwrap()), serde_json::json!({"a": "1", "b": "x=y", "c": ""}));
+        for wrong in ["a", "=1", "="] {
+            assert!(of(&[wrong]).unwrap_err().to_string().contains("KEY=VALUE"), "{wrong}");
+        }
+    }
 
     /// Every action of the web UI has a CLI command (agents work through the CLI and the API, A7). A new UI action
     /// adds its command here and in `ClientCommand`
@@ -806,7 +869,7 @@ mod tests {
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
             "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
-            "host add", "host set", "host check", "host rm", "host ls",
+            "host add", "host set", "host check", "host rm", "host ls", "host start", "host stop",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
         let has = |action: &str| {

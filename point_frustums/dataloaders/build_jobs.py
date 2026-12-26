@@ -56,7 +56,6 @@ import yaml
 
 from point_frustums import ROOT_DIR
 from point_frustums.dataloaders.build_streaming import (
-    BUILD_CONFIG_FILE,
     INDEX_FILE,
     N_TRAINVAL_PARTS,
     NUSCENES_URL,
@@ -69,6 +68,7 @@ from point_frustums.dataloaders.build_streaming import (
     stream_totals,
 )
 from point_frustums.dataloaders.sampling import TARGET_COUNTS_FILE, read_target_counts
+from point_frustums.dataloaders.stream_config import BUILD_CONFIG_FILE
 from point_frustums.utils import catalog, storage, stream_sync
 
 DATASET, VERSION = "NuScenes", "v1.0-trainval"

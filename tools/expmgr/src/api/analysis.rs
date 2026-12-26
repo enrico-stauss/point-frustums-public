@@ -17,16 +17,9 @@ pub(super) async fn render(State(app): S, UrlPath((g, n)): UrlPath<(String, Stri
     Ok(Json(json!({"job": job})))
 }
 
-/// What a render runs with: the code (managed: the experiment's worktree; imported: the guess from the queue
-/// scripts) and the worktrees to choose from (imported runs)
+/// The code a render or ledger runs with and the worktrees to choose from (App::analysis_info)
 pub(super) async fn render_info(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    let name = format!("{g}/{n}");
-    let e = app.get(&name)?;
-    if e.kind == "managed" {
-        return Ok(Json(json!({"code": e.worktree, "worktrees": []})));
-    }
-    let worktrees = app.worktrees().await;
-    Ok(Json(json!({"code": app.legacy_code_dir(&e), "worktrees": worktrees})))
+    Ok(Json(app.analysis_info(&format!("{g}/{n}")).await?))
 }
 
 fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {

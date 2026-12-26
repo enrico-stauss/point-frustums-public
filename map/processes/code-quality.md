@@ -50,7 +50,7 @@ The line count of expmgr grew fast with its features, and the quality review of 
 6. **Status from the strongest evidence:** the process's exit code, then the run's own record, then absence. A message suggests an action only if the evidence supports it (B9).
 7. **No blocking calls on async threads** (processes, SQLite, directory walks): `spawn_blocking` or `tokio::process` (D2).
 8. **One path per concern:** one monitor path, one checkpoint walker (`files::walk`), one config resolver. Before adding a loop over the same things, find the existing one (D1, S2, S3).
-9. **Migrations** are additive, run in one transaction, and are tested on a database of the schema before them (B17, T7).
+9. **Migrations** are additive, run in one transaction, and are tested on a database of the schema before them (B17, T7). A change that an older binary would misread raises `SCHEMA_VERSION` (`tools/expmgr/src/db/version.rs`, the rule is there; a test pins the schema to it).
 10. **UI, CLI and API parity.** A new action lands in all three, or the PR names the gap; `every_ui_action_has_a_command` in `tools/expmgr/src/cli.rs` lists them (D3, T9).
 11. **No project knowledge in the core.** No dataset, model or framework names in `src/` or `python/expmgr/` outside adapters (A4 of ARCHITECTURE.md; the open leaks are D4).
 12. **Argv only.** Commands are argv vectors; paths are never interpolated into shell strings.

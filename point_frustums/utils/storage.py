@@ -109,13 +109,18 @@ def split_url(url: str) -> tuple[str, str]:
 
 
 def s3_client(
-    storage_options: Optional[dict[str, Any]] = None, max_pool_connections: int = 10, profile: Optional[str] = None
+    storage_options: Optional[dict[str, Any]] = None,
+    max_pool_connections: int = 10,
+    profile: Optional[str] = None,
+    max_attempts: Optional[int] = None,
 ) -> Any:
     """
     A boto3 S3 client (thread-safe) configured by the AWS configuration chain; storage_options are client kwargs.
     :param profile: The AWS profile to use instead of the default of the chain (e.g. a read-only one)
+    :param max_attempts: How often a request is sent before it fails; None: as the configuration chain says (3)
     """
-    config = Config(max_pool_connections=max_pool_connections)
+    retries = {"mode": "standard", "total_max_attempts": max_attempts} if max_attempts else None
+    config = Config(max_pool_connections=max_pool_connections, retries=retries)
     session = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
     return session.client("s3", config=config, **(storage_options or {}))
 

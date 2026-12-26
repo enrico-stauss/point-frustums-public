@@ -25,15 +25,17 @@ without points) logs a warning and leaves its scores empty (NULL); the ledger co
 the frames per probe.
 
 The ledger is a SQLite file:
-- meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, probes, dataset, evaluation,
-  created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
+- meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, levels, probes, dataset,
+  evaluation, created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
   ledgers may order them differently). `dataset` = {id, stream, fingerprint} names the data the frames come from;
   `evaluation` = {rule, max_distance_m, classes, class_map, region} the rule the scores were matched by. Two ledgers are
   comparable if their dataset, split, frame count and evaluation agree (schema expmgr.ledger/2; ledgers without these
-  keys are expmgr.ledger/1, matched by the same rule on nuScenes).
+  keys are expmgr.ledger/1, matched by the same rule on nuScenes). expmgr adds `code` = {worktree, version} when the job
+  ends. `levels` = {names, rule}: the feature levels that `dets.level` counts through and what it means that a detection
+  comes from one, as the model states it (`detection_levels`); null, like every `level`, for a model without levels.
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
 - objects(frame, k, cls, x, y, z, w, l, h, yaw, npts, score, dist, det, score_ghost, score_solo, score_void)
-- dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj): obj = the claimed object's k, -1 for a false positive
+- dets(frame, k, cls, score, x, y, z, w, l, h, yaw, obj, level): obj = the claimed object's k, -1 for a false positive
 - cameras(frame, views): JSON, the camera images on disk and their projections (cameras.camera_views)
 """
 
@@ -44,22 +46,20 @@ import math
 import os
 import sqlite3
 import sys
-import tempfile
 import time
-import types
 
 import numpy as np
 import torch
-import yaml
 
 from expmgr import job
 from expmgr.pointcloud import encode_points
 
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.logging.frames import dataset_id, denormalized_points
-from point_frustums.utils import catalog
+from point_frustums.utils import catalog, storage
 
 from .cameras import camera_views, coos_of
+from .loading import load
 from .render import class_names
 
 SCHEMA = """
@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS objects (frame INTEGER NOT NULL, k INTEGER NOT NULL, 
     score_ghost REAL, score_solo REAL, score_void REAL, PRIMARY KEY (frame, k));
 CREATE TABLE IF NOT EXISTS cameras (frame INTEGER PRIMARY KEY, views TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dets (frame INTEGER NOT NULL, k INTEGER NOT NULL, cls INTEGER NOT NULL, score REAL,
-    x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, obj INTEGER, PRIMARY KEY (frame, k));
+    x REAL, y REAL, z REAL, w REAL, l REAL, h REAL, yaw REAL, obj INTEGER, level INTEGER, PRIMARY KEY (frame, k));
 """
 
 MATCH_DISTANCE = 2.0
@@ -105,17 +105,21 @@ def dataset_identity(dm, split: str) -> dict:
     """
     ident = {"id": dataset_id(dm), "stream": None, "fingerprint": None}
     stream = getattr(dm, "streaming_data_root", None)
-    if stream and os.path.isdir(stream):
+    if stream and (storage.is_remote(stream) or os.path.isdir(stream)):
         ident["stream"] = stream
         entries = catalog.read_selection(stream, split, (getattr(dm, "selection", None) or {}).get(split))
         if entries is not None:
+            if storage.is_remote(stream):
+                # A bucket copy has no descriptor, and the config may name the metadata version instead of the data's
+                dataset = catalog.loads(storage.read_bytes(storage.join(stream, split, catalog.CATALOG_FILE)))[
+                    "dataset"
+                ]
+                ident["id"] = (dataset or ident)["id"]
             ident["fingerprint"] = catalog.fingerprint((name, e["sha256"]) for name, e in entries.items())
             return ident
-        try:
-            with open(os.path.join(stream, split, "index.json"), "rb") as fp:
-                ident["fingerprint"] = "sha1:" + hashlib.sha1(fp.read()).hexdigest()
-        except OSError:
-            pass
+        index = storage.join(stream, split, "index.json")
+        if storage.exists(index):
+            ident["fingerprint"] = "sha1:" + hashlib.sha1(storage.read_bytes(index)).hexdigest()
     return ident
 
 
@@ -178,45 +182,25 @@ def detect(model, batch, lidar=None):
     return {k: v[keep] for k, v in d.items()}
 
 
-def load(config_file: str, ckpt: str, threads: int):
-    from pytorch_lightning.cli import LightningCLI  # pylint: disable=import-outside-toplevel
-
-    torch.set_num_threads(threads)
-    with open(config_file, encoding="utf-8") as fp:
-        config = yaml.safe_load(fp)
-    config = {k: v for k, v in config.items() if k in ("seed_everything", "trainer", "model", "data")}
-    aug = config["data"]["init_args"].get("augmentations")
-    if isinstance(aug, dict) and "val" in aug:
-        aug["train"] = aug["val"]  # training frames without augmentation
-    config["data"]["init_args"]["num_workers"] = 1
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fp:
-        yaml.safe_dump(config, fp)
-        path = fp.name
-    argv, sys.argv = sys.argv, sys.argv[:1]
-    try:
-        cli = LightningCLI(
-            parser_kwargs={"parser_mode": "omegaconf"},
-            run=False,
-            args=["--config", path, "--trainer.logger=false", "--trainer.accelerator=cpu", "--trainer.callbacks=[]"],
+def det_rows(frame: int, d: dict[str, np.ndarray], obj_of: np.ndarray) -> list[tuple]:
+    """The rows of `dets` of a frame; `level` stays empty (NULL) if the model does not name one per detection"""
+    if not len(d["score"]):
+        return []
+    yaw = yaw_of(d["orientation"])
+    return [
+        (
+            frame,
+            k,
+            int(d["class"][k]),
+            float(d["score"][k]),
+            *map(float, d["center"][k]),
+            *map(float, d["wlh"][k]),
+            float(yaw[k]),
+            int(obj_of[k]),
+            int(d["level"][k]) if "level" in d else None,
         )
-    finally:
-        os.remove(path)
-        sys.argv = argv
-    model, dm = cli.model, cli.datamodule
-    checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
-    model.load_state_dict(checkpoint["state_dict"])
-    if hasattr(model, "on_load_checkpoint"):
-        model.on_load_checkpoint(checkpoint)
-    model.eval()
-    model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access
-        training=False, current_epoch=int(checkpoint.get("epoch", 0)), sanity_checking=False, loggers=[],
-        global_step=int(checkpoint.get("global_step", 0)),
-    )  # fmt: skip
-    dm.prepare_data()
-    dm.setup("fit")
-    if getattr(model, "_annotations", None) is None and hasattr(dm, "dataset"):
-        model._annotations = dm.dataset.annotations  # pylint: disable=protected-access
-    return model, dm, checkpoint
+        for k in range(len(d["score"]))
+    ]
 
 
 def void_cloud(raw: torch.Tensor, metadata: dict) -> torch.Tensor:
@@ -250,7 +234,8 @@ def main(argv: list[str] | None = None) -> int:
     # The frame count is known before the model loads (minutes on the CPU)
     job.progress(0, args.frames, unit="frames")
 
-    model, dm, checkpoint = load(args.config, args.ckpt, args.threads)
+    torch.set_num_threads(args.threads)
+    model, dm, checkpoint = load(args.config, args.ckpt, plain_train=True)
     loader = dm.val_dataloader() if args.split == "val" else dm.train_dataloader()
     dataset = loader.dataset
     step = max(1, len(dataset) // args.frames)
@@ -274,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         "frames": len(indices),
         "frame_stride": step,
         "classes": classes,
+        "levels": model.detection_levels,
         "probes": args.probes,
         "dataset": dataset_identity(dm, args.split),
         "evaluation": evaluation_rule(classes),
@@ -358,22 +344,8 @@ def main(argv: list[str] | None = None) -> int:
                     for k in range(len(o_cls))
                 ],
             )
-            d_yaw = yaw_of(d["orientation"]) if len(d["score"]) else []
             db.executemany(
-                "INSERT INTO dets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        index,
-                        k,
-                        int(d["class"][k]),
-                        float(d["score"][k]),
-                        *map(float, d["center"][k]),
-                        *map(float, d["wlh"][k]),
-                        float(d_yaw[k]),
-                        int(obj_of[k]),
-                    )  # fmt: skip
-                    for k in range(len(d["score"]))
-                ],
+                "INSERT INTO dets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", det_rows(index, d, obj_of)
             )
             if n % 5 == 0:
                 db.commit()

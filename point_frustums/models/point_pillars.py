@@ -190,6 +190,18 @@ class AnchorHead(nn.Module):
         out["class"] = out["class"][..., 0]
         return out
 
+    @torch.no_grad()
+    def dominant_level(self, x: torch.Tensor, n_levels: int) -> torch.Tensor:
+        """
+        The class logit is linear in the features, so it is a sum over the concatenated levels. The part of each level is
+        taken relative to its mean over the frame: what it adds everywhere says nothing about a location.
+        :return: Per anchor [B, H * W * n_anchors] the level that adds most to its class logit
+        """
+        x = x - x.mean(dim=(2, 3), keepdim=True)
+        weights = self.convs["class"].weight.chunk(n_levels, dim=1)
+        parts = [F.conv2d(level, weight) for level, weight in zip(x.chunk(n_levels, dim=1), weights, strict=True)]
+        return torch.stack(parts).argmax(dim=0).permute(0, 2, 3, 1).flatten(1)
+
 
 class PointPillarsModel(nn.Module):
     def __init__(
@@ -234,7 +246,11 @@ class PointPillarsModel(nn.Module):
         )
 
     def forward(self, lidar: dict[str, list[torch.Tensor]], camera=None, radar=None) -> dict[str, torch.Tensor]:
-        return self.head(self.backbone(self.pillars(lidar[self.sensor])))
+        features = self.backbone(self.pillars(lidar[self.sensor]))
+        output = self.head(features)
+        if not self.training:
+            output["level"] = self.head.dominant_level(features, n_levels=len(self.backbone.levels))
+        return output
 
 
 class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
@@ -518,6 +534,11 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     # --- Detections ---
 
+    @property
+    def detection_levels(self) -> dict[Literal["names", "rule"], list[str] | str]:
+        names = [f"l{i}" for i in range(len(self.model.backbone.levels))]
+        return {"names": names, "rule": "the backbone level that adds most to the class score"}
+
     def get_detections(
         self, output: dict[str, torch.Tensor], ego_velocities: list[torch.Tensor]
     ) -> list[dict[str, torch.Tensor]]:
@@ -551,6 +572,9 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                     "velocity": output["velocity"][i, idx].detach() + ego[None, :2],
                 }
             )
+            # Only evaluated outside of the training
+            if "level" in output:
+                detections[-1]["level"] = output["level"][i, idx]
         return detections
 
     # --- Steps ---

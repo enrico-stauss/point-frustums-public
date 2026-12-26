@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
-use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal};
+use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal, step_argv};
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
@@ -20,26 +20,31 @@ use crate::{git, metrics};
 mod create;
 mod queue;
 mod lifecycle;
+mod preparation;
 mod rebase;
 mod extcache;
 mod legacy;
 mod analysis;
 mod storage;
+mod group_delete;
 mod runs;
 mod ckpts;
 mod hosts;
 mod pull;
+mod colab;
+mod recovery;
 pub use hosts::{ANY_REMOTE, placement_of};
 
-pub use create::{CreateRequest, check_client_options};
+pub use create::{CreateRequest, check_client_options, check_policies};
 pub use legacy::IGNORED_RUNS;
 pub use lifecycle::run_record;
 pub use runs::RestartPolicy;
 pub use pull::PullPolicy;
 pub use ckpts::Listing;
 pub(crate) use runs::FinalSync;
-pub(crate) use runs::run_log;
+pub(crate) use runs::{build_log, run_log};
 pub use storage::tree_size;
+pub use group_delete::group_deletion_job;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
 
@@ -70,11 +75,13 @@ pub struct App {
     /// Stopping trainings: how far the stop signals went (0 SIGINT, 1 SIGTERM, 2 SIGKILL). Only a memo against sending
     /// one twice; the stage itself follows from `stop_requested_at`, so a restart continues where it was
     stop_sent: Mutex<HashMap<String, usize>>,
-    /// Experiments with a creation, validation or preparation in flight
+    /// Experiments with a creation, validation, preparation or deletion in flight
     busy: Mutex<HashSet<String>>,
     /// Per host alias, what its executors share (its runs' watch, the backoff while it does not answer)
     host_states: Mutex<HashMap<String, Arc<crate::executor::ssh_host::HostState>>>,
     wake: tokio::sync::Notify,
+    /// A stop was requested (the DB says for which experiment): wakes the preparations
+    stop_asked: tokio::sync::Notify,
     last_reimport: Mutex<f64>,
     /// Legacy runs that were training at the last re-import (imported once more when they end)
     last_running: Mutex<HashSet<String>>,
@@ -94,6 +101,8 @@ pub struct App {
     pub(crate) job_wake: tokio::sync::Notify,
     /// The queue head and why it waits (a job writes what it reads: locks.rs)
     queue_waiting: Mutex<Option<(String, String)>>,
+    /// What the Colab CLI said of the colab hosts' sessions and the account (the Hosts page reads it)
+    colab: colab::ColabView,
 }
 
 /// A list of paths in the platform's PATH form (`:`-separated on Unix, `;` on Windows)
@@ -117,6 +126,10 @@ fn null() -> rusqlite::types::Value {
 
 /// The scheduler state key of the queue hold (see Db::state)
 pub const QUEUE_HOLD: &str = "queue_hold";
+
+fn busy_message(name: &str) -> String {
+    format!("{name} is busy (creation, validation, preparation or deletion in progress); wait for its end")
+}
 
 pub(crate) struct BusyGuard<'a> {
     app: &'a App,
@@ -181,6 +194,7 @@ impl App {
             busy: Mutex::new(HashSet::new()),
             host_states: Mutex::new(host_states),
             wake: tokio::sync::Notify::new(),
+            stop_asked: tokio::sync::Notify::new(),
             last_reimport: Mutex::new(0.0),
             last_running: Mutex::new(HashSet::new()),
             import_lock: tokio::sync::Mutex::new(()),
@@ -192,6 +206,7 @@ impl App {
             pre_start: RwLock::new(vec![]),
             job_wake: tokio::sync::Notify::new(),
             queue_waiting: Mutex::new(None),
+            colab: Default::default(),
         });
         app.add_pre_start_hook(crate::locks::hook(&app));
         Ok(app)
@@ -207,14 +222,14 @@ impl App {
 
     pub(super) fn mark_busy_for_task(self: &Arc<Self>, name: &str) -> Result<TaskBusy> {
         if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
-            bail!("{name} is busy (creation, validation or preparation in progress)");
+            bail!(busy_message(name));
         }
         Ok(TaskBusy { app: self.clone(), name: name.to_string() })
     }
 
     pub(crate) fn mark_busy(&self, name: &str) -> Result<BusyGuard<'_>> {
         if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
-            bail!("{name} is busy (creation, validation or preparation in progress)");
+            bail!(busy_message(name));
         }
         Ok(BusyGuard { app: self, name: name.to_string() })
     }

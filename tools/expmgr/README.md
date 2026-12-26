@@ -11,7 +11,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   started; at start, everything in the worktree (tracked changes and new files that git does not ignore) is committed
   onto its branch, so the branch records exactly what ran.
 - **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
-  metric differences to it, and the config viewer compares with it by default.
+  metric differences to it, taken at the last epoch both runs have a value for (`@ep`; of several values in an epoch
+  the last one counts), and the config viewer compares with it by default.
 - **Nothing runs until Start.** Start validates the config (LightningCLI `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One training runs at a time on this
   machine, and on each host as many as it has slots (see Trainings on a host).
@@ -33,11 +34,26 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   `config.yaml` goes into the first logger's version directory (`lightning_logs/version_N`) whatever that logger is
   (`expmgr.launch.SaveConfigToLoggerDir`; Lightning alone would put it into the save_dir unless TensorBoard or CSV is
   first); `python -m point_frustums` uses the same callback when expmgr is importable.
+- **Each run records its environment.** Trainings on this machine share one Python environment, so a package upgrade
+  between two runs would otherwise be invisible. The launcher (rank 0, also on a host) writes the meta `environment`:
+  Python version, OS and machine, the sha256 of the worktree's `uv.lock`, and the installed packages with their
+  versions; no paths, user or host names. A resume in another environment warns in `run.log` and appends what changed to
+  the meta `environment_changes`. An experiment's Overview shows the environment, its difference to the group's baseline
+  and the changes on resumes; Compare names the selected runs whose environment differs from the first recorded one. A
+  run from before the record is "not recorded", never different. The lock is shown but not compared: it says what the
+  code asks for, not what is installed.
 - **TensorBoard import (core).** `importer.py` turns TensorBoard event files (scalars, images, merged resumed versions)
   into a metrics store: for runs from before expmgr and for runs that only logged to TensorBoard. Runs found in
   `training_logs/<run>/lightning_logs` are imported read-only into the group of their name prefix (`cmp-max` → `cmp`;
   movable) and re-imported every 5 min while their training runs; that discovery is specific to this repository, the
   event import itself is not.
+- **Charts** (Metrics tab, Compare, Duel) are canvas line charts. In one with several curves, a click on a legend entry
+  fades the others for 3 s and draws the clicked one on top; another entry takes over with its own 3 s.
+  The metric charts run over epochs (the default), steps or **time**: how long the run had trained, so that runs of
+  different days lie on each other. It counts from the start of the first launch (the fit, after its imports); a resume
+  goes on at the time of its checkpoint, so the pause, the new start-up and the steps that ran twice do not count. A run
+  without recorded launches (imported from TensorBoard) counts from its first logged point with its pauses, and a note
+  under the switch says so. A machine that slept while the training ran counts as training.
 - **Point clouds** are logged compactly (≤ 60k points, int16 cm + a byte per named channel, by default the intensity,
   ~220 kB per frame compressed) and rendered with WebGL; the browser inflates and uploads them to the GPU without
   per-point JavaScript. The viewer colours by any stored channel; a frame's optional annotated region (`region`, e.g.
@@ -96,7 +112,7 @@ What expmgr knows about the project lives in `expmgr.toml` at the root of the ma
 state paths (`[project]`), the training module, base config and overlay directories (`[train]`), files linked into
 every worktree (`[worktree]`), the compiled extension (`[build]`), the command lines of outside trainings
 (`[external]`), an optional environment allowlist for child processes (`[env]`), the key metrics listed per
-experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors (`[datasets]`, see
+experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits) and the dataset descriptors and jobs (`[datasets]`, see
 Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
 names the uv dependency groups a training's environment on a host needs (ssh-host). Every other key is optional and
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
@@ -132,11 +148,12 @@ A training without the launcher records no status in its store: it finishes by i
 `[[jobs]]` in the manifest declares commands expmgr runs for the project (dataset builds, syncs, analyses): `kind`,
 `title`, `scope` (`global` | `experiment` | `checkpoint`), `slot` (a name of `[slots]`; default slots `analysis`,
 `data`, `meta` with one place each, counted per executor), `argv` (no shell; placeholders `{python} {repo} {job_id}
-{out} {experiment} {worktree} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
-`{{ }}`), `params` (`name, type = int|float|bool|enum|string|multi, default, min, max, choices, pattern, help`), `out`
+{out} {experiment} {worktree} {code} {run_dir} {config} {metrics_db} {ckpt} {ckpt_stem} {ckpt_mtime} {param.<name>}`, literal braces
+`{{ }}`; `{code}` is the version of the code: the worktree's short commit, plus a hash of its uncommitted changes to
+tracked files), `params` (`name, type = int|float|bool|enum|string|multi, label (default: the name), default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
 `group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
-`reads`/`writes`. A request like a job that is queued or running (kind, experiment and parameters alike), or whose
+`reads`/`writes`. A request like a job that is queued or running (kind, experiment, parameters and code alike), or whose
 check runs, is refused with that job's id: a second click never starts the same work twice.
 
 - `check` (an argv) runs with a JSON file of the validated parameters appended and prints `{ok, errors[],
@@ -147,7 +164,8 @@ check runs, is refused with that job's id: a second click never starts the same 
   (`App::add_pre_start_hook`: locks, disk space) may hold a job whose slot is free.
 - The job reports through files named by its environment (`expmgr.job.progress(...)`, `expmgr.job.result({...})`):
   `EXPMGR_PROGRESS` (`{done, total, unit, phase?, message?, safe_to_cancel?}`; the server adds the rate and ETA),
-  `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`.
+  `EXPMGR_RESULT` (stored as the job's result); also `EXPMGR_JOB_ID`, `EXPMGR_REPO`, `EXPMGR_RUN_DIR`
+  and `EXPMGR_CODE` (`{worktree, version}` of the code it runs with).
 - Cancel: SIGTERM to the job's process alone (it stops its workers at a safe point), SIGKILL to its process group
   `kill_after_s` later. Exit code 3, or any end after a cancel, is `cancelled`; 0 is `done`; else `failed`.
 - Locks (`src/locks.rs`). Locations are absolute paths, `s3://bucket/prefix` or `ssh://<alias>/<abs path>`; two
@@ -163,9 +181,28 @@ check runs, is refused with that job's id: a second click never starts the same 
 Renders and ledgers are the project's jobs: the render route (Point clouds tab, `expmgr render`) starts the job that
 `produces = "frames/v1"` with the parameters `indices` and `split`, the ledger route (Duel tab, `expmgr ledger`) the
 one that `produces = "ledger/v1"` with `split`, `frames` and `probes` (point-frustums: `point_frustums.analysis`, see
-`expmgr.toml`). Without such a job the routes refuse and the views offer no Render or Build. An imported run's `code`
-choice applies to any job (`code` in the request). The UI offers a form per other job: global ones on the System page,
+`expmgr.toml`). Without such a job the routes refuse and the views offer no Render or Build. The UI offers a form per other job: global ones on the System page,
 the others on an experiment's overview.
+
+A job of an experiment runs in the experiment's own worktree, or in another worktree of the repository named by `code`
+in the request (`--code`, the Code selector), e.g. because the own code predates the project's analysis. The choice is
+for that job: the experiment keeps its code, and its own config is used (an imported run remembers the worktree chosen
+for a render). Code that cannot run the job is refused before the job exists, with a worktree that can: the module of a
+`{python} -m <module>` command is missing in it, or the artifacts of `[build]`. A job that waited fails if its code
+changed meanwhile, since its results name the code: a ledger's meta and a rendered frame's meta hold `code`, and the
+file name of a ledger should hold `{code}`, so that a ledger built with other code does not replace it.
+
+A run on a host often trained from a bucket (`[adapter.stream] root` is `s3://...`). A job here with `{config}` in its
+command (a render, a ledger) then reads the data from, in this order (`src/jobs/stream.rs`):
+
+1. a local copy that has every split of the bucket copy with the same fingerprint, by the dataset descriptors as last
+   described (Refresh on the Data page describes them again): no credentials, no download;
+2. the bucket, with read-only credentials for the stream's prefix (R2 credentials, below);
+3. the bucket with the AWS configuration in the server's environment (`AWS_PROFILE` or `AWS_ACCESS_KEY_ID`).
+
+Without any of them the job is refused. The choice is made at submission and again right before the start; the job runs
+with a copy of the config in its directory (the run's own stays as it is), names its data in the first lines of its
+log, and declares it as read, so a sync into the copy waits. The forms say which data a job will read.
 
 `[[file_roots]]` names the files outside the repository that the views may load (`GET /camera-file?path=`, the camera
 images of a frame): `name`, `from_yaml` (a YAML file of the repository), `key` (its value: a root directory, a list or
@@ -213,11 +250,15 @@ A pressed Sync or Remove says "Starting…" until its jobs exist (their checks c
 pending job is left out of new actions. The pane keeps the chosen chunk in sight above it.
 **Done** puts the pane away (a click on a chunk brings it back), **Clear** ends the selection. **Build** and **Add
 parts** (the parts no copy holds, preselected) open the build job's form with the parts each copy holds marked. These
-start the project's jobs `data.sync` (`src`, `dst`: the copies' URIs, `splits`, `chunks`), `data.remove` (`location`,
-`splits`, `chunks`, `allow_last_copy`) and the build job, one job per split with the chunk names (never an empty list,
-which means all); their progress is listed on the page. The kinds are named in `web/js/chunks.js` (`DATA_JOBS`), the
-only place the core names project jobs; with none of them declared, the page offers no actions. The CLI starts the
-same jobs with `expmgr job-run`.
+start the project's jobs, a sync or remove one per split with the chunk names (never an empty list, which means all);
+their progress is listed on the page. The CLI starts the same jobs with `expmgr job-run`. `[datasets.jobs]` names the
+`[[jobs]]` entry (scope `global`) for each role, and a role without one has no control on the page:
+
+| Role | Params the page passes (a job without them is refused when the manifest is read) |
+|---|---|
+| `build` | `version` (enum: the job is offered for the dataset versions among its choices), `parts` (multi); the form asks for the others |
+| `sync` | `src`, `dst` (the copies' URIs), `splits`, `chunks` (names separated by spaces), all strings; the others need a default |
+| `remove` | `location` (the copy's URI), `splits`, `chunks` (strings), `allow_last_copy` (bool); the others need a default |
 
 `[datasets].describe` (an argv with `{python}` and `{repo}`; `describe_full`: arguments appended for a full refresh)
 runs as the built-in job `datasets.describe` in the slot `meta`, so a refresh never waits behind a build: on Refresh
@@ -268,9 +309,28 @@ e.g. to look at a UI change of a branch on the phone before it is merged (run th
 web UI is compiled in). It takes a snapshot of the real state's database into `<state>/preview` at start (without
 the logins; `--state DIR` uses that directory as it is, e.g. one with mock data) and shows the real experiments,
 metrics and datasets. It starts nothing (no scheduler, queue, jobs, import, no caffeinate) and refuses every request
-that changes something (403 "read-only preview") but logging in, pairing and ending a session; every page says
+that changes something (403 "read-only preview") but logging in, pairing and ending a session (the config tree, a POST
+that only reads, works); every page says
 "read-only preview". Pair its devices with a code of its own: `EXPMGR_TOKEN=$(cat <state>/preview/cli-key) expmgr
 pair --url http://127.0.0.1:8771`.
+
+### Updates, backups and rollback
+
+The central database (`<state>/expmgr.db`) carries the version of its schema (`PRAGMA user_version`). A server that
+starts with a newer binary migrates it, all or nothing. If that raises the version, it first writes a backup next to it,
+`expmgr.db.auto-backup-v<old version>-<date>-<time>` (UTC); without the backup (disk full) nothing is migrated and the
+server does not start. The newest 3 of these are kept; other files, such as your own `expmgr.db.bak-...`, are never
+touched. A read-only preview migrates its copy and makes no backup.
+
+A rollback to an older binary works as long as it knows the version of the database. If not, it refuses to start and
+leaves the database as it is: use the newer binary, or go back to the state before the migration (what happened since is
+lost): stop the server, move `expmgr.db`, `expmgr.db-wal` and `expmgr.db-shm` away, and copy the backup to `expmgr.db`.
+Binaries from before the versions do not check: do not start one on a migrated database.
+
+The runs' stores (`metrics.db`) have a version as well (`schema_version` in `meta`). The server does not show the
+progress, metrics and media of a store that a newer expmgr wrote, and says so on the run (`metrics_error`); how the run
+ended is still read from the store's `meta`, so its status stays right. The Python side does not write into such a store:
+a resume of the run with the older package fails with that reason, and a re-import keeps the newer store.
 
 Rust: `rustup` (user-local, `~/.cargo`). Python: the repository's `.venv` (no extra packages).
 
@@ -285,12 +345,26 @@ hints of the constructors (dataclasses included) and reads their docstrings (reS
 comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
 resolved onto the base config (not saved until Save), to refine from there.
 
+## Compare and the running experiments
+
+The header shows the names of the running experiments; names that do not fit pass from right to left (they pause under
+the pointer and with the keyboard focus; with reduced motion they are scrolled by hand). A click opens
+`#/compare?running`: the Compare page with every running experiment selected. Other experiments are added or removed in
+the list, up to 8; the address keeps the selection and the tab. **Overview** has a card per run (status, progress, ETA,
+host, key metrics; refreshed every 5 s), **Metrics** the table of the key metrics and the overlaid charts, **Config** the
+keys in which the configs differ, one column per run.
+
 ## Rendering from checkpoints
 
 Point clouds with targets and detections can be rendered from any checkpoint (CPU, so that it does not compete with a
-training), also of imported runs: they render with the config saved next to the checkpoint and the code of the worktree
+training), with the experiment's own code or a worktree chosen for the job (see Jobs), also of imported runs: they
+render with the config saved next to the checkpoint and the code of the worktree
 the queue scripts ran them with (`<run>:code-<x>` or the only `training_logs/code-<x>` in a script that names the run;
 else chosen in the UI, and remembered). Rendered frames are kept when a run is re-imported.
+
+The analysis of point-frustums (render and ledger) loads the weights strictly. With other code than the run's, a config
+key that the code does not know or weights that do not fit its model end the job with the first such keys; keys that the
+code added since take its defaults, which the job's log names.
 
 ## Object duel
 
@@ -314,6 +388,13 @@ eye view: per range ring and direction the net share of objects only one run fin
 box and size, a per-class table, generated observations and the disputed objects, each opening in the 3D viewer with
 both runs' detections.
 
+If a ledger names the feature level of its detections (the optional column `level` of `dets`, an index into `names` of
+the meta key `levels` = `{names, rule}`), the page also shows the predictions by level: per class and distance the level
+most of the matched predictions come from. A click on a cell, a class or a distance filters the whole duel to it (the
+battle map marks the ring) and shows the share of each level in its matched predictions and false positives. Which level
+a prediction comes from is the project's to say, since it depends on the architecture; `rule` states it in a few words
+and is shown next to the run's name.
+
 Context probes (on by default) run each frame three more times: *ghost* without the points inside the (enlarged)
 annotated boxes (an object found anyway is detected from its surroundings), *solo* with only those points (the object's
 own points suffice), *void* without any points (the learned prior).
@@ -334,7 +415,8 @@ own points suffice), *void* without any points (the learned prior).
    valid, else it goes back to draft. Saving a changed config of a queued experiment takes it out of the queue
    (back to draft: it was validated with the old config); queue it again.
 3. **Queue** (validates, then appends to the queue; it starts when its turn comes). **Stop** sends the adapter's stop signal (SIGINT: Lightning shuts down gracefully), escalating to SIGTERM
-   and SIGKILL. A queued experiment can be taken back to draft (Unqueue).
+   and SIGKILL. Stopped while it is preparing, the experiment is `stopped` at once: the running step (a build, an upload,
+   the wait for a host) is ended and no training starts; a cancelled resume can be resumed again. A queued experiment can be taken back to draft (Unqueue).
 4. A failed/finished experiment is read-only: **Fork** it to change and run it again. Forking an imported run starts
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
    changes), so its config validates.
@@ -347,7 +429,13 @@ own points suffice), *void* without any points (the learned prior).
 - **Storage** (System page, measured on demand): disk use per experiment, largest first (checkpoints, ledgers, code),
   with Archive and Delete. Deleting an imported TensorBoard run removes it from expmgr (not imported again; "Import
   again" restores it) and, if ticked, its files (`training_logs/<run>`: logs, checkpoints, ledgers).
-- **Groups**: "Archive group" in the history hides all finished runs of a group; an empty group can be deleted.
+- **Groups**: "Archive group" in the history hides all finished runs of a group. "Delete group…" (System page, the
+  group's slice of the disk use; `expmgr group-delete`) deletes all its experiments, archived ones included, each as a
+  single Delete does, then the group. It lists them first with their checkpoints and sizes, and deletes only what was
+  listed, after the group's name was typed (the CLI: after the listing's code was given). It is refused as a whole while
+  one of them is queued, active, busy, pulled from its host or used by a job, its code included (a single Delete is
+  refused then too). It runs in the background and goes on after a server restart; an experiment that fails to delete,
+  or came into the group meanwhile, stays with the group.
 - **Point clouds**: delete a frame, or all frames of a tag. **Ledgers**: delete them in the duel's build panel.
 
 ## Crash, reboot and resume
@@ -368,6 +456,10 @@ Trainings run detached from the server. When the machine crashes or reboots, sta
   as `ckpt_path`, keeps logging into its `version_N` directory (TensorBoard purges the events after it), and deletes
   the metrics logged after its step, which run again. Checkpoints are written at epoch ends, so up to one epoch is
   repeated.
+  A W&B or MLflow logger continues its run there too: the run's id is made (W&B: `<group>-<name>-<random>`) or read
+  (MLflow) at the first launch and kept in the run meta `external_runs`; an id in the config wins, and a Restart or a Fork
+  gets a new one. The service keeps what was logged after the checkpoint, so the repeated steps are there twice. Another
+  logger, or a run from before the ids were recorded, is left as configured; a resume says so in the log.
 
 ## Trainings on a host (ssh-host)
 
@@ -376,7 +468,7 @@ The server runs on Linux or macOS for this (a Windows server refuses `start --on
 A host of `expmgr host` runs trainings. **Placement**: `expmgr start NAME --on ALIAS` (or the picker next to Queue on
 the Experiments and the experiment page, or `expmgr place NAME ALIAS` for a draft or a queued one, which keeps its place
 in the queue) stores where it runs in `options.placement`: `local`, a host's alias, or `any-remote` (the first free host,
-in alias order, that is enabled and answers). Without one it runs where it ran before (`experiments.executor`, which the
+in alias order, that is enabled and answers; a colab host only while its runtime runs). Without one it runs where it ran before (`experiments.executor`, which the
 scheduler sets when it starts it). A resume continues on the host of its run and checkpoint; it cannot be placed
 elsewhere. Jobs still run on this machine.
 
@@ -415,7 +507,12 @@ shared/<name>                    what the links point to: put the host's .data-r
 - **Prepare** (status preparing, log in the local `run/build.log`): push, worktree, links, venv, the build (with the
   host's `--build-env` and `TORCH_CUDA_ARCH_LIST` from its check), the config with the server's paths replaced by the
   host's (run directory, worktree, repository → the worktree, the interpreter, the package). Every step finds what an
-  earlier attempt left, so a start after a failure continues.
+  earlier attempt left, so a start after a failure continues. While a step runs, the log shows its heading;
+  the step's output follows when it ends. A step runs under `remote.py step`, which ends it with
+  everything it started when the server's connection closes: at a Stop, when the server ends, or when the link drops. Lock
+  files (`<name>/.expmgr-step.lock`, `<venv>.lock`, `<ext>.lock`) make the next preparation wait until it is gone. The last
+  line of `build.log` says how a preparation without a training ended; the next one starts a new log. The Log tab
+  shows it while no training of the latest attempt has written its own log, and next to the training's log after.
 - **Launch**: `remote.py launch` starts the training detached under a supervisor that records its exit code, with the
   same `EXPMGR_*` variables as here (paths mapped), plus the host alias, driver and CUDA for the run meta `executor`.
   The variables go on stdin, never on the host's command line (`ps`); the launch record names them without values.
@@ -431,12 +528,14 @@ shared/<name>                    what the links point to: put the host's .data-r
   answers again.
 - **Stop** sends the same escalation through `remote.py stop` to the training's process group. **Checkpoints** are
   listed on the host; a render or ledger copies the one it needs into the same place of the local run directory.
+  With the host gone (a stopped colab runtime) or not answering, it uses the copy pulled before.
 - **Pulls** copy checkpoints (and with `tb` the adapter's `events` files) from the host into the same places of the
   local run directory: `expmgr pull NAME --ckpt last|best|all|<path> [--tb]`, the Download button of the checkpoint list,
   or `POST .../pull`. One pull per run at a time, in the background, rsync with `--partial-dir` at the host's
   `--bwlimit-kbps`; a file appears only whole. The intent is stored first, so a server restart finishes it. `last` is the
   newest complete entry other than the rolling one, `best` the other complete ones (Lightning's top-1). The option
-  `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run, `end` only at the end,
+  `ckpt_pull` sets the policy: `new` (default) pulls each new complete checkpoint during the run (the rolling one
+  only with `restart_policy=restart-from-checkpoint`, which resumes from what is here), `end` only at the end,
   `none` never by itself. Under `new` and `end` the run is finalized only once its ended run was listed and last and
   best are here (or the listing or the pull failed for 10 min, logged). The checkpoint list says `where` each entry is: `remote`, `local` or `both`.
 - **Resume anywhere**: with the host gone (removed or never answering), `expmgr resume NAME --on local`
@@ -453,16 +552,91 @@ shared/<name>                    what the links point to: put the host's .data-r
   is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
   the host; a failed check (or `host set`) keeps it.
 
-**Colab as a host** (findings of the T4 test; P9 builds the session handling in):
+### Colab hosts (`--kind colab`)
 
-- A runtime takes one `colab ssh` connection at a time and answers a second with HTTP 429: expmgr opens one master
-  connection per host and sends every ssh, rsync and git push through it (Linux and macOS).
-- The bridge drops long transfers now and then; rsync runs with `--partial-dir`, so the next attempt goes on from there.
-  Uploads through it run at about 2.2 MB/s: a cold `uv sync` and the CUDA build take minutes, later prepares reuse the
-  host's environment and extension caches.
-- An idle runtime is reclaimed: its runs become interrupted (a new boot) or lost with it.
-- The bridge creates a runtime for a session that is not running. Until P9, guard the ProxyCommand (a wrapper that
-  refuses a missing session) so that a poll of an unreachable host never starts a new, billed runtime.
+A Colab runtime as a host, started and stopped with the Colab CLI (`uv tool install google-colab-cli`, signed in):
+
+```sh
+expmgr host add colab1 --kind colab --session pf1 --gpu T4 --workdir /content/expmgr
+expmgr host start colab1     # colab new -s pf1 --gpu T4 (billed per hour)
+expmgr host stop colab1      # its R2 credentials deleted there, then colab stop -s pf1
+```
+
+The ssh alias stays yours, in `~/.ssh/config`:
+
+```
+Host colab1
+    ProxyCommand ~/.local/bin/colab ssh --proxy-mode -s pf1 -i ~/.ssh/colab.pub
+    User root
+    IdentityFile ~/.ssh/colab
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+```
+
+The key is one Colab accepts: Ed25519 or ECDSA (its server refuses RSA), the `.pub` beside the private file, and without a
+passphrase unless your ssh-agent holds it, since expmgr cannot type one. The add dialog of the Hosts page lists those you
+have; `ssh-keygen -t ed25519 -f ~/.ssh/colab` makes one.
+
+The alias is this entry's name, and its `-s` names the session of the host: a session is any name you choose. It cannot
+change while its runtime runs, no two hosts share one, and removing a host stops its runtime first (it would go on,
+billed and unseen). An alias whose entry names another session than the host is refused.
+
+- **No runtime unasked.** The ProxyCommand creates a runtime for a missing session (billed). So expmgr asks the CLI
+  (`colab sessions`, afresh) before every new connection to a colab host and opens none to a session that is not
+  running; an open shared connection needs no check. A small window remains: a runtime that ends between that answer
+  and the connect is created anew by it. A missing session means its runs are lost (not unreachable); an answer of the
+  CLI that is not understood is an error, not "no sessions". Runtimes start only by `host start` (also the Hosts page)
+  or by a recovery under the restart policy below. While `host stop` runs, no training is placed on the host, and it
+  closes the shared connection after `colab stop`, so the next connection is checked again.
+- **Everything on the runtime**: the environment and the extension are built per runtime (cold prepare about 8 min, then
+  cached in /content until the runtime ends). The stream cache is `<workdir>/cache` (or `--stream-cache`): the
+  adapter's `[adapter.stream]` keys (`streaming_cache_dir`, `streaming_cache_size`) are set in the host's config copy,
+  sized to keep every chunk; each new runtime downloads the stream again. Checkpoints stay in the run directory there
+  and come here by the pull policy (`ckpt_pull`, default `new`).
+- **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`, which needs `ckpt_pull`
+  `new`): a lost run is queued first (with its end, in one transaction), and it resumes from the newest checkpoint
+  pulled here (the rolling one included), uploaded to the new runtime. That checkpoint is chosen first: without one the run fails and no runtime
+  is started. Then a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per
+  run); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
+  **Pause**: `expmgr stop NAME`, then `expmgr host stop ALIAS`; later `expmgr host start ALIAS` and `expmgr resume NAME`,
+  which uploads the newest checkpoint pulled here (a resume by hand starts no runtime, and is not one of the 3).
+  Stop on a queued recovery leaves it interrupted; Stop while it waits for its runtime starts none, but a `colab new`
+  already under way goes on to its end (killed, it could leave a billed runtime unseen): the idle stop below or
+  `host stop` ends that runtime; Restart drops the recovery and its count. The store
+  here is uploaded before the resume (the launcher truncates after the checkpoint's step), and the log here goes on
+  after a marker line. A sync never replaces the store here by one that lacks its logged steps: it keeps it and says so
+  on the experiment.
+- **Idle stop**: `--idle-shutdown-min N` stops the runtime from this machine (`colab stop`) after N minutes without a
+  training or a queued one for it; the on-host watchdog is off for colab hosts (a runtime cannot end its billing).
+- The Hosts page shows the session (running for how long) and the account's compute units (`colab usage`, asked
+  every minute) with Start/Stop buttons.
+- One `colab ssh` connection at a time (a second gets HTTP 429): one master connection per host carries every ssh,
+  rsync and git push. Uploads through the bridge run at about 2.2 MB/s; rsync resumes dropped transfers.
+
+### R2 credentials for a host's stream
+
+A training whose stream root (`[adapter.stream] root`, e.g. `streaming_data_root: s3://bucket/prefix`) is in R2 gets
+read-only credentials for that prefix only, minted on this machine per prepare (Cloudflare's temporary access
+credentials, 6 h, renewed at half their life while a run of that scope goes on; a failed renewal is tried again after a
+minute). Each run directory names its scope (`.expmgr-r2-scope`, the key only), so only the scopes of runs that go on
+are renewed; the host deletes the files of a scope an hour after it expired. The parent token never leaves this machine:
+
+```sh
+# 1. In Cloudflare (R2 > Manage R2 API Tokens): an Account R2 API token with Object Read on the bucket; note its Access Key ID (the parent)
+# 2. An Account API token (Start from scratch > Start with an Account policy) with Workers R2 Storage > Edit, for the account
+security add-generic-password -s expmgr-r2-mint -a <account_id>:<parent_access_key_id> -w   # prompts for token 2
+```
+
+Verified on 2026-12-22 against `temp-access-credentials` with `Account > Workers R2 Storage > Edit` (step-by-step: `map/processes/setup-r2-mint.md`).
+
+On the host the credentials go on stdin into `<workdir>/.expmgr-secrets/r2-<hash>.json` (0600), read through an AWS
+profile (`credential_process = cat …`, `endpoint_url`, `region = auto`); the training gets only `AWS_CONFIG_FILE` and
+`AWS_PROFILE=expmgr-r2`. Without the Keychain item nothing is minted, the training gets none of these variables, and
+the host's own AWS configuration applies (said in the build log).
+
+A job on this machine gets the same profile, whose `credential_process` is the hidden command `expmgr r2-credentials`: it
+mints when the AWS client asks, so again when they expire, and nothing secret is stored.
 
 ## CLI (JSON output; for scripts and agents)
 
@@ -470,26 +644,28 @@ shared/<name>                    what the links point to: put the host's .data-r
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
 expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
 expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local|any-remote]   # --on: where it runs (kept)
 expmgr place NAME ALIAS|local|any-remote     # draft/queued: change where it runs (a queued one keeps its place)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
-expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); queued: back to draft
+expmgr stop NAME                            # running: the stop signal (SIGINT), SIGTERM after 120 s, SIGKILL 30 s later (again: SIGTERM now); preparing: no training starts; queued: back to draft (a queued resume or recovery: interrupted)
 expmgr resume NAME [--on local]             # interrupted/failed/stopped: continue from the newest checkpoint (--on local: a pulled one, host gone)
 expmgr pull NAME [--ckpt last|best|all|PATH] [--tb]   # a host's run: copy checkpoints (and event files) here in the background
 expmgr restart NAME                         # interrupted/failed/stopped: start over (old run kept aside), back to draft
 expmgr queue [NAME ...]                     # show / set the order
 expmgr hold ; expmgr continue [--resume]    # hold the queue / continue it (--resume: the interrupted trainings first)
 expmgr tags NAME ; expmgr scalars NAME --tags Metric/NDS/val,Loss/sum/val
-expmgr log NAME ; expmgr diff NAME ; expmgr checkpoints NAME
+expmgr log NAME [--build] ; expmgr diff NAME ; expmgr checkpoints NAME
 expmgr render NAME --ckpt lightning_logs/version_0/checkpoints/last.ckpt [--indices "0 fd84203967684... random"] [--code WORKTREE]
-                                            # indices, sample tokens or random (default: one random sample); --code: imported runs
+                                            # indices, sample tokens or random (default: one random sample); --code: run in that worktree
 expmgr import [RUN ...] ; expmgr jobs ; expmgr system ; expmgr reload
 expmgr watch [--until KINDS] [--kinds KINDS] [--experiment ID] [--after ID] [--timeout S]   # events as JSON lines
-expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME ; expmgr group-delete NAME
-expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--wait]
+expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NAME
+expmgr group-delete NAME [--with-run] [--yes CODE [--wait]]   # an empty group; else lists its experiments and the CODE that deletes exactly these
+expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
@@ -499,7 +675,9 @@ expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
-expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr   # set takes --session and --gpu too; --gpu "" forgets the GPU
+expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime (start is billed)
 ```
 
 Hosts are reached with `ssh -o BatchMode=yes`; `ssh ALIAS true` must work without a prompt (key in ssh-agent). A dead
@@ -528,7 +706,7 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
   (`expmgr show ID` → `worktree`) and the config through `set-config`; check `expmgr config-diff ID` (against the
   group's baseline) and `expmgr validate ID` before `start`.
 - Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
-  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log`.
+  progress and ETA with `expmgr show` (`progress`), failures with `expmgr log` (before the training started: `--build`).
 - Do not stop or reorder experiments you did not start unless asked.
 - Wait for what happens with `expmgr watch` instead of polling: `expmgr watch --until
   experiment.finished,experiment.failed,experiment.interrupted,job.failed` blocks until the first such event, prints
@@ -542,20 +720,20 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
-| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, or `{reason}` without one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}` |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS`, `local` or `any-remote`: where it runs, kept) |
 | POST | `/experiments/{group}/{name}/place` | `{on: ALIAS \| local \| any-remote}`: where a draft or queued one runs (`placement` in its JSON; `executor`: where it runs or ran) |
-| POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age |
+| POST | `/experiments/{group}/{name}/stop` | the adapter's stop signal (SIGINT), then SIGTERM and SIGKILL by age; preparing: ends the preparation, no training starts |
 | POST | `/experiments/{group}/{name}/resume` | resume from the newest checkpoint (queued first) → `{checkpoint}`; `?on=local`: from the newest pulled checkpoint here (host gone) |
 | POST | `/experiments/{group}/{name}/pull` | `{ckpt: last\|best\|all\|<path>, tb?}`: copy a host run's checkpoints (and event files) here in the background → `{queued, pull}` |
 | POST | `/experiments/{group}/{name}/restart` | start over: the run is kept aside, the experiment is a draft again → `{old_run}` |
 | POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
 | GET | `/experiments/{group}/{name}/diff` | the code diff against its base |
-| GET | `/experiments/{group}/{name}/log` | the tail of the training log (`?bytes=`) |
+| GET | `/experiments/{group}/{name}/log` | the tail of the training's log, or of the preparation's (`?file=build`), of `?bytes=`; `logs`: which there are, `current`: the latest attempt's |
 | GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
 | GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
 | GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |
@@ -566,19 +744,21 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/pointclouds/{id}/boxes` | its boxes |
 | GET | `/experiments/{group}/{name}/images` | imported TensorBoard images |
 | GET | `/experiments/{group}/{name}/images/{id}` | one image |
-| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (imported runs: the worktree)}` → `{job}` |
-| GET | `/experiments/{group}/{name}/render-info` | the code a render runs with and the worktrees to choose from |
-| GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (imported runs)}` → `{job}` |
-| GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections as columns / delete it |
+| POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (the worktree to run with)}` → `{job}` |
+| GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}, data (where they read the data of a run that trained from a bucket, else null: {source: "local", root, uri}, {source: "bucket", root, bytes: {split: n}} or {source: null, root, error})}` |
+| GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (the worktree to run with)}` → `{job}` |
+| GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections (centres; `level` if the ledger has it) as columns / delete it |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points` | its points (deflate) |
 | GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved) |
 | GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
 | POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
+| GET | `/config-table` | `?names=a,b`: the keys in which these configs differ, `{rows: [{path, values: {ID: value}}], errors: {ID: reason}}` (an experiment without the key is missing in `values`, one whose config cannot be read is in `errors`) |
 | GET | `/ledgers` | the ledgers of all experiments |
 | GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
 | GET, POST | `/groups` | groups / `{name, description?}` |
 | PATCH, DELETE | `/groups/{group}` | `{baseline?: ID or "", description?}` / delete an empty group |
+| GET, POST | `/groups/{group}/deletion` | what deleting the group with its experiments takes: `{experiments, frees, frees_with_run, refusals, affected, confirm, deleting}` (`deleting`: the job that does it now) / `{confirm, with_run?}`: delete exactly what `confirm` was given for → `{job}`, whose `result` is `{group_deleted, deleted, failed, left}` |
 | POST | `/groups/{group}/rebase` | rebase the group's drafts and queued experiments |
 | GET | `/storage` | sizes per experiment, ignored legacy runs, free disk |
 | DELETE | `/ignored-runs/{run}` | import a removed legacy run again |
@@ -594,15 +774,19 @@ All under `/api`, JSON unless noted:
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`) / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there) |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}` / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops a colab runtime first (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
+| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], colab_keys}` (`colab_keys`: the paths of the key pairs there that Colab accepts), nothing else of the file (not the entries of an `Include`) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
+| POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed); `{started, session}` |
+| POST | `/hosts/{alias}/stop` | a colab host: delete its secrets there (the R2 credentials), stop the runtime (`colab stop`); refused while trainings run on it |
 | GET | `/system` | trainings outside of expmgr, versions, disk |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
 | GET | `/config-files` | the config files of the repository |
-| GET | `/compare` | `?names=a,b&tags=x,y` |
+| GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
+| GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET | `/sessions` | paired devices and the CLI key |
 | DELETE | `/sessions/{id}` | end a device's session |
@@ -613,15 +797,16 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree), metrics.rs (run stores,
-              progress/ETA), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, importer.py (TensorBoard events),
+  python/expmgr/  store.py (SQLite schema), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+              runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
-training_logs/expmgr/        expmgr.db, cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/expmgr/        expmgr.db (and its expmgr.db.auto-backup-*), cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
 ```
 
@@ -634,6 +819,7 @@ are `[build]` in `expmgr.toml`.
 ```sh
 cargo test                                               # unit tests + end-to-end lifecycle with a toy model + ssh_host (a host over the Local transport)
 ../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
-python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors
+python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors and on cards or tables cut off or squeezed
 cargo test --test lifecycle -- --ignored web_pages       # the same against a test server with a finished toy run (needs Chrome; CI)
+cargo test --test group_delete -- --ignored web_pages    # the dialog that deletes a group (needs Chrome; CI)
 ```

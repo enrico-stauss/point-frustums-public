@@ -1,5 +1,5 @@
 /* expmgr web UI: The Point clouds and Images tabs */
-import { $, api, enc, ep, esc, every, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
+import { $, api, codeChoice, codeText, dataLine, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, toast, waitJob } from "./core.js";
 import { panel } from "./data.js";
 import { showError } from "./experiments.js";
 import { route } from "./main.js";
@@ -19,16 +19,19 @@ export async function loadFrame(name, id) {
 }
 
 export async function pointcloudsTab(el, e) {
+  const left = leftPage();
   const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
+  if (left()) return;
   const byTag = new Map();
   for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
   const tags = [...byTag.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const [ckpts, info, vs, kinds] = await Promise.all([
     api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []),
-    api(`/experiments/${ep(e.name)}/render-info`).catch(() => ({ code: null, worktrees: [] })),
+    api(`/experiments/${ep(e.name)}/render-info`).catch((err) => ({ error: err.message })),
     loadView(e.name),
     api("/job-kinds").catch(() => []),
   ]);
+  if (left()) return;
   // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
   const PC = { mode: 1, channel: 0, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
   const pcSaved = vs.pc && typeof vs.pc === "object" ? vs.pc : {};
@@ -37,11 +40,7 @@ export async function pointcloudsTab(el, e) {
   ckpts.sort((a, b) => (b.modified || 0) - (a.modified || 0)); // newest first
   // A render runs the project's job that produces frames (expmgr.toml: produces = "frames/v1")
   const canRender = ckpts.length > 0 && kinds.some((k) => k.produces === "frames/v1");
-  const rel = (p) => String(p).replace(/^.*\/training_logs\//, "training_logs/");
-  // Imported runs: the worktree the run's code is in (guessed from the queue scripts; selectable)
-  const codeSel = e.kind === "managed" ? "" : `<label class="field" style="margin-top:6px">Code <select id="r-code">
-      ${info.code ? "" : `<option value="">unknown, choose the worktree</option>`}
-      ${info.worktrees.map((w) => `<option value="${esc(w)}" ${w === info.code ? "selected" : ""}>${esc(rel(w))}</option>`).join("")}</select></label>`;
+  const code = codeChoice(info, "frames/v1");
   el.innerHTML = `
     <div class="viewer-wrap">
       <div class="viewer" id="viewer"><div class="overlay" id="ov"></div>
@@ -65,10 +64,12 @@ export async function pointcloudsTab(el, e) {
           <div class="small faint" id="pc-counts" style="margin-top:6px"></div></div>
         ${canRender ? `<div class="card"><h3>Render from checkpoint</h3>
           <label class="field">Checkpoint <select id="r-ckpt">${ckpts.map((c) => `<option value="${esc(c.path)}">${esc(c.path)}</option>`).join("")}</select></label>
-          ${codeSel}
+          <label class="field" style="margin-top:6px" title="The worktree this render runs with; the experiment keeps its own code">Code <select id="r-code">${code.options}</select></label>
+          ${code.why ? `<div class="small err-ink" id="r-why" style="margin-top:4px">${esc(code.why)}</div>` : ""}
           <div class="row" style="margin-top:6px"><label class="field grow">Samples <input id="r-idx" value="" placeholder="empty: a random sample" autocapitalize="off" autocomplete="off" spellcheck="false" title="Dataset indices, nuScenes sample tokens or 'random', separated by spaces (empty: one random sample)"></label>
             <label class="field">Split <select id="r-split"><option>val</option><option>train</option></select></label></div>
           <div class="small faint" style="margin-top:4px">Indices, sample tokens or <span class="mono">random</span>, separated by spaces</div>
+          <div class="small faint" id="r-data" style="margin-top:4px"></div>
           <div class="row" style="margin-top:8px"><button title="Run the checkpoint on these samples (CPU) and add the frames here" id="r-go">Render (CPU)</button><span class="small faint" id="r-msg"></span></div></div>` : ""}
       </div></div>
     <div id="pc-cams" hidden></div>`;
@@ -105,6 +106,7 @@ export async function pointcloudsTab(el, e) {
     $("#pc-step-label").textContent = `step ${f.step}${f.epoch !== null ? " · epoch " + (f.epoch + 1) : ""} · ${frames.indexOf(f) + 1}/${frames.length}`;
     ov.textContent = "loading…";
     frame = await loadFrame(e.name, f.id);
+    if (left()) return;
     viewer.setFrame(frame);
     cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points, meta: frame.meta }, { ...viewer.settings });
     colorOptions(frame.meta);
@@ -118,7 +120,7 @@ export async function pointcloudsTab(el, e) {
     viewer.update({ classes: classes.length ? classesShown : null });
     ov.textContent = `${f.n_points.toLocaleString()} points · ${(f.bytes / 1024).toFixed(0)} kB · ${f.source}`;
     const region = frame.meta.region ? ` · annotated: ${frame.meta.region.kind === "azimuth_range" ? `azimuth ${esc(String(frame.meta.region.min_deg))}° to ${esc(String(frame.meta.region.max_deg))}°` : esc(frame.meta.region.kind)} (outside dimmed, not evaluated)` : "";
-    $("#pc-info").innerHTML = `${frame.meta.dataset ? esc(frame.meta.dataset) + " · " : ""}${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}${region}`;
+    $("#pc-info").innerHTML = `${frame.meta.dataset ? esc(frame.meta.dataset) + " · " : ""}${frame.meta.scene ? esc(frame.meta.scene) + " · " : ""}<span class="mono">${esc((f.sample || "").slice(0, 16))}</span>${frame.meta.n_points_raw ? ` · ${frame.meta.n_points_raw.toLocaleString()} points before subsampling` : ""}${f.source.startsWith("checkpoint:") ? ` · <span title="${esc(frame.meta.code?.worktree)}">${esc(codeText(frame.meta.code))}</span>` : ""}${region}`;
     counts();
   };
   $("#pc-tag").onchange = () => { const n = (byTag.get($("#pc-tag").value) || []).length; $("#pc-step").value = n - 1; show(); };
@@ -146,12 +148,21 @@ export async function pointcloudsTab(el, e) {
   $("#pc-vel").onchange = (ev) => { viewer.update({ velocity: ev.target.checked }); keepPc({ velocity: ev.target.checked }); };
   $("#pc-score").oninput = (ev) => { $("#pc-score-v").textContent = (+ev.target.value).toFixed(2); viewer.update({ minScore: +ev.target.value }); keepPc({ minScore: +ev.target.value }); counts(); };
   const go = $("#r-go");
+  if (go) {
+    const data = () => { $("#r-data").innerHTML = dataLine(info, $("#r-split").value); };
+    $("#r-split").onchange = data;
+    data();
+  }
+  if (go && code.must) {
+    const choice = $("#r-code");
+    choice.onchange = () => { go.disabled = !choice.value; };
+    choice.onchange();
+  }
   if (go) go.onclick = async () => {
     go.disabled = true;
     $("#r-msg").textContent = "rendering on the CPU…";
     try {
-      const body = { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value };
-      if ($("#r-code")) body.code = $("#r-code").value;
+      const body = { ckpt: $("#r-ckpt").value, indices: $("#r-idx").value, split: $("#r-split").value, code: $("#r-code").value };
       const r = await api(`/experiments/${ep(e.name)}/render`, { method: "POST", json: body });
       const job = await waitJob(r.job);
       if (job.status === "done") { toast("Rendered"); route(); } else showError("Rendering failed", job.log);
@@ -169,17 +180,21 @@ export async function pointcloudsTab(el, e) {
 // Images
 /* Images: all images stacked in training order (step, then sample), one shown at a time and selected with a
    slider, like the old dashboard's gallery. The runs compared with the experiment (shared with the Metrics tab) are
-   shown beside it: the slider drives this experiment, each other run shows its image closest in training progress (by
-   epoch if all shown runs know their steps per epoch, else by step). An image is loaded before it replaces the
-   current one. */
+   shown beside it: the slider drives this experiment, each other run shows its image of the same sample at the same
+   or the closest training progress (by epoch if all shown runs know their steps per epoch, else by step). Without an
+   image of that sample it takes the closest in progress of the same image kind and says "other sample" in the
+   caption. An image is loaded before it replaces the current one. */
 export async function imagesTab(el, e) {
+  const left = leftPage();
   const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
   const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
   const kindOf = (i) => i.tag.split(":")[0];
   const sampleOf = (i) => (i.tag.includes(":") ? i.tag.split(":").slice(1).join(":").trim() : i.tag);
   let list = await load(e.name);
+  if (left()) return;
   if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
   const [allList, groups] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
+  if (left()) return;
   const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
   const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
@@ -235,10 +250,14 @@ export async function imagesTab(el, e) {
       const k2 = n + 1, l = ofKind(p.list);
       if (!l.length) { $(`#gal-cap${k2}`).textContent = "No images of this kind."; $(`#gal-img${k2}`).removeAttribute("src"); return; }
       const target = progressOf(lead, it);
-      const best = l.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), l[0]);
+      // 1:1 comparison: the same sample at the same or the closest step; without one, the same image kind, else any
+      const same = l.filter((i) => sampleOf(i) === sampleOf(it));
+      const sameKind = l.filter((i) => kindOf(i) === kindOf(it));
+      const pool = same.length ? same : sameKind.length ? sameKind : l;
+      const best = pool.reduce((b, i) => (Math.abs(progressOf(p, i) - target) < Math.abs(progressOf(p, b) - target) ? i : b), pool[0]);
       const unit = byEpoch() ? "epochs" : "steps";
       const off = progressOf(p, best) - target;
-      $(`#gal-cap${k2}`).textContent = `${l.indexOf(best) + 1} / ${l.length} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
+      $(`#gal-cap${k2}`).textContent = `${same.length ? "" : "other sample · "}${pool.indexOf(best) + 1} / ${pool.length} ${same.length ? "of this sample" : sameKind.length ? "of this kind" : "images"} · ${fmt(p, best)} · ${sampleOf(best)} · ` +
         (Math.abs(off) < 1e-9 ? "same progress" : `${off > 0 ? "+" : "−"}${byEpoch() ? Math.abs(off).toFixed(2) : Math.round(Math.abs(off)).toLocaleString()} ${unit}`);
       put(k2, srcOf(p, best), best.tag);
     });
@@ -259,6 +278,7 @@ export async function imagesTab(el, e) {
       try { l = await load(name); } catch (err) { /* no images */ }
       return { name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch };
     }));
+    if (left()) return;
     panels.length = 1;
     panels.push(...loaded);
     layout();
@@ -279,11 +299,12 @@ export async function imagesTab(el, e) {
   onCleanup(() => document.removeEventListener("keydown", key));
   if (selected.length) await compareWith(selected);
   else { layout(); select(false); }
+  if (left()) return;
   // Running experiments get new images (any panel); the slider follows them while it is at the newest image
   every(60000, async () => {
     if (!e.alive && !panels.slice(1).some((p) => all.find((o) => o.name === p.name)?.alive)) return;
     const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
-    if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
+    if (left() || fresh.every((l, k) => l.length === panels[k].list.length)) return;
     fresh.forEach((l, k) => (panels[k].list = l));
     list = panels[0].list;
     fill();
@@ -291,20 +312,46 @@ export async function imagesTab(el, e) {
   });
 }
 
-// Log
+// Log: the training's console, or the log of the preparation before it
 export async function logTab(el, e) {
-  let bytes = 60000;
-  el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button><label class="check"><input type="checkbox" id="follow" ${e.alive ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div><pre class="log" id="log"></pre>`;
+  let bytes = 60000, file = e.status === "preparing" ? "build" : "run", chosen = false;
+  const left = leftPage();
+  el.innerHTML = `<div class="row section"><button title="Load older log lines" id="more">Load more</button>
+      <div class="seg" id="log-file" hidden><button title="The console log of the training" data-f="run">Training</button><button title="The log of the preparation: the extension's build, the host's setup" data-f="build">Preparation</button></div>
+      <label class="check"><input type="checkbox" id="follow" ${e.alive || e.status === "preparing" ? "checked" : ""}> Follow</label><span class="grow"></span><span class="small faint mono" id="log-path"></span></div>
+    <div class="muted small section" id="log-note" hidden></div><pre class="log" id="log"></pre>`;
   const pre = $("#log");
+  const show = (f) => { file = f; pre.textContent = ""; return load(); };
+  const note = (r) => {
+    if (file === "build" && r.status === "preparing") return "Preparing: the output of a step appears when the step ends.";
+    if (file === "build") return "The preparation before the training: the extension's build, the host's setup.";
+    return r.current === "build" && r.text ? "The log of an earlier run, not of the latest attempt." : "";
+  };
   const load = async () => {
-    const r = await api(`/experiments/${ep(e.name)}/log?bytes=${bytes}`).catch(() => ({ text: "" }));
+    const asked = file;
+    el.querySelectorAll("[data-f]").forEach((b) => b.classList.toggle("on", b.dataset.f === asked));
+    let r;
+    try { r = await api(`/experiments/${ep(e.name)}/log?file=${asked}&bytes=${bytes}`); } catch (err) {
+      // What is shown stays; following tries again
+      if (!left() && file === asked && !pre.textContent) pre.textContent = `(the log could not be loaded: ${err.message})`;
+      return;
+    }
+    if (left() || file !== asked) return;
+    // A log chosen by hand stays; else a new status redraws the page, and the tab shows the latest attempt's log
+    if (!chosen && r.status && r.status !== e.status) return route();
+    if (!chosen && r.current && r.current !== file) return show(r.current);
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-    pre.textContent = r.text || "(empty)";
+    pre.textContent = r.text || (r.status === "preparing" ? "(nothing logged yet)" : "(empty)");
     $("#log-path").textContent = r.path || "";
+    $("#log-note").textContent = note(r);
+    $("#log-note").hidden = !note(r);
+    $("#log-file").hidden = !(r.logs || []).includes("build");
     if (atBottom || $("#follow").checked) pre.scrollTop = pre.scrollHeight;
   };
+  el.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => { chosen = true; show(b.dataset.f); }));
   $("#more").onclick = () => { bytes *= 4; load(); };
   await load();
+  if (left()) return;
   pre.scrollTop = pre.scrollHeight;
   every(4000, () => { if ($("#follow").checked) load(); });
 }

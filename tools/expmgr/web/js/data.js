@@ -1,8 +1,8 @@
 /* expmgr web UI: The Data page: dataset descriptors and their locations */
-import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, morph, now, num, project, safeHref, toast } from "./core.js";
+import { $, ago, api, badge, clock, enc, ep, esc, every, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, project, safeHref, toast } from "./core.js";
 import { showError } from "./experiments.js";
 import { gb } from "./system.js";
-import { buildButtons, chunkCard, DATA_JOBS, dataJobs, dataKind, labelRange, partsOf, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
+import { buildButtons, chunkCard, dataJobs, dataKinds, labelRange, partsOf, pendingJobs, wireBuild, wireChunks, wireDataJobs } from "./chunks.js";
 
 // --- data ----------------------------------------------------------------------------------------------------------------
 /* The datasets (descriptors expmgr.dataset/1 that the project's describe command writes): #/data lists them with what
@@ -87,20 +87,24 @@ export function datasetCard(d) {
 
 export async function dataPage(main, parts) {
   if (parts[1] && parts[2]) return datasetPage(main, `${parts[1]}/${parts[2]}`);
+  const left = leftPage();
   main.innerHTML = `<div class="row section" style="flex-wrap:wrap"><h1 class="grow">Data</h1><span id="ds-refresh"></span></div><div id="ds"></div>`;
   const draw = async () => {
     const jobs = canDescribe() ? await api("/jobs?limit=50").catch(() => []) : [];
-    if ($("#ds-refresh")) { morph($("#ds-refresh"), refreshBar(jobs)); wireRefresh($("#ds-refresh"), jobs, draw); }
+    if (left()) return;
+    morph($("#ds-refresh"), refreshBar(jobs));
+    wireRefresh($("#ds-refresh"), jobs, draw);
     // The ones that cannot be read last
     const list = (await api("/datasets")).sort((a, b) => !a.locations - !b.locations || String(a.title).localeCompare(String(b.title)));
+    if (left()) return;
     const el = $("#ds");
-    if (!el) return;
     const gone = list.filter((x) => x.gone), shown = list.filter((x) => !x.gone);
     morph(el, list.length ? `<div class="grid2">${shown.map(datasetCard).join("")}</div>
       ${gone.length ? `<details class="section"><summary class="small faint">No longer described (${gone.length}): their files were deleted; kept for their history</summary><div class="grid2" style="margin-top:8px">${gone.map(datasetCard).join("")}</div></details>` : ""}`
       : `<div class="empty">No dataset descriptors. The project's describe command writes them (expmgr.dataset/1); expmgr looks for ${((project && project.datasets && project.datasets.descriptors) || []).map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")}.</div>`);
   };
   await draw();
+  if (left()) return;
   every(10000, draw);
 }
 
@@ -137,12 +141,13 @@ export function panel(p, current) {
 }
 
 export async function datasetPage(main, id) {
+  const left = leftPage();
   main.innerHTML = `<div id="ds"></div>`;
   const draw = async () => {
-    const withJobs = canDescribe() || Object.keys(DATA_JOBS).some(dataKind);
+    const withJobs = canDescribe() || dataKinds().length > 0;
     const [d, jobs] = await Promise.all([api(`/datasets/${ep(id)}`), withJobs ? api("/jobs?limit=50").catch(() => []) : []]);
+    if (left()) return;
     const desc = d.descriptor, el = $("#ds");
-    if (!el) return;
     const locs = d.locations;
     const splits = [...new Set([...Object.keys(desc.splits || {}), ...locs.flatMap((l) => Object.keys(l.splits || {}))])];
     const current = {};
@@ -196,5 +201,6 @@ export async function datasetPage(main, id) {
   // Every 10 s, every 2 s while a data job on this dataset is queued, runs or awaits its describe
   let busy = false, last = 0;
   await draw();
+  if (left()) return;
   every(2000, () => (busy || Date.now() - last > 10000) && draw());
 }

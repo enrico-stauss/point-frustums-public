@@ -1,9 +1,11 @@
 //! Git operations: a worktree and branch per experiment, the snapshot at start, diffs, refs.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::Digest;
 
+use crate::locks::canonical;
 use crate::procs::{Output, run};
 
 pub async fn git(cwd: &Path, args: &[&str]) -> Result<Output> {
@@ -60,10 +62,19 @@ pub async fn delete_redundant_branch(repo: &Path, branch: &str) -> Result<bool> 
     Ok(true)
 }
 
-/// Remove a worktree (with its uncommitted changes); the branch is kept
-pub async fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
-    if path.exists() {
+/// Remove a worktree (with its uncommitted changes); the branch is kept. `below`: the directory of the worktrees that
+/// expmgr makes. Elsewhere a directory that is no worktree (any more) is refused, it could be anything
+pub async fn remove_worktree(repo: &Path, path: &Path, below: &Path) -> Result<()> {
+    if path.join(".git").exists() {
         git_ok(repo, &["worktree", "remove", "--force", &path.to_string_lossy()]).await?;
+    } else if path.exists() {
+        // Canonical too: a link on the way below it could lead anywhere
+        let inside = path.strip_prefix(below).is_ok_and(|rest| {
+            rest.components().all(|c| matches!(c, Component::Normal(_))) && canonical(path) == canonical(below).join(rest)
+        });
+        ensure!(inside && path != below, "{} is no worktree and not below {}: delete it by hand", path.display(), below.display());
+        // What a removal cut short left: git refuses a worktree without its `.git`
+        tokio::fs::remove_dir_all(path).await.with_context(|| format!("delete {}", path.display()))?;
     }
     git(repo, &["worktree", "prune"]).await?;
     Ok(())
@@ -250,6 +261,18 @@ pub async fn refs(repo: &Path, limit: usize) -> Result<Vec<Ref>> {
         .collect())
 }
 
+/// The version of the code in a worktree: its commit, with a hash of the uncommitted changes to tracked files if it
+/// has any (as it may appear in a file name)
+pub async fn code_version(worktree: &Path) -> Result<String> {
+    let commit = git_ok(worktree, &["rev-parse", "--short=8", "HEAD"]).await?;
+    let patch = uncommitted_patch(worktree).await?;
+    if patch.is_empty() {
+        return Ok(commit);
+    }
+    let hash = sha2::Sha256::digest(patch.as_bytes());
+    Ok(format!("{commit}-{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2]))
+}
+
 /// Worktrees of the repository: (path, HEAD commit)
 pub async fn worktrees(repo: &Path) -> Result<Vec<(String, String)>> {
     let out = git_ok(repo, &["worktree", "list", "--porcelain"]).await?;
@@ -324,10 +347,39 @@ pub mod tests {
         add_worktree(repo.path(), &wt2, "exp/y", &commit).await.unwrap();
         apply_patch(&wt2, &patch).await.unwrap();
         assert_eq!(std::fs::read_to_string(wt2.join("a.txt")).unwrap(), "c\n");
-        remove_worktree(repo.path(), &wt2).await.unwrap();
+        remove_worktree(repo.path(), &wt2, repo.path()).await.unwrap();
         assert!(!wt2.exists() && branch_exists(repo.path(), "exp/y").await.unwrap());
         let refs = refs(repo.path(), 10).await.unwrap();
         assert!(refs.iter().any(|r| r.name == "exp/x"));
         assert_eq!(worktrees(repo.path()).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_an_own_directory_is_deleted_without_its_worktree() {
+        let repo = tempfile::tempdir().unwrap();
+        git_ok(repo.path(), &["init", "-q"]).await.unwrap();
+        let below = repo.path().join("experiments");
+        let dir = |p: &str| {
+            let dir = repo.path().join(p);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file"), "").unwrap();
+            dir
+        };
+        let (own, other) = (dir("experiments/g/a/code"), dir("photos"));
+        for path in [&other, &below, &below.join("../photos")] {
+            let err = format!("{:#}", remove_worktree(repo.path(), path, &below).await.unwrap_err());
+            assert!(err.contains("is no worktree"), "{err}");
+        }
+        assert!(other.join("file").exists() && own.join("file").exists());
+        // Links below it that lead out of it: the directory itself, and one on the way
+        #[cfg(unix)]
+        for (link, path) in [("experiments/g/link", "experiments/g/link"), ("experiments/out", "experiments/out/photos")] {
+            let target = if link == path { other.clone() } else { repo.path().to_path_buf() };
+            std::os::unix::fs::symlink(target, repo.path().join(link)).unwrap();
+            let err = format!("{:#}", remove_worktree(repo.path(), &repo.path().join(path), &below).await.unwrap_err());
+            assert!(err.contains("is no worktree") && other.join("file").exists(), "{err}");
+        }
+        remove_worktree(repo.path(), &own, &below).await.unwrap();
+        assert!(!own.exists());
     }
 }

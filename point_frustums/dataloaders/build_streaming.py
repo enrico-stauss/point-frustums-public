@@ -37,7 +37,7 @@ An interrupted build is safe to resume:
   not reference are deleted (local output only).
 - SIGTERM exits at once while a part is downloaded, but only after the part is done while it is optimized (exit 3).
 - build_config.yaml in the output directory pins the dataset settings that change the stored samples
-  (STORED_SAMPLE_FIELDS); an append with different settings is refused.
+  (point_frustums.dataloaders.stream_config.STORED_SAMPLE_FIELDS); an append with different settings is refused.
 
 With --mirror s3://..., a local build copies the chunks the bucket lacks after each part (point_frustums.utils.
 stream_sync), and first copies what an earlier run failed to copy. The bucket may hold chunks that the local stream
@@ -98,6 +98,13 @@ from point_frustums.dataloaders.sampling import (
 )
 from point_frustums.dataloaders.build_control import EXIT_TERMINATED, JobProgress, Termination
 from point_frustums.dataloaders.nuscenes import NUSCENES_TERMS, NuScenesDataModule
+from point_frustums.dataloaders.stream_config import (
+    BUILD_CONFIG_FILE,
+    format_differences,
+    read_build_config,
+    stored_sample_config,
+    stored_sample_differences,
+)
 from point_frustums.utils import catalog, storage, stream_sync
 
 # CloudFront mirror of the public nuScenes bucket (s3://motional-nuscenes, ap-northeast-1), much faster outside Asia
@@ -106,34 +113,8 @@ N_TRAINVAL_PARTS = 10
 SPLITS = ("train", "val")
 STATE_FILE = "build_state.json"
 STATE_SCHEMA = 1
-BUILD_CONFIG_FILE = "build_config.yaml"
 INDEX_FILE = "index.json"
 PREV_SUFFIX = ".prev"
-
-# The fields of DatasetConfig (nested ones dotted, "sensors.<field>" for every sensor) that change the stored samples or
-# their target counts. Only active sensors are stored, so their fields are pinned only for those.
-STORED_SAMPLE_FIELDS = (
-    "name",
-    "version",
-    "sensors.active",
-    "sensors.modality",
-    "sensors.sweeps",
-    "annotations.coos",
-    "annotations.visibility",
-    "annotations.class_aliases",
-    "annotations.alias_to_class",
-    "annotations.alias_to_category",
-    "annotations.category_to_attributes",
-    "load_velocity",
-    "load_can",
-)
-# The fields that do not: the spherical channels are recomputed on load
-IGNORED_DATASET_FIELDS = (
-    "sensors.channels_out",
-    "sensors.angle_of_view_degrees",
-    "sensors.orientation_degrees",
-    "sensors.resolution",
-)
 
 
 def part_archive(version: str, part: int, modality: str = "lidar") -> str:
@@ -299,34 +280,12 @@ def git_commit() -> Optional[str]:
         return None
 
 
-def stored_sample_config(dataset_config: DatasetConfig) -> dict:
-    """The values of the STORED_SAMPLE_FIELDS, the sensor fields for the active sensors only."""
-    config = {}
-    for field in STORED_SAMPLE_FIELDS:
-        group, _, name = field.partition(".")
-        if group == "sensors":
-            for sensor_id, sensor in dataset_config.sensors.items():
-                if sensor.active:
-                    config.setdefault("sensors", {}).setdefault(sensor_id, {})[name] = getattr(sensor, name)
-        elif name:
-            config.setdefault(group, {})[name] = getattr(getattr(dataset_config, group), name)
-        else:
-            config[group] = getattr(dataset_config, group)
-    # Plain types (e.g. no OmegaConf containers) for a readable YAML file
-    return json.loads(json.dumps(config))
-
-
-def read_build_config(output_dir: str) -> Optional[dict]:
-    """The pinned settings of a stream (its build_config.yaml, local or remote), None if it has none."""
-    path = storage.join(output_dir, BUILD_CONFIG_FILE)
-    return yaml.safe_load(storage.read_bytes(path)) if storage.exists(path) else None
-
-
 def dataset_config_from_stored(stored: dict) -> DatasetConfig:
     """
     The DatasetConfig of a stream from its pinned settings (the "dataset" of build_config.yaml, see
     stored_sample_config): what a build appends to it and what describing it needs, without a training config. The
-    loader-side fields of the sensors (IGNORED_DATASET_FIELDS) do not change the stored samples and stay empty.
+    loader-side fields of the sensors (stream_config.IGNORED_DATASET_FIELDS) do not change the stored samples and stay
+    empty.
     """
     sensors = {
         sensor_id: Sensor(channels_out=[], angle_of_view_degrees={}, orientation_degrees={}, **fields)
@@ -348,20 +307,6 @@ def stream_datamodule(output_dir: str, data_root: Optional[str] = None) -> NuSce
     return NuScenesDataModule(dataset=dataset_config_from_stored(pinned["dataset"]), data_root=data_root)
 
 
-def _flatten(config: dict) -> dict:
-    """{"sensors": {"LIDAR_TOP": {"sweeps": 10}}, ...} -> {"sensors.LIDAR_TOP.sweeps": 10, ...}"""
-    flat = {}
-    for key, value in config.items():
-        if key == "sensors":
-            for sensor_id, sensor in value.items():
-                flat.update({f"sensors.{sensor_id}.{name}": v for name, v in sensor.items()})
-        elif key == "annotations":
-            flat.update({f"annotations.{name}": v for name, v in value.items()})
-        else:
-            flat[key] = value
-    return flat
-
-
 def check_build_config(output_dir: str, dataset_config: DatasetConfig, chunk_bytes: Optional[int | str]) -> None:
     """
     Compare the stored-sample settings and the chunk size with the build_config.yaml of output_dir and refuse to append
@@ -372,17 +317,12 @@ def check_build_config(output_dir: str, dataset_config: DatasetConfig, chunk_byt
     path = storage.join(output_dir, BUILD_CONFIG_FILE)
     current = {"dataset": stored_sample_config(dataset_config), "chunk_bytes": chunk_bytes}
     if storage.exists(path):
-        pinned = yaml.safe_load(storage.read_bytes(path))
-        pinned_fields, current_fields = _flatten(pinned.get("dataset", {})), _flatten(current["dataset"])
-        differences = [
-            f"{field}: {pinned_fields.get(field)!r} (pinned) != {current_fields.get(field)!r}"
-            for field in sorted(set(pinned_fields) | set(current_fields))
-            if pinned_fields.get(field) != current_fields.get(field)
-        ]
-        if differences:
+        pinned = read_build_config(output_dir) or {}
+        labels = ("pinned by the first build", "this build")
+        if differences := stored_sample_differences(pinned.get("dataset") or {}, current["dataset"], labels):
             raise RuntimeError(
-                f"The dataset settings differ from {path}, the stored samples would not match:\n  "
-                + "\n  ".join(differences)
+                f"The dataset settings differ from {path}, the stored samples would not match:"
+                f"{format_differences(differences)}"
             )
         if pinned.get("chunk_bytes") is not None and str(pinned["chunk_bytes"]) != str(chunk_bytes):
             raise RuntimeError(

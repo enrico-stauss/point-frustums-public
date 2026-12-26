@@ -1,28 +1,27 @@
 //! Experiments: list, create, show, change, delete; config, view settings, validate, start, stop, resume, rebase, diff, log
 
-use super::*;
+use std::collections::HashMap;
 
-/// Key metrics of a run (the manifest's `[[summary]]`): the last and the best value of each
-pub(super) fn summary(defs: &[crate::manifest::Summary], e: &Experiment) -> Value {
-    let Some(path) = e.metrics_db.as_deref() else { return Value::Null };
-    let Ok(conn) = metrics::open(Path::new(path)) else { return Value::Null };
-    let mut out = serde_json::Map::new();
-    for def in defs {
-        if let Ok(series) = metrics::scalars(&conn, &def.tag) {
-            let values: Vec<f64> = series.iter().filter_map(|p| p.2).collect();
-            if let Some(last) = values.last() {
-                let best = match def.better {
-                    crate::manifest::Better::Min => values.iter().cloned().fold(f64::INFINITY, f64::min),
-                    crate::manifest::Better::Max => values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                };
-                out.insert(def.key.clone(), json!({"last": last, "best": best, "n": values.len()}));
-            }
-        }
-    }
-    Value::Object(out)
+use super::*;
+use crate::manifest::Summary;
+use crate::summary::KeyMetrics;
+
+/// The baseline of a group as the comparisons of its runs need it (an archived one too): its id and key metrics
+struct Baseline {
+    id: String,
+    metrics: KeyMetrics,
 }
 
-fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, with_summary: bool) -> Value {
+fn baseline_of(app: &App, defs: &[Summary], group: &str) -> anyhow::Result<Option<Baseline>> {
+    let Some(id) = app.db().group(group)?.and_then(|g| g.baseline) else { return Ok(None) };
+    let store = app.db().get(&id)?.and_then(|e| e.metrics_db);
+    // A baseline that has not started, or whose store cannot be read (its own `metrics_error` says why), has no values:
+    // its runs say so instead of showing a difference
+    let metrics = store.and_then(|path| KeyMetrics::read(defs, Path::new(&path)).ok().flatten()).unwrap_or_default();
+    Ok(Some(Baseline { id, metrics }))
+}
+
+fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, defs: &[Summary], baseline: Option<&Baseline>) -> Value {
     let alive = app.alive(e, legacy_running);
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["progress"] = app.progress(e, alive).map_or(Value::Null, |p| serde_json::to_value(p).unwrap());
@@ -35,9 +34,11 @@ fn experiment_json(app: &App, e: &Experiment, legacy_running: &HashSet<String>, 
     v["process"] = json!(app.run_of(e).ok().flatten().map(|(x, h)| x.describe(&h)));
     v["busy"] = json!(app.is_busy(&e.name));
     v["behind"] = app.base_behind(e).unwrap_or(Value::Null);
-    if with_summary {
-        v["summary"] = summary(&app.manifest().summary, e);
-    }
+    let baseline = baseline.filter(|b| b.id != e.name).map(|b| &b.metrics);
+    let key_metrics = e.metrics_db.as_deref().map_or(Ok(None), |path| KeyMetrics::read(defs, Path::new(path)));
+    // Why its progress and metrics are missing, e.g. a store of a newer expmgr
+    v["metrics_error"] = json!(key_metrics.as_ref().err().map(|err| format!("{err:#}")));
+    v["summary"] = key_metrics.ok().flatten().map_or(Value::Null, |m| m.json(baseline));
     v
 }
 
@@ -51,7 +52,16 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let experiments = app2.db().list(q.archived == Some(1))?;
         let legacy = app2.running_legacy_runs();
-        Ok(Value::Array(experiments.iter().map(|e| experiment_json(&app2, e, &legacy, true)).collect()))
+        let manifest = app2.manifest();
+        let defs = &manifest.summary;
+        let mut baselines = HashMap::new();
+        for e in &experiments {
+            if !baselines.contains_key(&e.group) {
+                baselines.insert(&e.group, baseline_of(&app2, defs, &e.group)?);
+            }
+        }
+        let json = |e: &Experiment| experiment_json(&app2, e, &legacy, defs, baselines[&e.group].as_ref());
+        Ok(Value::Array(experiments.iter().map(json).collect()))
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
@@ -81,17 +91,29 @@ pub(super) async fn show(State(app): S, UrlPath((g, n)): UrlPath<(String, String
 fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experiment)> {
     let e = app.get(name)?;
     let legacy = app.running_legacy_runs();
-    let mut v = experiment_json(app, &e, &legacy, true);
+    let manifest = app.manifest();
+    let baseline = baseline_of(app, &manifest.summary, &e.group)?;
+    let mut v = experiment_json(app, &e, &legacy, &manifest.summary, baseline.as_ref());
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;
+        v["environment"] = environment_view(app, &e, meta.get("environment"))?;
         meta.remove("config");
         meta.remove("hparams");
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
     Ok((v, e))
+}
+
+/// The run's environment and what it differs in from the group's baseline; null if not recorded
+fn environment_view(app: &App, e: &Experiment, record: Option<&Value>) -> anyhow::Result<Value> {
+    let Some(env) = environment::parse(record) else { return Ok(Value::Null) };
+    let group = app.db().group(&e.group)?; // the DB lock is released before `get`
+    let baseline = group.and_then(|g| g.baseline).filter(|b| *b != e.name);
+    let theirs = baseline.as_deref().and_then(|b| app.get(b).ok()).and_then(|b| environment::of(&b));
+    Ok(environment::view(&env, baseline.as_deref().map(|b| (b, theirs.as_ref()))))
 }
 
 #[derive(Deserialize)]
@@ -135,8 +157,12 @@ pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
             return Err(ApiError(StatusCode::BAD_REQUEST, "options cannot change while running".into()));
         }
         crate::app::check_client_options(&o).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-        set.push(("options", merge_options(&e.options, &o).to_string().into()));
+        let merged = merge_options(&e.options, &o);
+        crate::app::check_policies(&merged).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        set.push(("options", merged.to_string().into()));
     }
+    // No move while it is being deleted under its present id
+    let _busy = body.group.is_some().then(|| app.mark_busy(&name)).transpose()?;
     app.db().update(&name, &set)?;
     let mut id = name.clone();
     if let Some(group) = body.group {
@@ -317,23 +343,51 @@ pub(super) async fn diff(State(app): S, UrlPath((g, n)): UrlPath<(String, String
 #[derive(Deserialize)]
 pub(super) struct LogQuery {
     bytes: Option<u64>,
+    #[serde(default)]
+    file: LogFile,
 }
 
-/// The tail of the run's console log, with progress bar redraws (\r) collapsed to their last state
+/// The logs of a run directory: a request names one of them, never a path
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum LogFile {
+    /// The training's console
+    #[default]
+    Run,
+    /// The preparation before it
+    Build,
+}
+
+impl LogFile {
+    fn path(self, run_dir: &Path) -> PathBuf {
+        match self {
+            Self::Run => crate::app::run_log(run_dir),
+            Self::Build => crate::app::build_log(run_dir),
+        }
+    }
+}
+
+/// The tail of a log of the experiment, with progress bar redraws (\r) collapsed to their last state; which logs there
+/// are (`logs`), and the one of the latest attempt (`current`): the preparation's until its training writes
 pub(super) async fn log(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    use std::io::{Read, Seek, SeekFrom};
     let e = app.get(&name)?;
-    let path = crate::app::run_log(Path::new(e.run_dir.as_deref().unwrap_or_default()));
+    let run_dir = Path::new(e.run_dir.as_deref().unwrap_or_default());
+    let written = |f: LogFile| std::fs::metadata(f.path(run_dir)).and_then(|m| m.modified()).ok();
+    // Of one attempt the training writes last, and a preparation removes the earlier build.log before it starts: the
+    // newer file is the latest attempt's. Both are written on this machine (a host's logs are mirrored), by one clock
+    let (run, build) = (written(LogFile::Run), written(LogFile::Build));
+    let current = if e.status == Status::Preparing || build > run { LogFile::Build } else { LogFile::Run };
+    let logs: Vec<LogFile> = [run.map(|_| LogFile::Run), build.map(|_| LogFile::Build)].into_iter().flatten().collect();
+    let mut answer = json!({"text": "", "size": 0, "status": e.status, "logs": logs, "current": current});
+    let path = q.file.path(run_dir);
     let want = q.bytes.unwrap_or(60_000).min(2_000_000);
-    let Ok(mut file) = std::fs::File::open(&path) else { return Ok(Json(json!({"text": "", "size": 0}))) };
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    file.seek(SeekFrom::Start(size.saturating_sub(want))).map_err(anyhow::Error::from)?;
-    let mut buf = vec![];
-    file.read_to_end(&mut buf).map_err(anyhow::Error::from)?;
-    let text = String::from_utf8_lossy(&buf);
+    let Ok((text, size)) = crate::files::tail(&path, want) else { return Ok(Json(answer)) };
     let text: Vec<&str> = text.split('\n').map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("")).collect();
-    Ok(Json(json!({"text": text.join("\n"), "size": size, "path": path})))
+    answer["text"] = text.join("\n").into();
+    answer["size"] = size.into();
+    answer["path"] = json!(path);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

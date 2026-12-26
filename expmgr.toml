@@ -24,8 +24,16 @@ uv_groups = ["ndk"]
 [adapter]
 path_keys = ["streaming_data_root", "data_root", "streaming_cache_dir"]
 
+[adapter.stream]
+# The stream a training reads: a host reads an s3:// root with read-only credentials that expmgr mints for its prefix,
+# and a host's stream cache (`expmgr host set --stream-cache`) goes into the cache keys, sized to keep every chunk
+root = "streaming_data_root"
+cache_dir = "streaming_cache_dir"
+cache_size = "streaming_cache_size"
+
 [adapter.checkpoints]
-# The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: no pull policy copies it
+# The ModelCheckpoint of configs/point_frustums.yaml that overwrites itself every 15 min: pulled only for a run with
+# restart_policy=restart-from-checkpoint, or by name
 rolling = "rolling.ckpt"
 
 [worktree]
@@ -74,6 +82,12 @@ describe = ["{python}", "-m", "point_frustums.dataloaders.describe", "--stream",
 # Full mode reads the dataset settings from the stream (build_config.yaml), not from a training config
 describe_full = ["--full"]
 
+# The [[jobs]] below that the Data page starts: Build, Sync and Remove (tools/expmgr/README.md, Datasets: their params)
+[datasets.jobs]
+build = "nuscenes.build"
+sync = "data.sync"
+remove = "data.remove"
+
 # [locks]
 # disk_margin_gb = 10   # space a job leaves free on a filesystem (besides what running jobs reserved)
 
@@ -117,7 +131,7 @@ help = "The trainval parts to build (~23 min and ~13.5 GB each); ignored for min
 
 [[jobs.params]]
 name = "target"
-label = "Build into"
+label = "Build into (both: the local stream, each part then copied to the bucket)"
 type = "enum"
 choices = ["local", "bucket", "both"]
 default = "local"
@@ -303,8 +317,8 @@ type = "bool"
 default = false
 help = "Delete the chunks that the index does not reference (local streams only)"
 
-# The analysis of a checkpoint (point_frustums.analysis, CPU, in the experiment's code): the point cloud viewer's
-# Render and the Duel's ledgers start these by the data type they produce
+# The analysis of a checkpoint (point_frustums.analysis, CPU, in the experiment's code or a worktree chosen for the
+# job): the point cloud viewer's Render and the Duel's ledgers start these by the data type they produce
 [[jobs]]
 kind = "render"
 title = "Render point clouds"
@@ -334,7 +348,7 @@ title = "Build an object ledger"
 scope = "checkpoint"
 slot = "analysis"
 produces = "ledger/v1"
-out = "{run_dir}/ledgers/{ckpt_stem}-{param.split}-{param.frames}-{ckpt_mtime}.db"
+out = "{run_dir}/ledgers/{ckpt_stem}-{param.split}-{param.frames}-{ckpt_mtime}-{code}.db"
 argv = ["{python}", "-P", "-m", "point_frustums.analysis.ledger", "--config", "{config}", "--ckpt", "{ckpt}",
     "--out", "{out}", "--split", "{param.split}", "--frames", "{param.frames}", "--probes", "{param.probes}",
     "--experiment", "{experiment}"]

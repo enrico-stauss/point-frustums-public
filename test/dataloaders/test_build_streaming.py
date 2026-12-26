@@ -16,7 +16,7 @@ from litdata import StreamingDataset
 
 from point_frustums import ROOT_DIR
 from point_frustums.config_dataclasses.dataset import Annotations, DatasetConfig, Sensor
-from point_frustums.dataloaders import build_streaming, describe
+from point_frustums.dataloaders import build_streaming, describe, stream_config
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.dataloaders.nuscenes import NuScenesStreamingDataset, compact_lidar, expand_lidar
 from point_frustums.utils import catalog, storage, stream_sync
@@ -386,7 +386,7 @@ def _dataset_field_names(cls, prefix: str = "") -> set[str]:
 
 def test_stored_sample_fields_classify_every_dataset_field():
     # A new DatasetConfig field must be classified: does it change the stored samples (pinned) or not
-    stored, ignored = set(build_streaming.STORED_SAMPLE_FIELDS), set(build_streaming.IGNORED_DATASET_FIELDS)
+    stored, ignored = set(stream_config.STORED_SAMPLE_FIELDS), set(stream_config.IGNORED_DATASET_FIELDS)
     assert not stored & ignored
     assert stored | ignored == _dataset_field_names(DatasetConfig)
 
@@ -426,7 +426,7 @@ def _dataset_config(**changes) -> DatasetConfig:
 def test_build_config_is_pinned(tmp_path):
     output = str(tmp_path / "stream")
     build_streaming.check_build_config(output, _dataset_config(), "64MB")
-    with open(tmp_path / "stream" / build_streaming.BUILD_CONFIG_FILE, encoding="utf-8") as f:
+    with open(tmp_path / "stream" / stream_config.BUILD_CONFIG_FILE, encoding="utf-8") as f:
         pinned = yaml.safe_load(f)
     assert pinned["dataset"]["sensors"] == {"LIDAR_TOP": {"active": True, "modality": "lidar", "sweeps": 10}}
     assert pinned["dataset"]["annotations"]["coos"] == "LIDAR_TOP" and pinned["dataset"]["load_can"] is True
@@ -455,7 +455,13 @@ def test_build_config_is_pinned(tmp_path):
     message = str(error.value)
     for field in ("annotations.visibility", "sensors.CAM_FRONT.active", "sensors.CAM_FRONT.modality", "load_can"):
         assert field in message
+    assert "load_can: True (pinned by the first build) != False (this build)" in message
     assert "sensors.LIDAR_TOP" not in message and "coos" not in message
+
+    # Nor is anything added to a stream whose pinned settings are gone
+    (tmp_path / "stream" / stream_config.BUILD_CONFIG_FILE).write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="The dataset settings differ"):
+        build_streaming.check_build_config(output, _dataset_config(), "64MB")
 
 
 def test_a_stream_defines_its_dataset(tmp_path, monkeypatch):
@@ -464,9 +470,9 @@ def test_a_stream_defines_its_dataset(tmp_path, monkeypatch):
     fields empty), and that building more of an existing stream needs no training config, while a new stream does.
     """
     config = _dataset_config()
-    stored = build_streaming.stored_sample_config(config)
+    stored = stream_config.stored_sample_config(config)
     again = build_streaming.dataset_config_from_stored(stored)
-    assert build_streaming.stored_sample_config(again) == stored
+    assert stream_config.stored_sample_config(again) == stored
     assert again.sensors["LIDAR_TOP"].channels_out == [] and set(again.sensors) == {"LIDAR_TOP"}
 
     output = tmp_path / "stream"
@@ -484,7 +490,7 @@ def test_build_config_is_pinned_for_existing_stream(tmp_path):
     # Streams built before build_config.yaml existed are accepted and pinned to the current settings
     (tmp_path / build_streaming.STATE_FILE).write_text(json.dumps({"parts_done": [1, 2, 3]}))
     build_streaming.check_build_config(str(tmp_path), _dataset_config(), "64MB")
-    assert (tmp_path / build_streaming.BUILD_CONFIG_FILE).exists()
+    assert (tmp_path / stream_config.BUILD_CONFIG_FILE).exists()
     with pytest.raises(RuntimeError):
         build_streaming.check_build_config(str(tmp_path), _dataset_config(version="v1.0-mini"), "64MB")
 
@@ -579,7 +585,7 @@ def test_incremental_build_on_mini(tmp_path, monkeypatch):
     # The raw files of the part are removed again
     assert not (data_root / "samples").exists()
     assert not (data_root / ".build-part-01.files").exists()
-    with open(os.path.join(output, build_streaming.BUILD_CONFIG_FILE), encoding="utf-8") as f:
+    with open(os.path.join(output, stream_config.BUILD_CONFIG_FILE), encoding="utf-8") as f:
         assert (
             yaml.safe_load(f)["dataset"]["sensors"]["LIDAR_TOP"]["sweeps"]
             == datamodule.dataset.sensors["LIDAR_TOP"].sweeps

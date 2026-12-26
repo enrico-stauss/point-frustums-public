@@ -9,19 +9,32 @@ pub(crate) fn run_log(run_dir: &Path) -> PathBuf {
     run_dir.join("run.log")
 }
 
+/// The log of the run directory's latest preparation: everything before its training started, on every executor
+pub(crate) fn build_log(run_dir: &Path) -> PathBuf {
+    run_dir.join("build.log")
+}
+
 /// What to do when a run is lost (its process ended without shutting down: crash, reboot, a host that went away);
-/// `options.restart_policy`, A6 of the architecture. Only `none` exists: the run is interrupted and resumed by hand
+/// `options.restart_policy`, A6 of the architecture. `none`: the run is interrupted and resumed by hand.
+/// `restart-from-checkpoint`: it is queued first and resumes from its newest checkpoint pulled here
+/// (uploaded to the new machine); a colab host's runtime is started for it, which the user opts into with this policy
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
     #[default]
     None,
+    RestartFromCheckpoint,
 }
+
+/// How often one run recovers by itself before it stays interrupted (a run that keeps being lost costs each time)
+pub const MAX_RECOVERIES: u64 = 3;
 
 impl RestartPolicy {
     pub fn of(options: &Value) -> Result<Self> {
-        let Some(v) = options.get("restart_policy") else { return Ok(Self::None) };
-        serde_json::from_value(v.clone()).with_context(|| format!("restart_policy {v}: the only policy is \"none\" (resume by hand)"))
+        // null: a PATCH that removes the option
+        let Some(v) = options.get("restart_policy").filter(|v| !v.is_null()) else { return Ok(Self::None) };
+        serde_json::from_value(v.clone())
+            .with_context(|| format!("restart_policy {v}: give \"none\" (resume by hand) or \"restart-from-checkpoint\""))
     }
 }
 
@@ -59,6 +72,7 @@ impl App {
                     (RunState::Alive | RunState::Gone { .. }, Some(dir)) => x.sync(&h, Path::new(dir)).await,
                     _ => Ok(()),
                 };
+                let synced = self.store_kept(e, synced);
                 match (state, synced) {
                     (RunState::Gone { exit }, synced) => self.after_final_sync(e, synced, exit),
                     (state, Err(err)) => {
@@ -73,6 +87,20 @@ impl App {
         };
         self.run_states.lock().unwrap().insert(e.name.clone(), state.clone());
         state
+    }
+
+    /// A sync that kept the local store (`StoreKept`) is done: its reason shows as the experiment's error
+    fn store_kept(&self, e: &Experiment, synced: Result<()>) -> Result<()> {
+        let Err(err) = synced else { return Ok(()) };
+        let Some(kept) = err.chain().find_map(|c| c.downcast_ref::<crate::executor::StoreKept>()) else { return Err(err) };
+        let msg = format!("metrics: {kept}");
+        if e.error.as_deref() != Some(msg.as_str()) {
+            tracing::warn!("{}: {msg}", e.name);
+            if let Err(err) = self.db().update(&e.name, &[("error", s(msg))]) {
+                tracing::error!("{}: {err:#}", e.name);
+            }
+        }
+        Ok(())
     }
 
     /// An ended training after its final sync: Gone if its files are complete or the bound passed; else Unreachable
@@ -149,10 +177,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_only_restart_policy_is_none() {
+    fn restart_policies() {
         assert_eq!(RestartPolicy::of(&json!({})).unwrap(), RestartPolicy::None);
         assert_eq!(RestartPolicy::of(&json!({"restart_policy": "none"})).unwrap(), RestartPolicy::None);
-        let err = format!("{:#}", super::super::check_client_options(&json!({"restart_policy": "restart-from-checkpoint"})).unwrap_err());
-        assert!(err.contains("the only policy is \"none\""), "{err}");
+        // A PATCH that removes both policies
+        super::super::check_client_options(&json!({"restart_policy": null, "ckpt_pull": null})).unwrap();
+        let recover = json!({"restart_policy": "restart-from-checkpoint"});
+        assert_eq!(RestartPolicy::of(&recover).unwrap(), RestartPolicy::RestartFromCheckpoint);
+        let err = format!("{:#}", super::super::check_client_options(&json!({"restart_policy": "always"})).unwrap_err());
+        assert!(err.contains("restart-from-checkpoint"), "{err}");
+        for pull in ["none", "end"] {
+            let o = json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": pull});
+            let err = format!("{:#}", super::super::check_client_options(&o).unwrap_err());
+            assert!(err.contains("ckpt_pull"), "{err}");
+        }
+        super::super::check_client_options(&json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": "new"})).unwrap();
+        for own in ["recover", "recoveries"] {
+            assert!(super::super::check_client_options(&json!({own: true})).is_err(), "{own} is the server's");
+        }
     }
 }

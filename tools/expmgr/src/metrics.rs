@@ -1,10 +1,11 @@
 //! Reading a run's metrics store (written by the Python side, see python/expmgr/store.py): scalars, progress and the
 //! ETA, point clouds and images.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -14,6 +15,11 @@ pub const STALL_AFTER: f64 = 900.0;
 /// The number of recent heartbeat intervals the speed is measured over
 const SPEED_WINDOW: usize = 60;
 
+/// The newest store schema this reader knows: `SCHEMA_VERSION` of python/expmgr/store.py
+const SCHEMA_VERSION: i64 = 1;
+
+/// Open a store of any version, to read its `meta` only: that table keeps its shape, so the status, the exit code and
+/// the config of a run are read whoever wrote it. For the rest, see `open_known`
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -24,7 +30,24 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Open a metrics store read-only
+/// Open a store to show or change what it logged: refused if a newer expmgr wrote it, whose tables this one would
+/// misread. A store without a version passes: an old one, or one whose tables are just being created
+pub fn open_known(path: &Path) -> Result<Connection> {
+    let conn = open(path)?;
+    // If it is refused, closing the connection must not move a `-wal` left behind into the file either
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let version = meta_key(&conn, "schema_version").ok().flatten().and_then(|v| v.as_i64()).unwrap_or(0);
+    if version > SCHEMA_VERSION {
+        bail!(
+            "the run's metrics store has schema version {version}, but this expmgr knows only versions up to \
+             {SCHEMA_VERSION}: use the newer expmgr binary to see its data (the run itself is not affected)"
+        );
+    }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    Ok(conn)
+}
+
+/// Open a metrics store read-only (of any version, for its `meta`: see `open`)
 pub fn open_readonly(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("open metrics {path:?}"))?;
@@ -88,6 +111,19 @@ pub fn scalars(conn: &Connection, tag: &str) -> Result<Series> {
         }
     }
     Ok(out)
+}
+
+/// The epoch (0-based) of each step at which `tag` was logged. Lightning adds the scalar `epoch` to every write of
+/// metrics, so runs imported from TensorBoard have it too; empty for a training that does not log it
+pub fn epochs_of(conn: &Connection, tag: &str) -> Result<HashMap<i64, i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.step, e.value FROM scalars s JOIN scalars e ON e.step = s.step \
+         WHERE s.tag_id = (SELECT id FROM tags WHERE name = ?) AND e.tag_id = (SELECT id FROM tags WHERE name = 'epoch') \
+         AND e.value IS NOT NULL ORDER BY e.rowid",
+    )?;
+    // A step logged twice (a restarted epoch): the last one stays
+    let rows = stmt.query_map([tag], |r| Ok((r.get(0)?, r.get::<_, f64>(1)? as i64)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Reduce a series to at most `max_points` by averaging consecutive buckets (step and wall time of a bucket: its last
@@ -496,6 +532,48 @@ pub mod tests {
             }
         }
         (conn, t)
+    }
+
+    #[test]
+    fn a_newer_store_is_refused_except_for_its_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metrics.db");
+        // Just created by the training: no table yet, then no version yet
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        open_known(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        open_known(&path).unwrap();
+        set_meta(&conn, "schema_version", SCHEMA_VERSION.into());
+        open_known(&path).unwrap();
+        set_meta(&conn, "schema_version", (SCHEMA_VERSION + 1).into());
+        let err = open_known(&path).unwrap_err().to_string();
+        assert!(err.contains("newer expmgr binary"), "{err}");
+        assert_eq!(meta(&open(&path).unwrap()).unwrap()["schema_version"], SCHEMA_VERSION + 1);
+    }
+
+    /// The last changes of a newer training that crashed stay in the `-wal`
+    #[test]
+    fn refusing_a_newer_store_changes_no_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, path) = (dir.path().join("live.db"), dir.path().join("metrics.db"));
+        let wal = |p: &Path| std::path::PathBuf::from(format!("{}-wal", p.display()));
+        let conn = Connection::open(&live).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        set_meta(&conn, "schema_version", (SCHEMA_VERSION + 1).into());
+        std::fs::copy(&live, &path).unwrap();
+        std::fs::copy(wal(&live), wal(&path)).unwrap();
+        let content = || (std::fs::read(&path).unwrap(), std::fs::read(wal(&path)).unwrap());
+        let before = content();
+        open_known(&path).unwrap_err();
+        assert!(content() == before, "the files changed");
+    }
+
+    #[test]
+    fn the_writer_and_the_reader_know_the_same_version() {
+        let writer = include_str!("../python/expmgr/store.py");
+        assert!(writer.lines().any(|l| l == format!("SCHEMA_VERSION = {SCHEMA_VERSION}")), "raise both together");
     }
 
     #[test]

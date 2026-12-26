@@ -7,7 +7,9 @@
 
    Context probes (if the ledgers have them): ghost = the frame without the points inside the annotated boxes
    (found anyway: detected from the surroundings), solo = only the points inside the boxes (own points suffice),
-   void = no points (the learned prior). */
+   void = no points (the learned prior).
+
+   Levels (if a ledger has them): the feature level each prediction comes from (levels.js). */
 (function () {
   "use strict";
 
@@ -16,6 +18,7 @@
   const PTS_BINS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, Infinity];
   const SIZE_BINS = [0, 0.75, 1.5, 3, 5, 8, Infinity];
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
+  const LEVELS_HELP = "The feature level of the model that most of the found objects of a class come from, per distance: the same label along a row means that the distance does not matter. What 'comes from' means depends on the model and is written next to its name, so compare the two runs with care. Click a cell, a class or a distance to see its numbers and to filter the whole duel to it; click it again to clear. The grid itself always shows everything, at the operating thresholds.";
 
   /* The rule a ledger's scores were matched by. Ledgers of schema expmgr.ledger/1 carry none: they were matched by
      nuScenes centre distance (2 m) over their own classes, everywhere around the vehicle */
@@ -54,7 +57,8 @@
   }
 
   function DuelPage(main, query, h) {
-    const { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every } = h;
+    const { api, esc, ep, color, toast, waitJob, onCleanup, leftPage, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError } = h;
+    const left = leftPage();
     const st = {
       a: query.get("a") || "",
       b: query.get("b") || "",
@@ -62,7 +66,7 @@
       fixed: +(query.get("t") || 0.3),
       who: "B",
       cls: -1,
-      cell: null,
+      cell: null, // a battle map cell "ring|sector", or a whole ring "ring|*"
       dots: true,
     };
     let ledgers = [];
@@ -75,7 +79,7 @@
     onCleanup(() => { charts.forEach((c) => c.destroy()); if (viewer) viewer.destroy(); if (cams) cams.destroy(); });
 
     const idOf = (l) => `${l.experiment}|${l.file}`;
-    const labelOf = (l) => `${l.experiment} · ${l.meta.ckpt} (epoch ${l.meta.epoch + 1}) · ${l.meta.split} ${l.meta.frames}${l.meta.probes ? " · probes" : ""}`;
+    const labelOf = (l) => `${l.experiment} · ${l.meta.ckpt} (epoch ${l.meta.epoch + 1}) · ${l.meta.split} ${l.meta.frames}${l.meta.probes ? " · probes" : ""} · ${codeText(l.meta.code)}`;
     const pct = (x, d = 1) => (isFinite(x) ? (100 * x).toFixed(d) + " %" : "–");
     const signed = (x, d = 1) => (isFinite(x) ? (x >= 0 ? "+" : "−") + Math.abs(100 * x).toFixed(d) : "–");
 
@@ -165,7 +169,7 @@
         rows.push(r);
       }
       const scenes = new Map(A.frames.idx.map((idx, i) => [idx, A.frames.scene[i]]));
-      return { rows, tA, tB, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
+      return { rows, tA, tB, shared, onlyInA, onlyInB: ob.size, pA: precisionAt(A, tA), pB: precisionAt(B, tB), scenes };
     }
 
     function stats(rows) {
@@ -190,17 +194,36 @@
       return ri < 0 ? null : `${ri}|${si}`;
     }
 
-    function selectedRows() {
-      return D.rows.filter((r) => (st.cls < 0 || r.c === st.cls) && (!st.cell || cellOf(r) === st.cell));
+    /* Whether the selected cell or ring covers a cell of the battle map */
+    const covers = (cell) => Boolean(cell) && (cell === st.cell || `${cell.split("|")[0]}|*` === st.cell);
+    const inCell = (r) => !st.cell || covers(cellOf(r));
+    const selected = (r) => (st.cls < 0 || r.c === st.cls) && inCell(r);
+    const selectedRows = () => D.rows.filter(selected);
+
+    const className = (c) => A.meta.classes[c].replace(/_/g, " ");
+    const ringLabel = (ring) => `${RANGE_BINS[ring]}–${RANGE_BINS[ring + 1]}`;
+    /* What the page is filtered to ("": nothing) */
+    const filterLabel = () => [st.cls >= 0 && className(st.cls), st.cell && cellLabel(st.cell)].filter(Boolean).join(" · ");
+
+    /* Filter the page to a class (-1: all) and a cell or ring (null: all); the filter it already has is cleared */
+    function toggleFilter(cls, cell) {
+      const same = st.cls === cls && st.cell === cell;
+      st.cls = same ? -1 : cls;
+      st.cell = same ? null : cell;
+      refreshFiltered();
     }
 
     // --- page -----------------------------------------------------------------------------------------------------------
     async function render() {
+      if (left()) return; // called when a ledger job ends, which can be long after
       main.innerHTML = `<div class="empty">Loading…</div>`;
       ledgers = await api("/ledgers");
+      if (left()) return;
       // The project's job that builds ledgers (expmgr.toml: produces = "ledger/v1")
       producer = (await api("/job-kinds").catch(() => [])).find((k) => k.produces === "ledger/v1");
+      if (left()) return;
       const exps = (await api("/experiments")).filter((e) => e.run_dir);
+      if (left()) return;
       if (ledgers.length > 1 && !st.a) st.a = idOf(ledgers[1]);
       if (ledgers.length > 1 && !st.b) st.b = idOf(ledgers[0]);
       const opts = (sel) => ledgers.map((l) => `<option value="${esc(idOf(l))}" ${idOf(l) === sel ? "selected" : ""}>${esc(labelOf(l))}</option>`).join("");
@@ -226,15 +249,15 @@
             ${producer ? `<div class="row wrap">
               <label class="field">Experiment <select id="b-exp">${exps.map((e) => `<option>${esc(e.name)}</option>`).join("")}</select></label>
               <label class="field">Checkpoint <select id="b-ckpt"></select></label>
-              <label class="field" id="b-code-wrap" hidden>Code <select id="b-code"></select></label>
+              <label class="field" title="The worktree this ledger is built with; the experiment keeps its own code">Code <select id="b-code"></select></label>
               <label class="field">Split <select id="b-split"><option>val</option><option>train</option></select></label>
               <label class="field">Frames <input id="b-frames" type="number" value="600" min="10" max="6100" step="50" style="width:90px"></label>
               <label class="check"><input type="checkbox" id="b-probes" checked> context probes</label>
               <button title="Run the checkpoint on the frames and record every object, detection and probe (a CPU job, ~20 min for 600 frames)" class="btn primary" id="b-go">Build</button>
-            </div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
+            </div><div class="small err-ink" id="b-why" style="margin:6px 0"></div><div class="small faint" id="b-data" style="margin:6px 0"></div>` : `<p class="small">No job of the project's expmgr.toml produces ledger/v1: declare one to build ledgers here.</p>`}
             <div id="b-jobs" class="small"></div>
             ${ledgers.length ? `<h3 style="margin-top:12px">Ledgers</h3><div class="table-wrap"><table class="small"><tbody>
-              ${ledgers.map((l) => `<tr><td>${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
+              ${ledgers.map((l) => `<tr><td title="${esc(l.meta.code?.worktree)}">${esc(labelOf(l))}</td><td class="n num">${(l.bytes / 1e6).toFixed(0)} MB</td>
                 <td><button title="Delete this ledger file (it can be built again)" class="icon danger" data-del-ledger="${esc(idOf(l))}">Delete</button></td></tr>`).join("")}</tbody></table></div>` : ""}
           </details>
           <div id="duel-body">${st.a && st.b ? `<div class="empty">Loading the ledgers…</div>` : `<div class="empty">Build two ledgers of the same frames to start a duel.</div>`}</div>
@@ -262,11 +285,16 @@
     async function bindBuild(exps) {
       const exp = $("#b-exp"), ck = $("#b-ckpt");
       const fill = async () => {
-        const [cks, info] = await Promise.all([api(`/experiments/${ep(exp.value)}/checkpoints`), api(`/experiments/${ep(exp.value)}/render-info`)]);
+        const [cks, info] = await Promise.all([api(`/experiments/${ep(exp.value)}/checkpoints`), api(`/experiments/${ep(exp.value)}/render-info`).catch((err) => ({ error: err.message }))]);
         ck.innerHTML = cks.map((c) => `<option value="${esc(c.path)}">${esc(c.path.split("/").pop())} · ${new Date(c.modified * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}</option>`).join("") || `<option value="">no checkpoint yet</option>`;
-        const imported = (info.worktrees || []).length > 0;
-        $("#b-code-wrap").hidden = !imported;
-        if (imported) $("#b-code").innerHTML = info.worktrees.map((w) => `<option ${w === info.code ? "selected" : ""}>${esc(w)}</option>`).join("");
+        const code = codeChoice(info, "ledger/v1"), choice = $("#b-code");
+        choice.innerHTML = code.options;
+        choice.onchange = () => { $("#b-go").disabled = code.must && !choice.value; };
+        choice.onchange();
+        $("#b-why").textContent = code.why;
+        const data = () => { $("#b-data").innerHTML = dataLine(info, $("#b-split").value); };
+        $("#b-split").onchange = data;
+        data();
       };
       exp.onchange = fill;
       const running = exps.find((e) => e.status === "running");
@@ -274,14 +302,13 @@
       fill().catch(() => {});
       $("#b-go").onclick = async () => {
         if (!ck.value) return toast("No checkpoint");
-        const body = { ckpt: ck.value, split: $("#b-split").value, frames: +$("#b-frames").value, probes: $("#b-probes").checked };
-        if (!$("#b-code-wrap").hidden) body.code = $("#b-code").value;
+        const body = { ckpt: ck.value, split: $("#b-split").value, frames: +$("#b-frames").value, probes: $("#b-probes").checked, code: $("#b-code").value };
         try {
           const { job } = await api(`/experiments/${ep(exp.value)}/ledgers`, { method: "POST", json: body });
           toast(`Ledger job ${job} started`);
           showJobs();
           waitJob(job).then((j) => {
-            const msg = { done: "Ledger ready", cancelled: "Ledger cancelled" }[j.status] || "Ledger failed: see the job log";
+            const msg = { done: "Ledger ready", cancelled: "Ledger cancelled" }[j.status] || `Ledger failed: ${failureOf(j)}`;
             toast(msg); showJobs(); if (j.status === "done") render();
           }).catch(() => {});
         } catch (err) { toast(err.message); }
@@ -296,9 +323,12 @@
       if (!el) return;
       const jobs = (await api("/jobs?limit=60")).filter((j) => j.kind === producer.kind).slice(0, 6);
       jobsRunning = jobs.some((j) => j.status === "running");
-      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}</td>
+      el.innerHTML = jobs.length ? `<div class="table-wrap"><table class="small"><tbody>${jobs.map((j) => `<tr><td>#${j.id}</td><td>${esc(j.experiment || "")}${j.status === "failed" ? `<div class="faint" style="white-space:normal; overflow-wrap:anywhere; margin:2px 0 4px">${esc(failureOf(j).slice(0, 300))}</div><button class="icon" data-log="${j.id}" title="Show the output of this job">Log</button>` : ""}</td>
         <td>${j.status === "running" ? jobProgress(j) || "running" : j.status === "failed" ? `<span class="err-ink">failed</span>` : esc(j.status)}</td>
         <td>${j.status === "running" ? `<button class="icon" data-cancel="${j.id}" title="Stop this ledger (a waiting one never starts)">Cancel</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
+      el.querySelectorAll("[data-log]").forEach((b) => {
+        b.onclick = async () => showError(`Ledger job ${b.dataset.log}`, (await api(`/jobs/${b.dataset.log}/log`).catch((err) => ({ text: err.message }))).text || "(empty)");
+      });
       el.querySelectorAll("[data-cancel]").forEach((b) => {
         b.onclick = async () => {
           b.disabled = true;
@@ -317,6 +347,7 @@
       if (!st.a || !st.b) return;
       body.innerHTML = `<div class="empty">Loading the ledgers…</div>`;
       [A, B] = await Promise.all([loadLedger(st.a), loadLedger(st.b)]);
+      if (left()) return;
       bClass = alignClasses(A, B);
       recompute();
     }
@@ -346,8 +377,8 @@
       body.innerHTML = `
         ${warn.length ? `<div class="msg err">${warn.map(esc).join("<br>")}</div>` : ""}
         <div class="duel-meta faint small">
-          <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · precision ${pct(D.pA)}</span>
-          <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · precision ${pct(D.pB)}</span>
+          <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · ${esc(codeText(A.meta.code))} · precision ${pct(D.pA)}</span>
+          <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · ${esc(codeText(B.meta.code))} · precision ${pct(D.pB)}</span>
           <span>${D.rows.length} objects in ${A.meta.frames} frames · found = ${ruleOf(A.meta).rule === "center_distance" ? `matched within ${ruleOf(A.meta).max_distance_m} m` : `matched by ${esc(ruleOf(A.meta).rule)}`} at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
         </div>
         <div class="tiles">
@@ -381,6 +412,9 @@
           <div class="card chart-card"><div class="chart-title">Object size <span class="sub">long side, m</span> <button class="ci chart-info" data-help="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." title="Recall by the object's size (the long side of its box, in m): pedestrians and cones on the left, cars around 4–5 m, buses and trucks on the right." aria-label="What this shows">i</button></div><div class="chart-host" id="c-size"></div></div>
           ${hasProbes ? `<div class="card chart-card"><div class="chart-title">Context probes by range <span class="sub">ghost: found without own points · solo: own points only</span> <button class="ci chart-info" data-help="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." title="What the runs rely on. Each frame was run again twice per object: ghost (dashed) removes the object's own points (its box enlarged by 0.25 m), so finding it means inferring it from the surroundings; solo (solid) keeps only the object's own points, so finding it means its points alone suffice. Share of the objects per range bin found in each probe." aria-label="What this shows">i</button></div><div class="chart-host" id="c-ctx"></div></div>` : ""}
         </div>
+        ${Levels.has(A) || Levels.has(B) ? `<div class="card" id="d-levels-card"><div class="row wrap"><h3 style="margin:0">Predictions by level <button class="ci chart-info" data-help="${LEVELS_HELP}" title="${LEVELS_HELP}" aria-label="What this shows">i</button></h3></div>
+          <p class="faint small">The level that finds most of a class at a distance. Click a cell, a class or a distance for its numbers and to filter the whole duel to it.</p>
+          <div class="lvl-panels" id="d-levels"></div></div>` : ""}
         <div class="duel-grid">
           <div class="card">
             <div class="row wrap"><h3 style="margin:0">Disputed objects <button class="ci chart-info" data-help="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." title="Objects exactly one run finds, the most convincing first (the winner's score far above its threshold, the loser's far below its own). Switch between the objects only A or only B finds; click one to show it in the frame." aria-label="What this shows">i</button></h3><span class="grow"></span>
@@ -405,6 +439,47 @@
       refreshFiltered();
     }
 
+    function drawLevels() {
+      const el = $("#d-levels");
+      if (!el) return;
+      const view = {
+        classes: classesBySize().map((c) => [c, className(c)]),
+        rings: RANGE_BINS.slice(0, -1).map((_, ring) => ringLabel(ring)),
+        cls: st.cls,
+        ring: st.cell ? +st.cell.split("|")[0] : -1,
+        label: filterLabel(),
+        selected,
+      };
+      // Only the classes both have, as everywhere in the duel
+      const preds = (L, thr) => Levels.predictions(L, thr)?.filter((p) => D.shared.has(p.c))
+        .map((p) => ({ ...p, ring: binIndex(RANGE_BINS, p.range) }));
+      const panel = (L, thr, col) => `<div>${Levels.panel(L, preds(L, thr), view, col, esc)}</div>`;
+      el.innerHTML = panel(A, D.tA, color(0)) + panel(B, D.tB, color(1));
+      el.querySelectorAll(".lvl-grid button").forEach((b) => (b.onclick = () => {
+        const { c, ring } = b.dataset;
+        keepInPlace(el, () => toggleFilter(+c, +ring < 0 ? null : `${ring}|*`));
+      }));
+      el.querySelectorAll("[data-clear]").forEach((a) => (a.onclick = () => keepInPlace(el, () => toggleFilter(st.cls, st.cell))));
+    }
+
+    /* The classes both ledgers have objects of, the smallest first */
+    function classesBySize() {
+      const sizes = new Map(); // class -> [sum, count]
+      for (const r of D.rows) {
+        const [sum, n] = sizes.get(r.c) || [0, 0];
+        sizes.set(r.c, [sum + r.size, n + 1]);
+      }
+      const mean = (c) => sizes.get(c)[0] / sizes.get(c)[1];
+      return [...sizes.keys()].sort((a, b) => mean(a) - mean(b));
+    }
+
+    /* Redraw without moving `el` on the screen: what is above it (the class table) changes its height with the filter */
+    function keepInPlace(el, redraw) {
+      const top = el.getBoundingClientRect().top;
+      redraw();
+      window.scrollBy(0, el.getBoundingClientRect().top - top);
+    }
+
     /* The class table, restricted to the selected battle map cell */
     function drawClasses() {
       $("#d-class-rows").innerHTML = classRows(A.meta.classes, classProbes);
@@ -419,15 +494,14 @@
     }
 
     function refreshFiltered() {
-      const parts = [];
-      if (st.cls >= 0) parts.push(A.meta.classes[st.cls]);
-      if (st.cell) parts.push(cellLabel(st.cell));
-      $("#d-filter").innerHTML = parts.length ? `filter: ${esc(parts.join(" · "))} <a href="javascript:void 0" id="d-clear">clear</a>` : "all objects";
+      const filter = filterLabel();
+      $("#d-filter").innerHTML = filter ? `filter: ${esc(filter)} <a href="javascript:void 0" id="d-clear">clear</a>` : "all objects";
       const clear = $("#d-clear");
-      if (clear) clear.onclick = () => { st.cls = -1; st.cell = null; refreshFiltered(); };
+      if (clear) clear.onclick = () => toggleFilter(st.cls, st.cell);
       drawClasses();
       drawMap();
       drawCharts();
+      drawLevels();
       drawList();
     }
 
@@ -438,7 +512,7 @@
     function classRows(classes, hasProbes) {
       const out = [];
       classes.forEach((name, c) => {
-        const rows = D.rows.filter((r) => r.c === c && (!st.cell || cellOf(r) === st.cell));
+        const rows = D.rows.filter((r) => r.c === c && inCell(r));
         if (!rows.length) return;
         const s = stats(rows);
         const d = s.rB - s.rA;
@@ -489,11 +563,12 @@
     }
 
     function cellLabel(cell) {
-      const [ri, si] = cell.split("|").map(Number);
+      const [ri, si] = cell.split("|").map(Number); // the sector of a whole ring: NaN
+      if (isNaN(si)) return `${ringLabel(ri)} m`;
       const az = Math.round((si * 360) / SECTORS);
       const deg = az > 180 ? az - 360 : az;
       const names = ["front", "front-left", "left", "rear-left", "rear", "rear-right", "right", "front-right"];
-      return `${RANGE_BINS[ri]}–${RANGE_BINS[ri + 1]} m, ${names[Math.round(((deg + 360) % 360) / 45) % 8]} (${deg}°)`;
+      return `${ringLabel(ri)} m, ${names[Math.round(((deg + 360) % 360) / 45) % 8]} (${deg}°)`;
     }
 
     // The battle map: polar cells around the sensor, x forward = up, y left = left
@@ -514,7 +589,8 @@
       }
       const dA = 2 * Math.PI / SECTORS;
       const paths = [];
-      for (const [k, v] of cells) {
+      // The selected cells last: the edges of their neighbours would cover their outline
+      for (const [k, v] of [...cells].sort(([a], [b]) => covers(a) - covers(b))) {
         const [ri, si] = k.split("|").map(Number);
         const r0 = RANGE_BINS[ri], r1 = Math.min(R, RANGE_BINS[ri + 1]);
         const a0 = si * dA - dA / 2, a1 = a0 + dA;
@@ -526,7 +602,7 @@
         const faint = v.n < MIN_CELL;
         const d = `M${x0},${y0} L${x1},${y1} A${r1 * scale},${r1 * scale} 0 0 0 ${x2},${y2} L${x3},${y3} ${r0 > 0 ? `A${r0 * scale},${r0 * scale} 0 0 1 ${x0},${y0}` : ""} Z`;
         const tip = `${cellLabel(k)}: ${v.n} objects · A ${pct(v.a / v.n, 0)} · B ${pct(v.b / v.n, 0)} · only A ${v.onlyA} · only B ${v.onlyB}`;
-        paths.push(`<path d="${d}" data-k="${k}" class="cell${st.cell === k ? " sel" : ""}" style="fill:${fill};opacity:${faint ? 0.35 : 1}"><title>${esc(tip)}</title></path>`);
+        paths.push(`<path d="${d}" data-k="${k}" class="cell${covers(k) ? " sel" : ""}" style="fill:${fill};opacity:${faint ? 0.35 : 1}"><title>${esc(tip)}</title></path>`);
       }
       const rings = RANGE_BINS.slice(1).map((r) => `<circle cx="${c0}" cy="${c0}" r="${r * scale}" class="ring"/><text x="${c0 + 3}" y="${c0 - r * scale + 11}" class="rl">${r} m</text>`).join("");
       let dots = "";
@@ -642,6 +718,7 @@
         }
       }
       const points = await res.arrayBuffer();
+      if (left()) return;
       viewer.setFrame({ points, boxes: { gt, det }, meta: { classes: A.meta.classes } });
       if (!cams) {
         cams = new CameraViews($("#d-cams"));
@@ -650,7 +727,8 @@
       viewer.update({ minScore: 0, classes: null });
       viewer.focus(r.x, r.y, Math.max(14, Math.min(40, 6 + r.range * 0.4)));
       $("#d-ov").textContent = "";
-      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${r.sA.toFixed(2)} (thr ${D.tA[r.c].toFixed(2)}) · B ${r.sB.toFixed(2)} (thr ${D.tB[r.c].toFixed(2)})` +
+      const score = (L, i, frame, s, t) => `${s.toFixed(2)} (${["thr " + t.toFixed(2), esc(Levels.ofObject(L, frame, L.objects.k[i]))].filter(Boolean).join(", ")})`;
+      $("#v-info").innerHTML = `${esc(A.meta.classes[r.c])} at ${r.range.toFixed(1)} m · ${r.pts} points · score A ${score(A, r.i, r.frameA, r.sA, D.tA[r.c])} · B ${score(B, r.j, r.frameB, r.sB, D.tB[r.c])}` +
         (r.gA !== undefined ? ` · ghost ${r.gA ? "A" : ""}${r.gB ? "B" : ""}${!r.gA && !r.gB ? "–" : ""} · solo ${r.oA ? "A" : ""}${r.oB ? "B" : ""}${!r.oA && !r.oB ? "–" : ""}` : "") +
         ` · <span class="mono">${esc(r.sample || "")}</span>`;
     }

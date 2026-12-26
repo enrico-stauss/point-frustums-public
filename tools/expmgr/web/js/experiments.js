@@ -1,5 +1,5 @@
 /* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
-import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, leftPage, morph, now, num, phaseOf, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { refreshSched } from "./main.js";
 import { newExperimentDialog } from "./newexp.js";
@@ -7,10 +7,12 @@ import { newExperimentDialog } from "./newexp.js";
 // --- experiments overview ---------------------------------------------------------------------------------------------
 export async function experimentsPage(main) {
   main.innerHTML = `<div class="empty">Loading…</div>`;
+  const left = leftPage();
   const state = { sort: "ended", dir: -1, filter: "", selected: new Set(), group: new URLSearchParams(location.hash.split("?")[1] || "").get("group") || "", closed: new Set() };
   const draw = async () => {
     const [list, sys, groups, hosts] = await Promise.all([api("/experiments"), api("/system"), api("/groups"), api("/hosts")]);
-    const running = list.filter((e) => (e.kind === "managed" && ["preparing", "running", "stopping"].includes(e.status)) || (e.kind === "imported" && e.alive));
+    if (left()) return;
+    const running = list.filter(isRunning);
     const queue = list.filter((e) => e.status === "queued").sort((a, b) => a.queue_pos - b.queue_pos);
     const drafts = list.filter((e) => ["draft", "error", "creating"].includes(e.status));
     const history = list.filter((e) => !running.includes(e) && !queue.includes(e) && !drafts.includes(e));
@@ -50,6 +52,7 @@ export async function experimentsPage(main) {
     $("#cmp-btn").onclick = () => { location.hash = "#/compare?names=" + [...state.selected].map(enc).join(","); };
   };
   await draw();
+  if (left()) return;
   refreshSched();
   every(5000, () => { if (!document.querySelector(".queue li.dragging") && !document.querySelector("dialog[open]")) draw(); });
 }
@@ -81,6 +84,9 @@ export function recoveryBanner(sys, queue) {
       <button title="Start the queue again; the interrupted trainings stay interrupted (resume them later)" data-act="release" data-name="">Continue the queue without resuming</button></div>` : ""}</div>`;
 }
 
+/* An active experiment, or an imported run whose process is alive */
+export const isRunning = (e) => (e.kind === "managed" ? ["preparing", "running", "stopping"].includes(e.status) : !!e.alive);
+
 export function progressBlock(e) {
   const p = e.progress || {};
   const frac = p.fraction ?? 0;
@@ -111,18 +117,34 @@ export function progressBlock(e) {
     </div>`;
 }
 
+/* Why a run with a metrics store shows no progress and metrics (the store of a newer expmgr, an unreadable file) */
+export function metricsErrorNote(e) {
+  return e.metrics_error ? `<div class="msg warn small"><b>Metrics not shown:</b> ${esc(e.metrics_error)}</div>` : "";
+}
+
 export function metricLine(e) {
   const s = e.summary || {};
   const parts = summaryDefs().filter((d) => s[d.key]).map((d) => `${esc(summaryLabel(d))} <b class="num">${num(s[d.key].last, d.digits)}</b>`);
   return parts.length ? `<div class="small muted">${parts.join(" · ")}</div>` : "";
 }
 
+/* What the Stop button of an active experiment does in its status */
+export function stopTitle(e) {
+  return e.status === "preparing" ? "Stop the preparation: its running step is ended and no training starts"
+    : "Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)";
+}
+
 export function runningCard(e) {
-  const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="Stop (SIGINT)">Stop</button>` : `<span class="tag">external</span>`;
-  return `<div class="card exp-card">
-    <div class="title">${badge(phaseOf(e))}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${stop}</div>
+  const stop = e.kind === "managed" ? `<button class="icon danger" data-act="stop" data-name="${esc(e.name)}" title="${stopTitle(e)}">Stop</button>` : `<span class="tag">external</span>`;
+  return runCard(e, badge(phaseOf(e)), stop);
+}
+
+/* The state of a run: progress, ETA, host and key metrics, with the HTML of its title before and after the name */
+export function runCard(e, before, after = "") {
+  return `<div class="card exp-card" data-name="${esc(e.name)}">
+    <div class="title">${before}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${after}</div>
     ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
-    ${unreachableNote(e)}${progressBlock(e)}${metricLine(e)}</div>`;
+    ${unreachableNote(e)}${metricsErrorNote(e) || progressBlock(e) + metricLine(e)}</div>`;
 }
 
 export function queueItem(e, i, hosts = []) {
@@ -151,9 +173,12 @@ export function draftCard(e, hosts = []) {
       <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
 }
 
+const VERSUS_HINT = "@ep: the last epoch in which a run and the baseline both have a value; the difference is taken there (n/a: there is none). It is between single runs, so a small one may be noise.";
+
 /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
 export function historyGroups(history, all, groups, state) {
   const f = state.filter.toLowerCase();
+  const versus = (e) => Object.values(e.summary || {}).some((m) => m.vs_baseline);
   const rows = history.filter((e) => (!state.group || e.group === state.group) && (!f || e.name.toLowerCase().includes(f) || (e.description || "").toLowerCase().includes(f)));
   if (!rows.length) return `<div class="card empty">No runs.</div>`;
   const byGroup = new Map();
@@ -162,23 +187,28 @@ export function historyGroups(history, all, groups, state) {
   const order = [...byGroup.keys()].sort((a, b) => Math.max(...byGroup.get(b).map(last)) - Math.max(...byGroup.get(a).map(last)));
   return order.map((g) => {
     const info = groups.find((x) => x.name === g) || {};
-    const baseline = all.find((e) => e.name === info.baseline);
+    const baseline = info.baseline;
     return `<details class="card hgroup" data-hgroup="${esc(g)}" ${state.closed.has(g) ? "" : "open"} style="padding:0">
       <summary class="hgroup-head"><b>${esc(g)}</b><span class="faint small">${byGroup.get(g).length} runs</span>
-        ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline.name)}">${esc(shortOf(baseline.name))}</a></span>` : `<span class="faint small">no baseline</span>`}
+        ${baseline ? `<span class="small">★ baseline <a href="#/exp/${ep(baseline)}">${esc(shortOf(baseline))}</a></span>` : `<span class="faint small">no baseline</span>`}
         ${info.description ? `<span class="faint small">${esc(info.description)}</span>` : ""}
         <span class="grow"></span>${all.some((e) => e.group === g && e.behind && e.behind.commits > 0) ? `<button class="icon" data-act="rebase-group" data-name="${esc(g)}" title="Rebase every draft and queued experiment of the group onto main (a report per experiment)">Rebase drafts onto main</button>` : ""}<button class="icon" data-act="archive-group" data-name="${esc(g)}" title="Archive every finished run of the group (hidden from the lists; unarchive on the System page or the experiment)">Archive group</button></summary>
+      ${byGroup.get(g).some(versus) ? `<div class="hgroup-hint">${VERSUS_HINT}</div>` : ""}
       ${historyTable(byGroup.get(g), state, baseline)}</details>`;
   }).join("");
 }
 
-/* A delta against the baseline in text ink with a sign glyph (never color alone) */
-export function delta(v, b, higherIsBetter, digits) {
-  if (v === null || v === undefined || b === null || b === undefined || !isFinite(v) || !isFinite(b)) return "";
-  const d = v - b;
-  if (Math.abs(d) < Math.pow(10, -digits) / 2) return `<span class="delta">±0</span>`;
-  const better = higherIsBetter ? d > 0 : d < 0;
-  return `<span class="delta ${better ? "better" : "worse"}">${d > 0 ? "▲" : "▼"}${Math.abs(d).toFixed(digits)}</span>`;
+/* The difference of a key metric to the group's baseline, as the server compared them (`vs_baseline`, src/summary.rs),
+   in text ink with a sign glyph (never color alone) */
+export function delta(vs, def) {
+  if (!vs) return "";
+  if (vs.reason) return `<span class="delta" title="No difference to the baseline: ${esc(vs.reason)}">n/a</span>`;
+  const d = vs.value - vs.baseline, epoch = vs.epoch + 1;
+  const same = Math.abs(d) < Math.pow(10, -def.digits) / 2;
+  const better = def.better === "min" ? d < 0 : d > 0;
+  const title = `Epoch ${epoch}, the last with a value in both runs: ${num(vs.value, def.digits)}, baseline ${num(vs.baseline, def.digits)}`;
+  const shown = same ? "±0" : (d > 0 ? "▲" : "▼") + Math.abs(d).toFixed(def.digits);
+  return `<span class="delta ${same ? "" : better ? "better" : "worse"}" title="${title}">${shown} <span class="faint">@ep ${epoch}</span></span>`;
 }
 
 export function historyTable(list, state, baseline) {
@@ -193,20 +223,19 @@ export function historyTable(list, state, baseline) {
   for (const d of defs) keys["s:" + d.key] = (e) => e.summary?.[d.key]?.last ?? (d.better === "min" ? Infinity : -Infinity);
   const key = keys[state.sort] || keys.ended;
   rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * state.dir; });
-  if (baseline && rows.includes(baseline)) { rows.splice(rows.indexOf(baseline), 1); rows.unshift(baseline); }
-  const b = baseline ? baseline.summary || {} : {};
+  const at = rows.findIndex((e) => e.name === baseline);
+  if (at > 0) rows.unshift(...rows.splice(at, 1));
   const th = (k, label, cls = "") => `<th class="sortable ${cls}" data-sort="${k}">${label}${state.sort === k ? (state.dir < 0 ? " ↓" : " ↑") : ""}</th>`;
   return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
     ${defs.map((d) => th("s:" + d.key, esc(summaryLabel(d)), "n")).join("")}</tr></thead><tbody>
     ${rows.map((e) => {
       const s = e.summary || {}, p = e.progress || {};
-      const isBase = baseline && e.name === baseline.name;
-      const d = (v, bv, hi, dg) => (isBase ? "" : delta(v, bv, hi, dg));
+      const isBase = e.name === baseline;
       return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
         <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}</td>
         <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
         <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
-        ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${d(s[m.key]?.last, b[m.key]?.last, m.better !== "min", m.digits)}</td>`).join("")}</tr>`;
+        ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${delta(s[m.key]?.vs_baseline, m)}</td>`).join("")}</tr>`;
     }).join("")}</tbody></table></div>`;
 }
 
@@ -228,7 +257,8 @@ export async function action(act, name, after) {
       const job = await waitJob(r.job);
       showError(job.status === "done" ? `Rebased ${what} onto main` : `Rebase of ${what}: not (all) done`, job.log);
     } else if (act === "stop") {
-      if (!confirm(`Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
+      const { status } = await api(`/experiments/${ep(name)}`);
+      if (!confirm(status === "preparing" ? `Stop the preparation of ${name}? No training starts.` : `Stop ${name}? Lightning shuts down gracefully (SIGINT).`)) return;
       const r = await api(`/experiments/${ep(name)}/stop`, { method: "POST" });
       toast(`${name}: ${r.result}`);
     } else if (act === "archive-group") {
@@ -288,7 +318,7 @@ export async function deleteDialog(name) {
     const d = document.createElement("dialog");
     d.innerHTML = `<div class="dlg-head"><b>Delete ${esc(name)}?</b></div>
       <div class="dlg-body">${body}</div>
-      <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="primary danger" id="del-yes" style="background:var(--critical);border-color:var(--critical);color:#fff">Delete</button></div>`;
+      <div class="dlg-foot"><button title="Keep it" id="del-no">Cancel</button><button title="Delete for good" class="danger solid" id="del-yes">Delete</button></div>`;
     document.body.append(d);
     let result = null;
     d.querySelector("#del-no").onclick = () => d.close();
@@ -301,7 +331,7 @@ export async function deleteDialog(name) {
 /* Text with a Copy button (error messages, job logs). Over plain http (phone in the LAN) the Clipboard API is not
    available: then a selected textarea is copied with execCommand. */
 export const copyBlock = (text, cls = "", style = "") =>
-  `<div class="copyable"><button class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
+  `<div class="copyable"><button type="button" class="icon copy" data-copy title="Copy to the clipboard">Copy</button><pre class="${cls}" style="${style}">${esc(text)}</pre></div>`;
 export async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(text); return; } catch (err) { /* denied: the fallback below */ }

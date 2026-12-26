@@ -1,6 +1,7 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
-import { action, copyBlock, metricLine, progressBlock, showError } from "./experiments.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { environmentBlock } from "./environment.js";
+import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
@@ -11,7 +12,9 @@ import { experimentOptions, newExperimentDialog } from "./newexp.js";
 export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
 
 export async function experimentPage(main, name, tab) {
+  const left = leftPage();
   const [e, groups, hosts] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts")]);
+  if (left()) return;
   const managed = e.kind === "managed";
   const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
   const group = groups.find((g) => g.name === e.group) || {};
@@ -21,6 +24,7 @@ export async function experimentPage(main, name, tab) {
       ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
       <div class="actions" id="actions"></div></div>
     ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
+    ${metricsErrorNote(e)}
     <nav class="tabs">${tabs.map(([t, l]) => `<a href="#/exp/${ep(name)}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</nav>
     <div id="tab"></div>`;
   const actions = $("#actions");
@@ -32,7 +36,7 @@ export async function experimentPage(main, name, tab) {
     if (e.resumable) btns.push(`<button class="primary" data-act="resume" data-name="${esc(name)}" title="Continue from the newest checkpoint of the run, first in the queue">⟳ Resume</button>`);
     btns.push(`<button ${e.resumable ? "" : 'class="primary" '}data-act="restart" data-name="${esc(name)}" title="Start over: the run is kept aside, the experiment becomes a draft again (same code), to edit its config and queue it">↺ Restart</button>`);
   }
-  if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="Stop the training (SIGINT: Lightning shuts down gracefully; resumable from its checkpoint)" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
+  if (["running", "preparing", "stopping"].includes(e.status)) btns.push(`<button title="${stopTitle(e)}" class="danger" data-act="stop" data-name="${esc(name)}">Stop</button>`);
   btns.push(`<button title="New experiment from this one: its code (the commit it ran) and its config, to change and run again" id="fork">Fork…</button>`);
   btns.push(isBaseline ? `<button id="baseline" title="Unset the group's baseline">★ Unset baseline</button>` : `<button id="baseline" title="Compare the group's experiments with this one">☆ Set as baseline</button>`);
   if (!managed) btns.push(`<button title="Move this imported run into another group" id="move">Move to group…</button>`);
@@ -64,6 +68,7 @@ export async function experimentPage(main, name, tab) {
   };
   const arch = $("#archive");
   if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
+  if (e.metrics_error && ["metrics", "pointclouds", "images"].includes(tab)) return; // the note above says why
   const el = $("#tab");
   const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
   await (pages[tab] || overviewTab)(el, e);
@@ -99,11 +104,14 @@ function ckptBlock(e, ckpts) {
 }
 
 export async function overviewTab(el, e) {
+  const left = leftPage();
   // The project's jobs that run on an experiment or one of its checkpoints; the producers of the point clouds and the
   // ledgers are started from their views (Point clouds tab, Duel)
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
+  if (left()) return;
   const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
   let ckpts = await checkpoints();
+  if (left()) return;
   const draw = (e) => {
     const p = e.progress;
     const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
@@ -122,7 +130,7 @@ export async function overviewTab(el, e) {
           ${e.run_dir ? `<dt>Run dir</dt><dd class="mono small">${esc(e.run_dir)}</dd>` : ""}
           <dt>Created</dt><dd>${clock(e.created)}</dd>
           ${e.started ? `<dt>Started</dt><dd>${clock(e.started)}</dd>` : ""}
-          ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)} (${dur(e.ended - e.started)})</dd>` : ""}
+          ${e.ended ? `<dt>Ended</dt><dd>${clock(e.ended)}${e.started ? ` (${dur(e.ended - e.started)})` : ""}</dd>` : ""}
           ${e.process ? `<dt>Process</dt><dd class="mono">${esc(e.process)}${e.unreachable_since ? ` (host unreachable since ${clock(e.unreachable_since)})` : e.alive === false ? " (gone)" : ""}</dd>` : ""}
         </dl></div>
         <div class="card"><h3>Notes</h3>
@@ -136,7 +144,8 @@ export async function overviewTab(el, e) {
           <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
           ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
         </div></div>
-      ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>` : ""}
+      ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>
+        <div class="card section" id="environment"><h3>Environment</h3>${environmentBlock(e.environment, e.meta.environment_changes)}</div>` : ""}
       ${ckptBlock(e, ckpts)}
       ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
       ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
@@ -146,6 +155,7 @@ export async function overviewTab(el, e) {
         await api(`/experiments/${ep(e.name)}/pull`, { method: "POST", json: { ckpt: b.dataset.pull } });
         toast(`Pulling ${b.dataset.pull}`);
         ckpts = await checkpoints();
+        if (left()) return;
         draw(e);
         poll();
       } catch (err) { showError(err.message); }
@@ -182,6 +192,7 @@ export async function overviewTab(el, e) {
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
       ckpts = await checkpoints();
+      if (left()) return;
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
       if (fresh.status !== e.status && !hasTypedInput(el)) route(); else { cur = fresh; draw(fresh); }
     });
@@ -191,7 +202,9 @@ export async function overviewTab(el, e) {
 
 // Config: a foldable tree compared with the group's baseline (or any experiment), and the editor
 export async function configTab(el, e) {
+  const left = leftPage();
   const [text, groups, all] = await Promise.all([api(`/experiments/${ep(e.name)}/config`), api("/groups"), api("/experiments")]);
+  if (left()) return;
   const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
   const st = {
@@ -368,12 +381,6 @@ export async function configTab(el, e) {
   const msg = (cls, html) => ($("#cfg-msg").innerHTML = html ? `<div class="msg ${cls}">${html}</div>` : "");
 
   // --- tree ---
-  const fmtVal = (v) => {
-    if (v === undefined) return "";
-    if (v === null) return `<span class="faint">null</span>`;
-    if (typeof v === "string") return esc(v === "" ? "''" : v);
-    return esc(JSON.stringify(v));
-  };
   const glyph = { changed: "~", added: "+", removed: "−" };
   const nodeHtml = (n, depth) => {
     if (st.onlyDiff && st.against && n.n === 0) return "";
@@ -433,6 +440,7 @@ export async function configTab(el, e) {
     else renderTree().then(() => { ensureEditor(); decorate(); });
   }));
   await renderTree();
+  if (left()) return;
   // Parameter descriptions, derived from the experiment's code (slow the first time: imports the model)
   api(`/experiments/${ep(e.name)}/config-docs`).then((docs) => { st.docs = docs; if (st.view === "tree") renderTree(); }).catch(() => {});
 
@@ -511,7 +519,9 @@ export const ERR = { ATE: "translation error: centre distance in the ground plan
   AOE: "orientation error: yaw difference (rad)", AVE: "velocity error: L2 of the velocity difference (m/s)", AAE: "attribute error: 1 − attribute accuracy" };
 // Code
 export async function codeTab(el, e) {
+  const left = leftPage();
   const d = await api(`/experiments/${ep(e.name)}/diff`);
+  if (left()) return;
   el.innerHTML = `
     <p class="muted small">Changes against the base <span class="mono">${esc(e.base_ref || "")} ${esc((d.base_commit || "").slice(0, 10))}</span>, including uncommitted work in <span class="mono">${esc(e.worktree || "")}</span>. ${e.snapshot_commit ? "At start, everything was committed to the experiment branch." : "Everything is committed to the experiment branch when it starts."}</p>
     <pre class="diff">${d.code ? diffHtml(d.code) : "(no code changes)"}</pre>

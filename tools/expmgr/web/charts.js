@@ -1,5 +1,6 @@
 /* Minimal canvas line charts: thin 2px lines, hairline grid, nice ticks, crosshair + tooltip on hover/touch,
-   legend for >= 2 series. Colors come from CSS variables (light/dark). */
+   legend for >= 2 series (a click on an entry fades the other curves for a moment). Colors come from CSS variables
+   (light/dark). */
 (function () {
   "use strict";
 
@@ -48,8 +49,12 @@
     return Math.abs(points[lo][0] - x0) <= Math.abs(points[hi][0] - x0) ? lo : hi;
   }
 
+  const FOCUS_MS = 3000; // how long a clicked legend entry keeps the other curves faded
+  const FADED = 0.2; // the opacity of a faded curve: still there, but not in the way
+
   class LineChart {
-    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null], ...]}], xLabel, xFormat, logY,
+    /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null, note?], ...]}] (note: said with the point's
+              value in the tooltip), xLabel, xFormat, xTicks: (lo, hi, count) => [{at, label}], logY,
               yRange: [lo, hi] (fixed), yFormat: (v) => text,
               stacked: true (the series are stacked as areas, a band per x interval; all series share the same x values;
                        a series may list `members` [{label, points}] that the tooltip itemizes),
@@ -69,20 +74,70 @@
       this.set(opts);
       this.ro = new ResizeObserver(() => this.draw());
       this.ro.observe(el);
-      const move = (e) => {
-        const r = this.canvas.getBoundingClientRect();
-        this.hoverX = e.clientX - r.left;
+      this.bindMouse();
+      this.bindTouch();
+    }
+
+    /* The crosshair and tooltip at a client x (null: none) */
+    hover(clientX) {
+      this.hoverX = clientX === null ? null : clientX - this.canvas.getBoundingClientRect().left;
+      this.draw();
+    }
+
+    /* Mouse (and pen): hover shows the tooltip, a drag zooms into an x range, a double click resets */
+    bindMouse() {
+      const el = this.el;
+      const on = (type, handler) => el.addEventListener(type, (e) => { if (e.pointerType !== "touch") handler(e); });
+      on("pointermove", (e) => {
+        this.hover(e.clientX);
+        if (this.drag) this.drag.x1 = this.hoverX;
+      });
+      on("pointerdown", (e) => {
+        this.hover(e.clientX);
+        if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
+          this.drag = { x0: this.hoverX, x1: this.hoverX };
+          el.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        }
+      });
+      on("pointerup", () => {
+        const d = this.drag;
+        this.drag = null;
+        if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
+          const { left, pw, dom } = this.plot;
+          const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
+          this.setView([toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))], false);
+        }
         this.draw();
+      });
+      on("pointerleave", () => { if (!this.drag) this.hover(null); });
+      el.addEventListener("dblclick", () => this.reset());
+    }
+
+    /* Touch: one finger held still or moved sideways shows the tooltip until it lifts; a vertical move is the page's
+       scroll and shows nothing. Two fingers pinch to zoom (and move) the x range, a double tap resets it */
+    bindTouch() {
+      const el = this.el;
+      const HOLD_MS = 200, SLOP = 8; // px a finger may move before the gesture has a direction
+      const touches = new Map(); // pointer id -> x in the chart
+      let start = null; // the first finger's {x, y} while its gesture is undecided
+      let scrub = false; // the finger moves the tooltip
+      let hold = 0;
+      let lastTap = 0; // when a finger landed that may be the first tap of a double tap; any other gesture sets it to 0
+      const undecide = () => { clearTimeout(hold); start = null; };
+      const close = () => {
+        undecide();
+        scrub = false;
+        if (this.hoverX !== null) this.hover(null);
       };
-      // Touch: pinch with two fingers to zoom (and move) the x range, double-tap to reset; one finger shows the tooltip
-      const touches = new Map();
       const pinchStart = () => {
+        close();
+        lastTap = 0;
         const [a, b] = [...touches.values()].sort((p, q) => p - q);
         if (!this.plot || b - a < 10) return;
         const { left, pw, dom } = this.plot;
         const toX = (px) => dom.x0 + ((px - left) / pw) * (dom.x1 - dom.x0);
         this.pinch = { da: toX(a), db: toX(b) };
-        this.hoverX = null;
       };
       const pinchMove = () => {
         const [a, b] = [...touches.values()].sort((p, q) => p - q);
@@ -95,49 +150,42 @@
         const x1 = x0 + pw * scale;
         this.setView(x1 - x0 >= (f1 - f0) * 0.999 ? null : [x0, x1]);
       };
-      let lastTap = 0;
-      el.addEventListener("pointermove", (e) => {
-        if (e.pointerType === "touch" && touches.has(e.pointerId)) {
-          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
-          if (touches.size === 2) { pinchMove(); return; }
-        }
-        move(e);
-        if (this.drag) { this.drag.x1 = this.hoverX; }
+      const on = (type, handler) => el.addEventListener(type, (e) => { if (e.pointerType === "touch") handler(e); });
+      const chartX = (e) => e.clientX - this.canvas.getBoundingClientRect().left;
+      on("pointerdown", (e) => {
+        // The first finger of a new gesture: forget fingers whose end was never reported (see viewer.js)
+        if (e.isPrimary) { touches.clear(); this.pinch = null; close(); }
+        touches.set(e.pointerId, chartX(e));
+        if (touches.size === 2) { pinchStart(); return; }
+        if (touches.size > 2) return;
+        const now = performance.now();
+        if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
+        lastTap = now;
+        const at = start = { x: e.clientX, y: e.clientY };
+        hold = setTimeout(() => { undecide(); lastTap = 0; scrub = true; this.hover(at.x); }, HOLD_MS);
       });
-      const touchEnd = (e) => {
-        if (e.pointerType !== "touch" || !touches.delete(e.pointerId)) return;
-        if (touches.size < 2 && this.pinch) { this.pinch = null; this.hoverX = null; this.draw(); }
+      on("pointermove", (e) => {
+        if (!touches.has(e.pointerId)) return;
+        touches.set(e.pointerId, chartX(e));
+        if (touches.size === 2) { pinchMove(); return; }
+        if (start) {
+          const dx = Math.abs(e.clientX - start.x), dy = Math.abs(e.clientY - start.y);
+          if (Math.max(dx, dy) < SLOP) return;
+          undecide();
+          lastTap = 0;
+          scrub = dx > dy;
+        }
+        if (scrub) this.hover(e.clientX);
+      });
+      // Every way a touch can end closes the tooltip: when the browser takes the finger for scrolling it sends
+      // pointercancel, and not every browser a pointerleave after it
+      const end = (e) => {
+        if (!touches.delete(e.pointerId)) return;
+        close();
+        if (touches.size < 2) this.pinch = null;
+        if (e.type === "pointercancel") lastTap = 0; // the browser may take a scroll before any pointermove
       };
-      el.addEventListener("pointercancel", touchEnd);
-      el.addEventListener("pointerdown", (e) => {
-        if (e.pointerType === "touch") {
-          touches.set(e.pointerId, e.clientX - this.canvas.getBoundingClientRect().left);
-          if (touches.size === 2) { pinchStart(); return; }
-          const now = performance.now();
-          if (now - lastTap < 300 && this.state.view) { lastTap = 0; this.reset(); return; }
-          lastTap = now;
-        }
-        move(e);
-        // Mouse: drag to zoom into an x range (touch keeps dragging for the tooltip)
-        if (e.pointerType === "mouse" && e.button === 0 && this.plot) {
-          this.drag = { x0: this.hoverX, x1: this.hoverX };
-          el.setPointerCapture(e.pointerId);
-          e.preventDefault();
-        }
-      });
-      el.addEventListener("pointerup", (e) => {
-        touchEnd(e);
-        const d = this.drag;
-        this.drag = null;
-        if (d && Math.abs(d.x1 - d.x0) > 6 && this.plot) {
-          const { left, pw, dom } = this.plot;
-          const toX = (px) => dom.x0 + ((Math.min(Math.max(px, left), left + pw) - left) / pw) * (dom.x1 - dom.x0);
-          this.setView([toX(Math.min(d.x0, d.x1)), toX(Math.max(d.x0, d.x1))], false);
-        }
-        this.draw();
-      });
-      el.addEventListener("dblclick", () => this.reset());
-      el.addEventListener("pointerleave", (e) => { touchEnd(e); if (!this.drag) { this.hoverX = null; this.draw(); } });
+      for (const type of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) on(type, end);
     }
 
     /* Zoom and log scale survive re-creating the chart (periodic refresh) through opts.stateKey */
@@ -177,7 +225,7 @@
     }
 
     set(opts) {
-      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null, onLog: null }, opts);
+      this.opts = Object.assign({ series: [], xLabel: "", xFormat: null, yFormat: null, yRange: null, stacked: false, logY: false, robust: true, stateKey: null, sync: null, onLog: null, xTicks: null }, opts);
       if (this.opts.sync) {
         if (!SYNC.has(this.opts.sync)) SYNC.set(this.opts.sync, { charts: new Set(), view: undefined });
         const group = SYNC.get(this.opts.sync);
@@ -190,15 +238,36 @@
       this.draw();
     }
 
+    /* The curves of a legend entry alone in front for FOCUS_MS, the others faded; another entry takes over with its full
+       time. Kept by the chart and not by the drawn elements, so a refresh or a zoom meanwhile changes nothing */
+    focusOn(label) {
+      clearTimeout(this.focus?.timer);
+      this.focus = { label, timer: setTimeout(() => { this.focus = null; this.syncLegend(); this.draw(); }, FOCUS_MS) };
+      this.syncLegend();
+      this.draw();
+    }
+
+    /* Whether series `s` is faded (never if a refresh took the clicked entry away: no curve would stand out) */
+    faded(s) {
+      return !!this.focus && s.label !== this.focus.label && this.opts.series.some((x) => x.label === this.focus.label);
+    }
+
+    syncLegend() {
+      for (const b of this.legend.querySelectorAll(".entry")) b.setAttribute("aria-pressed", b.dataset.label === this.focus?.label);
+    }
+
     renderLegend() {
       // One entry per label (series of the same experiment share a label and color)
       const seen = new Set();
       const ordered = [...this.opts.series].sort((a, b) => (a.dash ? 1 : 0) - (b.dash ? 1 : 0)); // solid swatches first
       const s = ordered.filter((x) => !x.hideInLegend && !seen.has(x.label) && seen.add(x.label));
       s.sort((a, b) => this.opts.series.indexOf(a) - this.opts.series.indexOf(b));
-      // A refresh rebuilds the legend: keep the focus on a tool button (just clicked) without scrolling
-      const focused = this.legend.contains(document.activeElement) ? document.activeElement.dataset.a : null;
-      if (focused) queueMicrotask(() => this.tools?.querySelector(`[data-a=${focused}]`)?.focus({ preventScroll: true }));
+      // A refresh rebuilds the legend: keep the keyboard focus on its button (just clicked) without scrolling
+      const { a, label } = this.legend.contains(document.activeElement) ? document.activeElement.dataset : {};
+      if (a || label) {
+        queueMicrotask(() => [...this.legend.querySelectorAll("button")]
+          .find((b) => b.dataset.a === a && b.dataset.label === label)?.focus({ preventScroll: true }));
+      }
       this.legend.innerHTML = "";
       // Tools: log scale (not for fixed ranges), reset zoom (drag over the chart or pinch to zoom, double-click/-tap resets)
       this.tools = document.createElement("span");
@@ -213,7 +282,12 @@
       this.syncTools();
       if (s.length < 2) { this.legend.append(this.tools); return; }
       for (const x of s) {
-        const item = document.createElement("span");
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "entry";
+        item.dataset.label = x.label;
+        item.title = "Fade the other curves for 3 seconds";
+        item.onclick = () => this.focusOn(x.label);
         const sw = document.createElement("span");
         sw.className = "sw" + (x.dash ? " dash" : "");
         sw.style.borderTopColor = x.color;
@@ -221,9 +295,11 @@
         this.legend.append(item);
       }
       this.legend.append(this.tools);
+      this.syncLegend();
     }
 
     destroy() {
+      clearTimeout(this.focus?.timer);
       this.ro.disconnect();
       this.legend.remove();
       this.el.innerHTML = "";
@@ -256,9 +332,8 @@
       }
       if (!isFinite(x0)) return null;
       if (this.opts.stacked) {
-        // The first band starts one interval before the first x
         const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
-        if (xs.length) x0 = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
+        if (xs.length) x0 = firstBand(xs);
       }
       this.fullX = [x0, x1];
       if (view) { x0 = view[0]; x1 = view[1]; }
@@ -327,17 +402,16 @@
         ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(W - right, y); ctx.stroke();
         ctx.fillText(ylabels[i], left - 6, y);
       });
-      const xt = ticks(d.x0, d.x1, Math.max(2, Math.floor(pw / 80)));
-      const xstep = xt.length > 1 ? xt[1] - xt[0] : 1;
+      const xt = this.xTicks(d, Math.max(2, Math.floor(pw / 80)));
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       const xLabelW = this.opts.xLabel ? ctx.measureText(this.opts.xLabel).width : 0;
-      for (const t of xt) {
-        const x = X(t);
+      for (const { at, label } of xt) {
+        const x = X(at);
         if (x < left - 1 || x > W - right + 1) continue;
-        const lw = ctx.measureText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep)).width;
+        const lw = ctx.measureText(label).width;
         if (xLabelW && x + lw / 2 > W - right - xLabelW - 6) continue; // would collide with the axis label
-        ctx.fillText(this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, xstep), x, top + ph + 6);
+        ctx.fillText(label, x, top + ph + 6);
       }
       ctx.strokeStyle = axis;
       ctx.beginPath(); ctx.moveTo(left, top + ph + 0.5); ctx.lineTo(W - right, top + ph + 0.5); ctx.stroke();
@@ -357,9 +431,10 @@
         ctx.restore();
         return this.stackedTip(ctx, d, X, left, top, pw, ph, W, right, axis);
       }
-      for (const s of this.opts.series) {
+      // The faded curves first: the clicked one lies on top where they overlap
+      for (const s of [...this.opts.series].sort((a, b) => this.faded(b) - this.faded(a))) {
         ctx.strokeStyle = s.color;
-        ctx.globalAlpha = s.alpha ?? 1;
+        ctx.globalAlpha = (s.alpha ?? 1) * (this.faded(s) ? FADED : 1);
         ctx.lineWidth = s.width ?? 2;
         ctx.setLineDash(s.dash ? [5, 4] : []);
         ctx.beginPath();
@@ -414,14 +489,26 @@
         ctx.lineWidth = 2; ctx.strokeStyle = surface; ctx.stroke();
       }
       const yf = (v) => (this.opts.yFormat ? this.opts.yFormat(v) : fmt(v));
-      const xs = this.opts.xFormat ? this.opts.xFormat(snapX ?? x0) : fmt(snapX ?? x0);
-      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs}</div>` +
-        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}</span><b class="num">${yf(p[1])}</b></div>`).join("");
+      // The points' notes: once in the title if they agree, else each with its curve
+      const notes = new Set(rows.map(({ p }) => p[2]));
+      this.tip.innerHTML = this.tipTitle(snapX ?? x0, notes.size === 1 ? rows[0].p[2] : null) +
+        rows.map(({ s, p }) => `<div class="r"><span><span class="sw" style="background:${s.color}"></span>${esc(s.tip || s.label)}${notes.size > 1 && p[2] ? ` <span class="faint">${esc(p[2])}</span>` : ""}</span><b class="num">${yf(p[1])}</b></div>`).join("");
       this.tip.hidden = false;
       const tw = this.tip.offsetWidth;
       const tx = cx + 12 + tw > W ? cx - 12 - tw : cx + 12;
       this.tip.style.left = Math.max(0, tx) + "px";
       this.tip.style.top = top + 4 + "px";
+    }
+
+    xTicks({ x0, x1 }, count) {
+      if (this.opts.xTicks) return this.opts.xTicks(x0, x1, count);
+      const at = ticks(x0, x1, count), step = at.length > 1 ? at[1] - at[0] : 1;
+      return at.map((t) => ({ at: t, label: this.opts.xFormat ? this.opts.xFormat(t) : fmtTick(t, step) }));
+    }
+
+    tipTitle(x, note) {
+      const { xLabel, xFormat } = this.opts;
+      return `<div class="t">${xLabel ? xLabel + " " : ""}${xFormat ? xFormat(x) : fmt(x)}${note ? ` · ${esc(note)}` : ""}</div>`;
     }
 
     /* Stacked bands: interval (x[i-1], x[i]] of every series on top of the previous ones, separated by a surface gap */
@@ -431,15 +518,17 @@
       const lo = new Array(xs.length).fill(0);
       for (const s of series) {
         ctx.fillStyle = s.color;
+        ctx.globalAlpha = (s.alpha ?? 1) * (this.faded(s) ? FADED : 1);
         xs.forEach((x, i) => {
           const v = s.points[i]?.[1];
           if (v === null || v === undefined || !isFinite(v) || v <= 0) return;
-          const xl = i ? xs[i - 1] : x - (xs.length > 1 ? xs[1] - xs[0] : 1);
+          const xl = i ? xs[i - 1] : firstBand(xs);
           const a = X(xl), b = X(x), top = Y(lo[i] + v), bottom = Y(lo[i]);
           ctx.fillRect(a, top, Math.max(0, b - a), Math.max(0, bottom - top));
           lo[i] += v;
         });
       }
+      ctx.globalAlpha = 1;
       // gaps between the bands and the intervals
       ctx.strokeStyle = surface;
       ctx.lineWidth = 1;
@@ -470,8 +559,7 @@
         } else rows.push({ color: s.color, label: s.label, v: s.points[i]?.[1] });
       }
       rows.sort((a, b) => (b.v ?? -1) - (a.v ?? -1));
-      const xs_ = this.opts.xFormat ? this.opts.xFormat(xs[i]) : fmt(xs[i]);
-      this.tip.innerHTML = `<div class="t">${this.opts.xLabel ? this.opts.xLabel + " " : ""}${xs_}</div>` +
+      this.tip.innerHTML = this.tipTitle(xs[i], series[0].points[i][2]) +
         rows.map((r) => `<div class="r"><span><span class="sw" style="background:${r.color}"></span>${esc(r.label)}</span><b class="num">${yf(r.v)}</b></div>`).join("");
       this.tip.hidden = false;
       const cx = X(xs[i]);
@@ -490,14 +578,22 @@
     return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   }
 
+  /* Where the first band of a stacked chart starts: one interval before its x, but not before the run. At
+     x = 0 it does start before it: the band would have no width, and its values would not show */
+  function firstBand(xs) {
+    const start = xs[0] - (xs.length > 1 ? xs[1] - xs[0] : 1);
+    return xs[0] > 0 ? Math.max(0, start) : start;
+  }
+
   /* Exponential moving average for noisy training curves (0 = off) */
   function smooth(points, weight) {
     if (!weight) return points;
     let last = null;
-    return points.map(([x, y]) => {
-      if (y === null || !isFinite(y)) return [x, y];
+    return points.map((p) => {
+      const [x, y, ...note] = p;
+      if (y === null || !isFinite(y)) return p;
       last = last === null ? y : last * weight + (1 - weight) * y;
-      return [x, last];
+      return [x, last, ...note];
     });
   }
 

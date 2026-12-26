@@ -81,18 +81,49 @@ export function jobProgress(j) {
 export const jobBadge = (j) => badge({ done: "finished", failed: "failed", cancelled: "stopped" }[j.status]
   || (j.progress && (j.progress.started === null || j.progress.started === undefined) ? "queued" : "running"));
 
+/* The code choice of an analysis job: `info` = GET render-info, `type` = the data type the job produces. The first option
+   (empty value) is the default code; where that cannot run the job it asks for a choice, and `why` names what is missing */
+export function codeChoice(info, type) {
+  const { lacks, worktrees } = info.jobs?.[type] || { lacks: null, worktrees: [] };
+  const label = (w) => (w === info.main ? "main checkout" : w.replace(/^.*[\\/]training_logs[\\/]/, ""));
+  const must = !info.code || !!lacks;
+  const why = info.error ? `The code this job can run with could not be loaded (${info.error}): reload the page.` : !must ? "" : (info.code ? `Its own code has no ${lacks}. ` : "The code of this run is unknown. ")
+    + (worktrees.length ? "Choose the worktree to run this job with." : "No worktree of the repository can run this job.");
+  const options = `<option value="">${must ? "choose a worktree…" : `default: ${esc(label(info.code))}`}</option>`
+    + worktrees.map((w, i) => `<option value="${esc(w)}">${esc(label(w))}${must && i === 0 ? " (suggested)" : ""}</option>`).join("");
+  return { must, why, options };
+}
+/* Where an analysis job reads the data of a run that trained from a bucket (`info` = GET render-info; empty for the others) */
+export function dataLine(info, split) {
+  const d = info.data;
+  if (!d) return "";
+  if (d.error) return `<span class="err-ink">${esc(d.error)}</span>`;
+  if (d.source === "local") return `<span title="${esc(d.uri)}">Data: local copy, the same as in the run's bucket</span>`;
+  const bytes = d.bytes?.[split];
+  return `<span title="${esc(d.root)}: no local copy has the same data">Data: the run's bucket${bytes ? `, downloads up to ${size(bytes)}` : ""}</span>`;
+}
+/* Why a job failed, in one line: the last one of its log, or the exception before it (a warning can follow a traceback).
+   A line in parentheses is expmgr's own reason */
+export function failureOf(j) {
+  const lines = (j.log || "").split("\n").map((l) => l.trim()).filter((l) => l && !/^\(exit code -?\d+\)$/.test(l));
+  const last = lines.at(-1) || "no output";
+  return last.startsWith("(") ? last : lines.findLast((l) => /^[\w.]*(Error|Exception|Interrupt|Exit)\b/.test(l)) || last;
+}
+/* The code that made a result (`code` of a frame's or ledger's meta; none in results from before it was recorded) */
+export const codeText = (code) => (code ? `code ${code.version}` : "code not recorded");
+
 /* The form of a job of the manifest ([[jobs]]): its parameters, a checkpoint for the checkpoint scope; Check runs the
    project's check (or shows the command), Run queues it. `preset`: values that replace the defaults, and notes per
-   choice of a parameter, labels where the manifest has none and a line of text above the parameters (`{values: {parts:
-   ["3"]}, notes: {parts: {"1": "built: local"}}, labels: {parts: "Parts"}, intro: "..."}`) */
+   choice of a multi parameter, and a line of text above the parameters (`{values: {parts: ["3"]}, notes: {parts:
+   {"1": "built: local"}}, intro: "..."}`) */
 export async function jobForm(kind, experiment, preset = {}) {
   const d = document.createElement("dialog");
   const ckpts = kind.scope === "checkpoint" ? await api(`/experiments/${ep(experiment)}/checkpoints`).catch(() => []) : [];
   const field = (p) => {
-    const label = esc(p.label || preset.labels?.[p.name] || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = preset.values?.[p.name] ?? p.default ?? "";
+    const label = esc(p.label || p.name), help = p.help ? ` title="${esc(p.help)}"` : "", dv = preset.values?.[p.name] ?? p.default ?? "";
     const note = (c) => { const n = preset.notes?.[p.name]?.[c]; return n ? ` <span class="faint small">${esc(n)}</span>` : ""; };
     if (p.type === "bool") return `<label class="check"${help}><input type="checkbox" data-p="${esc(p.name)}" ${dv === true ? "checked" : ""}> ${label}</label>`;
-    if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => { const n = preset.notes?.[p.name]?.[c]; return `<option value="${esc(c)}" ${c === dv ? "selected" : ""}>${esc(c)}${n ? ` – ${esc(n)}` : ""}</option>`; }).join("")}</select></label>`;
+    if (p.type === "enum") return `<label class="field"${help}>${label} <select data-p="${esc(p.name)}">${p.choices.map((c) => `<option value="${esc(c)}" ${c === dv ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
     if (p.type === "multi" && p.choices.length) return `<div class="field"${help}>${label}<div class="multi">${p.choices.map((c) => `<label class="check"><input type="checkbox" data-m="${esc(p.name)}" value="${esc(c)}" ${(dv || []).includes(c) ? "checked" : ""}> ${esc(c)}${note(c)}</label>`).join("")}</div></div>`;
     const num = p.type === "int" || p.type === "float";
     const range = [p.min !== null && p.min !== undefined ? `min ${p.min}` : "", p.max !== null && p.max !== undefined ? `max ${p.max}` : ""].filter(Boolean).join(", ");
@@ -161,6 +192,13 @@ export function phaseOf(e) {
   if (e.status === "running" && e.progress) return e.progress.phase === "starting" ? "running" : e.progress.phase;
   return e.status;
 }
+/* A value of a config, as HTML */
+export function fmtVal(v) {
+  if (v === undefined) return "";
+  if (v === null) return `<span class="faint">null</span>`;
+  if (typeof v === "string") return esc(v === "" ? "''" : v);
+  return esc(JSON.stringify(v));
+}
 export const badge = (state) => `<span class="badge ${esc(state)}">${esc(state)}</span>`;
 
 /* Update the content of `target` to `html` in place (periodic refreshes): unchanged nodes stay, so nothing flashes and
@@ -211,6 +249,14 @@ export function morphChildren(a, b) {
 export let cleanups = [];
 export let dirtyCheck = null;
 export const onCleanup = (f) => cleanups.push(f);
+/* For a page: a check that is true once the route left it (its cleanups ran), so that an answer arriving late (a
+   refresh in flight at the navigation) does not draw the old page over the new one */
+export function leftPage() {
+  let left = false;
+  onCleanup(() => { left = true; });
+  return () => left;
+}
+
 export function every(ms, f) {
   const id = setInterval(() => { if (document.visibilityState === "visible") f(); }, ms);
   onCleanup(() => clearInterval(id));

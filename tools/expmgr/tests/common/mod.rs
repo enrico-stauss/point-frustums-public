@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -11,7 +11,7 @@ use axum::http::{Method, Request, StatusCode};
 use expmgr::executor::Executor;
 use expmgr::{api, app::App, settings};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 /// On Windows the manifest and the check scripts of the repository root name `sh`, not `/bin/sh`
@@ -136,4 +136,75 @@ pub async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("timed out: {what}");
+}
+
+/// An imported run `<group>/<group>-<name>` that validated at the end of each of these epochs (0-based) with these
+/// scores (the tag Metric/NDS/val). Returns its id
+pub fn imported_run(h: &Harness, group: &str, name: &str, steps_per_epoch: i64, scores: &[(i64, f64)]) -> String {
+    let run = format!("{group}-{name}");
+    let dir = h.app.settings.repo.join("training_logs").join(&run);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("metrics.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+         CREATE TABLE scalars (tag_id INTEGER NOT NULL, step INTEGER NOT NULL, wall_time REAL NOT NULL, value REAL);
+         CREATE TABLE progress (wall_time REAL NOT NULL, step INTEGER NOT NULL, epoch INTEGER NOT NULL,
+                                phase TEXT NOT NULL, batch INTEGER, batches INTEGER);
+         CREATE TABLE events (wall_time REAL NOT NULL, kind TEXT NOT NULL, step INTEGER, epoch INTEGER, data TEXT);
+         INSERT INTO meta VALUES ('status', '\"imported\"'), ('schedule', '{\"max_epochs\": 20}');
+         INSERT INTO tags VALUES (1, 'epoch'), (2, 'Metric/NDS/val');",
+    )
+    .unwrap();
+    for (epoch, score) in scores {
+        let step = (epoch + 1) * steps_per_epoch - 1;
+        conn.execute("INSERT INTO scalars VALUES (1, ?1, 0, ?2), (2, ?1, 0, ?3)", rusqlite::params![step, epoch, score]).unwrap();
+        conn.execute("INSERT INTO progress VALUES (0, ?, ?, 'train', NULL, NULL)", [step, *epoch]).unwrap();
+    }
+    h.app.db().upsert_imported(&run, &dir.display().to_string(), &store.display().to_string()).unwrap()
+}
+
+/// macOS' `security`: no Keychain item while a file `security.fail` exists
+pub const FAKE_SECURITY: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/security.argv"
+[ -e "$(dirname "$0")/security.fail" ] && { echo "security: The specified item could not be found in the keychain." >&2; exit 44; }
+case "$*" in
+  *-w*) echo "CF-API-TOKEN-SECRET" ;;
+  *) echo 'keychain: "/x/login.keychain-db"'; echo '    "acct"<blob>="acc123:PARENTKEY"' ;;
+esac
+"#;
+
+#[cfg(unix)]
+pub fn script(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// What the fake Cloudflare API was asked: (path, Authorization header, body)
+pub type Mints = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+/// Cloudflare's temp-access-credentials endpoint: the n-th answer holds TMP-SECRET-n and TMP-SESSION-n
+pub async fn cloudflare() -> (String, Mints) {
+    use axum::extract::{Json, Path as UrlPath};
+    let mints: Mints = Arc::default();
+    let seen = mints.clone();
+    let route = axum::routing::post(move |UrlPath(account): UrlPath<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let n = {
+                let mut seen = seen.lock().unwrap();
+                seen.push((account, auth, body));
+                seen.len()
+            };
+            Json(json!({"success": true, "errors": [], "result": {
+                "accessKeyId": format!("TMPKEY{n}"), "secretAccessKey": format!("TMP-SECRET-{n}"), "sessionToken": format!("TMP-SESSION-{n}")}}))
+        }
+    });
+    let app = axum::Router::new().route("/client/v4/accounts/{account}/r2/temp-access-credentials", route);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/client/v4"), mints)
 }

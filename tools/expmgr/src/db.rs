@@ -4,8 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+
+mod version;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS experiments (
@@ -425,13 +428,15 @@ pub struct Db {
 }
 
 /// A consistent copy of a live database (`VACUUM INTO`, safe while the server writes it) for a read-only preview,
-/// without the logins of the original (the preview pairs its own devices)
+/// without the logins of the original (the preview pairs its own devices). Migrated here, being a copy: the server that
+/// opens it then finds nothing to back up
 pub fn snapshot(src: &Path, dst: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {src:?}"))?;
+    version::supported(&conn, src)?;
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", dst.display()));
     }
-    let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open {src:?}"))?;
     conn.execute("VACUUM INTO ?1", [dst.to_string_lossy()]).with_context(|| format!("snapshot {src:?} into {dst:?}"))?;
     let copy = Connection::open(dst)?;
     for table in ["sessions", "pairing_codes"] {
@@ -440,28 +445,32 @@ pub fn snapshot(src: &Path, dst: &Path) -> Result<()> {
             copy.execute(&format!("DELETE FROM {table}"), [])?;
         }
     }
+    drop(copy);
+    Db::open_and_migrate(dst, false)?;
     Ok(())
 }
 
 impl Db {
+    /// Open the database at `path`, created or migrated as needed; one of a newer expmgr is refused and its files keep
+    /// their content (SQLite may add its `-wal` and `-shm` next to them: a read-only connection would need them too)
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_and_migrate(path, true)
+    }
+
+    /// `backup`: keep a copy of a database that is migrated to a higher version (see version.rs)
+    fn open_and_migrate(path: &Path, backup: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {path:?}"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 10000)?;
-        conn.execute_batch(SCHEMA)?;
+        // If it is refused, closing the connection must not move a `-wal` left behind into the file either
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        version::supported(&conn, path)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         let db = Self { conn };
-        // All or nothing: a crash halfway would leave a schema that the checks (has_column) take as migrated
-        db.conn.execute_batch("BEGIN IMMEDIATE")?;
-        match db.migrate() {
-            Ok(()) => db.conn.execute_batch("COMMIT")?,
-            Err(err) => {
-                let _ = db.conn.execute_batch("ROLLBACK");
-                return Err(err.context("migrating the database"));
-            }
-        }
+        version::migrate(&db, path, backup)?;
         db.conn.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", [EVENTS_KEPT])?;
         Ok(db)
     }
@@ -502,7 +511,8 @@ impl Db {
         Ok(out)
     }
 
-    /// Additive migrations of databases of earlier versions
+    /// Additive migrations of databases of earlier versions; for a change that is more than that, or whose values an
+    /// older binary would misread, see `version::SCHEMA_VERSION`
     fn migrate(&self) -> Result<()> {
         // The executor of a training and its handle; rows from before ran locally. First: the group migration reads
         // experiments with every column
@@ -564,6 +574,16 @@ impl Db {
             self.conn.execute_batch(
                 "ALTER TABLE hosts ADD COLUMN slots INTEGER NOT NULL DEFAULT 1;
                  ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        // The host kind (`ssh`, or `colab`: a runtime started and stopped through the Colab CLI, its session and GPU),
+        // and how its trainings read data: the stream cache directory
+        if !self.has_column("hosts", "kind")? {
+            self.conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh';
+                 ALTER TABLE hosts ADD COLUMN colab_session TEXT;
+                 ALTER TABLE hosts ADD COLUMN colab_gpu TEXT;
+                 ALTER TABLE hosts ADD COLUMN stream_cache TEXT;",
             )?;
         }
         self.migrate_groups()
@@ -1026,13 +1046,15 @@ impl Db {
         Ok(())
     }
 
-    /// Jobs left running by a previous server process that ran inside it: they can never finish. Detached jobs that
+    /// Jobs left running by a previous server process that ran inside it: they can never finish, except a group's
+    /// deletion, which goes on from its intent (`App::resume_group_deletions`). Detached jobs that
     /// wait for their slot or run are kept: the job runner adopts them, also one that was being started (see
     /// `App::recover_jobs`)
     pub fn fail_orphaned_jobs(&self) -> Result<()> {
         self.conn.execute(
             "UPDATE jobs SET status = 'failed', ended = ?, log = log || '\n(server restarted)' \
-             WHERE status = 'running' AND spec IS NULL",
+             WHERE status = 'running' AND spec IS NULL AND id NOT IN \
+             (SELECT value ->> 'job' FROM state WHERE key GLOB 'delete_group:*' AND value ->> 'job' IS NOT NULL)",
             [now()],
         )?;
         Ok(())
@@ -1249,7 +1271,7 @@ mod tests {
     /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
     /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
     /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts, host transfers (a03266f), host
-    /// slots
+    /// slots (8443bf3), host kinds
     #[test]
     fn every_older_schema_migrates() {
         const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
@@ -1267,6 +1289,8 @@ mod tests {
             last_seen REAL, last_status TEXT, build_env TEXT); INSERT INTO hosts (alias, workdir) VALUES ('old', '/w');";
         const TRANSFERS: &str = "ALTER TABLE hosts ADD COLUMN bwlimit_kbps INTEGER; ALTER TABLE hosts ADD COLUMN idle_shutdown_min INTEGER;
             ALTER TABLE hosts ADD COLUMN idle_poll_hours REAL; ALTER TABLE hosts ADD COLUMN shutdown_cmd TEXT;";
+        const SLOTS: &str = "ALTER TABLE hosts ADD COLUMN slots INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
@@ -1275,6 +1299,7 @@ mod tests {
             ("before hosts", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE]),
             ("before host transfers", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS]),
             ("before host slots", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS]),
+            ("before host kinds", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1311,6 +1336,8 @@ mod tests {
             let old = hosts.iter().find(|h| h.0 == "old").map(|h| (h.1, h.2));
             assert!(applied.contains(&HOSTS) == old.is_some() && old.is_none_or(|o| o == (1, true)), "{stage}: {hosts:?}");
             assert!(hosts.iter().all(|h| (h.1, h.2) == (1, true)), "{stage}: {hosts:?}");
+            // ... and is an ssh host without data settings
+            assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default()), "{stage}");
             drop(db);
             Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
         }

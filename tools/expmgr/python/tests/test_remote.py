@@ -118,8 +118,47 @@ def test_lost_process_and_reboot_are_not_alive(tmp_path):
     assert d["launched"] and not d["alive"] and d["exit_code"] is None
     assert remote.dir_status(str(tmp_path / "never"), remote.boot_id()) == {
         "launched": False, "alive": False, "pid": None, "exit_code": None, "status": None, "meta_exit_code": None,
-        "log_bytes": 0, "db_mtime": None,
+        "log_bytes": 0, "db_mtime": None, "r2_scope": None,
     }  # fmt: skip
+
+
+# No system gives a process an id this high
+NO_PID = 2**31 - 1
+
+
+def ended_run(tmp_path, name: str, **record) -> str:
+    """The directory of a run whose process ended without an exit record so far"""
+    run = tmp_path / name
+    run.mkdir()
+    text = json.dumps({"pid": NO_PID, "boot_id": remote.boot_id(), **record})
+    (run / remote.RECORD).write_text(text, encoding="utf-8")
+    return str(run)
+
+
+def test_a_process_that_just_ended_is_not_lost(tmp_path):
+    """Ensure that a status between the end of a training and its exit record waits for the record."""
+    code = "import json, sys, time; time.sleep(0.5); json.dump({'exit_code': 0}, open(sys.argv[1], 'w'))"
+    with subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "run" / remote.EXIT)]) as supervisor:
+        d = remote.dir_status(ended_run(tmp_path, "run", supervisor=supervisor.pid), remote.boot_id())
+    assert (d["alive"], d["exit_code"]) == (False, 0)
+
+
+@pytest.mark.parametrize("record", [{"supervisor": NO_PID}, {}], ids=["killed", "of-an-older-expmgr"])
+def test_no_exit_record_is_awaited_without_a_supervisor(tmp_path, record):
+    """Ensure that a status does not wait if nothing is left that could write the exit record."""
+    run, asked = ended_run(tmp_path, "run", **record), time.monotonic()
+    d = remote.dir_status(run, remote.boot_id())
+    assert (d["alive"], d["exit_code"]) == (False, None) and time.monotonic() - asked < remote.EXIT_WAIT_S / 2
+
+
+def test_the_wait_for_exit_records_ends(tmp_path, monkeypatch):
+    """Ensure that supervisors that live on without writing (here: this process) delay a status once, not per run."""
+    monkeypatch.setattr(remote, "EXIT_WAIT_S", 1.0)
+    runs = [ended_run(tmp_path, name, supervisor=os.getpid()) for name in ("a", "b", "c")]
+    asked = time.monotonic()
+    dirs = remote.status(runs, None)["dirs"]
+    assert [(d["alive"], d["exit_code"]) for d in dirs.values()] == [(False, None)] * 3
+    assert 1.0 <= time.monotonic() - asked < 2.5
 
 
 def test_status_reads_the_store(tmp_path):
@@ -460,3 +499,35 @@ def test_the_watchdog_loop_runs_once_and_stops_when_turned_off(tmp_path, monkeyp
     finally:
         if remote._pid_alive(pid):
             os.kill(pid, 9)
+
+
+def test_status_reports_the_scopes_of_minted_credentials_and_never_reads_them(tmp_path):
+    """Ensure that status names each minted scope with its expiry and never the credentials beside it."""
+    secrets = tmp_path / ".secrets"
+    secrets.mkdir()
+    expires = time.time() + 3000.0
+    (secrets / "r2-ab12.scope").write_text(json.dumps({"bucket": "b", "prefix": "stream/", "expires": expires}))
+    (secrets / "r2-ab12.json").write_text(json.dumps({"SecretAccessKey": "SECRET-VALUE"}))
+    (secrets / "broken.scope").write_text("{")
+    s = agent("status", "--disk", str(tmp_path), "--scopes", str(secrets))
+    assert s["scopes"] == [{"key": "r2-ab12", "bucket": "b", "prefix": "stream/", "expires": expires}]
+    assert "SECRET-VALUE" not in json.dumps(s)
+    assert agent("status", "--disk", str(tmp_path))["scopes"] == []
+
+
+def test_status_names_the_scope_of_each_run_and_drops_long_expired_scopes(tmp_path):
+    """Ensure that a run's scope key is reported and that a scope expired over an hour ago is deleted, not reported."""
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / remote.R2_SCOPE).write_text("r2-ab12")
+    assert remote.dir_status(str(run), None)["r2_scope"] == "r2-ab12"
+    assert remote.dir_status(str(tmp_path), None)["r2_scope"] is None
+    secrets = tmp_path / ".secrets"
+    secrets.mkdir()
+    for key, expires in (("r2-old", 1000.0), ("r2-recent", 1000.0 + 4000.0)):
+        (secrets / f"{key}.scope").write_text(json.dumps({"bucket": "b", "prefix": "p/", "expires": expires}))
+        (secrets / f"{key}.json").write_text("{}")
+        (secrets / f"{key}.config").write_text("")
+    found = remote.scopes(str(secrets), now=1000.0 + remote.SCOPE_KEEP + 1.0)
+    assert [s["key"] for s in found] == ["r2-recent"]
+    assert sorted(p.name for p in secrets.iterdir()) == ["r2-recent.config", "r2-recent.json", "r2-recent.scope"]

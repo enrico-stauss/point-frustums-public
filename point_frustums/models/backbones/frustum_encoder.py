@@ -660,7 +660,10 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
 
         self.decorator_keep_channels = self.get_decorator_keep_channels()
 
-        self.ffn_vectorize = _create_ffn(self.n_channels["decorated"], self.vectorize.layers, dropout=dropout)
+        # Only for the symmetric functions: DDP refuses parameters that never get a gradient
+        self.ffn_vectorize = None
+        if len(self.symmetrize) > 0:
+            self.ffn_vectorize = _create_ffn(self.n_channels["decorated"], self.vectorize.layers, dropout=dropout)
         self.ffn_reduce = _create_ffn(self.n_channels["squashed"], self.reduce.layers, dropout=dropout)
 
     @cached_property

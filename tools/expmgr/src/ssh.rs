@@ -185,6 +185,20 @@ async fn ensure_master(_alias: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the master process may take to answer: a stuck one counts as none
+#[cfg(unix)]
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Ask the shared connection to `alias` for `op` (`ssh -O check`, `-O exit`): whether it did it
+#[cfg(unix)]
+async fn control(alias: &str, op: &str) -> bool {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(ssh_program());
+    cmd.args(ssh_options().iter().flat_map(|o| ["-o", o])).args(["-O", op, alias]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    matches!(tokio::time::timeout(CONTROL_TIMEOUT, cmd.status()).await, Ok(Ok(status)) if status.success())
+}
+
 /// A path on a host as rsync and git take it in `alias:path`: the remote shell reads it, and rsync since 3.2.4 quotes
 /// it itself while older ones and openrsync do not, so only characters that need no quoting either way pass
 fn plain_remote_path(path: &str) -> Result<&str> {
@@ -200,6 +214,18 @@ pub fn is_plain_path(path: &str) -> bool {
     path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+@=,".contains(&b))
 }
 
+/// What a command on a host reads on its stdin
+enum Stdin<'a> {
+    Null,
+    /// These bytes, then the end
+    Bytes(&'a [u8]),
+    /// Nothing, and it stays open until the caller has the output or gives up
+    Held,
+}
+
+/// The file in `Local`'s root where it records each command line it runs (tests and rehearsals)
+pub const LOCAL_COMMANDS: &str = ".expmgr-commands";
+
 /// How long a file transfer may take (a checkpoint of a few GB over a slow link)
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 
@@ -213,9 +239,16 @@ impl Transport {
                 cmd
             }
             Transport::Local { root } => {
+                // What `ps` on a host would show of the command, for the tests that no secret is in it
+                if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(root.join(LOCAL_COMMANDS)) {
+                    use std::io::Write;
+                    let _ = writeln!(log, "{line}");
+                }
                 // `sh` from PATH: /bin/sh does not exist on Windows, where Git for Windows provides it
+                // The shell stays the command's parent (`exit $?`: no `exec` of the last command): killing it leaves the
+                // command, as a killed ssh does on a host. A command that a signal ended shows as 128 + its number
                 let mut cmd = tokio::process::Command::new("sh");
-                cmd.args(["-c", &line]).current_dir(root);
+                cmd.args(["-c", &format!("{line}; exit $?")]).current_dir(root);
                 cmd
             }
         };
@@ -227,6 +260,26 @@ impl Transport {
         match self {
             Transport::Ssh { alias } => alias.clone(),
             Transport::Local { root } => format!("local:{}", root.display()),
+        }
+    }
+
+    /// Whether a shared connection to the host is open, so that a command runs without a new connection (and without
+    /// the ProxyCommand). `Local` and Windows have none
+    pub async fn connected(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Transport::Ssh { alias } => {
+                control(alias, "check").await
+            }
+            _ => false,
+        }
+    }
+
+    /// Close the shared connection to the host, if one is open (`ssh -O exit`)
+    pub async fn disconnect(&self) {
+        #[cfg(unix)]
+        if let Transport::Ssh { alias } = self {
+            control(alias, "exit").await;
         }
     }
 
@@ -243,28 +296,43 @@ impl Transport {
         self.run_input(argv, None, timeout).await
     }
 
+    /// `run` a command that ends itself when its stdin closes (`remote.py step`): killing the local ssh ends nothing on
+    /// the host, but dropping this future, the end of this server and a lost connection all close that stdin
+    pub async fn run_held(&self, argv: &[String], timeout: Duration) -> Result<Output> {
+        let (mut out, stdout) = self.run_stdin(argv, Stdin::Held, timeout).await?;
+        out.stdout = String::from_utf8_lossy(&stdout).into_owned();
+        Ok(out)
+    }
+
     /// `run_raw` with `input` on the command's stdin (closed after it): content of any size, and nothing that `ps`
     /// on the host shows (an argument is at most 128 KiB on Linux, and visible to every user there)
     pub async fn run_input(&self, argv: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<(Output, Vec<u8>)> {
+        self.run_stdin(argv, input.map_or(Stdin::Null, Stdin::Bytes), timeout).await
+    }
+
+    async fn run_stdin(&self, argv: &[String], input: Stdin<'_>, timeout: Duration) -> Result<(Output, Vec<u8>)> {
         if let Transport::Ssh { alias } = self {
             ensure_master(alias).await?;
         }
         let what = argv.first().map_or("", String::as_str);
         let mut cmd = self.command(argv);
-        if input.is_some() {
+        if !matches!(input, Stdin::Null) {
             cmd.stdin(std::process::Stdio::piped());
         }
         let output = async {
             let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-            let stdin = child.stdin.take();
-            let feed = async move {
-                if let (Some(input), Some(mut stdin)) = (input, stdin) {
+            let mut stdin = child.stdin.take();
+            let feed = async {
+                if let Stdin::Bytes(input) = input {
                     use tokio::io::AsyncWriteExt;
-                    // A command that ends without reading all of it (an error) closes the pipe: its exit tells
-                    let _ = stdin.write_all(input).await;
+                    if let Some(mut pipe) = stdin.take() {
+                        // A command that ends without reading all of it (an error) closes the pipe: its exit tells
+                        let _ = pipe.write_all(input).await;
+                    }
                 }
             };
             let (_, out) = tokio::join!(feed, child.wait_with_output());
+            drop(stdin);
             out
         };
         let out = match tokio::time::timeout(timeout, output).await {
@@ -305,6 +373,30 @@ impl Transport {
                 // All of it: what rsync leaves out (caches) does no harm in a copy
                 let (src, dst) = (src.to_path_buf(), std::path::PathBuf::from(dst));
                 tokio::task::spawn_blocking(move || crate::files::copy_tree(&src, &dst)).await?.context("copying to the host")
+            }
+        }
+    }
+
+    /// Copy the local file `src` to `dst` on the host (its directory made), whole or not at all: a dropped transfer
+    /// leaves its part in `PARTIAL_DIR`, where the next one goes on; rsync skips a file the host has already
+    pub async fn push_file(&self, src: &std::path::Path, dst: &str) -> Result<()> {
+        match self {
+            Transport::Ssh { alias } => {
+                let dst = plain_remote_path(dst)?;
+                let dir = dst.rsplit_once('/').map_or("/", |(d, _)| d).to_string();
+                self.run(&["mkdir".into(), "-p".into(), dir], Duration::from_secs(60)).await?.check("mkdir on the host")?;
+                let mut args = vec!["-a".to_string(), format!("--partial-dir={PARTIAL_DIR}")];
+                args.extend(rsync_shell());
+                args.extend([src.display().to_string(), format!("{alias}:{dst}")]);
+                ensure_master(alias).await?;
+                rsync(&args).await
+            }
+            Transport::Local { root } => {
+                let (src, dst) = (src.to_path_buf(), root.join(dst));
+                if let Some(parent) = dst.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::task::spawn_blocking(move || copy_like_rsync(&src, &dst)).await?.context("copying to the host")
             }
         }
     }
@@ -512,5 +604,20 @@ exit 255
         argv.extend(TRICKY.map(String::from));
         let out = ssh.run(&argv, Duration::from_secs(30)).await.unwrap();
         assert_eq!(out.stdout.split('\0').collect::<Vec<_>>()[..TRICKY.len()], TRICKY[..]);
+    }
+
+    /// A shared connection whose process hangs counts as not open, soon: a host check must not hang with it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_master_is_not_connected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE_SSH.with(|f| *f.borrow_mut() = Some(ssh));
+        let asked = std::time::Instant::now();
+        assert!(!Transport::Ssh { alias: "h".into() }.connected().await);
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
     }
 }

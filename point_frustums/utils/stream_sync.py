@@ -19,6 +19,9 @@ destination without catalog entry, left by an interrupted sync, are hashed and k
 copied chunk is checked against its catalog entry with the sha256 computed while it is transferred. Catalog entries
 of the destination whose chunk is gone are dropped (the chunk is copied again if selected).
 
+A chunk whose connection breaks is copied again, CHUNK_ATTEMPTS times in total; then, and on any other error, the sync
+ends once the chunks in flight are done, and records them like a cancel.
+
 Commit order, so that a reader sees complete files only: the chunks (the destination catalogs are checkpointed every
 CHECKPOINT_FILES chunks or CHECKPOINT_S seconds, so a rerun after a cancel resumes), build_config.yaml, then per split
 catalog.json, target_counts.pt and index.json, the latter two regenerated from the destination catalog with the
@@ -54,7 +57,8 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectionError as S3ConnectionError, HTTPClientError
+from s3transfer.exceptions import RetriesExceededError
 
 from point_frustums.utils import catalog, storage
 
@@ -67,6 +71,13 @@ BUILD_CONFIG_FILE = "build_config.yaml"
 # The expmgr descriptor of a local copy (point_frustums.dataloaders.describe) describes that copy only
 DESCRIPTOR_FILE = "dataset.json"
 CHECKPOINT_FILES, CHECKPOINT_S = 50, 30.0
+# Chunks transferred at once, each over up to TRANSFER_CONFIG.max_concurrency connections. An upload shares a much
+# narrower line: with 64 connections on ~4.5 MB/s, R2 closed one whose 16 MB part took minutes
+UPLOAD_WORKERS, DOWNLOAD_WORKERS = 4, 16
+# A broken connection is retried per request (by botocore), then per chunk after a pause
+REQUEST_ATTEMPTS = 10
+CHUNK_ATTEMPTS, CHUNK_RETRY_PAUSE_S = 3, 30.0
+CONNECTION_ERRORS = (S3ConnectionError, HTTPClientError, RetriesExceededError)
 
 
 class Refused(Exception):
@@ -217,7 +228,7 @@ def sync(
     src: str,
     dst: str,
     dry_run: bool = False,
-    workers: int = 16,
+    workers: Optional[int] = None,
     splits: Optional[Sequence[str]] = None,
     groups: Optional[Sequence[str]] = None,
     chunks: Optional[Sequence[str]] = None,
@@ -227,6 +238,7 @@ def sync(
 ) -> dict[str, int]:
     """
     Copy the chunks of the stream at src that dst lacks (one local, the other s3://), see the module docstring.
+    :param workers: Chunks that are transferred at once; None: UPLOAD_WORKERS or DOWNLOAD_WORKERS
     :param splits: Copy only the chunks of these splits (e.g. ["val"]); None: all
     :param groups: Copy only the chunks of these groups (e.g. ["6", "1-5"]) or named by chunks; both None: all
     :param chunks: Copy only the chunks with these filenames (or <split>/<filename>) or of groups
@@ -238,7 +250,10 @@ def sync(
     if storage.is_remote(src) == storage.is_remote(dst):
         raise ValueError("Exactly one of SRC and DST has to be an s3:// URL")
     stop = stop or threading.Event()
-    client = client or storage.s3_client(max_pool_connections=workers * storage.TRANSFER_CONFIG.max_concurrency + 4)
+    workers = workers or (UPLOAD_WORKERS if storage.is_remote(dst) else DOWNLOAD_WORKERS)
+    client = client or storage.s3_client(
+        max_pool_connections=workers * storage.TRANSFER_CONFIG.max_concurrency + 4, max_attempts=REQUEST_ATTEMPTS
+    )
     source, target = _Location(src, client), _Location(dst, client)
 
     source_splits = sorted(posixpath.dirname(rel) for rel in source.list() if posixpath.basename(rel) == INDEX_FILE)
@@ -325,10 +340,26 @@ def sync(
                 catalog.save(cat, split, replaced.pop(split, None), target.write)
 
     def copy_chunk(split: str, name: str) -> bool:
-        if stop.is_set():
-            return False
-        _transfer(source, target, posixpath.join(split, name), selected[split][name]["sha256"])
-        return True
+        for attempt in range(1, CHUNK_ATTEMPTS + 1):
+            if stop.is_set():
+                return False
+            try:
+                _transfer(source, target, posixpath.join(split, name), selected[split][name]["sha256"])
+                return True
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                if isinstance(err, CONNECTION_ERRORS):
+                    if stop.is_set():
+                        return False
+                    if attempt < CHUNK_ATTEMPTS:
+                        log.warning(
+                            "%s/%s: %s, attempt %d of %d", split, name, type(err).__name__, attempt, CHUNK_ATTEMPTS
+                        )
+                        stop.wait(CHUNK_RETRY_PAUSE_S)
+                        continue
+                # Set here and not by the main thread, or this worker could start the next chunk before
+                stop.set()
+                raise
+        return False
 
     errors = []
     with cf.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -342,7 +373,6 @@ def sync(
                     copied = future.result()
                 except Exception as err:  # pylint: disable=broad-exception-caught
                     errors.append(err)
-                    stop.set()
                     continue
                 if not copied:
                     continue
@@ -494,7 +524,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--groups", "--parts", nargs="+", help="Copy only the chunks of these groups (e.g. 6 or 1-5)")
     parser.add_argument("--chunks", nargs="+", help="Copy only these chunks (filename or <split>/<filename>)")
     parser.add_argument("--dry-run", action="store_true", help="Only report what would be copied")
-    parser.add_argument("--workers", type=int, default=16, help="Files that are transferred concurrently")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        help=f"Chunks transferred at once (default: {UPLOAD_WORKERS} up, {DOWNLOAD_WORKERS} down)",
+    )
     parser.add_argument("--profile", default=None, help="AWS profile of the s3:// copy (default: AWS_PROFILE)")
     args = parser.parse_args(argv)
     storage.use_profile(args.profile)

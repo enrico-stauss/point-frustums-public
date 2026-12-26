@@ -471,6 +471,9 @@ async fn read_only_preview_refuses_changes() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {v}");
         assert!(v.to_string().contains("read-only preview"), "{v}");
     }
+    // The config tree only reads, though it is a POST
+    let tree = h.send(Method::POST, "/api/config-tree", json!({"text": "a: 1"})).await;
+    assert!(tree["tree"].is_object() || tree["tree"].is_array(), "{tree}");
     // Logging in works: a pairing code, redeemed by the login form, sets a cookie named after the port
     let code = h.send(Method::POST, "/api/pair", json!({"label": "phone"})).await["code"].as_str().unwrap().to_string();
     let req = Request::builder()
@@ -750,6 +753,33 @@ async fn view_settings_per_experiment() {
     assert_eq!(h.get(&view(&b)).await, json!({"x": "epoch"}));
 }
 
+/// The API compares a run with its group's baseline at the last epoch both have a value for, in the list and alone, and
+/// keeps the run's own last value; an archived baseline is still the baseline
+#[tokio::test]
+async fn runs_are_compared_with_the_baseline_at_a_common_epoch() {
+    let repo = project();
+    let h = harness(repo.path()).await;
+    let base = imported_run(&h, "cmp", "base", 10, &[(0, 0.1), (1, 0.2), (2, 0.3), (3, 0.4)]);
+    let short = imported_run(&h, "cmp", "short", 5, &[(0, 0.15), (1, 0.25)]);
+    let apart = imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    let score = |e: &Value| e["summary"]["score"].clone();
+    assert_eq!(score(&h.get(&format!("/api/experiments/{short}")).await), json!({"last": 0.25, "best": 0.25, "n": 2}), "no baseline yet");
+
+    h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
+    for archived in [false, true] {
+        h.send(Method::PATCH, &format!("/api/experiments/{base}"), json!({"archived": archived})).await;
+        let list = h.get("/api/experiments").await;
+        let listed = |id: &str| list.as_array().unwrap().iter().find(|e| e["name"] == id).cloned();
+        let shown = score(&listed(&short).unwrap());
+        assert_eq!(shown["vs_baseline"], json!({"epoch": 1, "value": 0.25, "baseline": 0.2}));
+        assert_eq!(score(&h.get(&format!("/api/experiments/{short}")).await), shown);
+        let reason = score(&listed(&apart).unwrap())["vs_baseline"]["reason"].clone();
+        assert_eq!(reason, "there is no epoch in which both runs have a value");
+        assert_eq!(listed(&base).is_none(), archived);
+        assert!(score(&h.get(&format!("/api/experiments/{base}")).await).get("vs_baseline").is_none());
+    }
+}
+
 /// Jobs of the toy project: inline scripts (literal braces doubled), a check that replaces the command, a slot of one
 const TOY_JOBS: &str = r#"
 [[jobs]]
@@ -832,6 +862,20 @@ pattern = "[0-9 ,]*"
 name = "split"
 type = "enum"
 choices = ["val", "train"]
+"#;
+
+/// Analysis jobs that run a module of the project
+const TOY_MODULE_ANALYSIS: &str = r#"
+[[jobs]]
+kind = "toy.ledger"
+scope = "checkpoint"
+produces = "ledger/v1"
+argv = ["{python}", "-m", "toy_project.analysis"]
+[[jobs]]
+kind = "toy.render"
+scope = "checkpoint"
+produces = "frames/v1"
+argv = ["{python}", "-m", "toy_project.analysis"]
 "#;
 
 /// The check of toy.checked: refuses n = 0, else replaces the command (and says what it writes)
@@ -1951,7 +1995,10 @@ writes = ["{repo}/elsewhere"]
     std::fs::write(root.join("next.json"), nuscenes_descriptor(&root.join("stream"), &["1", "2", "3", "4"], 11317, "ok").to_string()).unwrap();
     let build = run_job(&h, "toy.build", json!({})).await;
     wait_until("the build runs", async || root.join("building").exists()).await;
-    let d = h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    // Its process can write that file before the server has recorded the start
+    let shown = async || h.get("/api/datasets/nuscenes/v1.0-trainval").await;
+    wait_until("the build is recorded as started", async || shown().await["locations"][0]["locks"][0]["started"] == true).await;
+    let d = shown().await;
     assert_eq!(d["locations"][0]["locks"], json!([{"job": build, "kind": "toy.build", "started": true}]), "{d}");
     assert_eq!(d["locations"][1]["locks"], json!([]), "the remote is not written");
     h.wait_done(build).await;
@@ -2258,14 +2305,41 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
 }
 
-/// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or horizontal overflow
+/// The jobs of the Data page under names of the toy's own
+const TOY_DATA_JOBS: &str = r#"
+[datasets.jobs]
+build = "toy.make"
+sync = "toy.copy"
+remove = "toy.drop"
+[[jobs]]
+kind = "toy.make"
+argv = ["true"]
+params = [{ name = "version", type = "enum", choices = ["v1.0-trainval"] }, { name = "parts", type = "multi", choices = ["1", "2", "3"], label = "Which parts" }]
+[[jobs]]
+kind = "toy.copy"
+argv = ["true"]
+params = [{ name = "src", type = "string" }, { name = "dst", type = "string" }, { name = "splits", type = "string" }, { name = "chunks", type = "string" }]
+[[jobs]]
+kind = "toy.drop"
+argv = ["true"]
+params = [{ name = "location", type = "string" }, { name = "splits", type = "string" }, { name = "chunks", type = "string" }, { name = "allow_last_copy", type = "bool" }]
+"#;
+
+/// T6: every page of the web UI on a phone and a desktop viewport, without JavaScript errors or cut off content
 /// (`dev/ui_check.py`, headless Chrome), against a server with a finished toy run. Needs Chrome, hence opt-in:
 /// `cargo test --test lifecycle -- --ignored web_pages` (CI runs it)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn web_pages_have_no_errors() {
     let repo = project();
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_DATA_JOBS}")).unwrap();
     let h = harness(repo.path()).await;
+    // A group with a baseline of 3 epochs: a run stopped early, a longer one and one without a common epoch
+    let base = imported_run(&h, "cmp", "base", 10, &[(0, 0.1), (1, 0.2), (2, 0.3)]);
+    imported_run(&h, "cmp", "short", 10, &[(0, 0.15)]);
+    imported_run(&h, "cmp", "long", 10, &[(0, 0.1), (1, 0.2), (2, 0.25), (3, 0.5)]);
+    imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
     let r = h.send(Method::POST, "/api/experiments/g/a/start", json!({})).await;
@@ -2274,10 +2348,41 @@ async fn web_pages_have_no_errors() {
     // A draft next to it (another set of buttons and tabs)
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "b", "from": "g/a"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
+    // Preparations that go on, with more names than fit into the header, and one that failed, each with the log of an
+    // earlier run
+    for (name, status, build) in [
+        ("p", "preparing", "== build the extension"),
+        ("f", "failed", "== push\nfailed: no route to the host"),
+        ("decoder-6-layers-focal-heatmap-warmup-20ep", "preparing", "== build the extension"),
+        ("decoder-6-layers-gaussian-heatmap-warmup-20ep", "preparing", "== build the extension"),
+    ] {
+        let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": name, "from": "g/a"})).await;
+        h.wait_done(r["job"].as_i64().unwrap()).await;
+        let run = h.app.settings.experiment_dir(&format!("g/{name}")).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("run.log"), "an earlier run").unwrap();
+        // A coarse file clock must not give both logs one time
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(run.join("build.log"), build).unwrap();
+        rusqlite::Connection::open(h.app.settings.db_path())
+            .unwrap()
+            .execute("UPDATE experiments SET status = ? WHERE name = ?", [status, &format!("g/{name}")])
+            .unwrap();
+    }
+    // The project gets its analysis now: the worktrees of a and b lack it
+    std::fs::write(repo.path().join("expmgr.toml"), format!("{TOY_MANIFEST}{TOY_DATA_JOBS}{TOY_MODULE_ANALYSIS}")).unwrap();
+    std::fs::write(repo.path().join("toy_project/analysis.py"), "").unwrap();
+    h.send(Method::POST, "/api/reload", json!({})).await;
     // Two ledgers for the duel: B numbers its classes differently and has one A lacks
     let run = h.get("/api/experiments/g/a").await["run_dir"].as_str().unwrap().to_string();
     duel_ledger(&Path::new(&run).join("ledgers/a.db"), &["car", "bus"], &[(0, 1.0, 2.0), (1, 5.0, 5.0)]);
     duel_ledger(&Path::new(&run).join("ledgers/b.db"), &["bus", "car", "bicycle"], &[(1, 1.0, 2.0), (0, 5.0, 5.0), (2, 9.0, 9.0)]);
+    // b.db, the newer one and so run A of the page, has levels; a.db is from the same code and a model without levels
+    let levels = |file: &str, sql: &str| rusqlite::Connection::open(Path::new(&run).join(file)).unwrap().execute_batch(sql).unwrap();
+    levels("ledgers/a.db", "ALTER TABLE dets ADD COLUMN level INTEGER; INSERT INTO meta VALUES ('levels', 'null');");
+    levels("ledgers/b.db", r#"ALTER TABLE dets ADD COLUMN level INTEGER; UPDATE dets SET level = min(k, 1);
+        UPDATE meta SET value = '2.0' WHERE key = 'created';
+        INSERT INTO meta VALUES ('levels', '{"names": ["l0", "<b>l1</b>"], "rule": "the toy head"}');"#);
     // A frame with two named channels and an annotated region (a front-camera dataset): 4 points (x, y, z, intensity,
     // timestamp as from expmgr.pointcloud.encode_points), a target inside the region and a detection outside it
     let corners = |x: i64| json!((0..8).flat_map(|i| [x + [0, 100, 100, 0][i % 4], [0, 0, 100, 100][i % 4], (i / 4) as i64 * 100]).collect::<Vec<_>>());
@@ -2289,6 +2394,34 @@ async fn web_pages_have_no_errors() {
         "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) VALUES ('val/0', 1, 0, 0, 'val', 's', 4, ?, ?, ?)",
         rusqlite::params![meta.to_string(), points, boxes.to_string()],
     ).unwrap();
+
+    // Two copies of the run, the group's baseline trained in another environment and one from before the record; the
+    // run itself changed it on a resume. In the lists right after the run (created microseconds before it), so that the Compare
+    // page takes the three
+    let a = h.get("/api/experiments/g/a").await;
+    let env = json!({"python": "3.9.1", "platform": "Plan9 mips", "lock_sha256": null, "key_packages": [], "packages": {"<b>old</b>": "1.0"}});
+    for (i, (name, env)) in [("g-other", Some(env)), ("g-unrecorded", None)].into_iter().enumerate() {
+        let dir = repo.path().join("training_logs").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("metrics.db");
+        std::fs::copy(Path::new(&run).join("metrics.db"), &store).unwrap();
+        let conn = rusqlite::Connection::open(&store).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'environment'", []).unwrap();
+        if let Some(env) = env {
+            conn.execute("INSERT INTO meta VALUES ('environment', ?)", [env.to_string()]).unwrap();
+            let edited = conn.execute("UPDATE meta SET value = replace(value, 'max_epochs: 2', 'max_epochs: <b>7</b>') WHERE key = 'config'", []);
+            assert_eq!(edited.unwrap(), 1);
+        } else {
+            conn.execute("DELETE FROM events WHERE kind = 'fit_start'", []).unwrap();
+        }
+        let id = h.app.db().upsert_imported(name, &dir.display().to_string(), &store.display().to_string()).unwrap();
+        h.app.db().update(&id, &[("created", (a["created"].as_f64().unwrap() - 1e-6 * (i + 1) as f64).into())]).unwrap();
+    }
+    h.send(Method::PATCH, "/api/groups/g", json!({"baseline": "g/g-other"})).await;
+    // With a record of a form this page does not know, which must not break it
+    let resumes = json!([{"time": 2.0}, null, {"changes": []}, {"time": 1.0, "changes": [{"name": "toy-package", "from": "1.0", "to": "1.1"}]}]);
+    rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap()
+        .execute("INSERT INTO meta VALUES ('environment_changes', ?)", [resumes.to_string()]).unwrap();
 
     // A dataset with the chunk view at its full size (1,115 train chunks per copy)
     let stream = repo.path().join("litdata/nuscenes-trainval-lidar");
@@ -2313,13 +2446,73 @@ async fn web_pages_have_no_errors() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "ui_check failed:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
+    // On both devices a scroll that starts on a chart leaves its tooltip closed, a held or sideways finger opens it
+    assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
+    // A click on a legend entry fades the other curves for 3 s, on the Metrics tab and on Compare
+    assert_eq!(stdout.matches("legend fade: ok").count(), 4, "{stdout}");
+    // The charts over the time trained, on both pages; Compare says which run records no launch
+    let note = "No launch recorded, time since the first logged point with any pauses: g/g-unrecorded";
+    assert_eq!(stdout.matches("time view: ok, note: ").count(), 4, "{stdout}");
+    assert_eq!(stdout.matches(&format!("time view: ok, note: {note}")).count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("time view: kept").count(), 2, "{stdout}");
+    // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
+    // arrows are escaped)
+    let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();
+    assert_eq!(differences.len(), 2, "{stdout}");
+    for l in differences {
+        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "n/a"] {
+            assert!(l.contains(shown), "{shown} missing: {l}");
+        }
+    }
+    // The environments: Compare names the run that differs from the first one and the one without a record, a run's page
+    // its own, the difference to the baseline and what changed on a resume; package names are escaped
+    for (page, shown) in [
+        ("compare", ["differs from g/a: g/g-other", "Plan9 mips", "<b>old</b> 1.0 added", "not recorded: g/g-unrecorded"]),
+        ("overview", ["installed", "Against baseline", "python 3.9.1", "toy-package 1.0"]),
+    ] {
+        let lines: Vec<String> = stdout.lines().filter(|l| l.contains(&format!("environment on {page}: "))).map(|l| l.replace("\\n", " ")).collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        for l in lines {
+            assert!(shown.iter().all(|s| l.contains(s)), "{shown:?}: {l}");
+        }
+    }
+    // The header names every active experiment and moves (with reduced motion it scrolls); the click's target shows them
+    // and takes another run. The Config tab has the key that differs, its values escaped, and none that all share
+    assert_eq!(stdout.matches("ticker: moves").count() + stdout.matches("ticker: scrolls").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("running view: Overview, 3 running").count(), 2, "{stdout}");
+    let configs: Vec<&str> = stdout.lines().filter(|l| l.contains("config table: ")).collect();
+    assert_eq!(configs.len(), 2, "{stdout}");
+    for l in configs {
+        assert!(l.contains("trainer.max_epochs") && l.contains("<b>7</b>") && !l.contains("seed_everything"), "{l}");
+    }
+    // The Log tab: the preparation's log while it goes on and after it failed, a log chosen by hand over a refresh, and
+    // a finished run's own log (built from the cache: no switch)
+    for shown in [
+        "log-preparing: Preparation | Preparing: the output of a step appears when the step ends. | == build the extension",
+        "log-chosen: Training | The log of an earlier run, not of the latest attempt. | an earlier run",
+        "log-failed: Preparation | The preparation before the training: the extension's build, the host's setup. | == push\\nfailed: no route",
+    ] {
+        assert_eq!(stdout.matches(shown).count(), 2, "{shown}\n{stdout}");
+    }
     // The duel matched the classes by name: car and bus are joined, the bicycle of one ledger is named and left out
     // (either ledger may be A)
     let duel = stdout.lines().find(|l| l.contains("duel warnings")).unwrap_or_default();
     assert!(duel.contains(": bicycle") && !duel.contains("same frames"), "{stdout}");
+    // The level each prediction comes from, for the ledger that has levels (the names are text, not HTML) and the classes
+    // both have; a click on a cell filters the page to its class and distance, a second one clears it. No card at all in
+    // the duel of two ledgers without levels
+    let levels: Vec<_> = stdout.lines().filter(|l| l.contains("duel levels: ")).collect();
+    let shown = |l: &&&str| l.contains("the toy head") && l.contains("<b>l1</b>") && l.contains("names no levels")
+        && l.contains(" m: l0 100 %, <b>l1</b> 0 % (n = 1)") && !l.contains("bicycle")
+        && l.contains("filter: car \\u00b7 0\\u201310 m clear") && l.contains("in place | then all objects");
+    let none = levels.iter().filter(|l| l.contains("duel levels: none")).count();
+    assert!(levels.len() == 4 && levels.iter().filter(shown).count() == 2 && none == 2, "{stdout}");
     // The frame's dataset and annotated region are shown (the line is JSON: the degree signs are escaped)
     let shown = |l: &str| l.contains("pc info") && l.contains("toy/front") && l.contains("azimuth -40") && l.contains("not evaluated");
     assert!(stdout.lines().any(shown), "{stdout}");
+    // Where the own code lacks the analysis, the render card and the Duel's build form say so and wait for a choice
+    let choice = |l: &str| l.contains("module toy_project.analysis") && l.contains("main checkout (suggested)") && l.contains("asked\\\":true") && l.contains("ready\\\":true");
+    assert_eq!(stdout.lines().filter(|l| l.contains("code choice: ") && choice(l)).count(), 4, "{stdout}");
     // The groups card: ten groups of one part each, all parts built; group 1 is held by the local copy, r2 holds one
     // of its 115 chunks (112 train, 3 val: a train chunk), the local copy lacks the train chunks of group 10. Per copy
     // the counts it holds per split
@@ -2431,7 +2624,8 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let e = h.wait_status("n/a", &["running", "failed"], 60).await;
     assert_eq!(e["status"], "running", "{e}");
     let run_dir = PathBuf::from(e["run_dir"].as_str().unwrap());
-    wait_until("a checkpoint", async || !h.get("/api/experiments/n/a/checkpoints").await.as_array().unwrap().is_empty()).await;
+    // Listed as incomplete until its commit marker is written
+    wait_until("a complete checkpoint", async || h.get("/api/experiments/n/a/checkpoints").await[0]["complete"] == true).await;
     let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
     assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
 
@@ -2956,7 +3150,7 @@ async fn stop_during_spawn_stops_the_new_training() {
     tokio::time::timeout(Duration::from_secs(30), entered_rx).await.expect("spawn was never reached").unwrap();
     assert_eq!(h.get("/api/experiments/g/a").await["status"], "preparing");
     let res = h.send(Method::POST, "/api/experiments/g/a/stop", json!({})).await;
-    assert_eq!(res["result"], "stop requested (preparing)", "{res}");
+    assert_eq!(res["result"], "stopping the preparation", "{res}");
     // Let spawn finish and persist the handle
     let _ = release_tx.send(());
 
@@ -3140,6 +3334,8 @@ async fn a_second_executor_is_polled_signalled_and_listed() {
     assert_eq!(e["executor_state"], json!({"executor": "elsewhere", "started": 1.0, "slurm_job": 77}));
     wait_until("polled and synced", async || far.called("poll") > 0 && far.called("sync") > 0).await;
 
+    // The tick lists after its sync: until then a read may get the empty listing from before the launch
+    wait_until("listed", async || h.get("/api/experiments/g/r/checkpoints").await != json!([])).await;
     let ckpts = h.get("/api/experiments/g/r/checkpoints").await;
     let listed = json!([{"path": "remote/5", "bytes": 9, "modified": 2.0, "step": 5, "complete": true, "where": "local", "pulling": false}]);
     assert_eq!(ckpts, listed);

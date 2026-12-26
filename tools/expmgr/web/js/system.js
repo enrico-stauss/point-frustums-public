@@ -1,12 +1,15 @@
 /* expmgr web UI: The System page: devices, storage, jobs of the project */
-import { $, api, badge, clock, dur, enc, ep, esc, every, jobBadge, jobForm, jobProgress, now, num, project, shortOf, toast } from "./core.js";
+import { $, api, badge, clock, dur, enc, ep, esc, every, jobBadge, jobForm, jobProgress, leftPage, now, num, project, shortOf, toast } from "./core.js";
 import { panel } from "./data.js";
 import { action, copyBlock, showError } from "./experiments.js";
+import { deleteGroupDialog } from "./groupdelete.js";
 
 // --- system --------------------------------------------------------------------------------------------------------------
 export async function systemPage(main) {
+  const left = leftPage();
   const draw = async () => {
     const [s, jobs, sess] = await Promise.all([api("/system"), api("/jobs?limit=30"), api("/sessions")]);
+    if (left()) return;
     const globalKinds = (s.project.jobs || []).filter((k) => k.scope === "global");
     if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
     const root = $("#sys");
@@ -65,20 +68,22 @@ export async function systemPage(main) {
     <div id="disk" class="section"></div><div id="sys"></div><div id="storage" class="section"></div>`;
   $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
   await draw();
+  if (left()) return;
   every(8000, draw);
-  storageViews($("#disk"), $("#storage"));
+  storageViews($("#disk"), $("#storage"), left);
 }
 
 export const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(0) + " MB" : b ? (b / 1e3).toFixed(0) + " kB" : "–");
 
 /* Disk use: a donut (inner ring: groups, one colour each; outer ring: their experiments in the group's colour) with
    a panel for the hovered/tapped slice (sizes, paths, actions), and the table of all experiments below. Measured on
-   demand (walks the run directories), not with the periodic refresh. */
-export async function storageViews(top, bottom) {
+   demand (walks the run directories), not with the periodic refresh. `left`: the page's leftPage */
+export async function storageViews(top, bottom, left) {
   top.innerHTML = `<div class="card"><h3>Disk use</h3><div class="empty">Measuring…</div></div>`;
   bottom.innerHTML = "";
   const [st, groups] = await Promise.all([api("/storage"), api("/groups")]);
-  const refresh = () => storageViews(top, bottom);
+  if (left()) return;
+  const refresh = () => storageViews(top, bottom, left);
   const rows = st.experiments.filter((r) => r.total > 0);
   const total = rows.reduce((a, r) => a + r.total, 0);
   // Groups by size; colours in that fixed order (beyond 8 groups the rest share the last colour)
@@ -89,7 +94,9 @@ export async function storageViews(top, bottom) {
   gs.forEach((g, i) => (g.color = `var(--s${Math.min(i, 7) + 1})`));
   const counts = new Map();
   for (const r of st.experiments) counts.set(r.group, (counts.get(r.group) || 0) + 1);
-  const empty = groups.filter((g) => !counts.get(g.name));
+  // Groups without a slice: empty ones, and those whose experiments have no files
+  const without = groups.filter((g) => !byGroup.has(g.name));
+  const groupDelete = (g) => `<button class="icon danger" data-delgroup="${esc(g.name)}" title="${counts.get(g.name) ? "Delete the group with all its experiments (asks first)" : "Delete the empty group"}">Delete${counts.get(g.name) ? " group…" : ""}</button>`;
 
   // Geometry
   const C = 170, R0 = 70, R1 = 112, R2 = 116, R3 = 162;
@@ -116,7 +123,7 @@ export async function storageViews(top, bottom) {
   const legend = () => `<div class="small muted" style="margin-bottom:6px">Hover or tap a slice: inner ring groups, outer ring their experiments.</div>
     <table class="small disk-legend"><tbody>${gs.map((g) => `<tr data-g="${esc(g.name)}"><td><span class="swatch" style="background:${g.color}"></span>${esc(g.name)}</td>
       <td class="n num">${gb(g.total)}</td><td class="n faint">${g.xs.length} exp.</td></tr>`).join("")}</tbody></table>
-    ${empty.length ? `<div class="small" style="margin-top:10px">Empty groups: ${empty.map((g) => `<span class="nowrap">${esc(g.name)} <button class="icon danger" data-delgroup="${esc(g.name)}" title="Delete the empty group">Delete</button></span>`).join(" ")}</div>` : ""}
+    ${without.length ? `<div class="small" style="margin-top:10px">Groups without files: ${without.map((g) => `<span class="nowrap">${esc(g.name)} ${groupDelete(g)}</span>`).join(" ")}</div>` : ""}
     ${st.ignored_runs.length ? `<div class="small" style="margin-top:10px">Removed from expmgr (files kept, not imported again): ${st.ignored_runs.map((r) => `<span class="nowrap mono">${esc(r)} <button class="icon" data-restore="${esc(r)}" title="Import this TensorBoard run again">Import again</button></span>`).join(" ")}</div>` : ""}`;
   const pathRow = (label, path) => path ? `<div class="disk-path"><span class="faint">${label}</span>${copyBlock(path, "mono")}</div>` : "";
   const expPanel = (r) => {
@@ -139,7 +146,8 @@ export async function storageViews(top, bottom) {
     <table class="small"><tbody>${g.xs.slice(0, 8).map((r) => `<tr data-e="${esc(r.name)}" class="click"><td>${esc(shortOf(r.name))}${r.archived ? ` <span class="faint">archived</span>` : ""}</td><td class="n num">${gb(r.total)}</td></tr>`).join("")}
       ${g.xs.length > 8 ? `<tr><td class="faint" colspan="2">${g.xs.length - 8} more</td></tr>` : ""}</tbody></table>
     <div class="row" style="margin-top:8px"><button class="icon" data-act="archive-group" data-name="${esc(g.name)}" title="Archive every finished run of the group (hidden, nothing deleted)">Archive group</button>
-      <span class="small faint">To free space, delete experiments (outer ring).</span></div>`;
+      ${groupDelete(g)}${groups.find((x) => x.name === g.name)?.deleting ? `<span class="small faint">being deleted</span>` : ""}
+      <span class="small faint">Archiving frees no space.</span></div>`;
 
   top.innerHTML = `<div class="card disk">
     <div class="row"><h3 class="grow" style="margin:0">Disk use</h3><span class="small faint">${gb(total)} in ${rows.length} experiments · ${gb(st.disk_free)} free on the disk</span>
@@ -156,6 +164,7 @@ export async function storageViews(top, bottom) {
     panel.querySelectorAll("tr[data-e]").forEach((tr) => (tr.onclick = () => show(tr.dataset.e, null)));
     panel.querySelectorAll("tr[data-g]").forEach((tr) => (tr.onclick = () => show(null, tr.dataset.g)));
     panel.querySelectorAll("[data-delgroup]").forEach((b) => (b.onclick = async () => {
+      if (counts.get(b.dataset.delgroup)) return deleteGroupDialog(b.dataset.delgroup, refresh);
       try { await api(`/groups/${enc(b.dataset.delgroup)}`, { method: "DELETE" }); toast(`Group ${b.dataset.delgroup} deleted`); refresh(); } catch (err) { showError(err.message); }
     }));
     panel.querySelectorAll("[data-restore]").forEach((b) => (b.onclick = async () => {

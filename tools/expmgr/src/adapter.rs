@@ -56,6 +56,20 @@ pub struct Adapter {
     /// The name of a run's TensorBoard event files (`*` and `?`), which a pull with `tb` brings; empty: none
     #[serde(default)]
     pub events: String,
+    /// The config keys of the training's data stream: a host reads its bucket with credentials scoped to it, and a
+    /// host with a cache directory sets the cache keys there
+    #[serde(default)]
+    pub stream: Option<StreamKeys>,
+}
+
+/// Config keys (`key: value` lines) of a streamed dataset: where it is read from, where its chunks are cached, and the
+/// cache's size limit
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamKeys {
+    pub root: String,
+    pub cache_dir: String,
+    pub cache_size: String,
 }
 
 /// What a checkpoint of a run is (entries found below the run directory)
@@ -76,8 +90,8 @@ pub struct Checkpoints {
     /// Among entries of the same time (within 1 s), the one of this name is the newest (Lightning's `last.ckpt`)
     #[serde(default)]
     pub prefer: Option<String>,
-    /// The name of an entry overwritten in place every few minutes: no pull policy copies it (a pull that names it
-    /// does), and it is neither `last` nor `best` of a pull
+    /// The name of an entry overwritten in place every few minutes: a pull policy copies it only for a run that recovers
+    /// by itself (`restart_policy`), else only a pull that names it does; it is neither `last` nor `best` of a pull
     #[serde(default)]
     pub rolling: Option<String>,
 }
@@ -178,6 +192,7 @@ impl Adapter {
                 },
                 hardware_args: strings(&["--config", "{overlay}"]),
                 events: "events.out.tfevents.*".into(),
+                stream: None,
             },
             Kind::Argv => Self {
                 kind,
@@ -201,6 +216,7 @@ impl Adapter {
                 members: MemberEnv::default(),
                 hardware_args: vec![],
                 events: String::new(),
+                stream: None,
             },
         }
     }
@@ -334,6 +350,33 @@ impl Adapter {
         }
         out.join("\n")
     }
+}
+
+/// The config with the `key: value` lines of each key in `values` set to its value (every line of that key, at any
+/// depth); the other lines stay as they are
+pub fn set_keys(config: &str, values: &[(&str, &str)]) -> String {
+    let mut out: Vec<String> = config
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            match values.iter().find(|(key, _)| yaml_key_rest(trimmed, key).is_some()) {
+                Some((key, value)) => format!("{indent}{key}: {value}"),
+                None => line.to_string(),
+            }
+        })
+        .collect();
+    if config.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
+/// The first value of `key` in the config (unquoted, without a comment); None if it has none or it is null
+pub fn key_value(config: &str, key: &str) -> Option<String> {
+    let rest = config.lines().find_map(|l| yaml_key_rest(l.trim_start(), key))?;
+    let v = rest.split(" #").next().unwrap_or(rest).trim().trim_matches(['"', '\'']);
+    (!v.is_empty() && !matches!(v, "null" | "~")).then(|| v.to_string())
 }
 
 /// The value portion of a `key: ...` YAML mapping line
@@ -562,6 +605,18 @@ mod tests {
             )
         );
         assert_eq!(Adapter::defaults(Kind::Argv).rewrite_paths(config, Path::new("/new/run"), &repo), config);
+    }
+
+    #[test]
+    fn keys_are_set_at_any_depth() {
+        let config = "data:\n  init_args:\n    streaming_cache_dir: null  # a note\n    streaming_cache_size: 16GB\n    other_cache_dir: x\n";
+        let set = set_keys(config, &[("streaming_cache_dir", "/c/cache"), ("streaming_cache_size", "100TB")]);
+        assert_eq!(set, "data:\n  init_args:\n    streaming_cache_dir: /c/cache\n    streaming_cache_size: 100TB\n    other_cache_dir: x\n");
+        let a = parse("[adapter.stream]\nroot = \"r\"\ncache_dir = \"d\"\ncache_size = \"s\"\n").unwrap();
+        assert_eq!(a.stream, Some(StreamKeys { root: "r".into(), cache_dir: "d".into(), cache_size: "s".into() }));
+        let config = "data:\n  streaming_data_root: 's3://b/nuscenes/v1'  # bucket\n  streaming_cache_dir: null\n";
+        assert_eq!(key_value(config, "streaming_data_root").as_deref(), Some("s3://b/nuscenes/v1"));
+        assert_eq!(key_value(config, "streaming_cache_dir"), None);
     }
 
     #[test]

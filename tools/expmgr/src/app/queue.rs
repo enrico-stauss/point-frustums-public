@@ -14,6 +14,10 @@ impl App {
     pub async fn scheduler(self: Arc<Self>) {
         // Detached jobs: adopted from a previous server process, and started as their slots free up
         tokio::spawn(self.clone().job_runner());
+        // Before anything else can use their experiments
+        if let Err(e) = self.resume_group_deletions() {
+            tracing::error!("recover: group deletions: {e:#}");
+        }
         if let Err(e) = self.recover().await {
             tracing::error!("recover: {e:#}");
         }
@@ -35,7 +39,8 @@ impl App {
         // Every started training, whether this server or an earlier one launched it: finalize when gone. One failing
         // experiment does not stop the others from being polled
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        let started = active.into_iter().filter(|e| e.status != Status::Preparing).collect();
+        let (preparing, started): (Vec<_>, Vec<_>) = active.into_iter().partition(|e| e.status == Status::Preparing);
+        self.stop_abandoned(&preparing);
         for (e, state) in self.poll_all(started).await {
             match state {
                 // Finalize waits for the pull of its last and best checkpoints
@@ -48,6 +53,7 @@ impl App {
                 _ => {}
             }
         }
+        self.colab_tick();
         // The queue hold stops every placement; else each starts what its free slots allow
         let held = self.db().state(QUEUE_HOLD)?.is_some();
         let waiting = if held { None } else { self.start_queued()? };
@@ -113,17 +119,19 @@ impl App {
         Ok(waiting)
     }
 
-    /// One slot per executor; a host has its `slots` while it is enabled and answers, else none. The active trainings
-    /// take theirs
+    /// One slot per executor; a host has its `slots` while it is enabled, answers and is not being stopped, else none.
+    /// A colab host is a choice of `any-remote` only while its session runs (an explicit placement waits for it). The
+    /// active trainings take theirs
     fn slots(&self, active: &[Experiment]) -> Result<Slots> {
         let mut free: HashMap<String, i64> = self.executors.all().iter().map(|x| (x.id().to_string(), 1)).collect();
         let mut remote = vec![];
         let hosts = self.db().hosts()?;
         for h in hosts {
             let Some(n) = free.get_mut(&h.alias) else { continue };
-            let takes = h.enabled && self.host_unreachable_since(&h).is_none();
+            let takes = h.enabled && self.host_unreachable_since(&h).is_none() && !self.colab_stopping(&h.alias);
             *n = if takes { h.slots } else { 0 };
-            if takes {
+            let off = h.kind == crate::hosts::Kind::Colab && self.colab_view(&h)["session_running"] != true;
+            if takes && !off {
                 remote.push(h.alias);
             }
         }
@@ -139,9 +147,11 @@ impl App {
         let Ok(busy) = self.mark_busy_for_task(name) else { return Ok(false) };
         {
             let db = self.db();
-            if !db.get(name)?.is_some_and(|e| e.status == Status::Queued) {
+            let Some(e) = db.get(name)?.filter(|e| e.status == Status::Queued) else { return Ok(false) };
+            if self.colab_stopping(target) {
                 return Ok(false);
             }
+            self.forget_build_log(&e);
             // Where it runs, with the status: a restart finds a preparation with its executor
             db.update(name, &[("status", s("preparing")), ("error", null()), ("executor", s(target))])?;
         }
@@ -150,10 +160,27 @@ impl App {
             let _busy = busy;
             if let Err(e) = app.clone().launch(&name).await {
                 tracing::error!("launch {name}: {e:#}");
-                let _ = app.db().update(&name, &[("status", s("failed")), ("error", s(format!("{e:#}"))), ("ended", f(now()))]);
+                if let Err(err) = app.launch_failed(&name, &e) {
+                    tracing::error!("{name}: recording its failed launch: {err:#}");
+                }
             }
         });
         Ok(true)
+    }
+
+    /// A launch that failed: with its error, and without its pending resume or recovery (a later resume by hand must not
+    /// start a billed machine; it chooses its checkpoint anew). One that was asked to stop meanwhile is stopped
+    fn launch_failed(&self, name: &str, error: &anyhow::Error) -> Result<()> {
+        if self.stop_before_spawn(name)? {
+            return Ok(());
+        }
+        let db = self.db();
+        let e = db.must_get(name)?;
+        self.note_failure(&e, error);
+        let mut options = e.options;
+        super::recovery::drop_pending_resume(&mut options, false);
+        let fields = [("status", s("failed")), ("error", s(format!("{error:#}"))), ("ended", f(now())), ("options", options.to_string().into())];
+        db.update(name, &fields)
     }
 
     /// Poll (and sync) the started trainings at once, so that a slow host delays only its own runs, and list the

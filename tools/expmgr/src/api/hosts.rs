@@ -1,4 +1,4 @@
-//! Hosts: list, add, change, remove, check
+//! Hosts: list, add, change, remove, check; start and stop a colab host's runtime
 
 use std::collections::BTreeMap;
 
@@ -16,6 +16,15 @@ pub(super) async fn hosts_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
     Ok(Json(blocking(move || app.hosts_view()).await?))
 }
 
+/// The entries of the user's ssh configuration, by name, and the keys a new Colab entry can name (`ssh_config.rs`)
+pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Value>> {
+    let answer = blocking(move || {
+        let path = &app.settings.ssh_config;
+        Ok(json!({"entries": crate::ssh_config::entries(path), "colab_keys": crate::ssh_config::colab_keys(path)}))
+    });
+    Ok(Json(answer.await?))
+}
+
 #[derive(Deserialize)]
 pub(super) struct HostBody {
     alias: String,
@@ -26,19 +35,28 @@ pub(super) struct HostBody {
     #[serde(flatten)]
     costs: Map<String, Value>,
     slots: Option<i64>,
+    #[serde(default)]
+    kind: hosts::Kind,
+    colab_session: Option<String>,
+    colab_gpu: Option<String>,
 }
 
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
     Ok(Json(blocking(move || {
+        if let Some(session) = &b.colab_session {
+            crate::ssh_config::check_session(&app.settings.ssh_config, &b.alias, session)?;
+        }
         // One transaction: a refused slots value or cost key adds no host
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
         db.add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
         db.update_host(&b.alias, &HostChange { slots: b.slots, ..Default::default() })?;
+        db.set_kind(&b.alias, b.kind, b.colab_session.as_deref(), b.colab_gpu.as_deref())?;
         db.patch_host_costs(&b.alias, &b.costs)?;
         tx.commit()?;
         drop(db);
         app.refresh_host(&b.alias, false)?;
+        app.ask_colab_soon();
         app.db().host(&b.alias)
     })
     .await?))
@@ -50,6 +68,10 @@ pub(super) async fn host_patch(
     UrlPath(alias): UrlPath<String>,
     Json(b): Json<HostChange>,
 ) -> ApiResult<Json<Host>> {
+    if let Some(session) = &b.colab_session {
+        app.check_entry(&alias, session).await?;
+        app.session_may_change(&alias, session).await?;
+    }
     let a = alias.clone();
     let host = blocking(move || {
         let db = app.db();
@@ -61,18 +83,36 @@ pub(super) async fn host_patch(
         tx.commit()?;
         drop(db);
         app.refresh_host(&a, false)?;
+        app.ask_colab_soon();
         app.db().host(&a)
     })
     .await?;
     host.map(Json).ok_or_else(|| no_host(&alias))
 }
 
-pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
-    let a = alias.clone();
-    match blocking(move || app.remove_host(&a)).await? {
-        true => Ok(Json(json!({"ok": true}))),
-        false => Err(no_host(&alias)),
+#[derive(Deserialize)]
+pub(super) struct DeleteQuery {
+    /// Remove a colab host without stopping its runtime
+    #[serde(default)]
+    leave_runtime: bool,
+}
+
+/// Remove a host; a colab host's runtime is stopped first
+pub(super) async fn host_delete(State(app): S, UrlPath(alias): UrlPath<String>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+    match app.host_remove(&alias, q.leave_runtime).await? {
+        Some(stopped) => Ok(Json(json!({"ok": true, "runtime_stopped": stopped}))),
+        None => Err(no_host(&alias)),
     }
+}
+
+/// Start a colab host's runtime (billed)
+pub(super) async fn host_start(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.host_start(&alias).await?))
+}
+
+/// Stop a colab host's runtime, its R2 credentials deleted there first
+pub(super) async fn host_stop(State(app): S, UrlPath(alias): UrlPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.host_stop(&alias).await?))
 }
 
 /// Probe the host over ssh and record what it offers; an unreachable host keeps the error as its status
@@ -80,7 +120,15 @@ pub(super) async fn host_check(State(app): S, UrlPath(alias): UrlPath<String>) -
     let (app2, a) = (app.clone(), alias.clone());
     let host = blocking(move || app2.db().host(&a)).await?.ok_or_else(|| no_host(&alias))?;
     let transport = crate::executor::ssh_host::transport_for(&alias, &app.settings);
-    let result = hosts::probe(&transport, &host.workdir).await;
+    // A colab host is probed only while its session runs: a new connection to a missing one would create a runtime
+    let session = crate::executor::ssh_host::colab_of(&host, &app.settings);
+    let result = match session {
+        Some(c) if !transport.connected().await => match c.guard().await {
+            Ok(()) => hosts::probe(&transport, &host.workdir).await,
+            Err(e) => Err(e),
+        },
+        _ => hosts::probe(&transport, &host.workdir).await,
+    };
     let (app2, a) = (app.clone(), alias.clone());
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     let host = blocking(move || {

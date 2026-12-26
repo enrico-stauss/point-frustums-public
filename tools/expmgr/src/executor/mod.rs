@@ -61,6 +61,31 @@ pub struct LaunchSpec {
     pub uv_groups: Vec<String>,
     /// The extension to build where the training runs (None: none, or the server built it in the worktree)
     pub build: Option<BuildSpec>,
+    /// The checkpoint a resume starts from, in the server's run directory: a host that lacks it gets this copy
+    pub resume: Option<PathBuf>,
+    /// The config keys of the data stream (the adapter's): its root, for credentials scoped to it, and its cache
+    pub stream: Option<crate::adapter::StreamKeys>,
+}
+
+/// A sync that kept the local store: the host's lacks steps of the run's history (a new machine's store). The run goes
+/// on; the reason shows on the experiment
+#[derive(Debug)]
+pub struct StoreKept(pub String);
+
+impl std::fmt::Display for StoreKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreKept {}
+
+/// Why an executor cannot prepare a training now
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub reason: String,
+    /// Its machine is not running, and `start_runtime` would start it
+    pub startable: bool,
 }
 
 /// The project's compiled extension (`[build]` of the manifest) at the launch's commit
@@ -71,6 +96,19 @@ pub struct BuildSpec {
     pub key: String,
     /// What it produces: (directory relative to the worktree, file name pattern)
     pub artifacts: Vec<(String, String)>,
+}
+
+/// The command line that runs `command` as a step of a preparation (`remote.py step`, at `agent`): with everything it
+/// started it ends when its stdin closes. Then, or if it fails, it deletes what it wrote of `unfinished` (directory, name
+/// pattern). It holds the lock files `locks` until it is gone, so that the next preparation waits for one just being ended
+pub fn step_argv(python: &str, agent: &str, locks: &[&str], unfinished: &[(String, String)], command: Vec<String>) -> Vec<String> {
+    // -I: the project's modules (PYTHONPATH) are the command's, not the agent's
+    let mut argv = vec![python.to_string(), "-I".into(), agent.into(), "step".into()];
+    argv.extend(locks.iter().flat_map(|l| ["--lock".to_string(), l.to_string()]));
+    argv.extend(unfinished.iter().flat_map(|(dir, pattern)| ["--unfinished".to_string(), dir.clone(), pattern.clone()]));
+    argv.push("--".into());
+    argv.extend(command);
+    argv
 }
 
 /// A started process as its executor identifies it (stored as `experiments.executor_state` / `jobs.executor_state`).
@@ -259,6 +297,30 @@ pub trait Executor: Send + Sync {
     /// The hardware its trainings get, which the adapter passes on (`Adapter::hardware`); None: the config's own
     fn placement(&self) -> Option<crate::adapter::Placement> {
         None
+    }
+
+    /// Why a training cannot be prepared there now, if it cannot (a colab host whose session does not run): the core
+    /// waits, shows the reason and asks again, instead of failing the training
+    fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
+        Box::pin(async { None })
+    }
+
+    /// Start the machine of a `Waiting::startable` executor (a colab runtime, which is billed: only when a recovery
+    /// the user opted into needs it). Whether it started one
+    fn start_runtime(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Remove what the server put on the machine for its trainings' access (a colab runtime's secrets), before the
+    /// machine stops
+    fn release(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// After the machine stopped: close a shared connection to it, so that the next one is checked first (a colab
+    /// runtime's master would otherwise pass for open until it noticed)
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     /// Make the training's code and environment ready where it runs (code at the commit, environment, build), logging

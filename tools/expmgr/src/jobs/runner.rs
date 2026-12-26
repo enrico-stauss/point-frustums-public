@@ -278,11 +278,20 @@ impl App {
             return Ok(()); // the next tick ends it
         }
         let mut spec = Self::job_spec(&j).context("the job has no spec")?;
+        // Its results name the code it was submitted with
+        if let Some(c) = &spec.code {
+            ensure!(c.worktree.exists(), "the worktree {} was deleted while the job waited: start it again with other code", c.worktree.display());
+            let version = crate::git::code_version(&c.worktree).await?;
+            ensure!(version == c.version, "the code in {} changed while the job waited ({} is now {version}): start it again", c.worktree.display(), c.version);
+        }
         if let (Some(check), Some(params)) = (spec.check.clone(), spec.params_path.clone()) {
             let base: Vec<(String, String)> = spec.env.iter().filter(|(k, _)| !k.starts_with("EXPMGR_JOB") && k != "EXPMGR_PROGRESS" && k != "EXPMGR_RESULT").cloned().collect();
             let r = self.run_check(&check, &spec.cwd, &base, &params).await?;
             ensure!(r.ok, "the check before the start refused: {}", r.errors.join("; "));
             apply_check(&mut spec, r);
+        }
+        let data = self.provide_stream(&mut spec).await?;
+        if spec.check.is_some() || data.is_some() {
             // Persist the refreshed locations/disk before re-gating and spawning so concurrent gates see them
             let (app, updated) = (self.clone(), spec.clone());
             let go = tokio::task::spawn_blocking(move || app.regate_after_check(id, &updated))
@@ -301,7 +310,8 @@ impl App {
         if let Some(parent) = spec.out.as_ref().and_then(|o| o.parent()) {
             std::fs::create_dir_all(parent)?;
         }
-        let header = format!("cwd: {}\n$ {}\n", spec.cwd.display(), spec.argv.join(" "));
+        let data = data.map(|note| note + "\n").unwrap_or_default();
+        let header = format!("cwd: {}\n$ {}\n{data}", spec.cwd.display(), spec.argv.join(" "));
         std::fs::write(&spec.log, header)?;
         let proc = ProcSpec {
             argv: spec.argv.clone(),
@@ -349,6 +359,11 @@ impl App {
             // Workers that outlived the job's process
             let _ = x.signal(h, Signal::Kill).await;
         }
+        if status == "done" {
+            if let Err(e) = self.record_ledger_code(&spec).await {
+                tracing::warn!("job {}: {e:#}", j.id);
+            }
+        }
         let result = read_json(&spec.result);
         self.db().job_finish(j.id, status, &log, result.as_ref())?;
         tracing::info!("job {} ({}) ended: {status} ({exit:?})", j.id, j.kind);
@@ -381,11 +396,11 @@ impl App {
         Ok("cancelled".into())
     }
 
-    /// The progress of a running detached job (its files are in the local jobs directory for every executor: `sync`
-    /// brings a remote job's there): {started: null, waiting?} until it runs, then {started} with what the
-    /// job reports (done, total, unit, phase, message, safe_to_cancel) and the rate and time left derived from it
+    /// The progress of a running group deletion or detached job (its files are in the local jobs directory for every
+    /// executor: `sync` brings a remote job's there): {started: null, waiting?} until it runs, then {started} with what
+    /// the job reports (done, total, unit, phase, message, safe_to_cancel) and the rate and time left derived from it
     pub fn job_progress(&self, j: &Job) -> Option<Value> {
-        let spec = Self::job_spec(j)?;
+        let Some(spec) = Self::job_spec(j) else { return self.group_deletion_progress(j).map(with_rate) };
         if j.executor_state.is_none() {
             let waiting = self.job_waiting.lock().unwrap().get(&j.id).cloned();
             return Some(json!({"started": null, "waiting": waiting}));
@@ -399,15 +414,7 @@ impl App {
                 }
             }
         }
-        let done = v["done"].as_f64().unwrap_or(0.0);
-        if done > 0.0 {
-            let rate = (now() - started) / done;
-            v["seconds_per_unit"] = json!((rate * 100.0).round() / 100.0);
-            if let Some(total) = v["total"].as_f64() {
-                v["eta"] = json!((rate * (total - done).max(0.0)).round());
-            }
-        }
-        Some(v)
+        Some(with_rate(v))
     }
 
     /// The tail of a job's log: its file while it runs (and after), else what the database holds
@@ -424,6 +431,19 @@ impl App {
         file.read_to_end(&mut buf)?;
         Ok(json!({"text": String::from_utf8_lossy(&buf), "size": size, "path": path}))
     }
+}
+
+/// A progress with the time per unit and the time left, from its start and what is done
+fn with_rate(mut v: Value) -> Value {
+    let done = v["done"].as_f64().unwrap_or(0.0);
+    if let Some(started) = v["started"].as_f64().filter(|_| done > 0.0) {
+        let rate = (now() - started) / done;
+        v["seconds_per_unit"] = json!((rate * 100.0).round() / 100.0);
+        if let Some(total) = v["total"].as_f64() {
+            v["eta"] = json!((rate * (total - done).max(0.0)).round());
+        }
+    }
+    v
 }
 
 /// Releases `job_starting` and wakes the runner when a `start_job` task ends (even on panic)

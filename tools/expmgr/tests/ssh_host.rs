@@ -107,7 +107,8 @@ async fn server(s: &Setup) -> Harness {
     let root = s.root.clone();
     let h = harness_tuned(&s.repo, None, move |st| {
         st.hosts_local_root = Some(root);
-        st.stop_grace = [Duration::from_secs(1), Duration::from_secs(1)];
+        // Longer than a slow tick over the host: a tick that comes late sends the signal due by then and skips the one before
+        st.stop_grace = [Duration::from_secs(4), Duration::from_secs(4)];
     })
     .await;
     if h.get("/api/hosts").await.as_array().unwrap().is_empty() {
@@ -131,6 +132,21 @@ async fn create_with(h: &Harness, name: &str, options: Value) {
 #[cfg(unix)]
 async fn log_of(h: &Harness, name: &str) -> String {
     h.get(&format!("/api/experiments/{name}/log")).await["text"].as_str().unwrap_or_default().to_string()
+}
+
+/// Until the training's log has `text` (30 s at most). A training that ended without it fails at once, with its log
+#[cfg(unix)]
+async fn wait_log(h: &Harness, name: &str, text: &str) {
+    for left in (0..300).rev() {
+        // The status before the log: what an ended training wrote is all there
+        let status = h.get(&format!("/api/experiments/{name}")).await["status"].clone();
+        let log = log_of(h, name).await;
+        if log.contains(text) {
+            return;
+        }
+        assert!(status == "running" && left > 0, "{name} ({status}): no {text:?} in its log:\n{log}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -249,7 +265,9 @@ async fn stop_escalates_on_a_host() {
     create(&h, "g/s").await;
     h.send(Method::POST, "/api/experiments/g/s/start?validate=0&on=gpu1", json!({})).await;
     h.wait_status("g/s", &["running"], 120).await;
-    wait_until("the fake's handlers", async || log_of(&h, "g/s").await.contains("probe")).await;
+    // Its store is open and it steps: a handler does not run while the main thread is still inside a blocking call
+    let stepping = Path::new(&run_dir_on_host(&s, "g/s")).join("tb/events.out.tfevents.fake");
+    wait_until("the fake steps", async || stepping.exists()).await;
     h.send(Method::POST, "/api/experiments/g/s/stop", json!({})).await;
     let e = h.wait_status("g/s", &["stopped", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), None), "killed with its supervisor: {e}");
@@ -421,6 +439,32 @@ async fn policy_new_pulls_checkpoints_during_the_run() {
     assert_eq!(place_of(&at_end, "ckpt/rolling.ckpt"), "remote", "the rolling one stays on the host");
 }
 
+/// A run that recovers by itself brings the rolling checkpoint too, again each time it is rewritten: a lost machine
+/// takes all steps since the newest checkpoint here with it. The option can be set after the creation, and removed
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_recovers_pulls_the_rolling_checkpoint() {
+    let s = setup(json!({"steps": 100000, "every": 100000, "sleep": 0.1, "rolling": 40}));
+    let h = server(&s).await;
+    create(&h, "g/r").await;
+    let edit = async |options: Value| h.send(Method::PATCH, "/api/experiments/g/r", json!({"options": options})).await;
+    edit(json!({"restart_policy": "restart-from-checkpoint", "ckpt_pull": "new"})).await;
+    edit(json!({"ckpt_pull": null})).await;
+    let options = h.get("/api/experiments/g/r").await["options"].clone();
+    assert_eq!((options["restart_policy"].as_str(), options.get("ckpt_pull")), (Some("restart-from-checkpoint"), None), "{options}");
+    h.send(Method::POST, "/api/experiments/g/r/start?validate=0&on=gpu1", json!({})).await;
+    let e = h.wait_status("g/r", &["running"], 120).await;
+    let rolling = PathBuf::from(e["run_dir"].as_str().unwrap()).join("ckpt/rolling.ckpt");
+    let step = || std::fs::read_to_string(&rolling).ok().and_then(|t| t.parse::<u64>().ok());
+    wait_until("the rolling checkpoint here", async || step().is_some()).await;
+    let first = step().unwrap();
+    wait_until("a newer one here", async || step().is_some_and(|n| n > first)).await;
+    assert_eq!(h.get("/api/experiments/g/r").await["status"], "running");
+    h.send(Method::POST, "/api/experiments/g/r/stop", json!({})).await;
+    h.wait_status("g/r", &["stopped", "interrupted", "failed"], 60).await;
+    assert_eq!(place_of(&places(&h, "g/r").await, "ckpt/rolling.ckpt"), "both", "the last one is here at the end");
+}
+
 /// Policy `end`: finalize waits for the pull of last and best. A pull that cannot write holds the run in `running`
 /// ("finishing: pulling ..."); once it can, the files come and the run finishes
 #[cfg(unix)]
@@ -543,9 +587,7 @@ async fn a_pulled_checkpoint_resumes_here_when_the_host_is_gone() {
     let e = h.wait_status("g/m", &["running", "failed", "interrupted"], 60).await;
     assert_eq!((e["status"].as_str(), e["executor"].as_str()), (Some("running"), Some("local")), "{e}");
     assert_eq!(e["placement"], "local", "it stays here once its resume started: {e}");
-    wait_until("resumed here", async || log_of(&h, "g/m").await.contains(&format!("resumed from {}/ckpt", e["run_dir"].as_str().unwrap()))).await;
-    let log = log_of(&h, "g/m").await;
-    assert!(log.contains(&format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())), "{log}");
+    wait_log(&h, "g/m", &format!("resumed from {}/ckpt/step={newest}.ckpt", e["run_dir"].as_str().unwrap())).await;
     h.send(Method::POST, "/api/experiments/g/m/stop", json!({})).await;
     h.wait_status("g/m", &["stopped", "failed"], 30).await;
 }
