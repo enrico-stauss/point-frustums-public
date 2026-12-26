@@ -62,11 +62,11 @@ def test_failing_probe_warns_once_and_the_ledger_continues(capsys):
     assert err.count("WARNING: context probe 'void' failed") == 1 and "cannot reshape" in err
 
 
-def test_the_ledger_names_its_data_and_rule(tmp_path):
+def test_the_ledger_names_its_data(tmp_path):
     import json as _json
     import types
 
-    from point_frustums.analysis.ledger import dataset_identity, evaluation_rule
+    from point_frustums.analysis.ledger import dataset_identity
 
     stream = tmp_path / "stream"
     (stream / "val").mkdir(parents=True)
@@ -96,10 +96,19 @@ def test_the_ledger_names_its_data_and_rule(tmp_path):
         dataset_identity(dm, "val")["fingerprint"] == "sha256:" + __import__("hashlib").sha256(b"b.bin 2").hexdigest()
     )
 
-    rule = evaluation_rule(["car", "bus"])
-    assert rule["rule"] == "center_distance" and rule["max_distance_m"] == 2.0
-    assert rule["classes"] == ["car", "bus"] and rule["class_map"] == {"car": "car", "bus": "bus"}
-    assert rule["region"] is None
+
+def test_the_ledger_states_its_matching_rule():
+    """Ensure that the ledger names its rule with the parameters and the words the Duel compares and shows."""
+    from point_frustums.analysis.ledger import evaluation_rule
+
+    assert evaluation_rule(["car", "bus"]) == {
+        "rule": "center_distance",
+        "params": {"max_distance_m": 2.0},
+        "label": "centre distance < 2 m",
+        "classes": ["car", "bus"],
+        "class_map": {"car": "car", "bus": "bus"},
+        "region": None,
+    }
 
 
 def test_void_cloud_is_dropped_by_frustum_encoder_and_point_pillars():

@@ -394,15 +394,18 @@ code added since take its defaults, which the job's log names.
 `Duel` compares two runs object by object instead of by aggregate metrics. Each run first gets an *object ledger* of a
 checkpoint (built in the Duel tab or `POST .../ledgers`; the project's job, for point-frustums
 `python -m point_frustums.analysis.ledger`, CPU, one at a time, ~1–2 s per frame): on evenly spaced frames of a split, every annotated object with its lidar point count and the score of the
-detection that claims it (nuScenes matching, 2 m), and every detection. Ledgers with the same split and frame count
+detection that claims it (for point-frustums by the distance of their centres, 2 m), and every detection. Ledgers with the same split and frame count
 cover the same samples; the duel joins the objects by sample, class name and centre.
 
-A ledger names what it was built on (schema `expmgr.ledger/2`, in its meta): `classes` (the names of its class
-indices), `dataset` (the id of the stream's descriptor, the stream and the fingerprint of the split) and `evaluation`
-(the matching rule, its distance, the evaluated classes, the model → eval class mapping and the evaluated region). The
-duel numbers B's classes like A's by name, compares only the classes both have, and warns when the datasets, the data
-(fingerprints), the splits, the frame counts, the rules or the regions differ. Ledgers without these keys (schema 1)
-count as nuScenes centre distance, 2 m.
+A ledger names what it was built on (schema `expmgr.ledger/3`, in its meta): `classes` (the names of its class
+indices), `dataset` (the id of the stream's descriptor, the stream and the fingerprint of the split) and `evaluation`,
+the matching rule: `rule` (a name) and `params` (all it depends on), which are compared, `label` (the rule in words, which
+is shown), and the evaluated `classes`, `class_map` (model → evaluated class) and `region`. For example
+`{"rule": "center_distance", "params": {"max_distance_m": 2.0}, "label": "centre distance < 2 m", ...}` or
+`{"rule": "iou_3d", "params": {"car": 0.7}, "label": "3D IoU ≥ 0.7", ...}`. The duel numbers B's classes like A's by
+name, compares only the classes both have, and warns when the datasets, the data (fingerprints), the splits, the frame
+counts, the rules or any of their params, or the regions differ. Older ledgers stay comparable: schema 2 has
+`max_distance_m` beside the rule, schema 1 has no `evaluation` and was matched by centre distance, 2 m.
 
 An object is *found* by a run if its score reaches the run's operating threshold for the class: by default the
 threshold of the best F1 of the class for each run (models with differently calibrated scores meet at their own best

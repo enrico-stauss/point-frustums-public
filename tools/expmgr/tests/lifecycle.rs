@@ -2540,7 +2540,7 @@ fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-/// A ledger (schema expmgr.ledger/2) of one frame: one object per (class, x, y), each found by a detection
+/// A ledger (schema expmgr.ledger/3) of one frame: one object per (class, x, y), each found by a detection
 fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();
@@ -2554,8 +2554,9 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
          INSERT INTO frames VALUES (0, 'tok', 'scene-1', 0, x'');",
     )
     .unwrap();
-    let evaluation = json!({"rule": "center_distance", "max_distance_m": 2.0, "classes": classes, "region": null});
-    let meta = json!({"schema": "expmgr.ledger/2", "experiment": "g/a", "model": "Toy", "ckpt": "last.ckpt", "epoch": 0,
+    let evaluation = json!({"rule": "center_distance", "params": {"max_distance_m": 2.0}, "label": "centre distance < 2 m",
+                            "classes": classes, "region": null});
+    let meta = json!({"schema": "expmgr.ledger/3", "experiment": "g/a", "model": "Toy", "ckpt": "last.ckpt", "epoch": 0,
                       "step": 1, "split": "val", "frames": 1, "classes": classes, "probes": false, "created": 1.0,
                       "dataset": {"id": "toy/v1", "stream": null, "fingerprint": "sha1:0"}, "evaluation": evaluation});
     for (k, v) in meta.as_object().unwrap() {
