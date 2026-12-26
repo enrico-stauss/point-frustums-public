@@ -76,7 +76,7 @@ impl App {
         let e = self.get(name)?;
         let (x, h) = self.run_of(&e)?.with_context(|| format!("{name} has not run: nothing to pull"))?;
         ensure!(!x.runs_here(), "{name} ran on this machine: its files are in its run directory already");
-        let adapter = self.manifest().adapter.clone();
+        let adapter = self.adapter_of(&e)?;
         let mut items = vec![];
         if let Some(which) = ckpt {
             items = select(&adapter.checkpoints, &self.checkpoints(&e).await?, which)?;
@@ -201,9 +201,9 @@ impl App {
         self.db().state(&intent_key(name)).ok().flatten()
     }
 
-    /// The checkpoint entries in the run's local directory: pulled ones of a run elsewhere
-    pub(super) async fn local_entries(&self, e: &Experiment) -> Vec<Ckpt> {
-        let (rule, run) = (self.manifest().adapter.checkpoints.clone(), e.run_dir.clone());
+    /// The checkpoint entries in the run's local directory by its adapter's rule: pulled ones of a run elsewhere
+    pub(super) async fn local_entries(&self, e: &Experiment, rule: &Checkpoints) -> Vec<Ckpt> {
+        let (rule, run) = (rule.clone(), e.run_dir.clone());
         let listed = tokio::task::spawn_blocking(move || run.map(|r| rule.list(Path::new(&r))).unwrap_or_default());
         listed.await.unwrap_or_default()
     }
@@ -219,7 +219,7 @@ impl App {
         if !self.runs_elsewhere(e) {
             return Ok(self.listing(e).await.entries()?.into_iter().map(|c| (c, "local")).collect());
         }
-        let local = self.local_entries(e).await;
+        let local = self.local_entries(e, &self.adapter_of(e)?.checkpoints).await;
         // The host removed or not answering: the pulled copies alone, or why there is nothing when none is here
         let listed = match self.run_of(e) {
             Ok(_) => self.listing(e).await.entries(),
@@ -250,9 +250,9 @@ impl App {
         if PullPolicy::of(&e.options).unwrap_or_default() != PullPolicy::New || !self.runs_elsewhere(e) {
             return;
         }
-        let rule = self.manifest().adapter.checkpoints.clone();
+        let Ok(Adapter { checkpoints: rule, .. }) = self.adapter_of(e) else { return };
         let before = self.pulls.seen.lock().unwrap().insert(e.name.clone(), remote.to_vec()).unwrap_or_default();
-        let local = self.local_entries(e).await;
+        let local = self.local_entries(e, &rule).await;
         let recovers = recovers(e);
         let ready = |c: &&Ckpt| c.complete && (rule.complete.is_some() || before.iter().any(|b| same(b, c)));
         let items: Vec<String> = remote
@@ -274,7 +274,6 @@ impl App {
         if PullPolicy::of(&e.options).unwrap_or_default() == PullPolicy::None || !self.runs_elsewhere(e) {
             return false;
         }
-        let rule = self.manifest().adapter.checkpoints.clone();
         // What there is to pull needs this tick's listing (`poll_all` lists an ended run): none or a failed one (a
         // host that does not answer, a server just started) holds the run until one succeeds, at most the bound
         let listing = self.cached_listing(&e.name);
@@ -293,8 +292,10 @@ impl App {
             return true;
         }
         self.pulls.unlisted.lock().unwrap().remove(&e.name);
+        // Listed just now, so its adapter was read
+        let Ok(Adapter { checkpoints: rule, .. }) = self.adapter_of(e) else { return false };
         let remote = listing.entries;
-        let local = self.local_entries(e).await;
+        let local = self.local_entries(e, &rule).await;
         // With the rolling one a run stopped by hand resumes where it ended, also after its machine is gone
         let which: &[&str] = if recovers(e) { &["all"] } else { &["last", "best"] };
         let wanted = which.iter().flat_map(|w| select(&rule, &remote, w).unwrap_or_default());

@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -226,7 +226,7 @@ export async function configTab(el, e) {
       ${editable ? `<select id="cfg-load" style="max-width:220px" aria-label="Load config from"><option value="">Load config from…</option>
           <optgroup label="Experiments">${all.filter((x) => x.name !== e.name).sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="exp:${esc(x.name)}">${esc(x.name)}</option>`).join("")}</optgroup>
           <optgroup label="Config files (overlays on the base config)" id="cfg-files"></optgroup></select>
-        <button title="Save the config (Cmd/Ctrl+S)" class="primary" id="save">Save</button><button title="Save, then check the config with LightningCLI" id="validate">Validate</button>
+        <button title="Save the config (Cmd/Ctrl+S)" class="primary" id="save">Save</button><button title="Save, then check the config ([adapter].validate of expmgr.toml)" id="validate">Validate</button>
         ${e.status === "draft" ? `<button title="Save, validate and add to the queue" id="save-start">Save &amp; queue</button>` : ""}<button title="Discard the unsaved edits" id="revert">Revert</button>` : ""}
     </div>
     ${editable ? "" : `<div class="muted small section">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</div>`}
@@ -476,11 +476,13 @@ export async function configTab(el, e) {
   $("#revert").onclick = () => { setText(st.saved); setDirty(); renderTree().then(decorate); };
   $("#validate").onclick = async () => {
     if (!(await save())) return;
-    msg("info", "Validating with LightningCLI (--print_config)…");
+    msg("info", "Checking the config…");
     try {
       const r = await api(`/experiments/${ep(e.name)}/validate`, { method: "POST" });
       const job = await waitJob(r.job);
-      job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config${copyBlock(job.log)}`);
+      if (job.status !== "done") msg("err", `Invalid config${copyBlock(job.log)}`);
+      else if (unchecked(job)) msg("warn", `The config was ${esc(job.log)}`);
+      else msg("ok", "The config is valid.");
     } catch (err) { msg("err", esc(err.message)); }
   };
   const ss = $("#save-start");
@@ -490,7 +492,7 @@ export async function configTab(el, e) {
     try {
       const r = await api(`/experiments/${ep(e.name)}/start`, { method: "POST" });
       const job = await waitJob(r.job);
-      if (job.status === "done") { toast(`${e.name} is queued`); setDirtyCheck(null); location.hash = "#/"; }
+      if (job.status === "done") { toast(queuedText(e.name, job)); setDirtyCheck(null); location.hash = "#/"; }
       else msg("err", `Invalid config — not started${copyBlock(job.log)}`);
     } catch (err) { msg("err", esc(err.message)); }
   };

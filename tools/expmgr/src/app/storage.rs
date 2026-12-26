@@ -30,13 +30,22 @@ impl App {
         Ok(json!({"experiments": rows, "ignored_runs": self.ignored_runs(), "disk_free": procs::disk_free_bytes(&self.settings.experiments)}))
     }
 
+    /// The checkpoint entries in a run directory of the experiment. None with a warning if its adapter cannot be read:
+    /// they still count as files of the run
+    pub(super) fn entries_in(&self, e: &Experiment, dir: &Path) -> Vec<crate::executor::Ckpt> {
+        self.adapter_of(e).map(|a| a.checkpoints.list(dir)).unwrap_or_else(|err| {
+            tracing::warn!("its checkpoints are not told apart: {err:#}");
+            vec![]
+        })
+    }
+
     /// The disk use of one experiment on this machine
     pub(super) fn disk_use(&self, e: &Experiment) -> Value {
         let run = e.run_dir.as_deref().map(PathBuf::from);
         let size = |f: &dyn Fn(&Path) -> bool| run.as_ref().map_or((0, 0), |r| tree_size(r, f));
         let (run_bytes, _) = size(&|_| true);
         // Disk use of this machine: the local run directory, also the mirror of a run elsewhere (not its executor)
-        let entries = run.as_ref().map(|r| self.manifest().adapter.checkpoints.list(r)).unwrap_or_default();
+        let entries = run.as_ref().map(|r| self.entries_in(e, r)).unwrap_or_default();
         let (ckpt_bytes, ckpts) = (entries.iter().map(|c| c.bytes).sum::<u64>(), entries.len());
         let (ledger_bytes, ledgers) = size(&|p| p.extension().is_some_and(|x| x == "db") && p.parent().is_some_and(|d| d.ends_with("ledgers")));
         // The metrics store (imported runs: in the state directory; managed: inside the run directory)

@@ -96,6 +96,8 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experimen
     let mut v = experiment_json(app, &e, &legacy, &manifest.summary, baseline.as_ref());
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
+    // What its run started with (null: not started, the manifest's counts); too large for the polled list
+    v["adapter"] = json!(e.adapter.as_deref().map(|text| serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text))));
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;

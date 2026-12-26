@@ -255,6 +255,9 @@ pub struct Experiment {
     /// The executor's handle of the training process (executor::Handle as JSON); before it existed, `pid` and
     /// `started` stand for it
     pub executor_state: Option<serde_json::Value>,
+    /// The adapter it started with (JSON), read through `App::adapter_of`; None before its first start
+    #[serde(skip)]
+    pub adapter: Option<String>,
 }
 
 impl Experiment {
@@ -290,7 +293,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage";
+    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage, adapter";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -332,6 +335,7 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         executor_state: row.get::<_, Option<String>>(27)?.and_then(|t| serde_json::from_str(&t).ok()),
         stop_requested_at: row.get(28)?,
         stop_stage: row.get::<_, i64>(29)?.clamp(0, 2) as u8,
+        adapter: row.get(30)?,
     })
 }
 
@@ -529,6 +533,10 @@ impl Db {
         // Requested stop stage (0 adapter signal, 1 SIGTERM, 2 SIGKILL): survives restarts without shifting timestamps
         if !self.has_column("experiments", "stop_stage")? {
             self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN stop_stage INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // The adapter an experiment started with; runs of before get the manifest's (`pin_adapters`)
+        if !self.has_column("experiments", "adapter")? {
+            self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN adapter TEXT;")?;
         }
         // Detached jobs (jobs/): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {
@@ -775,6 +783,13 @@ impl Db {
             params![id, group, source, metrics_db, now()],
         )?;
         Ok(id)
+    }
+
+    /// Give the runs that started before their adapter was stored with them this one; how many there were
+    pub fn pin_adapters(&self, adapter: &str) -> Result<usize> {
+        let sql = "UPDATE experiments SET adapter = ? WHERE adapter IS NULL AND kind = 'managed' \
+                   AND (started IS NOT NULL OR status = 'preparing')";
+        Ok(self.conn.execute(sql, [adapter])?)
     }
 
     pub fn set_status(&self, name: &str, status: Status) -> Result<()> {
@@ -1271,7 +1286,7 @@ mod tests {
     /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
     /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
     /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts, host transfers (a03266f), host
-    /// slots (8443bf3), host kinds
+    /// slots (8443bf3), host kinds, the stored adapter
     #[test]
     fn every_older_schema_migrates() {
         const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
@@ -1291,6 +1306,8 @@ mod tests {
             ALTER TABLE hosts ADD COLUMN idle_poll_hours REAL; ALTER TABLE hosts ADD COLUMN shutdown_cmd TEXT;";
         const SLOTS: &str = "ALTER TABLE hosts ADD COLUMN slots INTEGER NOT NULL DEFAULT 1;
             ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;";
+        const KINDS: &str = "ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh'; ALTER TABLE hosts ADD COLUMN colab_session TEXT;
+            ALTER TABLE hosts ADD COLUMN colab_gpu TEXT; ALTER TABLE hosts ADD COLUMN stream_cache TEXT;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
@@ -1300,6 +1317,7 @@ mod tests {
             ("before host transfers", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS]),
             ("before host slots", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS]),
             ("before host kinds", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS]),
+            ("before the stored adapter", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1338,6 +1356,12 @@ mod tests {
             assert!(hosts.iter().all(|h| (h.1, h.2) == (1, true)), "{stage}: {hosts:?}");
             // ... and is an ssh host without data settings
             assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default()), "{stage}");
+            // A run of before gets the adapter of the upgrade, once; what has not started and what is imported gets none
+            db.insert_managed("g/draft", "c.yaml", "", None, "main", "exp/g/draft", "/w", "/r", &serde_json::json!({})).unwrap();
+            db.conn.execute("INSERT INTO experiments (name, kind, status, created, started) VALUES ('g/tb', 'imported', 'imported', 1, 1)", []).unwrap();
+            db.conn.execute("UPDATE experiments SET started = 1 WHERE name = 'g/run'", []).unwrap();
+            assert_eq!((e.adapter, db.pin_adapters("then").unwrap(), db.pin_adapters("later").unwrap()), (None, 1, 0), "{stage}");
+            assert_eq!(db.must_get("g/run").unwrap().adapter.as_deref(), Some("then"), "{stage}");
             drop(db);
             Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
         }

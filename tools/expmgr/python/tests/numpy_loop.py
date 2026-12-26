@@ -2,9 +2,9 @@
 A training without torch, run by expmgr's `argv` adapter (tests/lifecycle.rs, `argv_adapter_runs_a_numpy_loop`): a
 numpy loop that logs through the framework-free store and checkpoints into step directories, each complete once its
 `COMMITTED` marker exists (like Orbax). On SIGTERM (the adapter's stop signal) it checkpoints and exits; `--resume-step`
-continues from a checkpoint.
+continues from a checkpoint, `--check` only checks the config (the adapter's `validate`).
 
-    python loop.py --config <config: JSON> [--resume-step N]
+    python loop.py --config <config: JSON> [--resume-step N | --check]
 """
 
 import argparse
@@ -34,11 +34,15 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--resume-step", type=int)
+    parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     from expmgr.store import MetricsStore  # pylint: disable=import-outside-toplevel  # after the frameworks are blocked
 
     with open(args.config, encoding="utf-8") as fp:
         config = json.load(fp)
+    if args.check:
+        float(config["lr"])  # the error of an invalid one is the reason
+        return 0
     run_dir = os.environ["EXPMGR_RUN_DIR"]
     store = MetricsStore(os.path.join(run_dir, "metrics.db"), flush_secs=0)
     stop = []

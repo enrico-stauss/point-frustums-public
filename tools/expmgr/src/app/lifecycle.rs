@@ -138,8 +138,7 @@ impl App {
         let run_dir = e.run_path()?;
         std::fs::create_dir_all(&run_dir)?;
         // A resume continues the checkpoint with the code it was trained with: refuse if the worktree changed since
-        let resuming = e.options.get("resume_from").is_some() || e.options.get("recover").is_some();
-        if let (true, Some(previous)) = (resuming, e.snapshot_commit.as_deref()) {
+        if let (true, Some(previous)) = (super::recovery::resumes(&e.options), e.snapshot_commit.as_deref()) {
             let now_tree = git::worktree_tree(&worktree).await?;
             let run_tree = git::git_ok(&worktree, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
             ensure!(
@@ -251,7 +250,7 @@ impl App {
         // Detached (see LocalExecutor): the training survives the server, however the server is stopped, and is
         // adopted by the next one
         let log = run_log(run_dir);
-        let adapter = &self.manifest().adapter;
+        let adapter = self.adapter_of(e)?;
         let mut vars = self.adapter_vars(worktree);
         vars.insert("config".into(), self.config_path(e)?.display().to_string());
         vars.insert("run_dir".into(), run_dir.display().to_string());
@@ -289,7 +288,7 @@ impl App {
             uv_groups: self.manifest().train.uv_groups.clone(),
             build,
             resume: resume.map(Path::to_path_buf),
-            stream: adapter.stream.clone(),
+            stream: adapter.stream,
         })
     }
 
@@ -312,7 +311,13 @@ impl App {
         if self.stop_sent.lock().unwrap().get(&e.name).is_some_and(|&sent| sent >= stage) {
             return;
         }
-        let signal = [self.manifest().adapter.stop_signal.signal(), Signal::Term, Signal::Kill][stage];
+        let signal = match (stage, self.adapter_of(e)) {
+            (0, Ok(adapter)) => adapter.stop_signal.signal(),
+            // The later stages need no adapter: they follow by age
+            (0, Err(err)) => return tracing::error!("stop: {err:#}"),
+            (1, _) => Signal::Term,
+            _ => Signal::Kill,
+        };
         if stage > 0 {
             tracing::warn!("{}: still running {age:.0} s after the stop, sending signal {signal}", e.name);
         }
@@ -404,7 +409,6 @@ impl App {
     }
 
     pub fn stop(self: &Arc<Self>, name: &str) -> Result<String> {
-        let stop_signal = self.manifest().adapter.stop_signal;
         let (msg, wake) = {
             let db = self.db();
             let e = db.must_get(name)?;
@@ -437,7 +441,7 @@ impl App {
                         let label = if next == 1 { "SIGTERM" } else { "SIGKILL" };
                         (next, at, format!("stopping ({label})"))
                     } else {
-                        (0, t, format!("stopping (SIG{:?})", stop_signal))
+                        (0, t, format!("stopping (SIG{:?})", self.adapter_of(&e)?.stop_signal))
                     };
                     db.update(
                         name,
@@ -493,6 +497,7 @@ impl App {
                 ("error", null()),
                 ("snapshot_commit", null()),
                 ("executor_state", null()),
+                ("adapter", null()),
                 ("stop_requested", 0.into()),
                 ("stop_requested_at", null()),
                 ("stop_stage", 0.into()),
@@ -515,13 +520,13 @@ impl App {
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
-        let adapter = &self.manifest().adapter;
+        let adapter = self.adapter_of(&e)?;
         let moved = on.filter(|o| *o != e.executor);
         if let Some(o) = moved {
             ensure!(self.executors.get(o)?.runs_here(), "{name}: a pulled checkpoint resumes on this machine only (--on local)");
         }
         let newest = match moved {
-            Some(_) => Ok(adapter.checkpoints.newest(self.local_entries(&e).await)),
+            Some(_) => Ok(adapter.checkpoints.newest(self.local_entries(&e, &adapter.checkpoints).await)),
             None => self.newest_to_resume(&e).await,
         };
         let newest = newest.with_context(|| format!("{name}: its checkpoints; to resume here from a pulled one: `expmgr resume {name} --on local`"))?;

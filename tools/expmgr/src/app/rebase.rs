@@ -38,6 +38,8 @@ fn rebase_log(r: &Value) -> String {
         out += &format!("the config is invalid on the new base (status now {}):\n{}\n", r["status"].as_str().unwrap_or(""), r["validation"]["log"].as_str().unwrap_or(""));
     } else if r["validation"]["valid"] == true {
         out += "the config is valid on the new base\n";
+    } else if let Some(log) = r["validation"]["log"].as_str() {
+        out += &format!("the config on the new base: {log}\n");
     }
     out
 }
@@ -232,10 +234,10 @@ impl App {
         };
 
         let (valid, log) = self.validate(name).await?;
-        if !valid && self.get(name)?.status == Status::Queued {
+        if valid == Some(false) && self.get(name)?.status == Status::Queued {
             self.db().update(name, &[("status", s("draft")), ("queue_pos", null()), ("error", s(log.clone()))])?;
         }
-        report["validation"] = if valid { json!({"valid": true}) } else { json!({"valid": false, "log": log}) };
+        report["validation"] = if valid == Some(true) { json!({"valid": true}) } else { json!({"valid": valid, "log": log}) };
         report["status"] = json!(self.get(name)?.status.as_str());
         Ok(report)
     }
@@ -276,6 +278,6 @@ impl App {
 
     /// The base config resolved by the code in `worktree` (as at creation)
     async fn resolve_defaults(&self, worktree: &Path) -> Result<String> {
-        Ok(self.resolve_config(worktree, true, &[]).await?.check("resolving the base config")?.stdout)
+        Ok(self.resolve_config(worktree, &[]).await?.check("resolving the base config")?.stdout)
     }
 }

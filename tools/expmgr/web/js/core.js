@@ -45,6 +45,10 @@ export async function waitJob(id, onTick) {
   }
 }
 
+// Whether nothing checked the config of a validation (its `valid` is null): not the same as a valid one
+export const unchecked = (job) => job.result?.valid === null;
+export const queuedText = (name, job) => `${name} is queued${unchecked(job) ? " (its config was not checked)" : ""}`;
+
 export const now = () => Date.now() / 1000;
 export function dur(s) {
   if (s === null || s === undefined || !isFinite(s)) return "–";

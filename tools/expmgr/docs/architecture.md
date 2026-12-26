@@ -67,7 +67,7 @@ stateDiagram-v2
     creating --> draft: worktree, branch, config
     creating --> error: creation failed
     error --> queued: start after the config is fixed
-    draft --> queued: start (after validation)
+    draft --> queued: start (after validation, if the adapter has one)
     queued --> draft: unqueue, or config edited
     queued --> preparing: first in the queue with a free slot where it is placed, no lock, no outside training if local
     preparing --> running: snapshot commit, process spawned
@@ -101,7 +101,7 @@ effect, and startup (`recover`) finishes or undoes it:
 
 | Window | Intent recorded | At startup |
 |---|---|---|
-| launch: spawned, handle not stored | status `preparing`, `queued_at` | adopt the process by its log's waiter file, else back to `queued` |
+| launch: spawned, handle not stored | status `preparing`, `queued_at`, the `adapter` it runs by | adopt the process by its log's waiter file, else back to `queued` (its next fresh launch stores the adapter anew) |
 | stop: SIGINT sent, escalation pending | `stop_requested_at` | the tick sends SIGTERM / SIGKILL by the request's age |
 | stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
@@ -155,9 +155,9 @@ Decided ahead, not built yet:
 
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
   adapter-defined entries (a file or a directory, with a completeness marker and a step), the store writer imports no
-  framework, and a numpy loop runs, stops and resumes in the tests. Declared, not used yet: the multi-process
-  environment (members) and the hardware overlay, for the remote executor. A JAX setup (Flax/Optax, Orbax,
-  `jax.distributed`) must stay connectable by an adapter alone.
+  framework, and a numpy loop runs, stops and resumes in the tests. A run is read by the adapter stored at its start, not by
+  today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
+  (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
 - **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled
   by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted

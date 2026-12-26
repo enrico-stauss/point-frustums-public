@@ -637,6 +637,9 @@ impl ClientCommand {
                         println!("{}", job["log"].as_str().unwrap_or(""));
                         bail!("not started: the config is invalid");
                     }
+                    if job["result"]["valid"].is_null() {
+                        println!("{}", job["log"].as_str().unwrap_or(""));
+                    }
                     println!("queued");
                 } else {
                     print(&r);

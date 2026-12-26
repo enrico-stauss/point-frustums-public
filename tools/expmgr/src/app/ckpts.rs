@@ -53,7 +53,7 @@ impl App {
     }
 
     async fn list_checkpoints(&self, e: &Experiment) -> Result<Vec<Ckpt>> {
-        let rule = self.manifest().adapter.checkpoints.clone();
+        let rule = self.adapter_of(e)?.checkpoints;
         match self.run_of(e)? {
             Some((x, h)) => x.checkpoints(&h, &rule).await,
             None => {
@@ -100,10 +100,10 @@ impl App {
         self.cached_listing(&e.name)
     }
 
-    /// The newest complete checkpoint entry for a read (see `listing`)
+    /// The newest complete checkpoint entry for a read (see `listing`, whose error says why an adapter is not read)
     pub async fn newest_listed(self: &Arc<Self>, e: &Experiment) -> (Option<Ckpt>, Listing) {
         let l = self.listing(e).await;
-        (self.manifest().adapter.checkpoints.newest(l.entries.clone()), l)
+        (self.adapter_of(e).ok().and_then(|a| a.checkpoints.newest(l.entries.clone())), l)
     }
 
     /// Start a listing of the run unless one is in flight; the receiver turns true when it is done
@@ -126,7 +126,7 @@ impl App {
 
     /// The newest complete checkpoint entry of an experiment's run, listed afresh
     pub async fn newest_checkpoint(&self, e: &Experiment) -> Result<Option<Ckpt>> {
-        Ok(self.manifest().adapter.checkpoints.newest(self.checkpoints(e).await?))
+        Ok(self.adapter_of(e)?.checkpoints.newest(self.checkpoints(e).await?))
     }
 
     /// The checkpoint a resume continues on the run's executor: the newest there. A machine that lost the run directory
@@ -137,9 +137,10 @@ impl App {
             None => false,
         };
         let there = if gone { None } else { self.newest_checkpoint(e).await? };
+        let rule = self.adapter_of(e)?.checkpoints;
         match there {
             Some(c) => Ok(Some(c)),
-            None => Ok(self.manifest().adapter.checkpoints.newest(self.local_entries(e).await)),
+            None => Ok(rule.newest(self.local_entries(e, &rule).await)),
         }
     }
 
@@ -150,9 +151,10 @@ impl App {
     pub async fn fetch_checkpoint(&self, e: &Experiment, rel: &str) -> Result<PathBuf> {
         ensure_inside(rel).with_context(|| format!("the checkpoint {rel:?} of {}", e.name))?;
         let run_dir = e.run_path()?;
+        let rule = self.adapter_of(e)?.checkpoints;
         let listed = self.checkpoints(e).await;
         let there = listed.as_ref().is_ok_and(|l| l.iter().any(|c| c.rel == rel));
-        if !there && self.runs_elsewhere(e) && self.local_entries(e).await.iter().any(|c| c.rel == rel && c.complete) {
+        if !there && self.runs_elsewhere(e) && self.local_entries(e, &rule).await.iter().any(|c| c.rel == rel && c.complete) {
             return Ok(run_dir.join(rel));
         }
         let entry = listed?.into_iter().find(|c| c.rel == rel).with_context(|| {

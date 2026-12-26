@@ -174,7 +174,7 @@ pub fn expand(template: &str, vars: &Vars) -> Result<String> {
     Ok(out)
 }
 
-fn expand_all(templates: &[String], vars: &Vars) -> Result<Vec<String>> {
+pub(crate) fn expand_all(templates: &[String], vars: &Vars) -> Result<Vec<String>> {
     templates.iter().map(|t| expand(t, vars)).collect()
 }
 
@@ -408,9 +408,9 @@ impl App {
             None => None,
         };
         let config = t.config.as_ref().filter(|_| def.argv.iter().any(|a| a.contains("{config}")));
-        let mut stream = match config {
-            Some(c) => self.job_stream(c).await?,
-            None => None,
+        let mut stream = match (&t.experiment, config) {
+            (Some(e), Some(c)) => self.job_stream(e, c).await?,
+            _ => None,
         };
         let id = self.db().job_insert(experiment.as_deref(), &def.kind, def.slot.as_deref(), &def.executor, &params)?;
         let spec = (|| -> Result<JobSpec> {
