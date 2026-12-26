@@ -322,6 +322,10 @@ def main() -> int:
         pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
     if pc:
         pages += [("pointclouds", f"#/exp/{pc}/pointclouds"), ("code", f"#/exp/{pc}/code")]
+    # A run that trains without epochs next to one with them
+    by_steps = [e["name"] for e in experiments if e.get("summary") and e["progress"]["epoch"] is None][:1]
+    if by_steps:
+        pages += [("no-epochs", "#/compare?names=" + ",".join(with_metrics[:1] + by_steps))]
     # The Log tab of a preparation that goes on and of one that failed
     for status in ("preparing", "failed"):
         pages += [(f"log-{status}", f"#/exp/{e['name']}/log") for e in experiments if e["status"] == status][:1]
@@ -350,6 +354,13 @@ def main() -> int:
             if label == "running":
                 steps.append({"eval": RUNNING_VIEW % json.dumps(active)})
                 steps.append({"shot": os.path.join(out, f"{device}-running-added.png")})
+            if label == "no-epochs":
+                # What the charts are drawn over and how far the runs are, for the caller to check
+                steps.append(
+                    {
+                        "eval": "'without epochs: ' + [...document.querySelectorAll('#xaxis-note, .table-wrap td:nth-child(3)')].map((x) => x.innerText).join(' | ')"
+                    }
+                )
             if label == "compare-config":
                 # The keys that differ, for the caller to check
                 steps.append({"eval": "'config table: ' + document.querySelector('#c-side').innerText"})

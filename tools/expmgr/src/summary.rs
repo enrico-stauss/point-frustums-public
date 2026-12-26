@@ -1,6 +1,7 @@
 //! The key metrics of a run (the manifest's `[[summary]]`) and their comparison with the group's baseline. Two runs
 //! are compared at the last epoch both have a value for: their last values may be epochs apart, and steps are not
-//! comparable between runs with another batch size or dataset fraction.
+//! comparable between runs with another batch size or dataset fraction. Where one of them has no epochs, all they share
+//! are steps: the last one both have a value for.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -19,6 +20,12 @@ struct KeyMetric {
     n: usize,
     /// Epoch (0-based) -> the last value logged in it; empty for a run that logs no epochs
     by_epoch: BTreeMap<i64, f64>,
+    by_step: BTreeMap<i64, f64>,
+}
+
+/// The last key both have, with its two values
+fn last_common(a: &BTreeMap<i64, f64>, b: &BTreeMap<i64, f64>) -> Option<(i64, f64, f64)> {
+    a.iter().rev().find_map(|(at, value)| Some((*at, *value, *b.get(at)?)))
 }
 
 impl KeyMetric {
@@ -33,18 +40,22 @@ impl KeyMetric {
         };
         let epochs = metrics::epochs_of(conn, &def.tag)?;
         let by_epoch = points.iter().filter_map(|&(step, value)| Some((*epochs.get(&step)?, value))).collect();
-        Ok(Some(Self { last, best, n: points.len(), by_epoch }))
+        Ok(Some(Self { last, best, n: points.len(), by_epoch, by_step: points.into_iter().collect() }))
     }
 
-    /// `{epoch, value, baseline}` at the last common epoch, or `{reason}` without one
+    /// `{epoch, value, baseline}` at the last common epoch (`{step, ...}` if a run has no epochs), or `{reason}` without
+    /// one
     fn versus(&self, baseline: Option<&Self>) -> Value {
         let Some(baseline) = baseline else { return json!({"reason": "the baseline has no readable value of it"}) };
-        let common = self.by_epoch.iter().rev().find_map(|(epoch, v)| Some((epoch, v, baseline.by_epoch.get(epoch)?)));
+        let unit = if self.by_epoch.is_empty() || baseline.by_epoch.is_empty() { "step" } else { "epoch" };
+        let common = if unit == "step" {
+            last_common(&self.by_step, &baseline.by_step)
+        } else {
+            last_common(&self.by_epoch, &baseline.by_epoch)
+        };
         match common {
-            Some((epoch, value, base)) => json!({"epoch": epoch, "value": value, "baseline": base}),
-            None if self.by_epoch.is_empty() => json!({"reason": "this run logged no epochs"}),
-            None if baseline.by_epoch.is_empty() => json!({"reason": "the baseline logged no epochs"}),
-            None => json!({"reason": "there is no epoch in which both runs have a value"}),
+            Some((at, value, base)) => json!({unit: at, "value": value, "baseline": base}),
+            None => json!({"reason": format!("there is no {unit} in which both runs have a value")}),
         }
     }
 }
@@ -148,13 +159,22 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_epochs_is_compared_at_the_last_common_step() {
+        let plain = run(&[(9, None, 0.1), (19, None, 0.2), (25, None, f64::NAN), (30, None, 0.3)]);
+        assert_eq!(versus(&plain, &run(&[(19, None, 0.4), (25, None, 0.5)])), json!({"step": 19, "value": 0.2, "baseline": 0.4}));
+        // The other one has epochs, of 10 steps
+        let baseline = epochs(&[(0, 0.5), (1, 0.6), (3, 0.8)]);
+        assert_eq!(versus(&plain, &baseline), json!({"step": 19, "value": 0.2, "baseline": 0.6}));
+        assert_eq!(versus(&baseline, &plain), json!({"step": 19, "value": 0.6, "baseline": 0.2}));
+    }
+
+    #[test]
     fn without_a_common_epoch_the_reason_is_given() {
         let baseline = epochs(&[(4, 0.4)]);
-        let no_epochs = run(&[(49, None, 0.4)]);
+        let no_epochs = run(&[(48, None, 0.4)]);
         for (run, baseline, reason) in [
             (&epochs(&[(0, 0.1), (1, 0.2)]), &baseline, "there is no epoch in which both runs have a value"),
-            (&no_epochs, &baseline, "this run logged no epochs"),
-            (&baseline, &no_epochs, "the baseline logged no epochs"),
+            (&no_epochs, &baseline, "there is no step in which both runs have a value"),
             (&baseline, &epochs(&[]), "the baseline has no readable value of it"),
         ] {
             assert_eq!(versus(run, baseline), json!({"reason": reason}));

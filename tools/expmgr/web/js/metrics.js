@@ -1,7 +1,7 @@
 /* expmgr web UI: Metrics: chart groups, the per-experiment view settings, Compare-with controls, the Metrics tab */
 import { $, api, chartDefs, color, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { panel } from "./data.js";
-import { noteTimes, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
+import { drawnAxis, noteAxis, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
 
 /* Whether a pattern of the project's [[charts]] fits a name: `*` stands for one part of it, returned as a group */
 const fit = (pattern, name) => name.match(new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "([^/]+)")}$`));
@@ -134,13 +134,14 @@ export async function fillCharts(container, charts, names, st, instances, left) 
   const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
   const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}${st.x === "time" ? "&time=true" : ""}`);
   if (left() || !container.isConnected) return [];
-  noteTimes(st.x, data);
+  noteAxis(st.x, data);
+  const axis = drawnAxis(st.x, data);
   // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
   //   position; charts that are gone are removed at the end
   const oldCards = new Map([...container.querySelectorAll(".chart-card")].map((card) => [card.dataset.title, card]));
   const made = [];
   // Zoom and log scale of a chart are kept per page, run set and x axis (the charts are re-created on refresh)
-  const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${st.x}|${k}`;
+  const key = (k) => `${location.hash.split("?")[0]}|${names.join(",")}|${axis}|${k}`;
   // Cards are moved only if they are out of order: moving a node (e.g. under the pointer or with focus) can make the
   //   browser lose its scroll anchor and jump
   let pos = 0;
@@ -179,16 +180,16 @@ export async function fillCharts(container, charts, names, st, instances, left) 
       names.forEach((n) => {
         const d = data[n];
         if (!d) return;
-        const series = stackSeries(c, d, xPoint(d, st.x));
+        const series = stackSeries(c, d, xPoint(d, axis));
         if (!series.length) return;
         const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
-        chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, ...xOptions(st.x), stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${st.x}`) });
+        chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, ...xOptions(axis), stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${axis}`) });
       });
       continue;
     }
     if (c.kind === "counters") {
-      const shares = names.map((n) => (data[n] ? counterShares(c, data[n], xPoint(data[n], st.x)) : []));
-      const opts = { yFormat: pct, ...xOptions(st.x), robust: false, sync: key(`zoom|${st.x}`) };
+      const shares = names.map((n) => (data[n] ? counterShares(c, data[n], xPoint(data[n], axis)) : []));
+      const opts = { yFormat: pct, ...xOptions(axis), robust: false, sync: key(`zoom|${axis}`) };
       const show = (card, series) => {
         chartIn(card, { ...opts, ...logOf(`${c.key}|${card.dataset.title}`), series, stateKey: key(`${c.key}|${card.dataset.title}`) });
       };
@@ -215,7 +216,7 @@ export async function fillCharts(container, charts, names, st, instances, left) 
     names.forEach((n, ni) => {
       const d = data[n];
       if (!d) return;
-      const point = xPoint(d, st.x);
+      const point = xPoint(d, axis);
       for (const { tag, split } of c.tags) {
         const raw = d.series[tag];
         if (!raw || !raw.length) continue;
@@ -239,7 +240,7 @@ export async function fillCharts(container, charts, names, st, instances, left) 
     const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
     card.querySelector(".chart-title .sub")?.remove();
     if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
-    chartIn(card, { series, ...xOptions(st.x), robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${st.x}`) });
+    chartIn(card, { series, ...xOptions(axis), robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${axis}`) });
   }
   for (const card of oldCards.values()) {
     const i = instances.indexOf(card._chart);

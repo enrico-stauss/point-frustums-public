@@ -12,7 +12,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   onto its branch, so the branch records exactly what ran.
 - **Each group has a baseline** (one experiment, set on its page). The history shows the group's runs with their
   metric differences to it, taken at the last epoch both runs have a value for (`@ep`; of several values in an epoch
-  the last one counts), and the config viewer compares with it by default.
+  the last one counts; at the last common step, `@step`, if one of them trains without epochs), and the config viewer
+  compares with it by default.
 - **Nothing runs until Start.** Start checks the config (LightningCLI: `--print_config`) and appends the experiment
   to the queue; the queue can be reordered (drag, also on touch screens). One training runs at a time on this
   machine, and on each host as many as it has slots (see Trainings on a host).
@@ -49,7 +50,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   event import itself is not.
 - **Charts** (Metrics tab, Compare, Duel) are canvas line charts. In one with several curves, a click on a legend entry
   fades the others for 3 s and draws the clicked one on top; another entry takes over with its own 3 s.
-  The metric charts run over epochs (the default), steps or **time**: how long the run had trained, so that runs of
+  The metric charts run over epochs (the default; over steps, with a note, once a selected run trains without epochs),
+  steps or **time**: how long the run had trained, so that runs of
   different days lie on each other. It counts from the start of the first launch (the fit, after its imports); a resume
   goes on at the time of its checkpoint, so the pause, the new start-up and the steps that ran twice do not count. A run
   without recorded launches (imported from TensorBoard) counts from its first logged point with its pauses, and a note
@@ -784,7 +786,7 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, or `{reason}` without one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
@@ -849,7 +851,7 @@ All under `/api`, JSON unless noted:
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
 | GET | `/config-files` | the config files of the repository |
-| GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
+| GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, without_epochs, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
 | GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
 | GET | `/sessions` | paired devices and the CLI key |

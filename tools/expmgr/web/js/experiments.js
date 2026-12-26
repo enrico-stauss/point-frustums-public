@@ -87,6 +87,13 @@ export function recoveryBanner(sys, queue) {
 /* An active experiment, or an imported run whose process is alive */
 export const isRunning = (e) => (e.kind === "managed" ? ["preparing", "running", "stopping"].includes(e.status) : !!e.alive);
 
+/* How far a run is: its epochs ("3/12"), or its steps if it trains without epochs */
+const withoutEpochs = (p) => p.step != null && p.epoch == null && p.max_epochs == null;
+export function howFar(p) {
+  if (p?.epoch == null && p?.max_epochs == null) return p?.step == null ? "–" : `${p.step.toLocaleString()} steps`;
+  return `${p.epoch == null ? "–" : p.epoch + 1}/${p.max_epochs ?? "–"}`;
+}
+
 export function progressBlock(e) {
   const p = e.progress || {};
   const frac = p.fraction ?? 0;
@@ -109,7 +116,7 @@ export function progressBlock(e) {
       <div class="progress ${cls}"><div style="width:${(100 * Math.min(1, f)).toFixed(1)}%"></div></div></div>`).join("")}</div>
     <div class="stats">
       <div class="stat"><div class="v">${(frac * 100).toFixed(1)}%</div><div class="l">done</div></div>
-      <div class="stat"><div class="v">${epoch}</div><div class="l">epoch</div></div>
+      ${withoutEpochs(p) ? "" : `<div class="stat"><div class="v">${epoch}</div><div class="l">epoch</div></div>`}
       <div class="stat"><div class="v">${p.step ?? "–"}<span class="faint small">/${p.total_steps ?? "?"}</span></div><div class="l">step</div></div>
       <div class="stat"><div class="v">${p.s_per_step ? p.s_per_step.toFixed(2) : "–"}</div><div class="l">s / step</div></div>
       <div class="stat"><div class="v">${etaLeft !== null ? dur(etaLeft) : "–"}</div><div class="l">left${p.eta ? " · " + clock(p.eta) : ""}</div></div>
@@ -173,7 +180,7 @@ export function draftCard(e, hosts = []) {
       <button title="Delete the draft (asks first)" class="icon danger" data-act="delete" data-name="${esc(e.name)}" ${busy ? "disabled" : ""}>Delete</button></div></div>`;
 }
 
-const VERSUS_HINT = "@ep: the last epoch in which a run and the baseline both have a value; the difference is taken there (n/a: there is none). It is between single runs, so a small one may be noise.";
+const VERSUS_HINT = "@ep: the last epoch in which a run and the baseline both have a value (@step where one of them has no epochs); the difference is taken there (n/a: there is none). It is between single runs, so a small one may be noise.";
 
 /* The history per group: the baseline marked with a star, the metrics of the others with their difference to it */
 export function historyGroups(history, all, groups, state) {
@@ -203,12 +210,13 @@ export function historyGroups(history, all, groups, state) {
 export function delta(vs, def) {
   if (!vs) return "";
   if (vs.reason) return `<span class="delta" title="No difference to the baseline: ${esc(vs.reason)}">n/a</span>`;
-  const d = vs.value - vs.baseline, epoch = vs.epoch + 1;
+  const d = vs.value - vs.baseline;
+  const [at, unit, short] = vs.step === undefined ? [vs.epoch + 1, "Epoch", "ep"] : [vs.step, "Step", "step"];
   const same = Math.abs(d) < Math.pow(10, -def.digits) / 2;
   const better = def.better === "min" ? d < 0 : d > 0;
-  const title = `Epoch ${epoch}, the last with a value in both runs: ${num(vs.value, def.digits)}, baseline ${num(vs.baseline, def.digits)}`;
+  const title = `${unit} ${at}, the last with a value in both runs: ${num(vs.value, def.digits)}, baseline ${num(vs.baseline, def.digits)}`;
   const shown = same ? "±0" : (d > 0 ? "▲" : "▼") + Math.abs(d).toFixed(def.digits);
-  return `<span class="delta ${same ? "" : better ? "better" : "worse"}" title="${title}">${shown} <span class="faint">@ep ${epoch}</span></span>`;
+  return `<span class="delta ${same ? "" : better ? "better" : "worse"}" title="${title}">${shown} <span class="faint">@${short} ${at}</span></span>`;
 }
 
 export function historyTable(list, state, baseline) {
@@ -229,12 +237,12 @@ export function historyTable(list, state, baseline) {
   return `<div class="table-wrap"><table><thead><tr><th></th>${th("name", "Name")}<th>Status</th>${th("ended", "Ended")}${th("epochs", "Epochs", "n")}
     ${defs.map((d) => th("s:" + d.key, esc(summaryLabel(d)), "n")).join("")}</tr></thead><tbody>
     ${rows.map((e) => {
-      const s = e.summary || {}, p = e.progress || {};
+      const s = e.summary || {};
       const isBase = e.name === baseline;
       return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
         <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}</td>
-        <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || p.last_beat)}</td>
-        <td class="n">${p.epoch !== null && p.epoch !== undefined ? p.epoch + 1 : "–"}/${p.max_epochs ?? "–"}</td>
+        <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || e.progress?.last_beat)}</td>
+        <td class="n">${howFar(e.progress)}</td>
         ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${delta(s[m.key]?.vs_baseline, m)}</td>`).join("")}</tr>`;
     }).join("")}</tbody></table></div>`;
 }

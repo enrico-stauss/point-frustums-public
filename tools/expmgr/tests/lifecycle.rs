@@ -2337,6 +2337,9 @@ async fn web_pages_have_no_errors() {
     imported_run(&h, "cmp", "short", 10, &[(0, 0.15)]);
     imported_run(&h, "cmp", "long", 10, &[(0, 0.1), (1, 0.2), (2, 0.25), (3, 0.5)]);
     imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    // One without epochs, compared by step
+    let by_steps = imported_run(&h, "cmp", "by-steps", 10, &[(0, 0.1), (1, 0.4)]);
+    without_epochs(&h, &by_steps, 40);
     h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
@@ -2453,15 +2456,17 @@ async fn web_pages_have_no_errors() {
     assert_eq!(stdout.matches("time view: ok, note: ").count(), 4, "{stdout}");
     assert_eq!(stdout.matches(&format!("time view: ok, note: {note}")).count(), 2, "{stdout}");
     assert_eq!(stdout.matches("time view: kept").count(), 2, "{stdout}");
-    // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
-    // arrows are escaped)
+    // The history's differences to the baseline: at the epoch (or step) both runs have, which is shown (the line is
+    // JSON: the arrows are escaped)
     let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();
     assert_eq!(differences.len(), 2, "{stdout}");
     for l in differences {
-        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "n/a"] {
+        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "\\u25b20.2000 @step 19 better", "n/a"] {
             assert!(l.contains(shown), "{shown} missing: {l}");
         }
     }
+    let shown = format!("| 19 steps | Drawn over steps, trained without epochs: {by_steps}");
+    assert_eq!(stdout.matches(&shown).count(), 2, "{stdout}");
     // The environments: Compare names the run that differs from the first one and the one without a record, a run's page
     // its own, the difference to the baseline and what changed on a resume; package names are escaped
     for (page, shown) in [
