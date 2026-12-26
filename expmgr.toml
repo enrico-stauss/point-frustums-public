@@ -341,7 +341,7 @@ type = "enum"
 choices = ["val", "train"]
 default = "val"
 
-# The object ledger of the Duel (schema expmgr.ledger/2) into <run dir>/ledgers/, one at a time next to a training
+# The object ledger of the Duel (schema expmgr.ledger/3) into <run dir>/ledgers/, one at a time next to a training
 [[jobs]]
 kind = "ledger"
 title = "Build an object ledger"
