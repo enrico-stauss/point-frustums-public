@@ -87,6 +87,7 @@ ENTRY = {"id": "toy/files", "splits": {"train": "sha256:00"}}
         ([{"id": "toy/files"}], r"splits is \{split: fingerprint\}"),
         ([{**ENTRY, "splits": {"train": "00"}}], 'fingerprints like "sha256:<hex>"'),
         ([{**ENTRY, "weight": 0}], "weight is a number above 0, not 0"),
+        ([{**ENTRY, "weight": True}], "weight is a number above 0, not True"),
         ([{**ENTRY, "chunks": {"val": []}}], "chunks is"),
         ([ENTRY, {**ENTRY, "weight": 0.5}], "some entries have a weight and some have none"),
     ],
@@ -115,8 +116,9 @@ def test_the_fingerprint_of_files_is_their_content(tmp_path):
     assert files_fingerprint(str(tmp_path / "a"), ["train.txt", "label_2/0.txt"]) != fingerprint
     with pytest.raises(FileNotFoundError, match="label_2/2.txt is missing below the dataset's root"):
         files_fingerprint(str(tmp_path / "a"), ["label_2/2.txt"])
-    with pytest.raises(ValueError, match="is not below the dataset's root"):
-        files_fingerprint(str(tmp_path / "a"), [str(tmp_path / "b" / "copy" / "train.txt")])
+    for outside in (str(tmp_path / "b" / "copy" / "train.txt"), ".."):
+        with pytest.raises(ValueError, match="is not below the dataset's root"):
+            files_fingerprint(str(tmp_path / "a"), [outside])
     with pytest.raises(ValueError, match="no files given"):
         files_fingerprint(str(tmp_path / "a"), [])
 

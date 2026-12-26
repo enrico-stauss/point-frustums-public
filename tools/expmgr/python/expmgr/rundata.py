@@ -83,7 +83,7 @@ def _entry(i: int, given: Any, n: int) -> dict:
         f'splits is {{split: fingerprint}} with fingerprints like "sha256:<hex>", not {splits!r}',
     )
     check(
-        weight is None or (isinstance(weight, Real) and 0 < weight < float("inf")),
+        weight is None or (isinstance(weight, Real) and not isinstance(weight, bool) and 0 < weight < float("inf")),
         f"weight is a number above 0, not {weight!r}",
     )
     check(
@@ -114,7 +114,7 @@ def files_fingerprint(root: str, files: Iterable[str]) -> str:
     for file in files:
         path = os.path.join(root, file)
         name = PurePath(os.path.relpath(path, root)).as_posix()
-        if name.startswith("../"):
+        if name == ".." or name.startswith("../"):
             raise ValueError(f"files_fingerprint: {file} is not below the dataset's root {root}")
         digest = hashlib.sha256()
         try:
