@@ -394,7 +394,7 @@ def test_rope_depends_on_the_relative_positions_within_a_frustum_only(max_points
 
 
 def test_rope_needs_enough_channels_per_head():
-    with pytest.raises(AssertionError, match="rotary encoding needs 10 channels per head, there are 4"):
+    with pytest.raises(AssertionError, match="rope needs 10 channels per head, there are 4"):
         make_rope_tfe(n_heads=4, rope=[*ROPE, {"axis": "lateral", "wavelengths": [0.5]}])
 
 
@@ -451,7 +451,7 @@ def test_frustum_encoder_rope_positions_and_backward():
     y = radial * torch.sin(center) + lateral * torch.cos(center)
     pc = torch.zeros(3, 8)
     pc[:, 0], pc[:, 1], pc[:, 4], pc[:, 7] = x, y, torch.tensor([0.0, 0.2, 0.4]), azimuth
-    positions = encoder.rope_positions(pc, i_frustum)
+    positions = encoder.rope_positions(pc, i_frustum, encoder.transformer_frustum_encoder_config.rope)
     torch.testing.assert_close(positions, torch.stack([radial, lateral, torch.tensor([0.0, 0.1, 0.2])], 1))
 
     batch = []

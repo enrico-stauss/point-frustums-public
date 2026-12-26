@@ -230,7 +230,8 @@ def nms(
 _SEGMENT_ATTENTION_HEADER = "segment_attention/segment_attention_utils.h"
 
 # One thread per (head, point) row, see csrc/segment_attention/segment_attention_utils.h. The rows are ordered
-# head-major, so the threads of a SIMD group mostly belong to the same segment and read the same keys.
+# head-major, so the threads of a SIMD group mostly belong to the same segment and read the same keys. The runs of
+# segment s start at runs + s * run_stride, see _segment_runs.
 _SEGMENT_ATTENTION_KERNELS = """
 #line 1 "metal.py:_SEGMENT_ATTENTION_KERNELS"
 kernel void segment_attention_forward(
@@ -238,7 +239,7 @@ kernel void segment_attention_forward(
     device const float* k [[buffer(1)]],             // (N, H, D)
     device const float* v [[buffer(2)]],             // (N, H, D)
     device const long* segment_ids [[buffer(3)]],    // (N,)
-    device const long* cu_seqlens [[buffer(4)]],     // (S + 1,)
+    device const long* runs [[buffer(4)]],           // (S, run_stride)
     device float* out [[buffer(5)]],                 // (N, H, D)
     device float* lse [[buffer(6)]],                 // (N, H)
     constant long& N [[buffer(7)]],
@@ -246,13 +247,15 @@ kernel void segment_attention_forward(
     constant float& scale [[buffer(9)]],
     constant float& p_drop [[buffer(10)]],
     constant long& seed [[buffer(11)]],
+    constant long& run_stride [[buffer(12)]],
+    constant long& n_runs [[buffer(13)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
   }
   const long h = row / N, i = row % N;
   const long s = segment_ids[i];
-  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, cu_seqlens[s], cu_seqlens[s + 1], H, scale, p_drop,
+  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, runs + s * run_stride, n_runs, H, scale, p_drop,
                                           static_cast<uint>(seed));
 }
 
@@ -264,21 +267,23 @@ kernel void segment_attention_backward_query(
     device const float* lse [[buffer(4)]],
     device const float* delta [[buffer(5)]],
     device const long* segment_ids [[buffer(6)]],
-    device const long* cu_seqlens [[buffer(7)]],
+    device const long* runs [[buffer(7)]],
     device float* grad_q [[buffer(8)]],
     constant long& N [[buffer(9)]],
     constant long& H [[buffer(10)]],
     constant float& scale [[buffer(11)]],
     constant float& p_drop [[buffer(12)]],
     constant long& seed [[buffer(13)]],
+    constant long& run_stride [[buffer(14)]],
+    constant long& n_runs [[buffer(15)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
   }
   const long h = row / N, i = row % N;
   const long s = segment_ids[i];
-  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, cu_seqlens[s],
-                                                cu_seqlens[s + 1], H, scale, p_drop, static_cast<uint>(seed));
+  segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, runs + s * run_stride,
+                                                n_runs, H, scale, p_drop, static_cast<uint>(seed));
 }
 
 kernel void segment_attention_backward_key_value(
@@ -289,7 +294,7 @@ kernel void segment_attention_backward_key_value(
     device const float* lse [[buffer(4)]],
     device const float* delta [[buffer(5)]],
     device const long* segment_ids [[buffer(6)]],
-    device const long* cu_seqlens [[buffer(7)]],
+    device const long* runs [[buffer(7)]],
     device float* grad_k [[buffer(8)]],
     device float* grad_v [[buffer(9)]],
     constant long& N [[buffer(10)]],
@@ -297,6 +302,8 @@ kernel void segment_attention_backward_key_value(
     constant float& scale [[buffer(12)]],
     constant float& p_drop [[buffer(13)]],
     constant long& seed [[buffer(14)]],
+    constant long& run_stride [[buffer(15)]],
+    constant long& n_runs [[buffer(16)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
@@ -304,7 +311,7 @@ kernel void segment_attention_backward_key_value(
   const long h = row / N, j = row % N;
   const long s = segment_ids[j];
   segment_attention::BackwardKeyValueRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_k, grad_v, j, h,
-                                                   cu_seqlens[s], cu_seqlens[s + 1], H, scale, p_drop,
+                                                   runs + s * run_stride, n_runs, H, scale, p_drop,
                                                    static_cast<uint>(seed));
 }
 """
@@ -325,6 +332,7 @@ def _check_segment_attention_inputs(
     segment_ids: torch.Tensor,
     cu_seqlens: torch.Tensor,
     dropout_p: float,
+    runs: torch.Tensor | None,
 ) -> None:
     if q.dim() != 3 or q.shape != k.shape or q.shape != v.shape:
         raise ValueError(f"q, k, v must have the same 3D shape (N, H, D), got {q.shape}, {k.shape}, {v.shape}")
@@ -346,10 +354,31 @@ def _check_segment_attention_inputs(
             f"cu_seqlens must be a non-empty 1D int64 MPS tensor, got "
             f"{cu_seqlens.dtype} {cu_seqlens.device} {cu_seqlens.shape}"
         )
+    if runs is not None and (
+        runs.device.type != "mps"
+        or runs.dtype != torch.int64
+        or runs.dim() != 3
+        or runs.shape[0] != cu_seqlens.shape[0] - 1
+        or runs.shape[2] != 2
+    ):
+        raise ValueError(
+            f"runs must be an int64 MPS tensor of shape ({cu_seqlens.shape[0] - 1}, R, 2), got "
+            f"{runs.dtype} {runs.device} {runs.shape}"
+        )
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError(f"dropout_p must be in [0, 1), got {dropout_p}")
     if q.shape[2] not in _VALID_HEAD_DIMS:
         raise ValueError(f"Head dimension must be one of {_VALID_HEAD_DIMS}, got {q.shape[2]}")
+
+
+def _segment_runs(cu_seqlens: torch.Tensor, runs: torch.Tensor | None) -> tuple[torch.Tensor, int, int]:
+    """
+    The buffer with the runs of each segment, its stride and the number of runs. Without a table, these are the pairs of
+    adjacent elements of cu_seqlens (a stride of 1), so each segment attends to itself.
+    """
+    if runs is None:
+        return cu_seqlens.contiguous(), 1, 1
+    return runs.contiguous(), 2 * runs.shape[1], runs.shape[1]
 
 
 def segment_attention_forward(
@@ -361,17 +390,21 @@ def segment_attention_forward(
     scale: float,
     dropout_p: float,
     seed: int,
+    runs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Equivalent to torch.ops.point_frustums.segment_attention_forward, returns out (N, H, D) and lse (N, H)."""
-    _check_segment_attention_inputs(q, k, v, segment_ids, cu_seqlens, dropout_p)
+    _check_segment_attention_inputs(q, k, v, segment_ids, cu_seqlens, dropout_p, runs)
     n, h, d = q.shape
     out = torch.empty_like(q)
     lse = torch.empty((n, h), dtype=q.dtype, device=q.device)
     if n > 0 and h > 0:
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-        segment_ids, cu_seqlens = segment_ids.contiguous(), cu_seqlens.contiguous()
+        segment_ids = segment_ids.contiguous()
+        runs, run_stride, n_runs = _segment_runs(cu_seqlens, runs)
         _segment_attention_library(d).segment_attention_forward(
-            q, k, v, segment_ids, cu_seqlens, out, lse, n, h, float(scale), float(dropout_p), int(seed), threads=n * h
+            *(q, k, v, segment_ids, runs, out, lse),
+            *(n, h, float(scale), float(dropout_p), int(seed), run_stride, n_runs),
+            threads=n * h,
         )
     return out, lse
 
@@ -388,9 +421,10 @@ def segment_attention_backward(  # pylint: disable=too-many-arguments
     scale: float,
     dropout_p: float,
     seed: int,
+    runs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Equivalent to torch.ops.point_frustums.segment_attention_backward, returns grad_q, grad_k, grad_v."""
-    _check_segment_attention_inputs(q, k, v, segment_ids, cu_seqlens, dropout_p)
+    _check_segment_attention_inputs(q, k, v, segment_ids, cu_seqlens, dropout_p, runs)
     n, h, d = q.shape
     for name, t in (("grad_out", grad_out), ("out", out)):
         if t.device.type != "mps" or t.dtype != torch.float32 or t.shape != q.shape:
@@ -404,11 +438,12 @@ def segment_attention_backward(  # pylint: disable=too-many-arguments
     grad_q, grad_k, grad_v = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     if n > 0 and h > 0:
         grad_out, q, k, v, out, lse = (t.contiguous() for t in (grad_out, q, k, v, out, lse))
-        segment_ids, cu_seqlens = segment_ids.contiguous(), cu_seqlens.contiguous()
+        segment_ids = segment_ids.contiguous()
+        runs, run_stride, n_runs = _segment_runs(cu_seqlens, runs)
         delta = (grad_out * out).sum(-1).contiguous()
         lib = _segment_attention_library(d)
-        args = (grad_out, q, k, v, lse, delta, segment_ids, cu_seqlens)
-        hyper = (n, h, float(scale), float(dropout_p), int(seed))
+        args = (grad_out, q, k, v, lse, delta, segment_ids, runs)
+        hyper = (n, h, float(scale), float(dropout_p), int(seed), run_stride, n_runs)
         lib.segment_attention_backward_query(*args, grad_q, *hyper, threads=n * h)
         lib.segment_attention_backward_key_value(*args, grad_k, grad_v, *hyper, threads=n * h)
     return grad_q, grad_k, grad_v
