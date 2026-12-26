@@ -65,7 +65,12 @@ impl App {
                 if !self.adopt_launch(&e).await? {
                     if !self.stop_before_spawn(&e.name)? {
                         self.note_preparation(&e, "interrupted: the server went down; the experiment is queued again");
-                        self.db().set_status(&e.name, Status::Queued)?;
+                        let mut fields = vec![("status", s("queued"))];
+                        // No run started by the stored adapter; one that is to be resumed keeps its own
+                        if !super::recovery::resumes(&e.options) {
+                            fields.push(("adapter", null()));
+                        }
+                        self.db().update(&e.name, &fields)?;
                     }
                     continue;
                 }

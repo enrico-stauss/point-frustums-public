@@ -119,8 +119,8 @@ fn a_run_keeps_the_adapter_it_started_with() {
 }
 
 /// The server goes down between storing the adapter and storing the process, and the manifest changes before the next
-/// one starts: a training that was spawned is adopted with the adapter it runs by; one that was not is queued again, and
-/// starts by the new adapter, which is then the stored one
+/// one starts: a training that was spawned is adopted with the adapter it runs by; one that was not is queued again and
+/// follows the manifest until it starts by the new adapter, unless it was to go on with a run, which keeps its adapter
 #[test]
 fn a_launch_cut_short_by_a_restart_ends_with_the_adapter_it_runs_by() {
     let repo = numpy_project();
@@ -129,6 +129,7 @@ fn a_launch_cut_short_by_a_restart_ends_with_the_adapter_it_runs_by() {
     rt1.block_on(async {
         create(&h, "spawned").await;
         create(&h, "unspawned").await;
+        create(&h, "resuming").await;
         train(&h, "spawned").await;
     });
     let (db_path, e) = (h.app.settings.db_path(), h.app.get("n/spawned").unwrap());
@@ -140,7 +141,11 @@ fn a_launch_cut_short_by_a_restart_ends_with_the_adapter_it_runs_by() {
         let preparing = || ("status", "preparing".to_string().into());
         let null = || rusqlite::types::Value::Null;
         db.update("n/spawned", &[preparing(), ("executor_state", null()), ("started", null())]).unwrap();
-        db.update("n/unspawned", &[preparing(), ("adapter", e.adapter.unwrap().into()), ("queued_at", expmgr::db::now().into())]).unwrap();
+        let unspawned = || [preparing(), ("adapter", e.adapter.clone().unwrap().into()), ("queued_at", expmgr::db::now().into())];
+        db.update("n/unspawned", &unspawned()).unwrap();
+        db.update("n/resuming", &unspawned()).unwrap();
+        db.update("n/resuming", &[("options", json!({"resume_from": "ckpt/step_10"}).to_string().into())]).unwrap();
+        db.set_state(expmgr::app::QUEUE_HOLD, Some(&json!({"reason": "user", "experiments": []}))).unwrap();
     }
     std::fs::write(repo.path().join("expmgr.toml"), other_manifest()).unwrap();
 
@@ -150,6 +155,12 @@ fn a_launch_cut_short_by_a_restart_ends_with_the_adapter_it_runs_by() {
         h.wait_status("n/spawned", &["running"], 30).await;
         assert_eq!(signal_of(&h, "spawned").await, "TERM");
         stopped_by_its_own_signal(&h, "spawned").await;
+        for (name, signal) in [("unspawned", Value::Null), ("resuming", json!("TERM"))] {
+            assert_eq!(h.get(&format!("/api/experiments/n/{name}")).await["status"], "queued", "{name}");
+            assert_eq!(signal_of(&h, name).await, signal, "{name}");
+        }
+        h.send(Method::POST, "/api/experiments/n/resuming/stop", json!({})).await;
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
         h.wait_status("n/unspawned", &["finished"], 60).await;
         assert_eq!(signal_of(&h, "unspawned").await, "HUP");
         let log = h.get("/api/experiments/n/unspawned/log").await;

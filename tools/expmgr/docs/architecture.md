@@ -101,7 +101,7 @@ effect, and startup (`recover`) finishes or undoes it:
 
 | Window | Intent recorded | At startup |
 |---|---|---|
-| launch: spawned, handle not stored | status `preparing`, `queued_at`, the `adapter` it runs by | adopt the process by its log's waiter file, else back to `queued` (its next fresh launch stores the adapter anew) |
+| launch: spawned, handle not stored | status `preparing`, `queued_at`, the `adapter` it runs by | adopt the process by its log's waiter file, else back to `queued`, without the `adapter` unless it is to resume a run |
 | stop: SIGINT sent, escalation pending | `stop_requested_at` | the tick sends SIGTERM / SIGKILL by the request's age |
 | stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
