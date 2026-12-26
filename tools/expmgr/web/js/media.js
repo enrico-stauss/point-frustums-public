@@ -19,6 +19,7 @@ export async function loadFrame(name, id) {
 }
 
 export async function pointcloudsTab(el, e) {
+  const left = leftPage();
   const list = await api(`/experiments/${ep(e.name)}/pointclouds`);
   const byTag = new Map();
   for (const f of list) { if (!byTag.has(f.tag)) byTag.set(f.tag, []); byTag.get(f.tag).push(f); }
@@ -29,6 +30,7 @@ export async function pointcloudsTab(el, e) {
     loadView(e.name),
     api("/job-kinds").catch(() => []),
   ]);
+  if (left()) return;
   // The display settings (view settings "pc"; the viewer's defaults for what is missing or invalid)
   const PC = { mode: 1, channel: 0, size: 2, gt: true, det: true, velocity: true, minScore: 0.3 };
   const pcSaved = vs.pc && typeof vs.pc === "object" ? vs.pc : {};
@@ -103,6 +105,7 @@ export async function pointcloudsTab(el, e) {
     $("#pc-step-label").textContent = `step ${f.step}${f.epoch !== null ? " · epoch " + (f.epoch + 1) : ""} · ${frames.indexOf(f) + 1}/${frames.length}`;
     ov.textContent = "loading…";
     frame = await loadFrame(e.name, f.id);
+    if (left()) return;
     viewer.setFrame(frame);
     cams.set({ cameras: frame.meta.cameras || [], boxes: frame.boxes, points: frame.points, meta: frame.meta }, { ...viewer.settings });
     colorOptions(frame.meta);
@@ -181,6 +184,7 @@ export async function pointcloudsTab(el, e) {
    image of that sample it takes the closest in progress of the same image kind and says "other sample" in the
    caption. An image is loaded before it replaces the current one. */
 export async function imagesTab(el, e) {
+  const left = leftPage();
   const sortImages = (l) => l.sort((a, b) => a.step - b.step || a.tag.localeCompare(b.tag) || a.id - b.id);
   const load = async (name) => sortImages(await api(`/experiments/${ep(name)}/images`));
   const kindOf = (i) => i.tag.split(":")[0];
@@ -188,6 +192,7 @@ export async function imagesTab(el, e) {
   let list = await load(e.name);
   if (!list.length) { el.innerHTML = `<div class="empty">No images.</div>`; return; }
   const [allList, groups] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
+  if (left()) return;
   const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
   const selected = comparedWith(e.name).filter((n) => all.some((x) => x.name === n));
@@ -271,6 +276,7 @@ export async function imagesTab(el, e) {
       try { l = await load(name); } catch (err) { /* no images */ }
       return { name, group: x?.group, list: l, spe: x?.progress?.steps_per_epoch };
     }));
+    if (left()) return;
     panels.length = 1;
     panels.push(...loaded);
     layout();
@@ -291,11 +297,12 @@ export async function imagesTab(el, e) {
   onCleanup(() => document.removeEventListener("keydown", key));
   if (selected.length) await compareWith(selected);
   else { layout(); select(false); }
+  if (left()) return;
   // Running experiments get new images (any panel); the slider follows them while it is at the newest image
   every(60000, async () => {
     if (!e.alive && !panels.slice(1).some((p) => all.find((o) => o.name === p.name)?.alive)) return;
     const fresh = await Promise.all(panels.map((p) => load(p.name).catch(() => p.list)));
-    if (fresh.every((l, k) => l.length === panels[k].list.length)) return;
+    if (left() || fresh.every((l, k) => l.length === panels[k].list.length)) return;
     fresh.forEach((l, k) => (panels[k].list = l));
     list = panels[0].list;
     fill();
@@ -342,6 +349,7 @@ export async function logTab(el, e) {
   el.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => { chosen = true; show(b.dataset.f); }));
   $("#more").onclick = () => { bytes *= 4; load(); };
   await load();
+  if (left()) return;
   pre.scrollTop = pre.scrollHeight;
   every(4000, () => { if ($("#follow").checked) load(); });
 }

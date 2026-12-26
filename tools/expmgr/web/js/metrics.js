@@ -1,5 +1,5 @@
 /* expmgr web UI: Metrics: chart groups, the per-experiment view settings, Compare-with controls, the Metrics tab */
-import { $, api, color, enc, ep, esc, every, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
+import { $, api, color, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { panel } from "./data.js";
 import { ERR } from "./experiment.js";
 import { noteTimes, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
@@ -385,6 +385,7 @@ export function bindCompareControls(root, name, baseline, onChange) {
 }
 
 export async function metricsTab(el, e) {
+  const left = leftPage();
   let tags;
   try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
   if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
@@ -394,6 +395,7 @@ export async function metricsTab(el, e) {
   const siblings = tags.flatMap((t) => { const m = t.name.match(/^(.*)\/(train|val)$/); return m ? [`${m[1]}/${m[2] === "train" ? "val" : "train"}`] : []; });
   const g = groupTags([...tags, ...[...new Set(siblings)].filter((n) => !own.has(n)).map((name) => ({ name }))]);
   const [allList, groups, vs] = await Promise.all([api("/experiments"), api("/groups"), loadView(e.name)]);
+  if (left()) return;
   const all = allList.filter((x) => x.name !== e.name && x.metrics_db);
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
   const smooth = typeof vs.smooth === "number" && vs.smooth >= 0 && vs.smooth <= 0.95 ? vs.smooth : 0.6;
@@ -439,6 +441,7 @@ export async function metricsTab(el, e) {
 
   const keyEl = $("#key");
   await fill(keyEl, g.key);
+  if (left()) return;
   // The open groups are kept (by name) with the view settings
   const keepOpen = (key, isOpen) => {
     if (isOpen === open.has(key)) return;

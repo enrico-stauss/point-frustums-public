@@ -1,6 +1,6 @@
 /* expmgr web UI: Start: the router (hash routes #/, #/exp/<name>/<tab>, #/compare?names=... or ?running, #/data[/<family>/<version>], #/hosts, #/system, #/duel) and the header's scheduler state */
 import { comparePage } from "./compare.js";
-import { $, api, badge, codeChoice, codeText, color, dataLine, dirtyCheck, ep, esc, every, failureOf, jobProgress, morph, onCleanup, parseHash, project, runCleanups, setDirtyCheck, setProject, toast, waitJob } from "./core.js";
+import { $, api, badge, codeChoice, codeText, color, dataLine, dirtyCheck, ep, esc, every, failureOf, jobProgress, leftPage, morph, onCleanup, parseHash, project, runCleanups, setDirtyCheck, setProject, toast, waitJob } from "./core.js";
 import { dataPage } from "./data.js";
 import { experimentPage } from "./experiment.js";
 import { experimentsPage, showError } from "./experiments.js";
@@ -20,9 +20,11 @@ export async function route() {
   setLastHash(location.hash);
   setDirtyCheck(null);
   runCleanups();
+  const left = leftPage();
   const { parts, query } = parseHash();
   const main = $("#main");
   if (!project) try { setProject((await api("/system")).project); } catch (e) { /* the page reports it */ }
+  if (left()) return;
   document.querySelectorAll("header nav a").forEach((a) => a.classList.toggle("active",
     a.dataset.nav === (["compare", "system", "duel", "data", "hosts"].includes(parts[0]) ? parts[0] : "experiments")));
   try {
@@ -34,6 +36,7 @@ export async function route() {
     else if (parts[0] === "duel") await window.DuelPage(main, query, { api, esc, ep, color, toast, waitJob, onCleanup, $, jobProgress, every, codeChoice, codeText, dataLine, failureOf, showError });
     else await experimentsPage(main);
   } catch (e) {
+    if (left()) return; // it failed on elements that went with it: the page shown now is another one
     console.error(e); // shown on the page, and a failure for dev/ui_check.py
     main.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
   }

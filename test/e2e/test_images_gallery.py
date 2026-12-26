@@ -1,6 +1,6 @@
 """
-The Images tab end to end: the real web UI (index.html and its router) served with a stub API, driven in headless
-Chrome (tools/expmgr/dev/browser.py). Skipped without Chrome; no expmgr binary or run state is needed.
+The Images tab and a change of tab end to end: the real web UI (index.html and its router) served with a stub API,
+driven in headless Chrome (tools/expmgr/dev/browser.py). Skipped without Chrome; no expmgr binary or run state is needed.
 """
 
 import base64
@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 import pytest
@@ -59,6 +60,11 @@ EXPERIMENTS = {
     for name in IMAGES
 }
 COMPARE = {"group/lead": ["group/other", "group/third"]}
+FRAME = {"id": 1, "tag": "val/A", "step": 100, "epoch": 0, "sample": "A", "n_points": 2, "bytes": 16, "source": "run"}
+# Seconds until the stub answers, by the last part of the path. The Overview asks for the first two one after the other,
+# the Point clouds tab at once: opened while the Overview loads, it is drawn and waits for its points when the Overview
+# goes on
+DELAYS = {"job-kinds": 1, "checkpoints": 1, "points": 2.5}
 
 
 def _chrome():
@@ -84,15 +90,20 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def _json(self, obj, status=200):
-        body = json.dumps(obj).encode()
+        self._bytes(json.dumps(obj).encode(), "application/json", status)
+
+    def _bytes(self, body, content_type, status=200):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _api(self, path):
         parts = path.strip("/").split("/")[2:]  # without api and the group
+        time.sleep(DELAYS.get(path.rsplit("/", 1)[-1], 0))
+        if path == "/api/job-kinds":
+            return self._json([])
         if path == "/api/system":
             return self._json(
                 {"project": "e2e", "queue": [], "active": [], "interrupted": [], "external_processes": []}
@@ -109,14 +120,20 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json(EXPERIMENTS[name])
             if parts[2] == "view":
                 return self._json({"compare": COMPARE.get(name, [])})
+            if parts[2] == "checkpoints":
+                return self._json([])
+            if parts[2] == "render-info":
+                return self._json({"error": "no checkpoint"})
+            if parts[2] == "pointclouds":
+                if len(parts) == 3:
+                    return self._json([FRAME])
+                if parts[4] == "boxes":
+                    return self._json({"boxes": {}, "meta": {}, "n_points": FRAME["n_points"]})
+                return self._bytes(bytes(FRAME["bytes"]), "application/octet-stream")
             if parts[2] == "images" and len(parts) == 3:
                 return self._json(IMAGES[name])
             if parts[2] == "images" and len(parts) == 4:
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(PIXEL)))
-                self.end_headers()
-                return self.wfile.write(PIXEL)
+                return self._bytes(PIXEL, "image/png")
         return self._json({"error": "not found"}, 404)
 
 
@@ -214,3 +231,25 @@ def test_images_gallery_compares_the_same_sample(web_server, tmp_path):
     assert (snaps[4]["lead"], snaps[4]["other"], snaps[4]["third"]) == (1, 11, 31), snaps[4]
     assert all("other sample" not in c for c in snaps[4]["caps"]), snaps[4]["caps"]
     assert snaps[4]["caps"][1].startswith("1 / 2 of this sample · "), snaps[4]["caps"][1]
+
+
+def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_path):
+    """Ensure that the Point clouds tab, opened while the Overview still loads, stays on the page when the Overview's
+    answers arrive (its elements are gone then, and its error replaced the new page)."""
+    page = """JSON.stringify({error: document.querySelector('.msg.err')?.innerText ?? null,
+      tab: document.querySelector('.tabs a.active')?.innerText, modes: document.querySelectorAll('#pc-mode option').length})"""
+    steps = [
+        {"device": "phone"},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/overview", "settle": 0},
+        _when(".tabs a[href$=pointclouds]", "el.click(); return 1;"),
+        {"wait": 6},
+        {"eval": page},
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(steps), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
+    )
+    evals = [line[len("eval: ") :] for line in result.stdout.splitlines() if line.startswith("eval: ")]
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(json.loads(evals[-1])) == {"error": None, "tab": "Point clouds", "modes": 4}, result.stdout

@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -12,7 +12,9 @@ import { experimentOptions, newExperimentDialog } from "./newexp.js";
 export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
 
 export async function experimentPage(main, name, tab) {
+  const left = leftPage();
   const [e, groups, hosts] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts")]);
+  if (left()) return;
   const managed = e.kind === "managed";
   const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
   const group = groups.find((g) => g.name === e.group) || {};
@@ -102,11 +104,13 @@ function ckptBlock(e, ckpts) {
 }
 
 export async function overviewTab(el, e) {
+  const left = leftPage();
   // The project's jobs that run on an experiment or one of its checkpoints; the producers of the point clouds and the
   // ledgers are started from their views (Point clouds tab, Duel)
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
   const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
   let ckpts = await checkpoints();
+  if (left()) return;
   const draw = (e) => {
     const p = e.progress;
     const failed = e.error ? `<div class="msg err"><b>Error</b><pre>${esc(e.error)}</pre></div>` : "";
@@ -150,6 +154,7 @@ export async function overviewTab(el, e) {
         await api(`/experiments/${ep(e.name)}/pull`, { method: "POST", json: { ckpt: b.dataset.pull } });
         toast(`Pulling ${b.dataset.pull}`);
         ckpts = await checkpoints();
+        if (left()) return;
         draw(e);
         poll();
       } catch (err) { showError(err.message); }
@@ -186,6 +191,7 @@ export async function overviewTab(el, e) {
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
       ckpts = await checkpoints();
+      if (left()) return;
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
       if (fresh.status !== e.status && !hasTypedInput(el)) route(); else { cur = fresh; draw(fresh); }
     });
@@ -195,7 +201,9 @@ export async function overviewTab(el, e) {
 
 // Config: a foldable tree compared with the group's baseline (or any experiment), and the editor
 export async function configTab(el, e) {
+  const left = leftPage();
   const [text, groups, all] = await Promise.all([api(`/experiments/${ep(e.name)}/config`), api("/groups"), api("/experiments")]);
+  if (left()) return;
   const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
   const st = {
@@ -431,6 +439,7 @@ export async function configTab(el, e) {
     else renderTree().then(() => { ensureEditor(); decorate(); });
   }));
   await renderTree();
+  if (left()) return;
   // Parameter descriptions, derived from the experiment's code (slow the first time: imports the model)
   api(`/experiments/${ep(e.name)}/config-docs`).then((docs) => { st.docs = docs; if (st.view === "tree") renderTree(); }).catch(() => {});
 
