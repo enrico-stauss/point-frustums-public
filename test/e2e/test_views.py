@@ -4,16 +4,22 @@ them, driven in headless Chrome (tools/expmgr/dev/browser.py). Skipped without t
 """
 
 import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import pytest
 
-from .test_data_page import BROWSER, _api, _binary, _chrome, _when
+from .test_data_page import BROWSER, EXPMGR, _api, _binary, _chrome, _when
+
+# The example of `expmgr view-spec`
+EXAMPLE = os.path.join(EXPMGR, "view-spec")
 
 MANIFEST = """
 [project]
@@ -35,11 +41,18 @@ produces = "toy/table@v1"
 argv = ["{python}", "table.py", "{metrics_db}"]
 """
 # Two steps of the same key; an artifact of a type that no view here declares; one over the size limit. `c` logs none, and
-# `d` more of one type than the list shows, all newer than those of the other
+# `d` more of one type than the list shows, all newer than those of the other. `e` and `f` log what the example shows
 LOOP = """
 import os, expmgr
 name = os.path.basename(os.path.dirname(os.environ["EXPMGR_RUN_DIR"]))
 with expmgr.run(total_steps=2) as run:
+    if name in "ef":
+        from heatmap import log_heatmap
+        for step in range(1 if name == "e" else 150, 151):
+            log_heatmap(run.log_artifact, step, "a", [[0, 1], [float("nan"), step / 150]], f"<i>{name}</i>")
+        if name == "e":
+            log_heatmap(run.log_artifact, 1, "large", [[1] * 100] * 257)
+        raise SystemExit
     for step in (1, 2):
         run.log({"loss": 1 / step}, step)
         if name != "c":
@@ -131,6 +144,7 @@ def server(tmp_path_factory):
     for name, text in {
         "expmgr.toml": MANIFEST,
         "loop.py": LOOP,
+        "heatmap.py": Path(EXAMPLE, "heatmap.py").read_text(encoding="utf-8"),
         "toy.json": "{}",
         ".gitignore": "__pycache__/\n",
     }.items():
@@ -158,11 +172,11 @@ def server(tmp_path_factory):
                     pass
             time.sleep(0.2)
         server = {"url": f"http://127.0.0.1:{port}", "key": (state / "cli-key").read_text().strip(), "repo": repo, "tmp": tmp}  # fmt: skip
-        for name in "abcd":
+        for name in "abcdef":
             job = _api(server, "/experiments", {"group": "g", "name": name})["job"]
             _until(lambda job=job: _api(server, f"/jobs/{job}")["status"] == "done")
             _api(server, f"/experiments/g/{name}/start", {})
-        for name in "abcd":
+        for name in "abcdef":
             _until(lambda name=name: _finished(_api(server, f"/experiments/g/{name}")))
         yield server
     finally:
@@ -291,6 +305,38 @@ def test_the_tab_is_there_if_the_run_has_or_can_get_artifacts(server):
     assert _browse(server, "exp/g/c/overview", [_when(".tabs a[href$=views]", "el.click(); return 1;"), dialog]) == [
         1, ["Make <tables>…", "Make <tables>"],
     ]  # fmt: skip
+
+
+def _heatmaps(key: str, step: int, runs: int) -> dict:
+    """Choose a key and a step (by its place) in the example's view of so many runs: the text of each figure and of its
+    canvas the height, the width and the red of the first pixels"""
+    return _in_frame(f"""(async () => {{ const key = document.querySelector('#key');
+      key.value = '{key}'; document.querySelector('#step').value = {step}; await key.onchange();
+      const reds = (c) => [...c.getContext('2d').getImageData(0, 0, c.width, c.height).data].filter((_, i) => i % 4 === 0);
+      return [...document.querySelectorAll('figure')].map((f) =>
+        [f.textContent, ...[...f.querySelectorAll('canvas')].map((c) => [c.height, c.width, reds(c).slice(0, 4)])]); }})()""",
+      f"document.querySelectorAll('figure').length === {runs}")  # fmt: skip
+
+
+def test_the_example_of_the_spec_works(server):
+    """Ensure that the producer and the view that `expmgr view-spec` shows are a pair as they are: several keys, steps and
+    runs, text that looks like HTML, and no artifacts."""
+    shutil.copytree(os.path.join(EXAMPLE, "heatmap"), server["repo"] / ".expmgr" / "views" / "heatmap")
+    remove = "Promise.all(['e', 'f'].map(async (n) => (await (await fetch(`/api/experiments/g/${n}/artifacts?media_type=my-project/heatmap@v1`, { method: 'DELETE' })).json()).deleted))"
+    seen = _browse(server, "exp/g/e/views", [
+        _in_frame("document.querySelector('figure').textContent", "document.querySelector('figure')"),
+        _heatmaps("a", 0, 1), _heatmaps("large", 149, 1),
+        _when("#cmp-list [value='g/f']", "document.querySelector('.cmp-pick').open = true; el.click(); return el.checked;"),
+        _heatmaps("a", 149, 2), _heatmaps("a", 0, 2), _in_frame("document.querySelectorAll('i').length", "true"),
+        {"eval": remove}, {"eval": "document.querySelector('#view-pick').onchange(); 1"},
+        {"until": "document.querySelector('#view-note').hidden"}, _in_frame("document.querySelector('#runs').textContent", "true"),
+        {"eval": "document.querySelector('#view-note').hidden"},
+    ])  # fmt: skip
+    e, f = ([f"g/{name}: step 150, <i>{name}</i>", [2, 2, [0, 255, 0, 255]]] for name in "ef")
+    first = ["g/e: step 1, <i>e</i>", [2, 2, [0, 255, 0, 1]]]
+    assert seen[:4] == [e[0], [first], [["g/e: step 1, ", [129, 50, [255] * 4]]], True]
+    assert seen[4:8] == [[e, f], [first, ["g/f: none up to step 1"]], 0, [151, 1]]
+    assert seen[9:] == ["No heatmap was logged.", True]
 
 
 def test_a_hostile_view_gets_nothing_but_its_artifacts(server):

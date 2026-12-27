@@ -316,6 +316,10 @@ not know `Connection-Allowlist` may still connect by `<link rel=preconnect>` or 
 page's process is blocked by a view that loops. Without a view, or with "List of artifacts", the tab lists each artifact
 with a download.
 
+A coding agent that is asked to log X and show it as Y needs one page for both, with an example to copy: `expmgr view-spec`
+prints it (`view-spec/SKILL.md`). As a skill of the project, the agent finds it by itself:
+`mkdir -p .claude/skills/expmgr-view && expmgr view-spec > .claude/skills/expmgr-view/SKILL.md`.
+
 ### Jobs
 
 `[[jobs]]` in the manifest declares commands expmgr runs for the project (dataset builds, syncs, analyses): `kind`,
@@ -898,6 +902,7 @@ expmgr job-cancel ID ; expmgr storage ; expmgr restore RUN ; expmgr group-new NA
 expmgr group-delete NAME [--with-run] [--yes CODE [--wait]]   # an empty group; else lists its experiments and the CODE that deletes exactly these
 expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG ; expmgr artifacts-delete NAME --media-type TYPE
+expmgr view-spec                            # for a coding agent: how to log any data and show it with a custom view (needs no server)
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
@@ -1040,6 +1045,7 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (init.rs, login.rs, submit.rs, ...), main.rs
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
+  view-spec/  SKILL.md (what `expmgr view-spec` prints), heatmap.py and heatmap/ (its example)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), plain.py (any config as JSON values), huggingface.py (`Trainer` callback), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),

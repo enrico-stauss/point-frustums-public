@@ -1,0 +1,34 @@
+<!doctype html>
+<style>
+  body { margin: 12px; font: 14px system-ui; } select { max-width: 100%; }
+  #runs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 16px; margin-top: 12px; }
+  figure { margin: 0; overflow-wrap: anywhere; } canvas { width: 100%; image-rendering: pixelated; }
+</style>
+<label>Key <select id="key"></select></label> <label>Step <input id="step" type="range" min="0"></label>
+<div id="runs">No heatmap was logged.</div>
+<script type="module">
+const [key, step, runs] = ["key", "step", "runs"].map((id) => document.getElementById(id));
+const { experiments } = await expmgr.context();
+const lists = await Promise.all(experiments.map((experiment) => expmgr.listArtifacts({ experiment }))); // one per run
+const all = lists.flat(), steps = [...new Set(all.map((a) => a.step))].sort((a, b) => a - b);
+key.append(...[...new Set(all.map((a) => a.key))].sort().map((k) => new Option(k)));
+step.value = step.max = steps.length - 1; // the newest
+async function figure(list, i) {
+  const at = steps[step.value], a = list.find((a) => a.key === key.value && a.step <= at); // the newest up to this step
+  const [figure, canvas, text] = ["figure", "canvas", "figcaption"].map((tag) => document.createElement(tag));
+  text.textContent = `${experiments[i]}: ${a ? `step ${a.step}, ${a.meta.caption}` : `none up to step ${at}`}`;
+  figure.append(text);
+  if (!a) return figure;
+  const [height, width] = a.meta.shape, image = new ImageData(width, height);
+  new Uint8Array(await expmgr.fetchArtifact(a)).forEach((v, k) => image.data.set([v, v, v, 255], 4 * k));
+  Object.assign(figure.insertBefore(canvas, text), { width, height }).getContext("2d").putImageData(image, 0, 0);
+  return figure;
+}
+let last = 0;
+key.onchange = step.oninput = async () => {
+  const mine = ++last, figures = await Promise.all(lists.map(figure));
+  if (mine === last) runs.replaceChildren(...figures); // else another step was chosen meanwhile
+};
+if (all.length) await key.onchange();
+expmgr.ready();
+</script>

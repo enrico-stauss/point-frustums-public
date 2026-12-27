@@ -110,6 +110,9 @@ enum Command {
         #[arg(long)]
         api: String,
     },
+    /// Print how a project logs data of any kind and shows it with a custom view, as a skill for a coding agent:
+    /// expmgr view-spec > .claude/skills/expmgr-view/SKILL.md
+    ViewSpec,
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -134,7 +137,11 @@ async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "expmgr=info".into()))
         .init();
     let args = Args::parse();
-    // Needs no repository
+    // These need no repository
+    if let Command::ViewSpec = args.command {
+        print!("{}", expmgr::views::SPEC);
+        return Ok(());
+    }
     if let Command::R2Credentials { root, security, api } = args.command {
         let scope = expmgr::r2::Scope::of(&root).ok_or_else(|| anyhow::anyhow!("{root}: not an s3:// location"))?;
         println!("{}", expmgr::r2::Minter { security, api }.mint(&scope).await?.process_json);
@@ -192,7 +199,7 @@ async fn run() -> Result<()> {
             }
             serve(settings, &bind, !no_import && !read_only).await
         }
-        Command::Init { .. } | Command::R2Credentials { .. } => unreachable!("handled above"),
+        Command::Init { .. } | Command::R2Credentials { .. } | Command::ViewSpec => unreachable!("handled above"),
         Command::Login { server, code } => cli::login::login(&server, code),
         Command::Logout { server } => cli::login::logout(&server),
         Command::Open => {
