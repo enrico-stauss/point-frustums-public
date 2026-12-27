@@ -196,5 +196,5 @@ map.
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`, the project's chart descriptions: `src/charts.rs`; writer `python/expmgr/store.py` |
 | Artifacts and a project's own views | writer `python/expmgr/artifacts.py`, reader `src/artifacts.rs`; the views and their sandbox: `src/views.rs`; the messages between a view and the page: `web/js/views.js`, `web/viewclient.js` |
-| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
+| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py`; Hugging Face: `python/expmgr/huggingface.py` |
 | Web UI | `web/js/` (one module per page) |
