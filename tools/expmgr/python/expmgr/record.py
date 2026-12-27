@@ -13,10 +13,11 @@ the whole of it for a plain loop:
 
 The Lightning launcher and callback (launch.py, lightning.py) call the same methods of `Run` from their hooks.
 
-Meta: `launched`, `command`, `configs` and `config` (the `--config` files), `environment`, `schedule` ({total_steps,
-steps_per_epoch, epochs, eval_every_steps}, those that are known), `status` (running, then finished, interrupted or
-failed), `pid`, `started`, `ended`, `executor`, `exit_code`, `datasets`. Events: `fit_start`, `resume`, `val_start`,
-`val_end`, `fit_end`, `exception`.
+Meta: `launched`, `command`, `configs` (the `--config` files) and `config` (the first of them; once `config_logged` is
+true, what `log_config` got, as JSON), `environment`, `schedule` ({total_steps, steps_per_epoch, epochs,
+eval_every_steps}, those that are known), `status` (running, then finished, interrupted or failed), `pid`, `started`,
+`ended`, `executor`, `exit_code`, `datasets`. Events: `fit_start`, `resume`, `val_start`, `val_end`, `fit_end`,
+`exception`.
 
 A process that is killed leaves the status `running` and no exit code, which the server takes for a lost run that can be
 resumed; the scalars of its last seconds (EXPMGR_FLUSH_SECS) are gone.
@@ -27,6 +28,7 @@ EXPMGR_FLUSH_SECS (default 5), the size limits of artifacts.py.
 """
 
 import contextlib
+import json
 import math
 import os
 import signal
@@ -38,6 +40,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from . import artifacts, environment
+from .plain import plain
 from .rundata import record_datasets
 from .store import MetricsStore
 
@@ -85,9 +88,9 @@ class Run:
     """
     The record of a run, written into `store`.
 
-    A plain loop gets one from `expmgr.run` and uses `resume`, `resumed`, `should_stop`, `log`, `evaluating`, `datasets`,
-    `log_artifact` and, for images and events of its own, `store`. The other methods are for what drives the training: `expmgr.run`
-    or a framework's hooks.
+    A plain loop gets one from `expmgr.run` and uses `resume`, `resumed`, `should_stop`, `stop`, `log`, `evaluating`,
+    `datasets`, `log_artifact`, `log_config`, `scheduled` and, for images and events of its own, `store`. The other methods
+    are for what drives the training: `expmgr.run` or a framework's hooks.
     """
 
     def __init__(self, store: MetricsStore, heartbeat_secs: float = 5.0, total_steps: int | None = None,
@@ -100,6 +103,7 @@ class Run:
         self.resume = os.environ.get("EXPMGR_RESUME") or None
         self.step: int | None = None
         self.stop_signal: int | None = None
+        self._told_to_stop = False
         self._last_beat = 0.0
         self._beat_step: int | None = None
 
@@ -107,7 +111,36 @@ class Run:
     @property
     def should_stop(self) -> bool:
         """Whether the training was asked to stop: save a checkpoint and end"""
-        return self.stop_signal is not None
+        return self._told_to_stop or self.stop_signal is not None
+
+    def stop(self) -> None:
+        """Ask the training to stop as a signal does, so that its early end counts as `interrupted`. For a process that
+        learns from another one that it got the signal: only the main one records, and the signal may not reach it"""
+        self._told_to_stop = True
+
+    def scheduled(self, total_steps: int | None = None, *, steps_per_epoch: float | None = None,
+                  eval_every_steps: int | None = None) -> None:  # fmt: skip
+        """The schedule, for a loop that knows it only inside the block: the arguments of `expmgr.run`, in their place"""
+        schedule = _schedule(total_steps, steps_per_epoch, eval_every_steps)
+        self.total_steps, self.steps_per_epoch = total_steps, steps_per_epoch
+        self.store.set_meta("schedule", schedule)
+
+    def log_config(self, config: Any) -> None:
+        """
+        The config that the run really uses, where the `--config` file is not all of it (Hydra, tyro, argparse, defaults in
+        the code). The server shows and compares it instead of the file, which stays what a fork starts from. The last call
+        counts, and each launch logs its own.
+
+        :param config: a mapping, dataclass or namespace of anything (see `expmgr.plain`)
+        :raise TypeError: for a config without names
+        """
+        values = plain(config)
+        if not isinstance(values, dict):
+            raise TypeError(
+                f"expmgr: log_config takes a mapping, a dataclass or a namespace, not {type(config).__name__}"
+            )
+        self.store.set_meta("config", json.dumps(values))
+        self.store.set_meta("config_logged", True)
 
     def resumed(self, step: int, epoch: int | None = None, checkpoint: str | None = None) -> None:
         """
@@ -184,6 +217,7 @@ class Run:
             except OSError:
                 configs.append({"path": path, "text": None})
         self.store.set_meta("configs", configs)
+        self.store.delete_meta("config_logged")
         if configs and configs[0]["text"] is not None:
             self.store.set_meta("config", configs[0]["text"])
         environment.record(self.store, key_packages)
