@@ -106,6 +106,8 @@ effect, and startup (`recover`) finishes or undoes it:
 | stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
 | rebase: git steps half done | old and new base | abort the rebase, turn the temporary commit back into changes |
+| creation from submitted code: `refs/expmgr/<id>` stored, no worktree yet | the experiment, `creating`, before the ref | `error`; its deletion removes ref and branch, and the row last |
+| upload of code: half received or checked | its place, `<state>/uploads/` | emptied; the repository has no ref to it |
 | deletion of a group: some experiments gone | `delete_group:<group>`: the confirmed experiments, how far it is | go on with the next one under the same job; one that changed since stays |
 | training ended while down | the waiter's `.exit` file | finalize with it; vanished ones hold the queue until the user decides |
 
@@ -178,7 +180,7 @@ map.
 |---|---|
 | HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
 | Creation, config, validation | `src/app/create.rs` |
-| The CLI of another machine | `src/cli/login.rs` |
+| Code from another machine | the client: `src/cli/login.rs`, `src/cli/submit.rs`; the server: `src/api/submit.rs`, `src/app/submit.rs` (checks) |
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |

@@ -140,6 +140,11 @@ impl App {
                     Err(err) => tracing::warn!("{name}: branch {branch}: {err:#}"),
                 }
             }
+            // The submitted code
+            let code = git::code_ref(name);
+            if git::git(&self.settings.repo, &["show-ref", "--verify", "--quiet", &code]).await?.ok {
+                git::git_ok(&self.settings.repo, &["update-ref", "-d", &code]).await?;
+            }
         }
         self.db().delete(name)?;
         Ok(())

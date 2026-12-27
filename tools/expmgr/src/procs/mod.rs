@@ -84,6 +84,24 @@ pub async fn run_with(program: &str, args: &[&str], cwd: &Path, env: &[(&str, St
     Ok(Output::of(out.with_context(|| format!("spawn {program} {args:?}"))?))
 }
 
+/// `run`, with `input` on its stdin
+pub async fn run_input(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], input: &str) -> Result<Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = command(program, args, cwd, env, None);
+    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
+    let mut child = child.with_context(|| format!("spawn {program} {args:?}"))?;
+    let stdin = child.stdin.take();
+    // While its output is read. A command that ends early leaves some of it unread; its exit code says why
+    let write = async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(input.as_bytes()).await;
+        }
+    };
+    let ((), out) = tokio::join!(write, child.wait_with_output());
+    Ok(Output::of(out?))
+}
+
 /// `run_with` for a command that ends itself, and what it started, when its stdin closes (`remote.py step`): that
 /// happens when this future is dropped or this server ends. It is not killed, so that it can do so
 pub async fn run_held(program: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], pass: Option<&[String]>) -> Result<Output> {

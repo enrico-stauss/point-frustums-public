@@ -31,6 +31,7 @@ mod groups;
 mod system;
 mod events;
 mod hosts;
+mod submit;
 
 use assets::*;
 use access::*;
@@ -43,6 +44,7 @@ use groups::*;
 use system::*;
 use events::*;
 use hosts::*;
+use submit::*;
 
 pub struct ApiError(StatusCode, String);
 
@@ -94,6 +96,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/ledgers/{file}", get(ledger_load).delete(ledger_delete))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}", get(ledger_frame))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points", get(ledger_points))
+        .route("/submissions", post(submit))
+        .route("/submissions/known", post(submission_known))
         .route("/ledgers", get(ledgers_all))
         .route("/camera-file", get(camera_file))
         .route("/experiments/{group}/{name}/config-from", get(config_from))
