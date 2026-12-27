@@ -79,6 +79,9 @@ pub struct CreateRequest {
     /// `base_ref` is a commit that was submitted or fetched for this experiment (see submit.rs; no request sets it)
     #[serde(skip)]
     pub brought: bool,
+    /// The user of the session that asks (no request sets it)
+    #[serde(skip)]
+    pub owner: Option<String>,
     /// Resolve the config from the base config and these overlay files (paths relative to the repository, those of a
     /// submitted or fetched commit to its files)
     #[serde(default)]
@@ -148,6 +151,7 @@ impl App {
             let base = named.cloned().unwrap_or_else(|| "main".into());
             check_client_options(&req.options)?;
             let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
+            let tx = db.conn.unchecked_transaction()?;
             db.insert_managed(
                 &id,
                 &config_rel,
@@ -159,6 +163,8 @@ impl App {
                 &run_dir.to_string_lossy(),
                 &options,
             )?;
+            db.update(&id, &[("owner", req.owner.clone().into())])?;
+            tx.commit()?;
         }
         let job = self.db().job_start(Some(&id), "create")?;
         let app = self.clone();
@@ -315,7 +321,7 @@ impl App {
 
     /// Save the config; a changed config of a queued experiment sends it back to draft (it was validated with the
     /// old one, and would otherwise fail only when its turn comes). Returns the status afterwards
-    pub fn write_config(&self, name: &str, text: &str) -> Result<Status> {
+    pub fn write_config(&self, name: &str, text: &str, by: &Actor) -> Result<Status> {
         // Busy while saving: the scheduler does not launch it meanwhile (status read after the mark)
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
@@ -326,6 +332,7 @@ impl App {
         if std::fs::read_to_string(&path).ok().as_deref() == Some(text) {
             return Ok(e.status);
         }
+        by.may("change its config", [&e])?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;

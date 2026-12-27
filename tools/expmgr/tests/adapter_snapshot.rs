@@ -40,7 +40,7 @@ async fn serve(repo: &Path) -> Harness {
 async fn create(h: &Harness, name: &str) {
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": name})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
-    h.app.write_config(&format!("n/{name}"), r#"{"steps": 600, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
+    h.app.write_config(&format!("n/{name}"), r#"{"steps": 600, "every": 10, "lr": 0.1, "sleep": 0.1}"#, &expmgr::users::Actor::SERVER).unwrap();
 }
 
 /// Started, and running with a complete checkpoint
@@ -230,7 +230,7 @@ async fn an_unreadable_adapter_stops_only_its_own_experiment() {
     }
 
     // Its process ends (by hand): the tick, which cannot list its checkpoints, ends it and starts the next one
-    h.app.write_config("n/good", r#"{"steps": 2, "every": 1, "lr": 0.1, "sleep": 0}"#).unwrap();
+    h.app.write_config("n/good", r#"{"steps": 2, "every": 1, "lr": 0.1, "sleep": 0}"#, &expmgr::users::Actor::SERVER).unwrap();
     h.send(Method::POST, "/api/experiments/n/good/start?validate=0", json!({})).await;
     let handle = Handle::of(&h.app.get("n/bad").unwrap()).unwrap();
     LocalExecutor::new(false).signal(&handle, Signal::Kill).await.unwrap();
@@ -256,12 +256,12 @@ async fn a_config_is_checked_or_said_not_to_be() {
         h.wait_job(r["job"].as_i64().unwrap()).await
     };
     let config = h.app.read_config("n/v").unwrap();
-    h.app.write_config("n/v", &config.replace("0.1", "\"fast\"")).unwrap();
+    h.app.write_config("n/v", &config.replace("0.1", "\"fast\""), &expmgr::users::Actor::SERVER).unwrap();
     let j = job("start").await;
     assert_eq!((j["status"].as_str(), &j["result"]), (Some("failed"), &json!({"valid": false})), "{j}");
     assert!(j["log"].as_str().unwrap().contains("could not convert string to float: 'fast'"), "{j}");
     assert_eq!(h.get("/api/experiments/n/v").await["status"], "draft");
-    h.app.write_config("n/v", &config).unwrap();
+    h.app.write_config("n/v", &config, &expmgr::users::Actor::SERVER).unwrap();
     assert_eq!(job("validate").await["result"], json!({"valid": true}));
 
     std::fs::write(repo.path().join("expmgr.toml"), NUMPY_MANIFEST).unwrap();

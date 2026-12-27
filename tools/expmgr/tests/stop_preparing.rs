@@ -284,7 +284,7 @@ impl Executor for StoppedAtTheEnd {
     fn prepare<'a>(&'a self, s: &'a LaunchSpec, _log: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             for _ in 0..2 {
-                let said = self.app.get().unwrap().stop(&s.experiment)?;
+                let said = self.app.get().unwrap().stop(&s.experiment, &expmgr::users::Actor::SERVER)?;
                 self.answers.lock().unwrap().push(said);
             }
             anyhow::ensure!(!self.fails, "the step failed");

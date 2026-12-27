@@ -259,7 +259,7 @@ impl App {
             // Each resume goes to the head of the queue: in reverse, so that the first ends up first
             for name in names.iter().rev() {
                 match self.get(name) {
-                    Ok(e) if e.status == Status::Interrupted => match self.resume(name, None).await {
+                    Ok(e) if e.status == Status::Interrupted => match self.resume(name, None, &Actor::SERVER).await {
                         Ok(ckpt) => resumed.push(json!({"name": name, "checkpoint": ckpt})),
                         Err(err) => errors.push(json!({"name": name, "error": format!("{err:#}")})),
                     },

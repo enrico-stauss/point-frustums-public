@@ -258,6 +258,8 @@ pub struct Experiment {
     /// The adapter it started with (JSON), read through `App::adapter_of`; None before its first start
     #[serde(skip)]
     pub adapter: Option<String>,
+    /// The user who created it, or whom it was handed to (users.rs); None: nobody's
+    pub owner: Option<String>,
 }
 
 impl Experiment {
@@ -293,7 +295,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage, adapter";
+    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage, adapter, owner";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -336,6 +338,7 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         stop_requested_at: row.get(28)?,
         stop_stage: row.get::<_, i64>(29)?.clamp(0, 2) as u8,
         adapter: row.get(30)?,
+        owner: row.get(31)?,
     })
 }
 
@@ -537,6 +540,10 @@ impl Db {
         // The adapter an experiment started with; runs of before get the manifest's (`pin_adapters`)
         if !self.has_column("experiments", "adapter")? {
             self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN adapter TEXT;")?;
+        }
+        // Whose it is; those from before are nobody's
+        if !self.has_column("experiments", "owner")? {
+            self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN owner TEXT;")?;
         }
         // Detached jobs (jobs/): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {
@@ -1308,6 +1315,7 @@ mod tests {
             ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;";
         const KINDS: &str = "ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh'; ALTER TABLE hosts ADD COLUMN colab_session TEXT;
             ALTER TABLE hosts ADD COLUMN colab_gpu TEXT; ALTER TABLE hosts ADD COLUMN stream_cache TEXT;";
+        const ADAPTER: &str = "ALTER TABLE experiments ADD COLUMN adapter TEXT;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
@@ -1318,6 +1326,7 @@ mod tests {
             ("before host slots", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS]),
             ("before host kinds", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS]),
             ("before the stored adapter", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS]),
+            ("before owners", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1339,8 +1348,8 @@ mod tests {
             let db = Db::open(&path).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             let e = db.must_get("g/run").unwrap();
             assert_eq!(
-                (e.status, e.pid, e.stop_requested, e.stop_requested_at, e.stop_stage),
-                (Status::Stopping, Some(42), true, None, 0),
+                (e.status, e.pid, e.stop_requested, e.stop_requested_at, e.stop_stage, e.owner.as_deref()),
+                (Status::Stopping, Some(42), true, None, 0, None),
                 "{stage}"
             );
             assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");

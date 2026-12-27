@@ -2241,8 +2241,8 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
     let config = h.app.read_config("g/q").unwrap();
 
-    assert_eq!(h.app.write_config("g/q", &config).unwrap().as_str(), "queued", "unchanged");
-    assert_eq!(h.app.write_config("g/q", &format!("{config}\n# edited\n")).unwrap().as_str(), "draft");
+    assert_eq!(h.app.write_config("g/q", &config, &expmgr::users::Actor::SERVER).unwrap().as_str(), "queued", "unchanged");
+    assert_eq!(h.app.write_config("g/q", &format!("{config}\n# edited\n"), &expmgr::users::Actor::SERVER).unwrap().as_str(), "draft");
     let e = h.get("/api/experiments/g/q").await;
     assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
 }

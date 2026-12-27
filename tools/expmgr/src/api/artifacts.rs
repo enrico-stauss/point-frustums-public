@@ -37,7 +37,8 @@ pub(super) async fn artifact(State(app): S, UrlPath((g, n, id)): UrlPath<(String
     Ok((headers, data).into_response())
 }
 
-pub(super) async fn artifact_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
+pub(super) async fn artifact_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>, by: Actor) -> ApiResult<Json<Value>> {
+    by.may("delete its artifact", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || artifacts::delete(&store(&app, &format!("{g}/{n}"))?, Some(id), None)).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
@@ -47,7 +48,8 @@ pub(super) struct ArtifactsDelete {
     media_type: String,
 }
 
-pub(super) async fn artifacts_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ArtifactsDelete>) -> ApiResult<Json<Value>> {
+pub(super) async fn artifacts_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Query(q): Query<ArtifactsDelete>) -> ApiResult<Json<Value>> {
+    by.may("delete its artifacts", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || artifacts::delete(&store(&app, &format!("{g}/{n}"))?, None, Some(&q.media_type))).await?;
     Ok(Json(json!({"deleted": deleted})))
 }

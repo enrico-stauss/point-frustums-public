@@ -154,7 +154,7 @@ impl App {
 
     /// Delete the experiments that `confirm` (of `group_deletion`) names, then the group, in the background; returns the
     /// job. Refused as a whole, with nothing deleted, if one of them cannot be deleted now or the group changed since
-    pub fn delete_group_job(self: &Arc<Self>, group: &str, confirm: &str, with_run: bool) -> Result<i64> {
+    pub fn delete_group_job(self: &Arc<Self>, group: &str, confirm: &str, with_run: bool, by: &Actor) -> Result<i64> {
         let experiments = {
             let db = self.db();
             db.group(group)?.with_context(|| format!("no group {group}"))?;
@@ -176,7 +176,9 @@ impl App {
         let deletion = {
             let db = self.db();
             // Again: one may have changed or come before the marks
-            let experiments = confirmed_experiments(&db, group, confirm)?.iter().map(Confirmed::of).collect();
+            let experiments = confirmed_experiments(&db, group, confirm)?;
+            by.may("delete them", &experiments)?;
+            let experiments = experiments.iter().map(Confirmed::of).collect();
             let tx = db.conn.unchecked_transaction()?;
             let job = db.job_start(None, DELETE_GROUP_JOB)?;
             let d = GroupDeletion { group: group.into(), job, with_run, experiments, next: 0, failed: vec![] };

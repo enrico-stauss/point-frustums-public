@@ -1,5 +1,7 @@
 //! The server and the project: system state, manifest reload, refs, config files and tree, storage, datasets, legacy import
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::configformat::Format;
 
@@ -75,7 +77,9 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
     }
     listed.sort_by_key(|(i, _)| *i);
     let interrupted: Vec<Value> = listed.into_iter().map(|(_, v)| v).collect();
-    let queue: Vec<String> = app.db().with_status(Status::Queued)?.into_iter().map(|e| e.name).collect();
+    let queued = app.db().with_status(Status::Queued)?;
+    let owners: HashMap<&String, &String> = queued.iter().filter_map(|e| Some((&e.name, e.owner.as_ref()?))).collect();
+    let queue: Vec<&String> = queued.iter().map(|e| &e.name).collect();
     let active: Vec<crate::db::Experiment> = app.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
     let local_external = !app.external_on("local", &active).is_empty();
     let local_busy = active.iter().any(|e| e.executor == "local");
@@ -87,6 +91,8 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "blocked_by_external": app.settings.block_on_external && local_external && !local_busy,
         "block_on_external": app.settings.block_on_external,
         "queue": queue,
+        // Whose they are, of those with an owner
+        "queue_owners": owners,
         "active": active,
         "queue_hold": app.queue_hold()?,
         // The queue head waits for a job that writes what it reads (locks)

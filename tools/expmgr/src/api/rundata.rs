@@ -157,12 +157,14 @@ pub(super) struct PointcloudsDelete {
     tag: String,
 }
 
-pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
+pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>, by: Actor) -> ApiResult<Json<Value>> {
+    by.may("delete its point cloud", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, Some(id), None)).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
 
-pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
+pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
+    by.may("delete its point clouds", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, None, Some(&q.tag))).await?;
     Ok(Json(json!({"deleted": deleted})))
 }

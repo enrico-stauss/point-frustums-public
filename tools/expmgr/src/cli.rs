@@ -66,7 +66,12 @@ pub enum ClientCommand {
     /// Print the config (the complete file)
     Config { name: String },
     /// Replace the config with the content of a file ('-' for stdin)
-    SetConfig { name: String, file: String },
+    SetConfig {
+        name: String,
+        file: String,
+        #[command(flatten)]
+        force: Force,
+    },
     /// Validate the config (waits for the result)
     Validate { name: String },
     /// Start: validate the config and append the experiment to the queue
@@ -99,15 +104,23 @@ pub enum ClientCommand {
         /// The branch/commit to rebase onto
         #[arg(long, default_value = "main")]
         onto: String,
+        #[command(flatten)]
+        force: Force,
     },
     /// Stop a running experiment (the adapter's stop signal, SIGINT by default), or take a queued one back to draft
-    Stop { name: String },
+    Stop {
+        name: String,
+        #[command(flatten)]
+        force: Force,
+    },
     /// Continue an interrupted, failed or stopped training from its newest checkpoint (first in the queue)
     Resume {
         name: String,
         /// Resume here (`local`) from the newest checkpoint pulled from its host, e.g. when the host is gone
         #[arg(long)]
         on: Option<String>,
+        #[command(flatten)]
+        force: Force,
     },
     /// Copy a run's checkpoints (last, best, all or a path of `checkpoints`) and TensorBoard files from its host into
     /// its local run directory, in the background
@@ -119,7 +132,11 @@ pub enum ClientCommand {
         tb: bool,
     },
     /// Start an interrupted, failed or stopped training over: its run is kept aside, the experiment is a draft again
-    Restart { name: String },
+    Restart {
+        name: String,
+        #[command(flatten)]
+        force: Force,
+    },
     /// Show the queue, or set its order (all queued experiments, in the new order)
     Queue { order: Vec<String> },
     /// Hold the queue: nothing new starts (the running training goes on)
@@ -168,7 +185,7 @@ pub enum ClientCommand {
     },
     /// List the checkpoints of a run
     Checkpoints { name: String },
-    /// Set description, options or archived flag
+    /// Set description, options, archived flag or owner
     Edit {
         name: String,
         #[arg(long)]
@@ -180,6 +197,11 @@ pub enum ClientCommand {
         archive: bool,
         #[arg(long)]
         unarchive: bool,
+        /// Hand it over to this user ("": to nobody, so that it is everybody's)
+        #[arg(long, value_name = "USER")]
+        owner: Option<String>,
+        #[command(flatten)]
+        force: Force,
     },
     /// Delete an experiment that is not running: its worktree (with uncommitted changes!), optionally its run
     /// directory; the branch is kept
@@ -189,6 +211,8 @@ pub enum ClientCommand {
         with_run: bool,
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        force: Force,
     },
     /// Import the legacy TensorBoard runs (all, or the given ones)
     Import { runs: Vec<String> },
@@ -215,7 +239,11 @@ pub enum ClientCommand {
         wait: bool,
     },
     /// Cancel a job: a waiting one never starts, a running one is stopped
-    JobCancel { id: i64 },
+    JobCancel {
+        id: i64,
+        #[command(flatten)]
+        force: Force,
+    },
     /// The tail of a job's log (also while it runs)
     JobLog {
         id: i64,
@@ -286,6 +314,8 @@ pub enum ClientCommand {
         /// Wait until it has ended
         #[arg(long, requires = "yes")]
         wait: bool,
+        #[command(flatten)]
+        force: Force,
     },
     /// Disk use per experiment (worktree, run, checkpoints)
     Storage,
@@ -317,12 +347,16 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         tag: String,
+        #[command(flatten)]
+        force: Force,
     },
     /// Delete the artifacts of a media type of an experiment's run
     ArtifactsDelete {
         name: String,
         #[arg(long)]
         media_type: String,
+        #[command(flatten)]
+        force: Force,
     },
     /// Set (or with --clear unset) the baseline of the experiment's group
     Baseline {
@@ -336,6 +370,21 @@ pub enum ClientCommand {
         #[arg(long)]
         against: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+pub struct Force {
+    /// Also if it belongs to another user of the server
+    #[arg(long)]
+    force: bool,
+}
+
+impl Force {
+    /// The path of a request, with `force=1` if it is forced
+    fn on(&self, path: &str) -> String {
+        let more = if path.contains('?') { '&' } else { '?' };
+        if self.force { format!("{path}{more}force=1") } else { path.into() }
+    }
 }
 
 #[derive(clap::Args)]
@@ -585,13 +634,15 @@ impl ClientCommand {
                         Some((key, label, digits, width))
                     })
                     .collect();
-                let mut head = format!("{:<28} {:<10} {:<11} {:>6} {:>8}", "NAME", "KIND", "STATUS", "DONE", "ETA");
+                let rows = list.as_array().map_or(&[][..], Vec::as_slice);
+                let owner = user_column(rows, "owner", "OWNER");
+                let mut head = format!("{:<28} {}{:<10} {:<11} {:>6} {:>8}", "NAME", owner(None), "KIND", "STATUS", "DONE", "ETA");
                 for (_, label, _, width) in &defs {
                     head += &format!(" {label:>width$}");
                 }
                 head += "  BEHIND";
                 println!("{head}");
-                for e in list.as_array().into_iter().flatten() {
+                for e in rows {
                     let p = &e["progress"];
                     let pct = p["fraction"].as_f64().map_or("-".into(), |f| format!("{:.0}%", f * 100.0));
                     let status = if e["kind"] == "imported" { p["phase"].as_str().unwrap_or("imported") } else { e["status"].as_str().unwrap_or("") };
@@ -600,8 +651,9 @@ impl ClientCommand {
                         _ => String::new(),
                     };
                     let mut line = format!(
-                        "{:<28} {:<10} {:<11} {:>6} {:>8}",
+                        "{:<28} {}{:<10} {:<11} {:>6} {:>8}",
                         e["name"].as_str().unwrap_or(""),
+                        owner(Some(e)),
                         e["kind"].as_str().unwrap_or(""),
                         status,
                         pct,
@@ -638,13 +690,13 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Config { name } => print!("{}", c.get_text(&format!("/api/experiments/{}/config", id_path(&name)))?),
-            ClientCommand::SetConfig { name, file } => {
+            ClientCommand::SetConfig { name, file, force } => {
                 let text = if file == "-" {
                     std::io::read_to_string(std::io::stdin())?
                 } else {
                     std::fs::read_to_string(&file)?
                 };
-                print(&c.put_text(&format!("/api/experiments/{}/config", id_path(&name)), &text)?);
+                print(&c.put_text(&force.on(&format!("/api/experiments/{}/config", id_path(&name))), &text)?);
             }
             ClientCommand::Validate { name } => {
                 let r = c.send("POST", &format!("/api/experiments/{}/validate", id_path(&name)), None)?;
@@ -681,13 +733,13 @@ impl ClientCommand {
                     print(&r);
                 }
             }
-            ClientCommand::Rebase { name, group, onto } => {
+            ClientCommand::Rebase { name, group, onto, force } => {
                 let path = match (&name, &group) {
                     (_, Some(g)) => format!("/api/groups/{}/rebase", enc(g)),
                     (Some(n), None) => format!("/api/experiments/{}/rebase", id_path(n)),
                     (None, None) => bail!("give an experiment or --group"),
                 };
-                let r = c.send("POST", &path, Some(json!({"onto": onto})))?;
+                let r = c.send("POST", &force.on(&path), Some(json!({"onto": onto})))?;
                 let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
                 print!("{}", job["log"].as_str().unwrap_or(""));
                 if job["status"] != "done" {
@@ -697,18 +749,27 @@ impl ClientCommand {
             ClientCommand::Place { name, on } => {
                 print(&c.send("POST", &format!("/api/experiments/{}/place", id_path(&name)), Some(json!({"on": on})))?)
             }
-            ClientCommand::Stop { name } => print(&c.send("POST", &format!("/api/experiments/{}/stop", id_path(&name)), None)?),
-            ClientCommand::Resume { name, on } => {
+            ClientCommand::Stop { name, force } => {
+                print(&c.send("POST", &force.on(&format!("/api/experiments/{}/stop", id_path(&name))), None)?)
+            }
+            ClientCommand::Resume { name, on, force } => {
                 let on = on.map(|o| format!("?on={}", enc(&o))).unwrap_or_default();
-                print(&c.send("POST", &format!("/api/experiments/{}/resume{on}", id_path(&name)), None)?)
+                print(&c.send("POST", &force.on(&format!("/api/experiments/{}/resume{on}", id_path(&name))), None)?)
             }
             ClientCommand::Pull { name, ckpt, tb } => {
                 print(&c.send("POST", &format!("/api/experiments/{}/pull", id_path(&name)), Some(json!({"ckpt": ckpt, "tb": tb})))?)
             }
-            ClientCommand::Restart { name } => print(&c.send("POST", &format!("/api/experiments/{}/restart", id_path(&name)), None)?),
+            ClientCommand::Restart { name, force } => {
+                print(&c.send("POST", &force.on(&format!("/api/experiments/{}/restart", id_path(&name))), None)?)
+            }
             ClientCommand::Queue { order } => {
                 if order.is_empty() {
-                    print(&c.get("/api/system")?["queue"]);
+                    let system = c.get("/api/system")?;
+                    let owners = system["queue_owners"].as_object().filter(|o| !o.is_empty());
+                    let owned = |id: &Value| json!({"name": id, "owner": owners.and_then(|o| o.get(id.as_str()?))});
+                    let queue = system["queue"].as_array().map_or(&[][..], Vec::as_slice);
+                    // Names alone, as long as no user has one queued
+                    print(&json!(queue.iter().map(|id| if owners.is_some() { owned(id) } else { id.clone() }).collect::<Vec<_>>()));
                 } else {
                     print(&c.send("PUT", "/api/queue", Some(json!({"order": order})))?);
                 }
@@ -741,7 +802,7 @@ impl ClientCommand {
                 print(&c.wait_job(r["job"].as_i64().context("no job")?)?);
             }
             ClientCommand::Checkpoints { name } => print(&c.get(&format!("/api/experiments/{}/checkpoints", id_path(&name)))?),
-            ClientCommand::Edit { name, description, options, archive, unarchive } => {
+            ClientCommand::Edit { name, description, options, archive, unarchive, owner, force } => {
                 let mut body = serde_json::Map::new();
                 if let Some(d) = description {
                     body.insert("description".into(), json!(d));
@@ -755,14 +816,22 @@ impl ClientCommand {
                 if archive || unarchive {
                     body.insert("archived".into(), json!(archive));
                 }
-                print(&c.send("PATCH", &format!("/api/experiments/{}", id_path(&name)), Some(Value::Object(body)))?);
+                if let Some(owner) = owner {
+                    body.insert("owner".into(), json!(owner));
+                }
+                let handed = body.contains_key("owner");
+                let r = c.send("PATCH", &force.on(&format!("/api/experiments/{}", id_path(&name))), Some(Value::Object(body)))?;
+                if handed && r.get("owner").is_none() {
+                    bail!("this server is too old for --owner: it knows no owners");
+                }
+                print(&r);
             }
-            ClientCommand::Delete { name, with_run, yes } => {
+            ClientCommand::Delete { name, with_run, yes, force } => {
                 if !yes {
                     bail!("deleting removes the worktree (and with --with-run the run directory); pass --yes");
                 }
                 let q = if with_run { "?run=1" } else { "" };
-                print(&c.send("DELETE", &format!("/api/experiments/{}{q}", id_path(&name)), None)?);
+                print(&c.send("DELETE", &force.on(&format!("/api/experiments/{}{q}", id_path(&name))), None)?);
             }
             ClientCommand::Import { runs } => {
                 let body = if runs.is_empty() { json!({}) } else { json!({"runs": runs}) };
@@ -781,7 +850,7 @@ impl ClientCommand {
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
             }
-            ClientCommand::JobCancel { id } => print(&c.send("POST", &format!("/api/jobs/{id}/cancel"), None)?),
+            ClientCommand::JobCancel { id, force } => print(&c.send("POST", &force.on(&format!("/api/jobs/{id}/cancel")), None)?),
             ClientCommand::Hold => print(&c.send("POST", "/api/queue/hold", None)?),
             ClientCommand::Continue { resume } => {
                 print(&c.send("DELETE", &format!("/api/queue/hold{}", if resume { "?resume=1" } else { "" }), None)?)
@@ -789,7 +858,9 @@ impl ClientCommand {
             ClientCommand::GroupNew { name, description } => {
                 print(&c.send("POST", "/api/groups", Some(json!({"name": name, "description": description})))?)
             }
-            ClientCommand::GroupDelete { name, with_run, yes, wait } => group_delete::run(c, &name, with_run, yes.as_deref(), wait)?,
+            ClientCommand::GroupDelete { name, with_run, yes, wait, force } => {
+                group_delete::run(c, &name, with_run, yes.as_deref(), wait, &force)?
+            }
             ClientCommand::Storage => print(&c.get("/api/storage")?),
             ClientCommand::Restore { run } => print(&c.send("DELETE", &format!("/api/ignored-runs/{}", enc(&run)), None)?),
             ClientCommand::Ledgers { name } => match name {
@@ -802,11 +873,13 @@ impl ClientCommand {
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
             }
-            ClientCommand::ArtifactsDelete { name, media_type } => {
-                print(&c.send("DELETE", &format!("/api/experiments/{}/artifacts?media_type={}", id_path(&name), enc(&media_type)), None)?)
+            ClientCommand::ArtifactsDelete { name, media_type, force } => {
+                let path = format!("/api/experiments/{}/artifacts?media_type={}", id_path(&name), enc(&media_type));
+                print(&c.send("DELETE", &force.on(&path), None)?)
             }
-            ClientCommand::PointcloudsDelete { name, tag } => {
-                print(&c.send("DELETE", &format!("/api/experiments/{}/pointclouds?tag={}", id_path(&name), enc(&tag)), None)?)
+            ClientCommand::PointcloudsDelete { name, tag, force } => {
+                let path = format!("/api/experiments/{}/pointclouds?tag={}", id_path(&name), enc(&tag));
+                print(&c.send("DELETE", &force.on(&path), None)?)
             }
             ClientCommand::JobLog { id, tail } => {
                 print!("{}", c.get(&format!("/api/jobs/{id}/log?tail={tail}"))?["text"].as_str().unwrap_or(""))
@@ -909,6 +982,10 @@ mod tests {
         let ui_actions = [
             "new", "new --fetch", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
+            // What the UI asks to force when it is somebody else's, and the hand-over
+            "stop --force", "resume --force", "restart --force", "rebase --force", "delete --force", "set-config --force",
+            "edit --force", "group-delete --force", "job-cancel --force", "pointclouds-delete --force",
+            "artifacts-delete --force", "edit --owner",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
             "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "artifacts-delete", "devices", "revoke", "pull", "place",
             "host add", "host set", "host check", "host rm", "host ls", "host start", "host stop",

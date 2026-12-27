@@ -538,6 +538,14 @@ Devices from before have none until they are paired again. `expmgr serve --user 
 for a server on somebody's own machine. A script gets a session of its own: log it in once, then give it the secret
 from `logins.json` as `EXPMGR_TOKEN` (sent as `Authorization: Bearer`).
 
+**Owners and the guard.** An experiment belongs to the user who created it, however it was created, and stays theirs until
+`expmgr edit NAME --owner USER` (or Hand over on its page) gives it away; `--owner ""` makes it everybody's. What
+interrupts or destroys the work of another user is refused and names the owner: stop and unqueue, delete (of the group:
+all other owners in it), restart, resume, rebase, a change of the config or the options, handing it over, cancelling its
+jobs, deleting its point clouds, artifacts and ledgers. `--force` does it anyway (the page asks, the API takes `?force=1`). An
+experiment without an owner is free for all; a device without a user needs `--force` for an owned one. Notes, archiving,
+starting a draft, placing and the order and hold of the queue are open to everybody.
+
 **Login by a reverse proxy** (optional). A proxy that knows who somebody is can say so in a header:
 
 ```sh
@@ -903,7 +911,7 @@ expmgr init plain|torch|huggingface|jax|lightning   # the files of a new project
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
 expmgr new GROUP/NAME --from PARENT [--base REF | --fetch REF | --here [--untracked include|skip]] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
-expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
+expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive] [--owner USER]   # K= removes an option; not while it runs; --owner "": nobody's
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
 expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME   # the file in its own format (YAML, JSON, TOML)
@@ -932,6 +940,7 @@ expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] [--user NAME] ; expmgr devices ; expmgr revoke ID
 expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine (see From another machine)
+    # stop, resume, restart, rebase, set-config, edit, delete, group-delete, job-cancel, pointclouds-delete and artifacts-delete take --force: do it although it belongs to another user
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
@@ -968,7 +977,8 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
   group's baseline) and `expmgr validate ID` before `start`.
 - Read results with `expmgr scalars`/`tags` (validation metrics are logged every `check_val_every_n_epoch` epochs),
   progress and ETA with `expmgr show` (`progress`), failures with `expmgr log` (before the training started: `--build`).
-- Do not stop or reorder experiments you did not start unless asked.
+- Do not stop or reorder experiments you did not start unless asked. A refusal "belongs to USER" is for the user to
+  decide: `--force` only when asked to.
 - Wait for what happens with `expmgr watch` instead of polling: `expmgr watch --until
   experiment.finished,experiment.failed,experiment.interrupted,job.failed` blocks until the first such event, prints
   it as one JSON line and exits (`--experiment ID` for one experiment, `--timeout S` gives up with exit code 3,
@@ -977,12 +987,13 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
 
 ## HTTP API
 
-All under `/api`, JSON unless noted:
+All under `/api`, JSON unless noted. What would interrupt or destroy another user's experiment answers 423 with its owner
+(`{error}`) unless the request has `?force=1` (see A shared server for a team):
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, fetch?, config_files?, config_text?, description?, options?}` → `{name, job, commit}` (`fetch`: get `base_ref`, a branch, tag or full commit id, from the git remote first; `commit`: what was fetched, else null) |
-| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `owner`: whose it is, or null; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, fetch?, config_files?, config_text?, description?, options?}` → `{name, job, commit}` (`fetch`: get `base_ref`, a branch, tag or full commit id, from the git remote first; `commit`: what was fetched, else null) |
+| GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs), owner? ("": nobody's)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete config file (text; YAML, JSON or TOML) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}`, whose result is `{"valid": true \| false \| null}` (null: the adapter names no check) |
@@ -1047,7 +1058,7 @@ All under `/api`, JSON unless noted:
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed); `{started, session}` |
 | POST | `/hosts/{alias}/stop` | a colab host: delete its secrets there (the R2 credentials), stop the runtime (`colab stop`); refused while trainings run on it |
-| GET | `/system` | trainings outside of expmgr, versions, disk |
+| GET | `/system` | trainings outside of expmgr, versions, disk, the queue (`queue_owners`: `{ID: owner}` of those that have one) |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
@@ -1064,7 +1075,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), users.rs (their names), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), users.rs (names, the guard for another user's experiment), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (init.rs, login.rs, submit.rs, ...), main.rs
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)

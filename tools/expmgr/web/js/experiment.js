@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, ownerTag, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -22,7 +22,7 @@ export async function experimentPage(main, name, tab) {
   const isBaseline = group.baseline === e.name;
   main.innerHTML = `
     <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}${e.unreachable_since ? `<span class="badge stalled" title="The host has not answered since ${esc(clock(e.unreachable_since))}">unreachable</span>` : ""}${hostBadge(e)}
-      ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
+      ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}${ownerTag(e)}
       <div class="actions" id="actions"></div></div>
     ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
     ${metricsErrorNote(e)}
@@ -124,6 +124,7 @@ export async function overviewTab(el, e) {
       <div class="grid2 section">
         <div class="card"><h3>Details</h3><dl class="kv">
           <dt>Kind</dt><dd>${esc(e.kind)}</dd>
+          ${e.owner ? `<dt>Owner</dt><dd>${esc(e.owner)} <button class="icon" id="hand-over" title="Make it another user's">Hand over…</button></dd>` : ""}
           ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${ep(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
           ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span>${behindText(e) ? ` <span class="small">· ${esc(behindText(e))}</span>` : ""}</dd>` : ""}
           ${e.snapshot_commit ? `<dt>Ran commit</dt><dd class="mono">${esc(e.snapshot_commit.slice(0, 10))}</dd>` : ""}
@@ -165,6 +166,11 @@ export async function overviewTab(el, e) {
       ev.preventDefault();
       try { await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }); toast(`Cancelling job ${b.dataset.cancel}`); } catch (err) { showError(err.message); }
     }));
+    if ($("#hand-over")) $("#hand-over").onclick = async () => {
+      const owner = prompt(`Whose is ${e.name}? (empty: everybody's)`, e.owner);
+      if (owner === null || owner.trim() === e.owner) return;
+      try { await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { owner: owner.trim() } }); route(); } catch (err) { showError(err.message); }
+    };
     $("#save-desc").onclick = async () => {
       await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
       toast("Notes saved");

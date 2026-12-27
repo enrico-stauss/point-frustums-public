@@ -100,6 +100,17 @@ pub(super) async fn auth(State(app): S, mut request: Request, next: Next) -> Res
     next.run(request).await
 }
 
+/// Who asks, for the routes the guard covers: the session's user, and `?force=1`
+impl<T: Sync> axum::extract::FromRequestParts<T> for Actor {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &T) -> Result<Self, Self::Rejection> {
+        let user = parts.extensions.get::<Session>().and_then(|s| s.user.clone());
+        let force = parts.uri.query().is_some_and(|q| q.split('&').any(|p| p == "force=1"));
+        Ok(Self { user, force })
+    }
+}
+
 /// The user a reverse proxy names in the header of `serve --user-header`. From any other address than a trusted proxy's
 /// the header does not count, and is no error: whoever reaches the port can send it
 fn proxy_user(settings: &Settings, headers: &HeaderMap, peer: &Peer) -> ApiResult<Option<String>> {

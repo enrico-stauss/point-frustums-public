@@ -12,6 +12,7 @@ use super::{Gate, JobSpec, apply_check, read_json, tail_of_file};
 use crate::app::{App, FinalSync};
 use crate::db::{Job, now};
 use crate::executor::{Handle, ProcSpec, RunState, Signal};
+use crate::users::Actor;
 
 /// The scheduler state key of a job's failed final sync
 fn job_final_sync_key(id: i64) -> String {
@@ -375,11 +376,17 @@ impl App {
 
     /// Cancel a job: one that waits for its slot ends now; a running one gets SIGTERM (its process alone), its process
     /// group SIGKILL `kill_after_s` later
-    pub async fn cancel_job(&self, id: i64) -> Result<String> {
-        let j = self.db().job(id)?.with_context(|| format!("no job {id}"))?;
-        ensure!(j.status == "running", "job {id} is not running");
-        ensure!(j.spec.is_some(), "job {id} ({}) runs inside the server and cannot be cancelled", j.kind);
-        self.db().job_cancel_requested(id)?;
+    pub async fn cancel_job(&self, id: i64, by: &Actor) -> Result<String> {
+        let j = {
+            let db = self.db();
+            let j = db.job(id)?.with_context(|| format!("no job {id}"))?;
+            ensure!(j.status == "running", "job {id} is not running");
+            ensure!(j.spec.is_some(), "job {id} ({}) runs inside the server and cannot be cancelled", j.kind);
+            let of = j.experiment.as_deref().map(|name| db.get(name)).transpose()?.flatten();
+            by.may("cancel its job", &of)?;
+            db.job_cancel_requested(id)?;
+            j
+        };
         if let Some(h) = Self::job_handle(&j) {
             self.executors.get(&j.executor)?.signal_main(&h, Signal::Term).await?;
             return Ok("stopping".into());

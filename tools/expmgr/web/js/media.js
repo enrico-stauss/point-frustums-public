@@ -133,14 +133,12 @@ export async function pointcloudsTab(el, e) {
   if ($("#pc-del")) $("#pc-del").onclick = async () => {
     const f = current();
     if (!f || !confirm(`Delete the frame ${f.tag} (step ${f.step})?`)) return;
-    await api(`/experiments/${ep(e.name)}/pointclouds/${f.id}`, { method: "DELETE" });
-    toast("Frame deleted"); route();
+    try { await api(`/experiments/${ep(e.name)}/pointclouds/${f.id}`, { method: "DELETE" }); toast("Frame deleted"); route(); } catch (err) { showError(err.message); }
   };
   if ($("#pc-del-tag")) $("#pc-del-tag").onclick = async () => {
     const tag = $("#pc-tag").value, n = (byTag.get(tag) || []).length;
     if (!confirm(`Delete all ${n} frames of ${tag}?`)) return;
-    await api(`/experiments/${ep(e.name)}/pointclouds?tag=${enc(tag)}`, { method: "DELETE" });
-    toast(`${n} frames deleted`); route();
+    try { await api(`/experiments/${ep(e.name)}/pointclouds?tag=${enc(tag)}`, { method: "DELETE" }); toast(`${n} frames deleted`); route(); } catch (err) { showError(err.message); }
   };
   $("#pc-size").oninput = (ev) => { viewer.update({ size: +ev.target.value }); keepPc({ size: +ev.target.value }); };
   $("#pc-gt").onchange = (ev) => { viewer.update({ gt: ev.target.checked }); keepPc({ gt: ev.target.checked }); counts(); };
