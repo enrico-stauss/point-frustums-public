@@ -3,7 +3,6 @@
 //! no login is needed: there the repository's `cli-key` counts (auth.rs)
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -54,14 +53,11 @@ fn read() -> Result<BTreeMap<String, String>> {
     serde_json::from_str(&text).ok().with_context(|| format!("{} is damaged: delete it and log in again", path.display()))
 }
 
-/// Replace the file as a whole, by one that was never readable by others
 fn write(logins: &BTreeMap<String, String>) -> Result<PathBuf> {
     let path = file()?;
     let dir = path.parent().context("a directory")?;
     files::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
-    let new = path.with_extension(format!("{:016x}", rand::random::<u64>()));
-    let written = files::create_private(&new).and_then(|mut f| f.write_all(serde_json::to_string(logins)?.as_bytes()));
-    written.and_then(|()| std::fs::rename(&new, &path)).with_context(|| format!("write {}", path.display()))?;
+    files::replace_private(&path, &serde_json::to_string(logins)?).with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
 
@@ -111,19 +107,20 @@ pub fn login(url: &str, code: Option<String>) -> Result<()> {
     let request = agent.post(&format!("{base}/login"));
     let request = request.header("User-Agent", format!("expmgr/{} ({})", env!("CARGO_PKG_VERSION"), host.unwrap_or_default()));
     let mut r = request.send_form([("code", code.trim()), ("next", "/")]).with_context(|| format!("no expmgr server answers at {base}"))?;
-    let header = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let (location, cookie) = (header("location"), header("set-cookie"));
+    let location = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     if location.contains("failed=limit") {
         bail!("too many wrong codes were tried on this server: wait 10 minutes, then {}", how(&base));
     } else if location.contains("failed=") {
         bail!("the code is not valid (mistyped, expired or already used): {}", how(&base));
     }
-    let secret = cookie.split(';').next().and_then(|c| c.split_once('=')).filter(|(name, _)| name.starts_with("expmgr_session"));
-    let Some((_, secret)) = secret else {
+    // A proxy in front of the server may set cookies of its own
+    let mut cookies = r.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()?.split(';').next()?.split_once('='));
+    let secret = cookies.find(|(name, _)| name.starts_with("expmgr_session")).map(|(_, secret)| secret.to_string());
+    let Some(secret) = secret else {
         bail!("{base} did not log in ({}): {}", r.status(), r.body_mut().read_to_string().unwrap_or_default().chars().take(200).collect::<String>());
     };
     let mut logins = read()?;
-    logins.insert(base.clone(), secret.to_string());
+    logins.insert(base.clone(), secret);
     let path = write(&logins)?;
     println!("logged in to {base} (kept in {}); use it with EXPMGR_URL={base} or --url", path.display());
     if base.starts_with("http://") && !is_local(&base) {
