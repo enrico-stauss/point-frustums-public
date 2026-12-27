@@ -6,7 +6,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
 
 - **Experiments are worktrees, in groups.** An experiment `<group>/<name>` gets a fresh git worktree and branch
   `exp/<group>/<name>` (`training_logs/experiments/<group>/<name>/{code,run}`) and one complete config file at
-  `experiments/<group>/<name>/config.yaml` inside its worktree: everything an experiment adds to its branch lives under
+  `experiments/<group>/<name>/config.yaml` (or `.json`, `.toml`, as the project's base config; here `config.yaml` stands
+  for all three) inside its worktree: everything an experiment adds to its branch lives under
   its own path, so experiment branches merge without conflicts. Code and config can be changed until the experiment is
   started; at start, everything in the worktree (tracked changes and new files that git does not ignore) is committed
   onto its branch, so the branch records exactly what ran.
@@ -121,6 +122,11 @@ names the uv dependency groups a training's environment on a host needs (ssh-hos
 assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
+`train.base_config` may be YAML, JSON (`.json`) or TOML (`.toml`; every other extension is YAML). An experiment's config
+is a file of the same format, which the server edits in place (output paths), so comments and order stay. A fork keeps the
+format of its parent, so an experiment of another format is forked: "Load config from…" refuses it. The `lightning-cli`
+adapter always writes YAML, which is what its CLI prints.
+
 An unknown key refuses the whole manifest, at start and at reload, so a server does not start on the manifest of a newer
 version. For a change that adds keys (as `[[charts]]` did): deploy the new server first, then update the main checkout,
 then `expmgr reload`. A newer server reads an older manifest.
@@ -162,10 +168,10 @@ a numpy or JAX loop, Hydra, argparse). The kind sets the defaults; every key bel
 | Key | lightning-cli default | What |
 |---|---|---|
 | `train` | `{python} -P -m expmgr.launch fit --config {config}` | the training, run in the worktree (`{python}`, `{module}`, `{config}`, `{run_dir}`, `{worktree}`); required for `argv` |
-| `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout; none (`argv`): a config is stored as given, one file at a time |
+| `resolve` | `{python} -P -m {module} fit {configs} --print_config` | resolves configs (`{configs}`: `config_arg` per file) to stdout, in the format of the base config; none (`argv`): a config is stored as given, one file at a time |
 | `validate` | `{python} -P -m {module} fit --config {config} --print_config` | checks the config of an experiment before it is queued, run in the worktree (`{python}`, `{module}`, `{worktree}`, `{config}`): exit code 0 is valid, else the end of its stderr is the reason; none (`argv`): the config is queued as "not checked" (`{"valid": null}` in the job's result), never as valid |
 | `config_arg` | `--config {file}` | the arguments of one file |
-| `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation |
+| `output_keys` | `default_root_dir`, `save_dir` | config keys pointed at the run directory at creation, at any depth and in every config format |
 | `path_keys` | *(none)* | config keys whose relative local paths resolve against the repository root at creation (so trainings run in a worktree read the repository's data and locks see absolute locations) |
 | `checkpoints` | `pattern = "*.ckpt"`, files, `step_after = "step="`, `newest = "mtime"`, `prefer = "last.ckpt"` | entries: a file or (`directory = true`) a directory, complete once the `complete` marker file exists in it; the step after `step_after` in the name; the newest complete entry by `mtime` (ties: `prefer`) or `step`; `rolling` names an entry rewritten in place during the run (a pull policy skips it). Listing, storage, pulls and resume use it |
 | `events` | `events.out.tfevents.*` | the TensorBoard event files a pull with `tb` brings from a host; none (`argv`) |
@@ -832,7 +838,7 @@ expmgr new GROUP/NAME --from PARENT [--base REF | --fetch REF | --here [--untrac
 expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
-expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME
+expmgr config NAME > f.yaml ; expmgr set-config NAME f.yaml ; expmgr validate NAME   # the file in its own format (YAML, JSON, TOML)
 expmgr start NAME [--no-validate] [--ignore-external] [--wait] [--on ALIAS|local|any-remote]   # --on: where it runs (kept)
 expmgr place NAME ALIAS|local|any-remote     # draft/queued: change where it runs (a queued one keeps its place)
 expmgr rebase NAME [--onto REF] ; expmgr rebase --group GROUP   # draft/queued: move the base (default main)
@@ -909,7 +915,7 @@ All under `/api`, JSON unless noted:
 |---|---|---|
 | GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, fetch?, config_files?, config_text?, description?, options?}` → `{name, job, commit}` (`fetch`: get `base_ref`, a branch, tag or full commit id, from the git remote first; `commit`: what was fetched, else null) |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
-| GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
+| GET, PUT | `/experiments/{group}/{name}/config` | the complete config file (text; YAML, JSON or TOML) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
 | POST | `/experiments/{group}/{name}/validate` | validate the config → `{job}`, whose result is `{"valid": true \| false \| null}` (null: the adapter names no check) |
 | POST | `/experiments/{group}/{name}/start` | queue it (`?validate=0`, `&ignore_external=1`, `&on=ALIAS`, `local` or `any-remote`: where it runs, kept) |
@@ -941,10 +947,10 @@ All under `/api`, JSON unless noted:
 | GET, DELETE | `/experiments/{group}/{name}/ledgers/{file}` | objects and detections (centres; `level` if the ledger has it) as columns / delete it |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}` | one frame's boxes |
 | GET | `/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points` | its points (deflate) |
-| GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved) |
+| GET | `/experiments/{group}/{name}/config-from` | a config to start from, `?source=ID` or `?file=PATH` (in the repository; output paths rewritten; not saved); refused if what it starts from is in another format than its config |
 | GET | `/experiments/{group}/{name}/config-docs` | parameter descriptions `{path: text}` |
-| POST | `/config-tree` | `{id or text, against?}` → the foldable diff tree |
-| GET | `/config-table` | `?names=a,b`: the keys in which these configs differ, `{rows: [{path, values: {ID: value}}], errors: {ID: reason}}` (an experiment without the key is missing in `values`, one whose config cannot be read is in `errors`) |
+| POST | `/config-tree` | `{id, text?, against?}` → the foldable diff tree of the experiment's config, or of `text` in its format; `logged`: these are configs that the runs logged, not their files |
+| GET | `/config-table` | `?names=a,b`: the keys in which these configs differ, `{rows: [{path, values: {ID: value}}], errors: {ID: reason}}` (an experiment without the key is missing in `values`, one whose config cannot be read is in `errors`); `logged` as above |
 | GET | `/ledgers` | the ledgers of all experiments |
 | GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
 | POST | `/submissions` | create an experiment from a client's code: `?request=` (JSON as for `POST /experiments`) `&commit=` (its full id), the body a git bundle whose only head it is, or empty if the server has the commit → `{name, job, commit}`; 413: too large |
@@ -977,7 +983,7 @@ All under `/api`, JSON unless noted:
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |
-| GET | `/config-files` | the config files of the repository |
+| GET | `/config-files` | the config files of the repository in the format of the base config |
 | GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, without_epochs, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
 | GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |

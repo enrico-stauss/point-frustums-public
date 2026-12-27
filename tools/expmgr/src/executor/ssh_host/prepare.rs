@@ -101,6 +101,9 @@ fn continues_name(c: Option<char>) -> bool {
 impl Mapper {
     fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut pairs: Vec<(String, String)> = pairs.into_iter().filter(|(from, _)| !from.is_empty()).collect();
+        // A path of Windows as JSON's quotes have it, in a config
+        let escaped: Vec<_> = pairs.iter().filter(|(from, _)| from.contains('\\')).map(|(from, to)| (from.replace('\\', r"\\"), to.clone())).collect();
+        pairs.extend(escaped);
         pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         Self(pairs)
     }
@@ -289,7 +292,10 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             let rel = config.strip_prefix(&s.proc.cwd).context("the config is not in the worktree")?;
             let text = map.apply(&std::fs::read_to_string(config).with_context(|| format!("{}", config.display()))?);
             let text = match &cache {
-                Some((dir, keys)) => crate::adapter::set_keys(&text, &[(&keys.cache_dir, dir), (&keys.cache_size, WHOLE_STREAM)]),
+                Some((dir, keys)) => {
+                    let set = [(keys.cache_dir.as_str(), dir.as_str()), (&keys.cache_size, WHOLE_STREAM)];
+                    crate::adapter::set_keys(crate::configformat::Format::of(config), &text, &set)
+                }
                 None => text,
             };
             let target = format!("{}/{}", l.code, crate::files::rel_slash(rel, Path::new("")));
@@ -527,5 +533,16 @@ mod tests {
         assert_eq!(m.apply("root: \"/r/litdata\"\nother: /rr/x"), "root: \"/h/code/litdata\"\nother: /rr/x", "not a longer name");
         assert_eq!(m.apply("/a/r/b"), "/a/r/b", "not inside another path");
         assert_eq!(m.apply("--config=/r/x/run/o.yaml ä"), "--config=/h/run/o.yaml ä");
+    }
+
+    /// Whatever the format does to its backslashes, the host gets its own path
+    #[test]
+    fn a_windows_path_maps_in_every_config_format() {
+        use crate::configformat::Format;
+        let m = Mapper::new([(r"C:\r".into(), "/h/code".into()), (r"C:\r\run".into(), "/h/run".into())]);
+        for (format, text) in [(Format::Yaml, "dir: x\n"), (Format::Json, "{\"dir\": \"x\"}\n"), (Format::Toml, "dir = \"x\"\n")] {
+            let config = m.apply(&crate::adapter::set_keys(format, text, &[("dir", r"C:\r\run")]));
+            assert_eq!(format.value(&config, "dir").as_deref(), Some("/h/run"), "{config}");
+        }
     }
 }

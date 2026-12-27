@@ -37,7 +37,7 @@ export function configTab(side, cmp) {
   return { draw, refresh: () => {} }; // the config of a run that has started does not change
 }
 
-function configTable(names, { rows, errors }) {
+function configTable(names, { rows, errors, logged }) {
   const failed = Object.entries(errors).map(([name, why]) => `<div class="msg warn small"><b>Config of ${esc(name)} not shown:</b> ${esc(why)}</div>`).join("");
   // With the color each run has in the other tabs
   const shown = names.map((name, i) => [name, i]).filter(([name]) => !(name in errors));
@@ -48,5 +48,6 @@ function configTable(names, { rows, errors }) {
   const table = `<div class="card" style="padding:0"><div class="table-wrap cfg-table"><table>
     <thead><tr><th>Key</th>${shown.map(([name, i]) => `<th>${swatch(i)}<a href="#/exp/${ep(name)}/config">${esc(name)}</a></th>`).join("")}</tr></thead>
     <tbody>${rows.map((row) => `<tr><th scope="row">${key(row.path)}</th>${shown.map(([name]) => cell(row, name)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
-  return failed + (rows.length ? table : `<div class="empty">The configs do not differ (output locations aside).</div>`);
+  const note = logged ? `<div class="muted small section">The effective configs that the runs logged.</div>` : "";
+  return failed + note + (rows.length ? table : `<div class="empty">The configs do not differ (output locations aside).</div>`);
 }

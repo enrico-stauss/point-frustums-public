@@ -208,6 +208,8 @@ export async function configTab(el, e) {
   if (left()) return;
   const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+  // Lines are matched with the tree and folded in YAML only; the tree shows and compares every format
+  const format = e.config_rel.split(".").pop(), isYaml = format === "yaml";
   const st = {
     view: "tree", text, saved: text, docs: null, onlyDiff: false, toggled: new Map(),
     against: baseline && baseline !== e.name ? baseline : e.parent || "",
@@ -220,7 +222,7 @@ export async function configTab(el, e) {
   };
   el.innerHTML = `
     <div class="row section cfg-bar">
-      <div class="seg" id="cfg-view"><button title="The config as a foldable tree, compared with another config" data-v="tree" class="on">Tree</button><button title="The YAML: foldable, with the differences colored" data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
+      <div class="seg" id="cfg-view"><button title="The config as a foldable tree, compared with another config" data-v="tree" class="on">Tree</button><button title="${esc(isYaml ? "The YAML: foldable, with the differences colored" : e.config_rel)}" data-v="edit">${editable ? "Edit" : format.toUpperCase()}</button></div>
       <label class="check small">Compare with <select id="cfg-against" style="max-width:280px">${againstOptions()}</select></label>
       <span class="grow"></span>
       <span id="dirty" class="badge stalled" hidden>unsaved</span>
@@ -238,7 +240,7 @@ export async function configTab(el, e) {
         <button title="Open every node" class="icon" id="expand">Expand all</button><button title="Close every node" class="icon" id="collapse">Collapse all</button></div>
       <div class="card ctree" id="tree"></div></div>
     <div id="edit-view" hidden>
-      <div class="row small section"><span class="muted" id="edit-legend"></span><span class="grow"></span>
+      <div class="row small section" ${isYaml ? "" : "hidden"}><span class="muted" id="edit-legend"></span><span class="grow"></span>
         <button class="icon" id="fold-changes" title="Fold everything except the parts that differ from the compared config">Fold to changes</button>
         <button class="icon" id="unfold-all" title="Unfold every section">Unfold all</button>
         <button class="icon" id="fold-all" title="Fold every section">Fold all</button></div>
@@ -253,8 +255,8 @@ export async function configTab(el, e) {
   const ensureEditor = () => {
     if (cm) { cm.refresh(); return; }
     cm = CodeMirror($("#cfg-cm"), {
-      value: st.text, mode: "yaml", lineNumbers: true, readOnly: !editable, indentUnit: 2, tabSize: 2, lineWrapping: false,
-      viewportMargin: 50, foldGutter: { rangeFinder: yamlFold }, foldOptions: { rangeFinder: yamlFold, widget: "⋯" },
+      value: st.text, mode: format === "toml" ? null : "yaml", lineNumbers: true, readOnly: !editable, indentUnit: 2, tabSize: 2, lineWrapping: false,
+      viewportMargin: 50, foldGutter: isYaml && { rangeFinder: yamlFold }, foldOptions: { rangeFinder: yamlFold, widget: "⋯" },
       gutters: ["CodeMirror-linenumbers", "CodeMirror-foldgutter"],
       extraKeys: { Tab: (c) => c.replaceSelection("  "), "Cmd-S": () => save(), "Ctrl-S": () => save() },
     });
@@ -299,7 +301,8 @@ export async function configTab(el, e) {
   const fmtPlain = (v) => (v === null || v === undefined ? "null" : typeof v === "string" ? (v === "" ? "''" : v) : JSON.stringify(v));
   // Diff colors: orange = a change at or below the line, green = inserted, red = deleted (shown, not editable)
   const decorate = () => {
-    if (!cm) return;
+    if (!cm || !isYaml) return;
+    if (st.logged) { $("#edit-legend").textContent = "The file the run started from. The tree compares what the run logged."; return; }
     const nodes = new Map();
     const walk = (n) => { nodes.set(n.p, n); (n.c || []).forEach(walk); };
     if (st.tree && st.against) walk(st.tree);
@@ -408,13 +411,14 @@ export async function configTab(el, e) {
     const seq = ++treeSeq;
     let r;
     try {
-      r = await api("/config-tree", { method: "POST", json: { text: st.text, against: st.against || null } });
+      r = await api("/config-tree", { method: "POST", json: { id: e.name, text: editable ? st.text : undefined, against: st.against || null } });
     } catch (err) { $("#tree").innerHTML = `<div class="msg err">${esc(err.message)}</div>`; return; }
     if (seq !== treeSeq || !$("#tree")) return;
-    st.tree = r.tree;
+    st.tree = r.tree; st.logged = r.logged;
     $("#tree-summary").innerHTML = st.against
       ? `<b class="num">${r.tree.n}</b> difference${r.tree.n === 1 ? "" : "s"} against <a href="#/exp/${ep(st.against)}/config">${esc(st.against)}</a>${st.text !== st.saved ? " (unsaved edits included)" : ""}`
       : "No comparison";
+    if (r.logged) $("#tree-summary").innerHTML += ` · the effective config that the run logged (${esc(format.toUpperCase())}: the file it started from)`;
     $("#tree").innerHTML = r.tree.c.map((c) => nodeHtml(c, 0)).join("") || `<div class="empty">Empty config.</div>`;
   };
   $("#tree").addEventListener("toggle", (ev) => { const d = ev.target; if (d.dataset && d.dataset.p !== undefined) st.toggled.set(d.dataset.p, d.open); }, true);

@@ -24,6 +24,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::app::App;
+use crate::configformat::Format;
 use crate::db::{Experiment, Status};
 use crate::jobs::{CheckResult, DiskNeed, Gate, JobSpec, PreStartHook};
 use crate::procs;
@@ -102,7 +103,7 @@ pub(crate) fn canonical(p: &Path) -> PathBuf {
 }
 
 /// The locations a config names: every string value that is a location, whatever its key
-pub fn locations_in(text: &str) -> Vec<String> {
+pub fn locations_in(format: Format, text: &str) -> Vec<String> {
     fn walk(v: &serde_yaml::Value, out: &mut Vec<String>) {
         match v {
             serde_yaml::Value::String(s) => {
@@ -117,7 +118,7 @@ pub fn locations_in(text: &str) -> Vec<String> {
         }
     }
     let mut out = vec![];
-    if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(text) {
+    if let Ok(v) = format.parse(text) {
         walk(&v, &mut out);
     }
     out
@@ -326,14 +327,12 @@ impl App {
     /// (machine-local data roots)
     pub fn experiment_reads(&self, e: &Experiment) -> Vec<String> {
         let Ok(config) = self.config_path(e) else { return vec![] };
-        let mut texts: Vec<String> = std::fs::read_to_string(&config).into_iter().collect();
+        let mut files = vec![config];
         if let Some(worktree) = e.worktree.as_deref() {
-            for link in &self.manifest().worktree.link {
-                texts.extend(std::fs::read_to_string(Path::new(worktree).join(link)));
-            }
+            files.extend(self.manifest().worktree.link.iter().map(|link| Path::new(worktree).join(link)));
         }
         let mut out = vec![];
-        for l in texts.iter().flat_map(|t| locations_in(t)) {
+        for l in files.iter().flat_map(|f| std::fs::read_to_string(f).map_or_else(|_| vec![], |text| locations_in(Format::of(f), &text))) {
             if !out.contains(&l) {
                 out.push(l);
             }
@@ -471,14 +470,14 @@ mod tests {
 
     #[test]
     fn locations_are_collected_from_a_resolved_config() {
-        let found = locations_in(RESOLVED);
+        let found = locations_in(Format::Yaml, RESOLVED);
         assert_eq!(
             found,
             ["/work/pf/training_logs/experiments/cmp/vert32/run", "/work/pf/litdata/nuscenes-trainval-lidar"],
             "each once; class paths, tags (Metric/NDS/val) and sizes are no locations"
         );
-        assert!(locations_in("a: [s3://b/p, {x: ssh://h/d}, /]\nb: !tag /tagged\nc: 3\n") == ["s3://b/p", "ssh://h/d", "/tagged"]);
-        assert!(locations_in("not: [yaml").is_empty());
+        assert!(locations_in(Format::Yaml, "a: [s3://b/p, {x: ssh://h/d}, /]\nb: !tag /tagged\nc: 3\n") == ["s3://b/p", "ssh://h/d", "/tagged"]);
+        assert!(locations_in(Format::Yaml, "not: [yaml").is_empty());
 
         // A build of part 4 into the stream the training reads waits; one into another stream does not
         let exp = [Holding { holder: Holder::Experiment("cmp/vert32".into()), reads: found, writes: vec![] }];

@@ -1,6 +1,7 @@
 //! The server and the project: system state, manifest reload, refs, config files and tree, storage, datasets, legacy import
 
 use super::*;
+use crate::configformat::Format;
 
 pub(super) async fn storage(State(app): S) -> ApiResult<Json<Value>> {
     let app2 = app.clone();
@@ -136,11 +137,13 @@ pub(super) async fn refs(State(app): S) -> ApiResult<Json<Value>> {
     Ok(Json(serde_json::to_value(git::refs(&app.settings.repo, 200).await?).unwrap()))
 }
 
-/// YAML files that can serve as overlays for new experiments (in the manifest's `train.overlay_dirs`)
+/// The files that can serve as overlays for new experiments (in the manifest's `train.overlay_dirs`): those in the
+/// format of the base config
 pub(super) async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
     let repo = &app.settings.repo;
-    let yaml = |p: &Path| p.extension().is_some_and(|x| x == "yaml" || x == "yml");
-    let mut files: Vec<String> = crate::files::walk(app.manifest().overlay_dirs(repo), yaml)
+    let base = Format::of(&app.manifest().train.base_config);
+    let same = |p: &Path| Format::of(p) == base && p.extension().is_some_and(|x| x == "yml" || x == base.extension());
+    let mut files: Vec<String> = crate::files::walk(app.manifest().overlay_dirs(repo), same)
         .into_iter()
         .filter(|(p, _)| p.starts_with(repo))
         .map(|(p, _)| crate::files::rel_slash(&p, repo))
@@ -151,27 +154,33 @@ pub(super) async fn config_files(State(app): S) -> ApiResult<Json<Value>> {
 
 #[derive(Deserialize)]
 pub(super) struct TreeBody {
-    /// The config text (e.g. unsaved edits); default: the config of `id`
+    /// Unsaved edits of the config of `id` (without an id: YAML); default: its config
     text: Option<String>,
     id: Option<String>,
     /// The id of the experiment to compare with
     against: Option<String>,
 }
 
-/// The config as a foldable tree, compared with another experiment's config (see configtree.rs)
+/// The config as a foldable tree, compared with another experiment's config (see configtree.rs). `logged`: both are the
+/// effective configs that the runs logged, not their files
 pub(super) async fn config_tree(State(app): S, Json(b): Json<TreeBody>) -> ApiResult<Json<Value>> {
-    let text = match (&b.text, &b.id) {
-        (Some(t), _) => t.clone(),
-        (None, Some(id)) => app.read_config(id)?,
-        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "give text or id".into())),
-    };
-    let this = crate::configtree::parse(&text)?;
-    let other = match b.against.as_deref().filter(|a| !a.is_empty()) {
-        Some(a) => Some(crate::configtree::parse(&app.read_config(a)?).map_err(|e| anyhow::anyhow!("{a}: {e:#}"))?),
-        None => None,
-    };
-    let tree = crate::configtree::tree(&this, other.as_ref());
-    Ok(Json(json!({"tree": tree, "against": b.against})))
+    let out = blocking(move || {
+        let against = b.against.as_deref().filter(|a| !a.is_empty());
+        let (mut configs, logged) = match (&b.text, &b.id) {
+            (Some(text), id) => {
+                let format = id.as_deref().map(|id| app.get(id)).transpose()?.map_or(Format::Yaml, |e| app.config_format(&e));
+                let mut configs = vec![("", format.parse(text))];
+                configs.extend(against.map(|a| (a, app.config_file(a))));
+                (configs, false)
+            }
+            (None, Some(id)) => app.shown_configs(&std::iter::once(id.as_str()).chain(against).collect::<Vec<_>>()),
+            _ => anyhow::bail!("give text or id"),
+        };
+        let other = against.and_then(|_| configs.pop()).map(|(name, config)| config.map_err(|e| anyhow::anyhow!("{name}: {e:#}"))).transpose()?;
+        let this = configs.remove(0).1?;
+        Ok(json!({"tree": crate::configtree::tree(&this, other.as_ref()), "against": b.against, "logged": logged}))
+    });
+    Ok(Json(out.await?))
 }
 
 #[derive(Deserialize)]
@@ -184,18 +193,15 @@ pub(super) struct TableQuery {
 pub(super) async fn config_table(State(app): S, Query(q): Query<TableQuery>) -> ApiResult<Json<Value>> {
     let out = blocking(move || {
         let (mut configs, mut errors) = (vec![], serde_json::Map::new());
-        for name in q.names.split(',').filter(|n| !n.is_empty()) {
-            // An imported run from before the record has an empty one
-            let config = app.read_config(name).and_then(|text| {
-                anyhow::ensure!(!text.trim().is_empty(), "no config is recorded for this run");
-                crate::configtree::parse(&text)
-            });
+        let names: Vec<&str> = q.names.split(',').filter(|n| !n.is_empty()).collect();
+        let (shown, logged) = app.shown_configs(&names);
+        for (name, config) in shown {
             match config {
                 Ok(config) => configs.push((name.to_string(), config)),
                 Err(e) => drop(errors.insert(name.into(), json!(format!("{e:#}")))),
             }
         }
-        Ok(json!({"rows": crate::configtree::table(&configs), "errors": errors}))
+        Ok(json!({"rows": crate::configtree::table(&configs), "errors": errors, "logged": logged}))
     });
     Ok(Json(out.await?))
 }
