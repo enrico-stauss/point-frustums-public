@@ -54,6 +54,11 @@ pub(crate) fn repo_config_file(repo: &Path, file: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Only files of the repository: the paths reach the config resolver / trainer command line
+fn repo_config_files(repo: &Path, files: &[String]) -> Result<Vec<String>> {
+    files.iter().map(|f| repo_config_file(repo, f).map(|p| p.display().to_string())).collect()
+}
+
 #[derive(Deserialize, Debug, Default)]
 pub struct CreateRequest {
     /// The name within the group
@@ -67,7 +72,11 @@ pub struct CreateRequest {
     pub parent: Option<String>,
     /// The commit/branch to create the experiment branch from (default: the parent's, else main)
     pub base_ref: Option<String>,
-    /// Resolve the config from the base config and these overlay files (paths relative to the repository)
+    /// `base_ref` is a commit that was submitted for this experiment (see submit.rs; no request sets it)
+    #[serde(skip)]
+    pub brought: bool,
+    /// Resolve the config from the base config and these overlay files (paths relative to the repository, those of a
+    /// submitted commit to its files)
     #[serde(default)]
     pub config_files: Vec<String>,
     /// Use this complete config text
@@ -78,8 +87,8 @@ pub struct CreateRequest {
 }
 
 impl App {
-    /// Register the experiment and prepare it in the background; returns the job id
-    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
+    /// The id of a new experiment; refused if the name is not valid or taken
+    pub(super) fn new_id(&self, req: &CreateRequest) -> Result<String> {
         validate_name(&req.name)?;
         let group = match (&req.group, &req.parent) {
             (Some(g), _) if !g.is_empty() => g.clone(),
@@ -87,13 +96,15 @@ impl App {
             _ => "default".into(),
         };
         validate_name(&group)?;
-        // Only files of the repository: the paths reach the config resolver / trainer command line
-        let config_files: Vec<String> = req
-            .config_files
-            .iter()
-            .map(|f| repo_config_file(&self.settings.repo, f).map(|p| p.display().to_string()))
-            .collect::<Result<_>>()?;
         let id = format!("{group}/{}", req.name);
+        ensure!(self.db().get(&id)?.is_none(), "an experiment {id} exists already");
+        Ok(id)
+    }
+
+    /// Register the experiment and prepare it in the background; returns the job id
+    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
+        let id = self.new_id(&req)?;
+        let config_files = if req.brought { vec![] } else { repo_config_files(&self.settings.repo, &req.config_files)? };
         // Everything an experiment writes into its branch lives under its own path: branches of different
         // experiments merge without conflicts
         let config_rel = format!("experiments/{id}/config.yaml");
@@ -103,9 +114,6 @@ impl App {
         let busy = self.mark_busy_for_task(&id)?;
         {
             let db = self.db();
-            if db.get(&id)?.is_some() {
-                bail!("an experiment {id} exists already");
-            }
             // Empty directories (left by a deleted draft) do not count; files do (the run of a deleted experiment)
             if dir.exists() && !only_empty_dirs(&dir) {
                 bail!("{dir:?} exists already and holds files (the run of a deleted experiment?): choose another name, or delete it");
@@ -116,7 +124,9 @@ impl App {
             if let Some(parent) = &req.parent {
                 db.must_get(parent)?;
             }
-            let base = req.base_ref.clone().or_else(|| req.parent.clone()).unwrap_or_else(|| "main".into());
+            // Code from elsewhere is measured against main: what it adds is the experiment's change
+            let named = req.base_ref.as_ref().or(req.parent.as_ref()).filter(|_| !req.brought);
+            let base = named.cloned().unwrap_or_else(|| "main".into());
             check_client_options(&req.options)?;
             let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
             db.insert_managed(
@@ -181,14 +191,26 @@ impl App {
             (_, Some(_), Some(dir)) => git::resolve_commit(dir, "HEAD").await.with_context(|| format!("HEAD of {}", dir.display()))?,
             _ => "main".into(),
         };
-        let base_commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
+        let commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
         if let (false, Some(dir)) = (explicit, &legacy_code) {
-            log += &format!("code of the imported parent: {} ({base_commit})\n", dir.display());
+            log += &format!("code of the imported parent: {} ({commit})\n", dir.display());
         }
-        self.db().update(id, &[("base_commit", s(base_commit.clone()))])?;
+        let mut base_commit = commit.clone();
+        if req.brought {
+            // The experiment is in the database since `create` and leaves it after its ref: no ref without an experiment
+            git::git_ok(repo, &["update-ref", &git::code_ref(id), &commit]).await?;
+            // Where it left main: the diff shows, and a rebase keeps, what came with it
+            base_commit = git::git_ok(repo, &["merge-base", "refs/heads/main", &commit]).await.unwrap_or(base_commit);
+        }
+        self.db().update(id, &[("base_commit", s(base_commit))])?;
         std::fs::create_dir_all(run_dir)?;
-        git::add_worktree(repo, worktree, &format!("exp/{id}"), &base_commit).await?;
-        log += &format!("worktree {} on exp/{id} at {base_ref} ({base_commit})\n", worktree.display());
+        let added = git::add_worktree(repo, worktree, &format!("exp/{id}"), &commit, !req.brought).await;
+        if added.is_err() && req.brought {
+            // A branch of that name from before is not this code: with the ref, a deletion would take it for that
+            git::git_ok(repo, &["update-ref", "-d", &git::code_ref(id)]).await?;
+        }
+        added?;
+        log += &format!("worktree {} on exp/{id} at {base_ref} ({commit})\n", worktree.display());
 
         // ... with the uncommitted changes of that legacy worktree
         if let (false, Some(dir)) = (explicit, &legacy_code) {
@@ -228,7 +250,7 @@ impl App {
             }
         }
         // The compiled extension, if cached for this version of the sources
-        match self.ext_from_cache(worktree, &base_commit).await? {
+        match self.ext_from_cache(worktree, &commit).await? {
             Some(file) => log += &format!("extension {file} from the cache\n"),
             None => log += "extension: not cached for these sources, it is built at start\n",
         }
@@ -248,7 +270,8 @@ impl App {
                     .to_string()
             }
         } else {
-            let files: Vec<&str> = config_files.iter().map(String::as_str).collect();
+            let own = if req.brought { repo_config_files(worktree, &req.config_files)? } else { config_files.to_vec() };
+            let files: Vec<&str> = own.iter().map(String::as_str).collect();
             self.resolve_config(worktree, &files).await?.check("resolving the config")?.stdout
         };
         let config = self.manifest().adapter.rewrite_paths(&config, run_dir, repo);

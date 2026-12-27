@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 mod group_delete;
 mod host;
 pub mod login;
+mod submit;
 pub use host::HostCommand;
 
 #[derive(Subcommand)]
@@ -38,7 +39,15 @@ pub enum ClientCommand {
         /// Branch/commit of the server's repository to start from (default: the parent's, else main)
         #[arg(long)]
         base: Option<String>,
-        /// Overlay config files (relative to the repository) resolved onto the base config (train.base_config)
+        /// Start from the working tree of the clone you are in, uncommitted changes included: they are sent to the server;
+        /// nothing changes in the clone
+        #[arg(long, conflicts_with = "base")]
+        here: bool,
+        /// With --here: what to do with files that git neither tracks nor ignores (without it they are refused)
+        #[arg(long, requires = "here")]
+        untracked: Option<submit::Untracked>,
+        /// Overlay config files (relative to the repository; of the clone's with --here) resolved onto the base
+        /// config (train.base_config)
         #[arg(long = "config")]
         configs: Vec<String>,
         #[arg(long, default_value = "")]
@@ -585,18 +594,15 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),
-            ClientCommand::New { name, group, from, base, configs, description, options, wait } => {
+            ClientCommand::New { name, group, from, base, here, untracked, configs, description, options, wait } => {
                 let (group, name) = match name.split_once('/') {
                     Some((g, n)) => (Some(g.to_string()), n.to_string()),
                     None => (group, name),
                 };
                 let opts = parse_options(&options)?;
-                let r = c.send(
-                    "POST",
-                    "/api/experiments",
-                    Some(json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
-                                "description": description, "options": opts})),
-                )?;
+                let body = json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
+                                  "description": description, "options": opts});
+                let r = if here { submit::submit(c, &body, untracked)? } else { c.send("POST", "/api/experiments", Some(body))? };
                 if wait {
                     let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
                     print(&job);

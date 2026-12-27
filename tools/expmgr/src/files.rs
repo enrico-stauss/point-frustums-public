@@ -93,6 +93,27 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.recursive(true).create(path)
 }
 
+/// A private directory for intermediate files, deleted when dropped
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(parent: &Path) -> std::io::Result<Self> {
+        let path = parent.join(format!("expmgr-{:016x}", rand::random::<u64>()));
+        create_private_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The user's home directory: `HOME`, else (Windows) `USERPROFILE`
 pub fn home_dir() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from)

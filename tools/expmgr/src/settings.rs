@@ -36,6 +36,8 @@ pub struct Settings {
     /// How long a read takes an ended run's cached checkpoint listing as it is (its checkpoints rarely change; expmgr
     /// forgets the listing where it changes them itself)
     pub listing_ttl: std::time::Duration,
+    /// The largest code submission (`expmgr new --here`), in bytes
+    pub submit_max: u64,
     /// Re-import running legacy (TensorBoard) runs at this interval
     pub reimport_every: std::time::Duration,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
@@ -100,6 +102,7 @@ impl Settings {
             tick: std::time::Duration::from_secs(3),
             stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
             listing_ttl: std::time::Duration::from_secs(60),
+            submit_max: 100 << 20,
             reimport_every: std::time::Duration::from_secs(300),
             caffeinate: cfg!(target_os = "macos"),
             read_only: false,
@@ -137,6 +140,11 @@ impl Settings {
 
     pub fn imported_dir(&self) -> PathBuf {
         self.state.join("imported")
+    }
+
+    /// Code submissions while they are received and checked; what a server finds here at its start was cut short
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.state.join("uploads")
     }
 
     pub fn experiment_dir(&self, name: &str) -> PathBuf {

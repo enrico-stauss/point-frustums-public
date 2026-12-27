@@ -19,6 +19,7 @@ use crate::{git, metrics};
 
 
 mod create;
+mod submit;
 mod queue;
 mod lifecycle;
 mod preparation;
@@ -45,6 +46,7 @@ pub use ckpts::Listing;
 pub(crate) use runs::FinalSync;
 pub(crate) use runs::{build_log, run_log};
 pub use storage::tree_size;
+pub use submit::BUNDLE;
 pub use group_delete::group_deletion_job;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
@@ -175,6 +177,8 @@ impl App {
         }
         let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), hosts.into_iter().chain(extra).collect());
         db.fail_orphaned_jobs()?;
+        // Submissions the previous server was receiving
+        let _ = std::fs::remove_dir_all(settings.uploads_dir());
         // Creations/validations of a previous server process will not finish (preparations: see recover)
         for e in db.with_status(Status::Creating)? {
             db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?

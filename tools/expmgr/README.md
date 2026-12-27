@@ -411,6 +411,7 @@ snapshot ("Not recorded" for older runs); a dataset's snapshot table lists the r
 expmgr pair                                              # on the server's machine (or System → Pair a device): a code
 expmgr login http://mac.local:8770 CODE                  # on the other machine; without CODE it asks for it
 export EXPMGR_URL=http://mac.local:8770                  # or --url with each command
+expmgr new GROUP/NAME --here --untracked skip --wait     # the clone you are in, uncommitted changes included
 ```
 
 - **A paired device can run code on the server's machine**, as the user the server runs as: experiments are code. Pair
@@ -422,6 +423,12 @@ export EXPMGR_URL=http://mac.local:8770                  # or --url with each co
   as Tailscale or an HTTPS proxy in front of the server avoids that.
 - The commands speak HTTP only and need no repository. Only `serve`, `pair` and `r2-credentials` belong on the server's
   machine; `open` just opens the login page of a server elsewhere. Paths (`worktree`, `--code`) are the server's.
+- **`--here`** writes the working tree as a commit without touching HEAD, branches, index, files or objects of the clone,
+  and sends what the server lacks of it as a git bundle. It names the untracked files and asks for `--untracked include`
+  or `skip`. It refuses new files whose names look like secrets (`.env*`, keys, credentials), submodules, Git LFS, a clone
+  of another repository, and more than 100 MB. The server checks the bundle beside its repository before it takes it.
+- The code is kept as `refs/expmgr/GROUP/NAME` until the experiment is deleted, `--config` names files of that code, and
+  the diff and a rebase count from where it left `main`. Both sides need git 2.31 or newer.
 
 ### Read-only preview
 
@@ -527,7 +534,8 @@ own points suffice), *void* without any points (the learned prior).
 
 1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
    it ran, or its branch with uncommitted changes — and its config), or resolve overlay config files onto
-   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit.
+   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit, also your
+   clone as it is (`--here`, see [From another machine](#from-another-machine)).
 2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
    the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
    **Rebase onto main** (experiment page, `expmgr rebase NAME [--onto REF]`, `--group GROUP` for all drafts and queued
@@ -545,7 +553,7 @@ own points suffice), *void* without any points (the learned prior).
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
    changes), so its config validates.
 5. **Delete** removes the worktree (with uncommitted changes). The run directory goes with "with run directory"
-   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a
+   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own but what was submitted (a draft); a
    branch with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
 
 ## Housekeeping
@@ -767,7 +775,7 @@ mints when the AWS client asks, so again when they expire, and nothing secret is
 ```sh
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
-expmgr new GROUP/NAME --from PARENT [--base REF] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr new GROUP/NAME --from PARENT [--base REF | --here [--untracked include|skip]] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
 expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
@@ -882,6 +890,8 @@ All under `/api`, JSON unless noted:
 | GET | `/config-table` | `?names=a,b`: the keys in which these configs differ, `{rows: [{path, values: {ID: value}}], errors: {ID: reason}}` (an experiment without the key is missing in `values`, one whose config cannot be read is in `errors`) |
 | GET | `/ledgers` | the ledgers of all experiments |
 | GET | `/camera-file` | a camera image a ledger frame names (`?path=`, below a `[[file_roots]]` entry that allows it) |
+| POST | `/submissions` | create an experiment from a client's code: `?request=` (JSON as for `POST /experiments`) `&commit=` (its full id), the body a git bundle whose only head it is, or empty if the server has the commit → `{name, job, commit}`; 413: too large |
+| POST | `/submissions/known` | `{commits: [full ids]}` → `{known (those the server has), max_bytes}`: what the bundle can leave out |
 | GET, POST | `/groups` | groups / `{name, description?}` |
 | PATCH, DELETE | `/groups/{group}` | `{baseline?: ID or "", description?}` / delete an empty group |
 | GET, POST | `/groups/{group}/deletion` | what deleting the group with its experiments takes: `{experiments, frees, frees_with_run, refusals, affected, confirm, deleting}` (`deleting`: the job that does it now) / `{confirm, with_run?}`: delete exactly what `confirm` was given for → `{job}`, whose `result` is `{group_deleted, deleted, failed, left}` |
@@ -923,8 +933,8 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
-              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, ...), main.rs
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
@@ -932,7 +942,7 @@ tools/expmgr/
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
   dev/        browser.py (headless Chrome over CDP: screenshots, phone emulation, touch), ui_check.py
-training_logs/expmgr/        expmgr.db (and its expmgr.db.auto-backup-*), cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db
+training_logs/expmgr/        expmgr.db (and its expmgr.db.auto-backup-*), cli-key, ext/ (compiled extension per csrc version), imported/<run>/metrics.db, uploads/ (submissions while they are checked)
 training_logs/experiments/<group>/<name>/{code,run}   (config: code/experiments/<group>/<name>/config.yaml)
 ```
 

@@ -69,9 +69,14 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
 }
 
 pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
-    let name = req.name.clone();
+    start_creation(&app, req)
+}
+
+pub(super) fn start_creation(app: &Arc<App>, req: CreateRequest) -> ApiResult<Json<Value>> {
+    // The commit that was submitted
+    let (name, commit) = (req.name.clone(), req.base_ref.clone().filter(|_| req.brought));
     let job = app.create(req)?;
-    Ok(Json(json!({"name": name, "job": job})))
+    Ok(Json(json!({"name": name, "job": job, "commit": commit})))
 }
 
 /// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite). Its
