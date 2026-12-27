@@ -23,7 +23,7 @@ resumed; the scalars of its last seconds (EXPMGR_FLUSH_SECS) are gone.
 
 Environment, set by the server: EXPMGR_RUN_DIR (the store is its `metrics.db`), EXPMGR_RESUME (the checkpoint to go on
 from), EXPMGR_EXECUTOR and what a host's executor adds. By hand: EXPMGR_DB (another store), EXPMGR_HEARTBEAT_SECS and
-EXPMGR_FLUSH_SECS (default 5).
+EXPMGR_FLUSH_SECS (default 5), the size limits of artifacts.py.
 """
 
 import contextlib
@@ -37,7 +37,7 @@ import traceback
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from . import environment
+from . import artifacts, environment
 from .rundata import record_datasets
 from .store import MetricsStore
 
@@ -85,8 +85,8 @@ class Run:
     """
     The record of a run, written into `store`.
 
-    A plain loop gets one from `expmgr.run` and uses `resume`, `resumed`, `should_stop`, `log`, `evaluating`, `datasets`
-    and, for images and events of its own, `store`. The other methods are for what drives the training: `expmgr.run`
+    A plain loop gets one from `expmgr.run` and uses `resume`, `resumed`, `should_stop`, `log`, `evaluating`, `datasets`,
+    `log_artifact` and, for images and events of its own, `store`. The other methods are for what drives the training: `expmgr.run`
     or a framework's hooks.
     """
 
@@ -139,6 +139,18 @@ class Run:
             scalars.setdefault("epoch", epoch)
         self.store.add_scalars(scalars, self.step)
         self.beat(self.step, epoch)
+
+    def log_artifact(self, media_type: str, step: int, key: str, meta: dict | None = None, data: Any = b"") -> None:
+        """
+        Data of any other kind (an overlay, a spectrogram, a table), see the README, Artifacts.
+
+        :param media_type: what a view reads it as, `<project>/<name>@v<version>`
+        :param key: what it shows, e.g. a sample's name: the same key at another step or in another run is the same thing
+        :param meta: a small JSON object
+        :param data: bytes, a string, or a value for JSON
+        :raise ValueError, TypeError: for wrong arguments. One that is too large (see artifacts.py) is left out instead
+        """
+        self.store.add_artifact(media_type, step, key, meta, data)
 
     @contextlib.contextmanager
     def evaluating(self, step: int) -> Iterator[None]:
@@ -245,6 +257,9 @@ class Run:
 
 class _NoStore:
     """Takes everything and keeps nothing: outside expmgr, and in every process but the main one"""
+
+    # A wrong argument is one wherever the loop runs
+    add_artifact = staticmethod(artifacts.encode)
 
     def __getattr__(self, name: str):
         return lambda *args, **kwargs: None

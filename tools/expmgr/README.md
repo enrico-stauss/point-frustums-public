@@ -216,12 +216,36 @@ with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
 - **Stop**: the first signal only sets `should_stop`, a second one acts as without expmgr. Forked data workers get the
   signal too: they go on after `INT` (the default `stop_signal`) but end on `TERM`, so keep `INT` for a loop that has them.
 - **Outside expmgr** nothing is recorded and the loop runs as it is; `path="run.db"` names a store to write. Images, point
-  clouds and events of its own go through `run.store` (`python/expmgr/store.py`).
+  clouds and events of its own go through `run.store` (`python/expmgr/store.py`), data of any other kind through
+  `run.log_artifact` (below).
 
 A training that records nothing still runs: it finishes by its exit code (0), a stop is `stopped` whatever the code, and
 there are no metrics, progress or ETA. Example: the numpy loop `python/tests/numpy_loop.py` with its manifest
 `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is a `validate`. `tests/conformance.rs` puts it and a Lightning
 training through the same scenario.
+
+### Artifacts
+
+A run logs data of any kind as artifacts. The server stores the bytes and does not read them, so a new kind needs no change
+of expmgr.
+
+```python
+run.log_artifact("my-project/spectrogram@v1", step, key="val/clip-7", meta={"hz": 16000}, data=png)
+# in Lightning, or in a job that has {metrics_db}: MetricsStore.add_artifact(...) with the same arguments
+```
+
+- **Media type**: `<project>/<name>@v<version>` in lower case. Data of another form gets another version. **Key**: what the
+  artifact shows, e.g. a sample's name (up to 200 characters); the same key at other steps or in other runs is the same
+  thing. **meta**: a small JSON object (up to 4 kB). **data**: bytes, a string, or a value stored as JSON.
+- **Limits**: one artifact may have 4 MB (`EXPMGR_ARTIFACT_MB`), all of a run 64 MB (`EXPMGR_ARTIFACTS_MB`), since the
+  whole store of a run on a host is copied here again and again. A larger one is left out: the training goes on, `run.log`
+  says it once, and the store's meta `artifacts_skipped` holds how many were left out and why the last one was. A wrong
+  argument raises an error. The variables are options of an experiment (`--option EXPMGR_ARTIFACT_MB=8`); a job takes them from the server's
+  environment (as `[env].pass` allows).
+- **Resume**: artifacts after the checkpoint's step are dropped, like the scalars.
+- **Jobs**: a `[[jobs]]` entry (scope `experiment` or `checkpoint`) that `produces` a media type writes into
+  `{metrics_db}` (its code is kept in `meta.code`). For a run on a host this holds, as for rendered frames, only once the
+  training has ended: until then the next copy of the host's store replaces what the job added.
 
 ### Jobs
 
@@ -232,7 +256,7 @@ training through the same scenario.
 `{{ }}`; `{code}` is the version of the code: the worktree's short commit, plus a hash of its uncommitted changes to
 tracked files), `params` (`name, type = int|float|bool|enum|string|multi, label (default: the name), default, min, max, choices, pattern, help`), `out`
 (removed with `<out>.partial` when cancelled), `cwd`, static `reads`/`writes`, `check`, `kill_after_s` (default 5),
-`group` and `produces` (the data type it creates, e.g. `ledger/v1`). A job in the `data` slot declares `check` or
+`group` and `produces` (the data type it creates, e.g. `ledger/v1`, or an artifact's media type). A job in the `data` slot declares `check` or
 `reads`/`writes`. A request like a job that is queued or running (kind, experiment, parameters and code alike), or whose
 check runs, is refused with that job's id: a second click never starts the same work twice.
 
@@ -940,7 +964,7 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+  python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
