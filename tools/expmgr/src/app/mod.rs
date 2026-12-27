@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::adapter::Adapter;
 use crate::db::{Db, Experiment, Status, now, split_id, validate_name};
 use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalExecutor, ProcSpec, RunState, Signal, step_argv};
 use crate::manifest::Manifest;
@@ -18,6 +19,7 @@ use crate::{git, metrics};
 
 
 mod create;
+mod submit;
 mod queue;
 mod lifecycle;
 mod preparation;
@@ -44,6 +46,7 @@ pub use ckpts::Listing;
 pub(crate) use runs::FinalSync;
 pub(crate) use runs::{build_log, run_log};
 pub use storage::tree_size;
+pub use submit::BUNDLE;
 pub use group_delete::group_deletion_job;
 
 pub const SNAPSHOT_MESSAGE: &str = "expmgr: snapshot at start of experiment";
@@ -174,9 +177,18 @@ impl App {
         }
         let executors = Executors::new(Arc::new(LocalExecutor::new(settings.caffeinate)), hosts.into_iter().chain(extra).collect());
         db.fail_orphaned_jobs()?;
+        // Submissions the previous server was receiving
+        let _ = std::fs::remove_dir_all(settings.uploads_dir());
         // Creations/validations of a previous server process will not finish (preparations: see recover)
         for e in db.with_status(Status::Creating)? {
             db.update(&e.name, &[("status", s("error")), ("error", s("server restarted during creation"))])?
+        }
+        // Before anything can reload an edited manifest; a preview acts on no run and writes nothing for them
+        if !settings.read_only {
+            let pinned = db.pin_adapters(&serde_json::to_string(&settings.manifest.adapter)?)?;
+            if pinned > 0 {
+                tracing::info!("{pinned} runs from before the adapter was stored with each keep the present [adapter] of {}", crate::manifest::FILE);
+            }
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
@@ -242,6 +254,17 @@ impl App {
         self.manifest.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The adapter of an experiment's run: the one it started with, whatever the manifest says since; the manifest's for
+    /// one without a run of its own (not started yet, imported). A stored one that cannot be read is an error, never
+    /// the manifest's: another checkpoint rule or stop signal could lose what was trained
+    pub(crate) fn adapter_of(&self, e: &Experiment) -> Result<Adapter> {
+        let Some(stored) = &e.adapter else { return Ok(self.manifest().adapter.clone()) };
+        Adapter::from_stored(stored).with_context(|| {
+            format!("{0}: the adapter stored at its start cannot be read; use the expmgr version that started it, or train it \
+                     from the beginning with the present one (expmgr restart {0})", e.name)
+        })
+    }
+
     /// Read the manifest again. The [project] paths (python, state, experiments) are resolved once at start: a change
     /// there needs a restart, which the result says
     pub fn reload_manifest(&self) -> Result<Value> {
@@ -262,7 +285,7 @@ impl App {
         let mut env = vec![
             ("PYTHONPATH", path_list(&[worktree, &self.settings.pylib])),
             ("PYTHONUNBUFFERED", "1".to_string()),
-            // The main checkout (its .data-root.yaml locates the nuScenes data, e.g. the camera images)
+            // The main checkout (its untracked files locate the data, e.g. the camera images)
             ("EXPMGR_REPO", self.settings.repo.display().to_string()),
         ];
         if let Some(run) = run_dir {
@@ -280,11 +303,11 @@ impl App {
         ])
     }
 
-    /// Resolve config files with the adapter's resolver, in order, on top of the base config if `on_base`: the
-    /// complete config (stdout), or why it is invalid (stderr). Without a resolver a single file is taken as given
-    async fn resolve_config(&self, worktree: &Path, on_base: bool, files: &[&str]) -> Result<Output> {
+    /// Resolve config files with the adapter's resolver, in order, on top of the base config: the complete config
+    /// (stdout), or why it is invalid (stderr). Without a resolver a single file is taken as given
+    async fn resolve_config(&self, worktree: &Path, files: &[&str]) -> Result<Output> {
         let m = self.manifest();
-        let all: Vec<&str> = on_base.then_some(m.train.base_config.as_str()).into_iter().chain(files.iter().copied()).collect();
+        let all: Vec<&str> = std::iter::once(m.train.base_config.as_str()).chain(files.iter().copied()).collect();
         let Some(argv) = m.adapter.resolve_argv(&self.adapter_vars(worktree), &all)? else {
             let [file] = all[..] else {
                 bail!("the adapter has no config resolver ([adapter].resolve), so configs cannot be combined: start from \
@@ -293,6 +316,11 @@ impl App {
             let text = std::fs::read_to_string(worktree.join(file)).with_context(|| format!("read the config {file}"))?;
             return Ok(Output { ok: true, code: Some(0), stdout: text, stderr: String::new() });
         };
+        self.run_in(worktree, &argv).await
+    }
+
+    /// Run a command of the adapter in a worktree
+    async fn run_in(&self, worktree: &Path, argv: &[String]) -> Result<Output> {
         let env = self.python_env(worktree, None);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         procs::run_with(&argv[0], &args, worktree, &env, self.env_pass().as_deref()).await

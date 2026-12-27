@@ -8,6 +8,9 @@ use sha2::Digest;
 use crate::locks::canonical;
 use crate::procs::{Output, run};
 
+/// Variables for a git command (see `quarantine`)
+pub type Env = Vec<(&'static str, String)>;
+
 pub async fn git(cwd: &Path, args: &[&str]) -> Result<Output> {
     run("git", args, cwd, &[]).await
 }
@@ -35,9 +38,15 @@ pub async fn branch_is_redundant(repo: &Path, branch: &str) -> Result<bool> {
     Ok(refs.lines().any(|r| r.trim() != format!("refs/heads/{branch}")))
 }
 
+/// The ref that keeps the code which was submitted or fetched for an experiment: as long as the experiment exists
+pub fn code_ref(id: &str) -> String {
+    format!("refs/expmgr/{id}")
+}
+
 /// Create `branch` at `commit` and check it out into a new worktree at `path`. An existing branch without commits of
 /// its own (left by a deleted experiment) is moved to `commit`; one with commits of its own is kept and refused.
-pub async fn add_worktree(repo: &Path, path: &Path, branch: &str, commit: &str) -> Result<()> {
+/// `hooks`: false for code from elsewhere, where a relative `core.hooksPath` names hooks of the code itself
+pub async fn add_worktree(repo: &Path, path: &Path, branch: &str, commit: &str, hooks: bool) -> Result<()> {
     let flag = if branch_exists(repo, branch).await? {
         if !branch_is_redundant(repo, branch).await? {
             bail!(
@@ -49,13 +58,20 @@ pub async fn add_worktree(repo: &Path, path: &Path, branch: &str, commit: &str) 
     } else {
         "-b"
     };
-    git_ok(repo, &["worktree", "add", flag, branch, &path.to_string_lossy(), commit]).await?;
+    let no_hooks: &[&str] = if hooks { &[] } else { &["-c", "core.hooksPath=/dev/null"] };
+    git_ok(repo, &[no_hooks, &["worktree", "add", flag, branch, &path.to_string_lossy(), commit]].concat()).await?;
     Ok(())
 }
 
-/// Delete a branch that has no commits of its own (see branch_is_redundant); returns whether it was deleted
+/// Delete the branch of an experiment if it has no commits of its own (see branch_is_redundant) or only the code that was
+/// submitted for it, with no snapshot of a start; returns whether it was deleted
 pub async fn delete_redundant_branch(repo: &Path, branch: &str) -> Result<bool> {
-    if !branch_exists(repo, branch).await? || !branch_is_redundant(repo, branch).await? {
+    if !branch_exists(repo, branch).await? {
+        return Ok(false);
+    }
+    let submitted = resolve_commit(repo, &code_ref(branch.strip_prefix("exp/").unwrap_or(branch))).await.ok();
+    let unchanged = submitted.is_some() && submitted == resolve_commit(repo, &format!("refs/heads/{branch}")).await.ok();
+    if !unchanged && !branch_is_redundant(repo, branch).await? {
         return Ok(false);
     }
     git_ok(repo, &["branch", "-D", branch]).await?;
@@ -108,12 +124,44 @@ pub async fn worktree_tree(worktree: &Path) -> Result<String> {
     let _ = std::fs::remove_file(&index);
     let result = async {
         run("git", &["read-tree", "HEAD"], worktree, &env).await?.check("git read-tree")?;
-        run("git", &["add", "-A"], worktree, &env).await?.check("git add")?;
-        Ok(run("git", &["write-tree"], worktree, &env).await?.check("git write-tree")?.stdout.trim().to_string())
+        staged_tree(worktree, "-A", &env).await
     }
     .await;
     let _ = std::fs::remove_file(&index);
     result
+}
+
+/// The tree of the index that `env` names after `git add <what>`: `-A` with new files, `-u` without
+pub async fn staged_tree(worktree: &Path, what: &str, env: &[(&str, String)]) -> Result<String> {
+    run("git", &["add", what], worktree, env).await?.check("git add")?;
+    Ok(run("git", &["write-tree"], worktree, env).await?.check("git write-tree")?.stdout.trim().to_string())
+}
+
+/// Make an empty repository at `dir` that sees the objects of `repo`. With the environment returned, what a git command
+/// in `repo` writes goes there and `repo` stays as it is
+pub async fn quarantine(repo: &Path, dir: &Path) -> Result<Env> {
+    let format = git_ok(repo, &["rev-parse", "--show-object-format"]).await?;
+    let shared = git_ok(repo, &["rev-parse", "--path-format=absolute", "--git-path", "objects"]).await?;
+    let format = format!("--object-format={format}");
+    git_ok(repo, &["init", "-q", "--bare", "--template=", &format, &dir.to_string_lossy()]).await?;
+    let objects = dir.join("objects");
+    std::fs::create_dir_all(objects.join("info"))?;
+    std::fs::write(objects.join("info/alternates"), shared + "\n")?;
+    Ok(vec![("GIT_OBJECT_DIRECTORY", objects.to_string_lossy().into_owned())])
+}
+
+/// Refuse a tree that names content outside of git's objects, which a submission would lack: submodules and Git LFS
+pub async fn check_self_contained(repo: &Path, tree: &str, env: &[(&str, String)]) -> Result<()> {
+    let files = run("git", &["ls-tree", "-r", tree], repo, env).await?.check("git ls-tree")?.stdout;
+    if let Some((_, path)) = files.lines().find(|l| l.starts_with("160000 ")).and_then(|l| l.split_once('\t')) {
+        bail!("{path} is a submodule or a repository of its own: its files are not part of this one, so it cannot be submitted");
+    }
+    let lfs = ["grep", "-l", "-F", "-e", "filter=lfs", tree, "--", ":(glob)**/.gitattributes"];
+    let lfs = run("git", &lfs, repo, env).await?.stdout;
+    let lfs = lfs.lines().next().and_then(|l| l.split_once(':'));
+    ensure!(lfs.is_none(), "{} uses Git LFS: its files are not in git, so they cannot be submitted; push the branch and create \
+             the experiment from it (expmgr new --fetch BRANCH)", lfs.unwrap_or_default().1);
+    Ok(())
 }
 
 pub const REBASE_TEMP_MESSAGE: &str = "expmgr: uncommitted changes (temporary, during rebase)";
@@ -320,8 +368,8 @@ pub mod tests {
         let repo = repo().await;
         let base = resolve_commit(repo.path(), "main").await.unwrap();
         let wt = repo.path().join("wt");
-        add_worktree(repo.path(), &wt, "exp/x", &base).await.unwrap();
-        assert!(add_worktree(repo.path(), &repo.path().join("wt2"), "exp/x", &base).await.is_err());
+        add_worktree(repo.path(), &wt, "exp/x", &base, true).await.unwrap();
+        assert!(add_worktree(repo.path(), &repo.path().join("wt2"), "exp/x", &base, true).await.is_err());
         // Nothing changed: the snapshot is HEAD
         assert_eq!(snapshot(&wt, "s").await.unwrap(), base);
         // A modified, a new and an ignored file
@@ -344,7 +392,7 @@ pub mod tests {
         std::fs::write(wt.join("a.txt"), "c\n").unwrap();
         let patch = uncommitted_patch(&wt).await.unwrap();
         let wt2 = repo.path().join("wt2");
-        add_worktree(repo.path(), &wt2, "exp/y", &commit).await.unwrap();
+        add_worktree(repo.path(), &wt2, "exp/y", &commit, true).await.unwrap();
         apply_patch(&wt2, &patch).await.unwrap();
         assert_eq!(std::fs::read_to_string(wt2.join("a.txt")).unwrap(), "c\n");
         remove_worktree(repo.path(), &wt2, repo.path()).await.unwrap();

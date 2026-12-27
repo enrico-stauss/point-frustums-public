@@ -17,7 +17,6 @@ use tower::ServiceExt;
 mod common;
 use common::*;
 
-const TOY: &str = include_str!("../python/tests/toy.py");
 /// A file that exists outside every test repository
 const OUTSIDE_FILE: &str = if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/hosts" };
 
@@ -34,71 +33,6 @@ const SH: &str = if cfg!(windows) { "sh" } else { "/bin/sh" };
 /// A path as the fake shell scripts, TOML and JSON strings of these tests take it (forward slashes: no escapes)
 fn fwd(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
-}
-
-/// The toy project's manifest: its own module, base config and overlay directories, a linked machine-local file, no
-/// extension to build, its own key metrics
-const TOY_MANIFEST: &str = r#"
-[project]
-name = "toy"
-[train]
-module = "toy_project"
-base_config = "configs/toy.yaml"
-overlay_dirs = ["configs", "overlays-*"]
-[worktree]
-link = [".local.yaml"]
-[build]
-key_paths = []
-[external]
-patterns = ["toy_project fit"]
-[[summary]]
-key = "loss"
-tag = "Loss/sum/val"
-better = "min"
-digits = 3
-[[summary]]
-key = "score"
-tag = "Metric/NDS/val"
-label = "Score"
-"#;
-
-fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path();
-    std::fs::create_dir_all(p.join("toy_project")).unwrap();
-    std::fs::create_dir_all(p.join("configs")).unwrap();
-    std::fs::create_dir_all(p.join("overlays-a")).unwrap();
-    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n.local.yaml\n").unwrap();
-    std::fs::write(p.join("expmgr.toml"), TOY_MANIFEST).unwrap();
-    std::fs::write(p.join(".local.yaml"), "data_root: /nowhere\n").unwrap();
-    std::fs::write(p.join("overlays-a/longer.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
-    std::fs::write(p.join("toy_project/__init__.py"), "").unwrap();
-    std::fs::write(
-        p.join("toy_project/__main__.py"),
-        "from pytorch_lightning.cli import LightningCLI\nLightningCLI(parser_kwargs={'parser_mode': 'omegaconf'})\n",
-    )
-    .unwrap();
-    std::fs::write(p.join("toy.py"), TOY).unwrap();
-    std::fs::write(
-        p.join("configs/toy.yaml"),
-        "seed_everything: 0\ntrainer:\n  accelerator: cpu\n  max_epochs: 1\n  log_every_n_steps: 2\n  enable_progress_bar: false\n  \
-         enable_model_summary: false\n  default_root_dir: /tmp/expmgr-should-be-rewritten\n  logger:\n  - class_path: pytorch_lightning.loggers.TensorBoardLogger\n    \
-         init_args:\n      save_dir: /tmp/expmgr-should-be-rewritten\nmodel:\n  class_path: toy.ToyModel\ndata:\n  class_path: toy.ToyData\n",
-    )
-    .unwrap();
-    std::fs::write(p.join("overlay.yaml"), "trainer:\n  max_epochs: 2\n").unwrap();
-    for args in [
-        vec!["git", "init", "-q", "-b", "main"],
-        vec!["git", "config", "user.email", "test@example.com"],
-        vec!["git", "config", "user.name", "Test"],
-        vec!["git", "config", "commit.gpgsign", "false"],
-        vec!["git", "config", "core.autocrlf", "false"],
-        vec!["git", "add", "."],
-        vec!["git", "commit", "-q", "-m", "init"],
-    ] {
-        sh(p, &args);
-    }
-    dir
 }
 
 async fn harness(repo: &Path) -> Harness {
@@ -1268,12 +1202,16 @@ async fn manifest_is_exposed_and_reloaded() {
     assert_eq!(p["build"]["key_paths"], json!([]));
     assert_eq!(p["summary"][0], json!({"key": "loss", "tag": "Loss/sum/val", "label": null, "better": "min", "digits": 3}));
     assert_eq!(p["summary"][1]["label"], "Score");
+    assert_eq!(p["charts"], json!([]), "a project need not describe its charts");
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml", "overlays-a/longer.yaml"]));
 
-    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"")).unwrap();
+    let charts = "[[charts]]\nmatch = \"Score/*/*\"\nkind = \"table\"\ntitle = \"Per class\"\ncolumns = [\"AP\"]\n";
+    std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("\"overlays-*\"", "\"overlays-b\"") + charts).unwrap();
     let r = h.send(Method::POST, "/api/reload", json!({})).await;
     assert_eq!((r["reloaded"].as_bool(), r["restart_needed"].as_bool()), (Some(true), Some(false)));
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml"]));
+    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"]});
+    assert_eq!(h.get("/api/system").await["project"]["charts"], json!([table]));
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("name = \"toy\"", "name = \"toy2\"\npython = \"other/python\"")).unwrap();
     assert_eq!(h.send(Method::POST, "/api/reload", json!({})).await["restart_needed"], true);
 
@@ -1916,13 +1854,17 @@ async fn runs_show_the_datasets_they_trained_on() {
     };
     let (on, untracked) = {
         let h = harness(repo.path()).await;
-        let (d, m) = run("on", Some(json!([{"id": null, "stream": null, "uri": stream, "splits": {"train": fp(8617), "val": fp(1828)}, "weight": 1.0}])));
+        // And one the project declared by its id alone, which no descriptor describes: it is shown, without a page
+        let (d, m) = run("on", Some(json!([{"id": null, "stream": null, "uri": stream, "splits": {"train": fp(8617), "val": fp(1828)}, "weight": 0.5},
+                                           {"id": "toy/files", "stream": null, "uri": null, "splits": {"train": "sha256:0"}, "weight": 0.5}])));
         let on = h.app.db().upsert_imported("on", &d, &m).unwrap();
         let (d, m) = run("untracked", None);
         let untracked = h.app.db().upsert_imported("untracked", &d, &m).unwrap();
         let e = h.get(&format!("/api/experiments/{on}")).await;
         assert_eq!((&e["datasets"][0]["id"], &e["datasets"][0]["resolved"]), (&json!("nuscenes/v1.0-trainval"), &json!(true)), "{e}");
         assert_eq!(e["datasets"][0]["current"], json!({"train": true, "val": true}));
+        assert_eq!([&e["datasets"][0]["described"], &e["datasets"][1]["described"]], [&json!(true), &json!(false)], "{e}");
+        assert_eq!((&e["datasets"][1]["id"], &e["datasets"][1]["current"]), (&json!("toy/files"), &json!({"train": null})), "{e}");
         assert!(h.get(&format!("/api/experiments/{untracked}")).await["datasets"].is_null(), "not recorded");
         (on, untracked)
     };
@@ -2339,6 +2281,9 @@ async fn web_pages_have_no_errors() {
     imported_run(&h, "cmp", "short", 10, &[(0, 0.15)]);
     imported_run(&h, "cmp", "long", 10, &[(0, 0.1), (1, 0.2), (2, 0.25), (3, 0.5)]);
     imported_run(&h, "cmp", "apart", 10, &[(7, 0.9)]);
+    // One without epochs, compared by step
+    let by_steps = imported_run(&h, "cmp", "by-steps", 10, &[(0, 0.1), (1, 0.4)]);
+    without_epochs(&h, &by_steps, 40);
     h.send(Method::PATCH, "/api/groups/cmp", json!({"baseline": base})).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "g", "name": "a", "config_files": ["overlay.yaml"]})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
@@ -2393,6 +2338,10 @@ async fn web_pages_have_no_errors() {
     rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap().execute(
         "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) VALUES ('val/0', 1, 0, 0, 'val', 's', 4, ?, ?, ?)",
         rusqlite::params![meta.to_string(), points, boxes.to_string()],
+    ).unwrap();
+    // An artifact without a view: the Views tab lists it
+    rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap().execute(
+        "INSERT INTO artifacts (media_type, key, step, wall_time, meta, data) VALUES ('toy/<b>', 'val/sample-0123456789abcdef0123456789abcdef', 1, 0, '{}', x'00')", [],
     ).unwrap();
 
     // Two copies of the run, the group's baseline trained in another environment and one from before the record; the
@@ -2455,15 +2404,17 @@ async fn web_pages_have_no_errors() {
     assert_eq!(stdout.matches("time view: ok, note: ").count(), 4, "{stdout}");
     assert_eq!(stdout.matches(&format!("time view: ok, note: {note}")).count(), 2, "{stdout}");
     assert_eq!(stdout.matches("time view: kept").count(), 2, "{stdout}");
-    // The history's differences to the baseline: at the epoch both runs have, which is shown (the line is JSON: the
-    // arrows are escaped)
+    // The history's differences to the baseline: at the epoch (or step) both runs have, which is shown (the line is
+    // JSON: the arrows are escaped)
     let differences: Vec<&str> = stdout.lines().filter(|l| l.contains("differences: ")).collect();
     assert_eq!(differences.len(), 2, "{stdout}");
     for l in differences {
-        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "n/a"] {
+        for shown in ["\\u25b20.0500 @ep 1 better", "\\u25bc0.0500 @ep 3 worse", "\\u25b20.2000 @step 19 better", "n/a"] {
             assert!(l.contains(shown), "{shown} missing: {l}");
         }
     }
+    let shown = format!("| 19 steps | Drawn over steps, trained without epochs: {by_steps}");
+    assert_eq!(stdout.matches(&shown).count(), 2, "{stdout}");
     // The environments: Compare names the run that differs from the first one and the one without a record, a run's page
     // its own, the difference to the baseline and what changed on a resume; package names are escaped
     for (page, shown) in [
@@ -2536,7 +2487,7 @@ fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-/// A ledger (schema expmgr.ledger/2) of one frame: one object per (class, x, y), each found by a detection
+/// A ledger (schema expmgr.ledger/3) of one frame: one object per (class, x, y), each found by a detection
 fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();
@@ -2550,8 +2501,9 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
          INSERT INTO frames VALUES (0, 'tok', 'scene-1', 0, x'');",
     )
     .unwrap();
-    let evaluation = json!({"rule": "center_distance", "max_distance_m": 2.0, "classes": classes, "region": null});
-    let meta = json!({"schema": "expmgr.ledger/2", "experiment": "g/a", "model": "Toy", "ckpt": "last.ckpt", "epoch": 0,
+    let evaluation = json!({"rule": "center_distance", "params": {"max_distance_m": 2.0}, "label": "centre distance < 2 m",
+                            "classes": classes, "region": null});
+    let meta = json!({"schema": "expmgr.ledger/3", "experiment": "g/a", "model": "Toy", "ckpt": "last.ckpt", "epoch": 0,
                       "step": 1, "split": "val", "frames": 1, "classes": classes, "probes": false, "created": 1.0,
                       "dataset": {"id": "toy/v1", "stream": null, "fingerprint": "sha1:0"}, "evaluation": evaluation});
     for (k, v) in meta.as_object().unwrap() {
@@ -2565,52 +2517,12 @@ fn duel_ledger(path: &Path, classes: &[&str], objects: &[(i64, f64, f64)]) {
     }
 }
 
-/// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
-/// directory checkpoints that are complete once their marker exists and a resume by step
-const NUMPY_MANIFEST: &str = r#"
-[project]
-name = "numpy-toy"
-[train]
-base_config = "toy.json"
-[build]
-key_paths = []
-[adapter]
-kind = "argv"
-train = ["{python}", "-P", "loop.py", "--config", "{config}"]
-resume_args = ["--resume-step", "{step}"]
-stop_signal = "TERM"
-[adapter.checkpoints]
-pattern = "step_*"
-directory = true
-complete = "COMMITTED"
-step_after = "step_"
-newest = "step"
-"#;
-
-/// The numpy loop is launched, checkpointed, stopped (with the adapter's signal) and resumed from its newest complete
-/// checkpoint (an incomplete newer one is skipped), and finishes by its exit code, every step logged once
+/// What the numpy loop has beyond tests/conformance.rs: its config is stored as given, nothing combines configs, and its
+/// checkpoints are directories, of which an incomplete newer one is not resumed from
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn argv_adapter_runs_a_numpy_loop() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path();
-    std::fs::write(p.join(".gitignore"), "training_logs/\n__pycache__/\n").unwrap();
-    std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
-    std::fs::write(p.join("loop.py"), include_str!("../python/tests/numpy_loop.py")).unwrap();
-    std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
-    for args in [
-        vec!["git", "init", "-q", "-b", "main"],
-        // In the repository's config, not per command: expmgr's own commits (the start snapshot) need it too, and a CI
-        // runner has no global identity
-        vec!["git", "config", "user.email", "test@example.com"],
-        vec!["git", "config", "user.name", "Test"],
-        vec!["git", "config", "commit.gpgsign", "false"],
-        vec!["git", "config", "core.autocrlf", "false"],
-        vec!["git", "add", "."],
-        vec!["git", "commit", "-q", "-m", "init"],
-    ] {
-        sh(p, &args);
-    }
-    let h = harness(p).await;
+    let dir = numpy_project();
+    let h = harness(dir.path()).await;
     let r = h.send(Method::POST, "/api/experiments", json!({"group": "n", "name": "a"})).await;
     h.wait_done(r["job"].as_i64().unwrap()).await;
     // Stored as given (the response is the file's text, here JSON)
@@ -2629,15 +2541,11 @@ async fn argv_adapter_runs_a_numpy_loop() {
     let ckpts = h.get("/api/experiments/n/a/checkpoints").await;
     assert_eq!((&ckpts[0]["path"], &ckpts[0]["step"], &ckpts[0]["complete"]), (&json!("ckpt/step_10"), &json!(10), &json!(true)), "{ckpts}");
 
-    assert!(h.send(Method::POST, "/api/experiments/n/a/stop", json!({})).await.to_string().contains("SIGTERM"));
+    h.send(Method::POST, "/api/experiments/n/a/stop", json!({})).await;
     let e = h.wait_status("n/a", &["stopped", "failed", "finished"], 30).await;
     assert_eq!((e["status"].as_str(), e["exit_code"].as_i64()), (Some("stopped"), Some(0)), "{e}");
     let events = h.get("/api/experiments/n/a/events").await;
-    let stopped = events.as_array().unwrap().iter().find(|x| x["kind"] == "stopped").unwrap_or_else(|| panic!("{events}"));
-    // The adapter's stop signal; on Windows a console break, which Python sees as SIGBREAK (21)
-    let received = if cfg!(windows) { 21 } else { Signal::Term.number() };
-    assert_eq!(stopped["data"]["signal"], received, "the adapter's stop signal");
-    let at = stopped["step"].as_i64().unwrap();
+    let at = events.as_array().unwrap().iter().find(|x| x["kind"] == "fit_end").unwrap_or_else(|| panic!("{events}"))["step"].clone();
     // A newer checkpoint still being written (no marker) is not resumed from
     std::fs::create_dir_all(run_dir.join("ckpt/step_999")).unwrap();
     std::fs::write(run_dir.join("ckpt/step_999/weights.npy"), "partial").unwrap();
@@ -2646,11 +2554,6 @@ async fn argv_adapter_runs_a_numpy_loop() {
     assert_eq!(resumed["checkpoint"], format!("ckpt/step_{at}"), "{resumed}");
     let e = h.wait_status("n/a", &["finished", "failed", "interrupted"], 60).await;
     assert_eq!(e["status"], "finished", "{e}");
-    let events = h.get("/api/experiments/n/a/events").await;
-    assert!(events.as_array().unwrap().iter().any(|x| x["kind"] == "resume" && x["step"] == at), "{events}");
-    let scalars = h.get("/api/experiments/n/a/scalars?tags=loss").await;
-    let steps: Vec<i64> = scalars["loss"].as_array().unwrap().iter().map(|p| p[0].as_i64().unwrap()).collect();
-    assert_eq!(steps, (1..=60).collect::<Vec<_>>(), "every step once");
 }
 
 /// A launch cut short by a reboot (spawn wrote `.waiter`, then machine died before handle was stored): the next server

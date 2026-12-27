@@ -28,9 +28,10 @@ The ledger is a SQLite file:
 - meta(key, value): JSON (schema, model, checkpoint, epoch, step, split, frames, classes, levels, probes, dataset,
   evaluation, created). `classes` are the names of the class indices in `objects.cls` and `dets.cls` (comparisons go by name: two
   ledgers may order them differently). `dataset` = {id, stream, fingerprint} names the data the frames come from;
-  `evaluation` = {rule, max_distance_m, classes, class_map, region} the rule the scores were matched by. Two ledgers are
-  comparable if their dataset, split, frame count and evaluation agree (schema expmgr.ledger/2; ledgers without these
-  keys are expmgr.ledger/1, matched by the same rule on nuScenes). expmgr adds `code` = {worktree, version} when the job
+  `evaluation` = {rule, params, label, classes, class_map, region} the rule the scores were matched by, with all its
+  parameters and in words. Two ledgers are comparable if their dataset, split, frame count and evaluation agree (schema
+  expmgr.ledger/3; expmgr.ledger/2 had `max_distance_m` beside the rule, ledgers without these keys are
+  expmgr.ledger/1, matched by the same rule on nuScenes). expmgr adds `code` = {worktree, version} when the job
   ends. `levels` = {names, rule}: the feature levels that `dets.level` counts through and what it means that a detection
   comes from one, as the model states it (`detection_levels`); null, like every `level`, for a model without levels.
 - frames(idx, sample, scene, n_points, points): points as in pointcloud.encode_points (subsampled for the viewer)
@@ -131,7 +132,8 @@ def evaluation_rule(classes: list[str]) -> dict:
     """
     return {
         "rule": "center_distance",
-        "max_distance_m": MATCH_DISTANCE,
+        "params": {"max_distance_m": MATCH_DISTANCE},
+        "label": f"centre distance < {MATCH_DISTANCE:g} m",
         "classes": list(classes),
         "class_map": {c: c for c in classes},
         "region": None,
@@ -248,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     db.executescript(SCHEMA)
     classes = class_names(model)
     meta = {
-        "schema": "expmgr.ledger/2",
+        "schema": "expmgr.ledger/3",
         "experiment": args.experiment,
         "model": type(model).__name__,
         "checkpoint": os.path.abspath(args.ckpt),

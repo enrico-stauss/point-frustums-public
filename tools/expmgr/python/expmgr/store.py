@@ -6,24 +6,29 @@ the meaning of `schema_version`, `status`, `exit_code` and `config` in every ver
 them to tell how a run ended.
 
 Tables
-- meta(key, value): JSON values (status, config, schedule: max_epochs, steps, ...)
+- meta(key, value): JSON values (status, config, schedule, ...: see record.py)
 - tags(id, name): scalar tag names
 - scalars(tag_id, step, wall_time, value)
-- progress(wall_time, step, epoch, phase, batch, batches): heartbeats (throttled), the basis of speed and ETA
+- progress(wall_time, step, epoch, phase, batch, batches): heartbeats (throttled), the basis of speed and ETA;
+  the epoch is -1 in a training without epochs
 - events(wall_time, kind, step, epoch, data): fit/epoch/validation boundaries and exceptions
 - images(id, tag, step, wall_time, mime, data)
 - pointclouds(id, tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes): `points` is a zlib
   compressed array of N records [x, y, z: int16 in cm, one uint8 per channel, pad to an even size] (see
   pointcloud.py), `meta` JSON (`channels`: their names, default ["intensity"]; `region`: the annotated region, null =
   everything; `dataset`: the dataset id; `code`: {worktree, version} of the job that rendered it), `boxes` JSON with box corners
+- artifacts(id, media_type, key, step, wall_time, meta, data): see artifacts.py; an id is never used twice
 """
 
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
+
+from . import artifacts
 
 SCHEMA_VERSION = 1
 
@@ -45,6 +50,9 @@ CREATE TABLE IF NOT EXISTS pointclouds (id INTEGER PRIMARY KEY, tag TEXT NOT NUL
                                         n_points INTEGER NOT NULL, meta TEXT NOT NULL, points BLOB NOT NULL,
                                         boxes TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS pointclouds_tag_step ON pointclouds (tag, step);
+CREATE TABLE IF NOT EXISTS artifacts (id INTEGER PRIMARY KEY AUTOINCREMENT, media_type TEXT NOT NULL, key TEXT NOT NULL,
+                                      step INTEGER NOT NULL, wall_time REAL NOT NULL, meta TEXT NOT NULL,
+                                      data BLOB NOT NULL);
 """
 
 
@@ -78,6 +86,8 @@ class MetricsStore:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.path = path
         self.flush_secs = flush_secs
+        self._artifact_bytes, self._artifacts_bytes = artifacts.limits()
+        self._skip_said = False
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         try:
@@ -122,7 +132,7 @@ class MetricsStore:
         self.flush()
         deleted = {}
         with self._lock:
-            for table in ("scalars", "progress", "images", "pointclouds"):
+            for table in ("scalars", "progress", "images", "pointclouds", "artifacts"):
                 deleted[table] = self._db.execute(f"DELETE FROM {table} WHERE step > ?", (step,)).rowcount
             self._db.commit()
         return deleted
@@ -131,6 +141,7 @@ class MetricsStore:
         tag_id = self._tags.get(name)
         if tag_id is None:
             tag_id = self._db.execute("INSERT INTO tags (name) VALUES (?)", (name,)).lastrowid
+            self._db.commit()  # else this process keeps the write lock until its next flush, and a job cannot write
             self._tags[name] = tag_id
         return tag_id
 
@@ -192,6 +203,51 @@ class MetricsStore:
                  json.dumps(boxes, separators=(",", ":"))),
             )  # fmt: skip
             self._db.commit()
+
+    def add_artifact(self, media_type: str, step: int, key: str, meta: dict | None = None, data: Any = b"") -> bool:
+        """
+        Store an artifact (see `Run.log_artifact` for the arguments).
+
+        :return: False if it was left out for its size, which is recorded and said once
+        """
+        media_type, step, key, meta_json, data = artifacts.encode(media_type, step, key, meta, data)
+        size = len(meta_json) + len(data)
+        reason = ""
+        if len(meta_json) > artifacts.META_BYTES:
+            reason = f"its meta has {len(meta_json)} bytes, over {artifacts.META_BYTES}"
+        elif size > self._artifact_bytes:
+            reason = f"it has {size / 1e6:.1f} MB, over {self._artifact_bytes / 1e6:g} MB (EXPMGR_ARTIFACT_MB)"
+        with self._lock:
+            # The size of all and the new row in one statement: a job and the training may write at once
+            if (
+                not reason
+                and not self._db.execute(
+                    "INSERT INTO artifacts (media_type, key, step, wall_time, meta, data) SELECT ?, ?, ?, ?, ?, ? "
+                    "WHERE ? + (SELECT COALESCE(SUM(length(meta) + length(data)), 0) FROM artifacts) <= ?",
+                    (media_type, key, step, time.time(), meta_json, data, size, self._artifacts_bytes),
+                ).rowcount
+            ):
+                reason = f"the run's artifacts would pass {self._artifacts_bytes / 1e6:g} MB (EXPMGR_ARTIFACTS_MB)"
+            if reason:
+                skipped = {
+                    "count": 1,
+                    "media_type": media_type,
+                    "key": key,
+                    "step": step,
+                    "bytes": size,
+                    "reason": reason,
+                }
+                self._db.execute(
+                    "INSERT INTO meta (key, value) VALUES ('artifacts_skipped', ?) ON CONFLICT(key) DO UPDATE SET value = "
+                    "json_set(excluded.value, '$.count', json_extract(meta.value, '$.count') + 1)",
+                    (json.dumps(skipped),),
+                )
+            self._db.commit()
+        if reason and not self._skip_said:
+            self._skip_said = True
+            print(f"expmgr: left out the artifact {key!r} ({media_type}) of step {step}: {reason}. Later ones are only "
+                  "counted, on the run's Views tab", file=sys.stderr)  # fmt: skip
+        return not reason
 
     def close(self):
         self.flush()

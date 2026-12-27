@@ -71,7 +71,7 @@ impl App {
         let e = self.get(name)?;
         let own = if e.kind == "managed" { e.worktree.as_deref().map(PathBuf::from) } else { self.legacy_code_dir(&e) };
         let data = match e.kind == "managed" {
-            true => self.stream_info(&self.config_path(&e)?).await?,
+            true => self.stream_info(&e, &self.config_path(&e)?).await?,
             false => Value::Null,
         };
         let (manifest, worktrees) = (self.manifest(), self.worktrees().await);

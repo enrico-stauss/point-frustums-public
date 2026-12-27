@@ -67,7 +67,7 @@ stateDiagram-v2
     creating --> draft: worktree, branch, config
     creating --> error: creation failed
     error --> queued: start after the config is fixed
-    draft --> queued: start (after validation)
+    draft --> queued: start (after validation, if the adapter has one)
     queued --> draft: unqueue, or config edited
     queued --> preparing: first in the queue with a free slot where it is placed, no lock, no outside training if local
     preparing --> running: snapshot commit, process spawned
@@ -101,11 +101,13 @@ effect, and startup (`recover`) finishes or undoes it:
 
 | Window | Intent recorded | At startup |
 |---|---|---|
-| launch: spawned, handle not stored | status `preparing`, `queued_at` | adopt the process by its log's waiter file, else back to `queued` |
+| launch: spawned, handle not stored | status `preparing`, `queued_at`, the `adapter` it runs by | adopt the process by its log's waiter file, else back to `queued`, without the `adapter` unless it is to resume a run |
 | stop: SIGINT sent, escalation pending | `stop_requested_at` | the tick sends SIGTERM / SIGKILL by the request's age |
 | stop of a preparation | `stop_requested` | `stopped`, unless its training was spawned (adopted, then stopped); a step in flight ended with the server (`remote.py step`) |
 | job start: started, handle not stored | job `started` | adopt by the log, else fail the job |
 | rebase: git steps half done | old and new base | abort the rebase, turn the temporary commit back into changes |
+| creation from submitted or fetched code: `refs/expmgr/<id>` stored, no worktree yet | the experiment, `creating`, before the ref | `error`; its deletion removes ref and branch, and the row last |
+| upload of code: half received or checked | its place, `<state>/uploads/` | emptied; the repository has no ref to it |
 | deletion of a group: some experiments gone | `delete_group:<group>`: the confirmed experiments, how far it is | go on with the next one under the same job; one that changed since stays |
 | training ended while down | the waiter's `.exit` file | finalize with it; vanished ones hold the queue until the user decides |
 
@@ -151,13 +153,19 @@ flowchart LR
 Each step adds an **executor** (local → ssh-host → host-group → slurm) behind the same interface; the experiment
 itself does not change. Hardware (devices, strategy, nodes) is a launch overlay, not part of the experiment's config.
 
+Data expmgr has no type for is an **artifact**, bytes the server stores and never reads. A project shows it with a view
+of its own (`.expmgr/views/`), which runs in a sandboxed frame: it has neither the UI's origin nor the network and asks the
+page for artifacts by messages.
+
 Decided ahead, not built yet:
 
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
-  adapter-defined entries (a file or a directory, with a completeness marker and a step), the store writer imports no
-  framework, and a numpy loop runs, stops and resumes in the tests. Declared, not used yet: the multi-process
-  environment (members) and the hardware overlay, for the remote executor. A JAX setup (Flax/Optax, Orbax,
-  `jax.distributed`) must stay connectable by an adapter alone.
+  adapter-defined entries (a file or a directory, with a completeness marker and a step), and a training reports itself
+  through one contract, `expmgr.run` (status, schedule, scalars, resume, stop), which imports no framework and which the
+  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario, and
+  another refuses framework and dataset names in the server and the UI. A run is read by the adapter stored at its start, not by
+  today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
+  (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
 - **Remote checkpoints come home.** A remote run mirrors into the same local `run/` directory; checkpoints are pulled
   by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
@@ -176,6 +184,7 @@ map.
 |---|---|
 | HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
 | Creation, config, validation | `src/app/create.rs` |
+| Code from another machine | the client: `src/cli/login.rs`, `src/cli/submit.rs`; the server: `src/api/submit.rs`, `src/app/submit.rs` (checks, fetch) |
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |
@@ -185,6 +194,7 @@ map.
 | Jobs, locks, datasets | `src/jobs/mod.rs` (specs, checks, submit), `src/jobs/runner.rs` (runner), `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
-| Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`; writer `python/expmgr/store.py` |
-| Training side | `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
+| Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`, the project's chart descriptions: `src/charts.rs`; writer `python/expmgr/store.py` |
+| Artifacts and a project's own views | writer `python/expmgr/artifacts.py`, reader `src/artifacts.rs`; the views and their sandbox: `src/views.rs`; the messages between a view and the page: `web/js/views.js`, `web/viewclient.js` |
+| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
 | Web UI | `web/js/` (one module per page) |

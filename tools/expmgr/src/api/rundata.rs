@@ -4,12 +4,12 @@ use super::*;
 use crate::elapsed::Clock;
 
 /// The metrics store of an experiment, None if it has none yet
-fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
+pub(super) fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
     let e = app.get(name)?;
     e.metrics_db.as_deref().map(Path::new).filter(|p| p.exists()).map(metrics::open_known).transpose()
 }
 
-fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
+pub(super) fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
     store_if_any(app, name)?.ok_or_else(|| anyhow::anyhow!("no metrics yet"))
 }
 
@@ -68,7 +68,9 @@ pub(super) async fn compare(State(app): S, Query(q): Query<CompareQuery>) -> Api
             out.insert(
                 name.to_string(),
                 json!({
-                    "steps_per_epoch": progress.and_then(|p| p.steps_per_epoch),
+                    "steps_per_epoch": progress.as_ref().and_then(|p| p.steps_per_epoch),
+                    // Known once it trains: a run that starts up has no schedule yet
+                    "without_epochs": progress.is_some_and(|p| p.step.is_some() && p.steps_per_epoch.is_none()),
                     "time_from": clock.from,
                     "series": series_json(&conn, &q.tags, q.max_points.unwrap_or(800), |s| clock.stamp(s))?,
                 }),

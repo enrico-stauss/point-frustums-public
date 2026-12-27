@@ -20,11 +20,22 @@
   const MIN_CELL = 12; // objects: cells with fewer are drawn faint
   const LEVELS_HELP = "The feature level of the model that most of the found objects of a class come from, per distance: the same label along a row means that the distance does not matter. What 'comes from' means depends on the model and is written next to its name, so compare the two runs with care. Click a cell, a class or a distance to see its numbers and to filter the whole duel to it; click it again to clear. The grid itself always shows everything, at the operating thresholds.";
 
-  /* The rule a ledger's scores were matched by. Ledgers of schema expmgr.ledger/1 carry none: they were matched by
-     nuScenes centre distance (2 m) over their own classes, everywhere around the vehicle */
+  /* The rule a ledger's scores were matched by, as {rule, params, label, region}. Ledgers before schema expmgr.ledger/3
+     knew one rule, a centre distance: beside the rule (2), or not recorded and always 2 m (1) */
   function ruleOf(meta) {
-    return meta.evaluation || { rule: "center_distance", max_distance_m: 2, classes: meta.classes, region: null };
+    const e = meta.evaluation || { rule: "center_distance", max_distance_m: 2 };
+    if (e.max_distance_m !== undefined) return { ...e, params: { max_distance_m: e.max_distance_m }, label: `centre distance < ${e.max_distance_m} m` };
+    return { ...e, params: e.params || {}, label: e.label || ruleText(e) };
   }
+
+  /* A rule by its name and parameters, for one without a label (or two that share theirs) */
+  function ruleText(e) {
+    const params = Object.entries(e.params || {}).map(([k, v]) => `${k} = ${typeof v === "object" ? canonical(v) : v}`);
+    return `${e.rule}${params.length ? ` (${params.join(", ")})` : ""}`;
+  }
+
+  /* A value as text that does not depend on the order of the keys */
+  const canonical = (v) => JSON.stringify(v ?? null, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort()) : x));
 
   /* Number B's classes like A's, by name (two ledgers may order or choose their classes differently). Returns B's index
      -> A's index; a class A does not have maps to -1 */
@@ -46,9 +57,11 @@
       out.push("the data changed between the two ledgers (different fingerprints of the split): the frames may differ");
     if (a.split !== b.split) out.push(`different splits (${a.split} / ${b.split})`);
     if (a.frames !== b.frames) out.push(`different frame counts (${a.frames} / ${b.frames}): the frames differ`);
-    if (ra.rule !== rb.rule || ra.max_distance_m !== rb.max_distance_m)
-      out.push(`different matching rules (${ra.rule} ${ra.max_distance_m ?? ""} / ${rb.rule} ${rb.max_distance_m ?? ""})`);
-    if (JSON.stringify(ra.region ?? null) !== JSON.stringify(rb.region ?? null)) out.push("different evaluated regions");
+    if (ra.rule !== rb.rule || canonical(ra.params) !== canonical(rb.params)) {
+      const [ta, tb] = ra.label === rb.label ? [ruleText(ra), ruleText(rb)] : [ra.label, rb.label];
+      out.push(`different matching rules (${ta} / ${tb})`);
+    }
+    if (canonical(ra.region) !== canonical(rb.region)) out.push("different evaluated regions");
     const own = b.ownClasses || b.classes;
     const onlyA = a.classes.filter((c) => !own.includes(c)), onlyB = own.filter((c) => !a.classes.includes(c));
     if (onlyA.length) out.push(`classes only in A (left out): ${onlyA.join(", ")}`);
@@ -379,7 +392,7 @@
         <div class="duel-meta faint small">
           <span><span class="swatch" style="background:${color(0)}"></span><b>A</b> ${esc(A.experiment)} · ${esc(A.meta.model)} · epoch ${A.meta.epoch + 1} · ${esc(codeText(A.meta.code))} · precision ${pct(D.pA)}</span>
           <span><span class="swatch" style="background:${color(1)}"></span><b>B</b> ${esc(B.experiment)} · ${esc(B.meta.model)} · epoch ${B.meta.epoch + 1} · ${esc(codeText(B.meta.code))} · precision ${pct(D.pB)}</span>
-          <span>${D.rows.length} objects in ${A.meta.frames} frames · found = ${ruleOf(A.meta).rule === "center_distance" ? `matched within ${ruleOf(A.meta).max_distance_m} m` : `matched by ${esc(ruleOf(A.meta).rule)}`} at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
+          <span>${D.rows.length} objects in ${A.meta.frames} frames · found = matched by ${esc(ruleOf(A.meta).label)} at the run's ${st.op === "f1" ? "best-F1 threshold of the class" : "score " + st.fixed}</span>
         </div>
         <div class="tiles">
           ${tile("Both find", s.both, s.n, "var(--ink-3)")}

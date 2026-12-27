@@ -7,6 +7,10 @@ use super::*;
 pub const SERVER_OPTIONS: [&str; 9] =
     ["resume_from", "recover", "recoveries", "placement", "EXPMGR_RESUME", "EXPMGR_REPO", "EXPMGR_RUN_DIR", "EXPMGR_DB", "EXPMGR_EXECUTOR"];
 
+/// What a validation says when the adapter has no command for it
+const NOT_CHECKED: &str = "not checked: this project names no command that checks a config; set [adapter].validate in expmgr.toml, and \
+    every config is checked before it is queued";
+
 /// Refuse options a client may not touch (see SERVER_OPTIONS)
 pub fn check_client_options(options: &Value) -> Result<()> {
     for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -50,6 +54,11 @@ pub(crate) fn repo_config_file(repo: &Path, file: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Only files of the repository: the paths reach the config resolver / trainer command line
+fn repo_config_files(repo: &Path, files: &[String]) -> Result<Vec<String>> {
+    files.iter().map(|f| repo_config_file(repo, f).map(|p| p.display().to_string())).collect()
+}
+
 #[derive(Deserialize, Debug, Default)]
 pub struct CreateRequest {
     /// The name within the group
@@ -63,7 +72,14 @@ pub struct CreateRequest {
     pub parent: Option<String>,
     /// The commit/branch to create the experiment branch from (default: the parent's, else main)
     pub base_ref: Option<String>,
-    /// Resolve the config from the base config and these overlay files (paths relative to the repository)
+    /// Fetch `base_ref` from the repository's git remote first: a branch, a tag or a full commit id there
+    #[serde(default)]
+    pub fetch: bool,
+    /// `base_ref` is a commit that was submitted or fetched for this experiment (see submit.rs; no request sets it)
+    #[serde(skip)]
+    pub brought: bool,
+    /// Resolve the config from the base config and these overlay files (paths relative to the repository, those of a
+    /// submitted or fetched commit to its files)
     #[serde(default)]
     pub config_files: Vec<String>,
     /// Use this complete config text
@@ -73,23 +89,35 @@ pub struct CreateRequest {
     pub options: Value,
 }
 
-impl App {
-    /// Register the experiment and prepare it in the background; returns the job id
-    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
-        validate_name(&req.name)?;
-        let group = match (&req.group, &req.parent) {
+impl CreateRequest {
+    /// The id of the experiment; refused if the name is not valid
+    fn id(&self) -> Result<String> {
+        validate_name(&self.name)?;
+        let group = match (&self.group, &self.parent) {
             (Some(g), _) if !g.is_empty() => g.clone(),
             (_, Some(p)) => split_id(p)?.0.to_string(),
             _ => "default".into(),
         };
         validate_name(&group)?;
-        // Only files of the repository: the paths reach the config resolver / trainer command line
-        let config_files: Vec<String> = req
-            .config_files
-            .iter()
-            .map(|f| repo_config_file(&self.settings.repo, f).map(|p| p.display().to_string()))
-            .collect::<Result<_>>()?;
-        let id = format!("{group}/{}", req.name);
+        Ok(format!("{group}/{}", self.name))
+    }
+}
+
+fn ensure_free(db: &Db, id: &str) -> Result<()> {
+    ensure!(db.get(id)?.is_none(), "an experiment {id} exists already");
+    Ok(())
+}
+
+impl App {
+    /// Refuse a request whose name is not valid or taken, before the work of getting its code. `create` looks again
+    pub(super) fn check_new(&self, req: &CreateRequest) -> Result<()> {
+        ensure_free(&self.db(), &req.id()?)
+    }
+
+    /// Register the experiment and prepare it in the background; returns the job id
+    pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
+        let id = req.id()?;
+        let config_files = if req.brought { vec![] } else { repo_config_files(&self.settings.repo, &req.config_files)? };
         // Everything an experiment writes into its branch lives under its own path: branches of different
         // experiments merge without conflicts
         let config_rel = format!("experiments/{id}/config.yaml");
@@ -99,9 +127,7 @@ impl App {
         let busy = self.mark_busy_for_task(&id)?;
         {
             let db = self.db();
-            if db.get(&id)?.is_some() {
-                bail!("an experiment {id} exists already");
-            }
+            ensure_free(&db, &id)?; // under the lock that also inserts it: two requests may name the same one
             // Empty directories (left by a deleted draft) do not count; files do (the run of a deleted experiment)
             if dir.exists() && !only_empty_dirs(&dir) {
                 bail!("{dir:?} exists already and holds files (the run of a deleted experiment?): choose another name, or delete it");
@@ -112,7 +138,9 @@ impl App {
             if let Some(parent) = &req.parent {
                 db.must_get(parent)?;
             }
-            let base = req.base_ref.clone().or_else(|| req.parent.clone()).unwrap_or_else(|| "main".into());
+            // Code from elsewhere is measured against main: what it adds is the experiment's change
+            let named = req.base_ref.as_ref().or(req.parent.as_ref()).filter(|_| !req.brought);
+            let base = named.cloned().unwrap_or_else(|| "main".into());
             check_client_options(&req.options)?;
             let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
             db.insert_managed(
@@ -130,9 +158,9 @@ impl App {
         let job = self.db().job_start(Some(&id), "create")?;
         let app = self.clone();
         tokio::spawn(async move {
-            let _busy = busy;
             let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel, &config_files).await;
             let db = app.db();
+            drop(busy); // under the lock: who sees the end of the job finds the experiment free
             match result {
                 Ok(log) => {
                     let _ = db.update(&id, &[("status", s("draft")), ("error", null())]);
@@ -177,14 +205,26 @@ impl App {
             (_, Some(_), Some(dir)) => git::resolve_commit(dir, "HEAD").await.with_context(|| format!("HEAD of {}", dir.display()))?,
             _ => "main".into(),
         };
-        let base_commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
+        let commit = git::resolve_commit(repo, &base_ref).await.with_context(|| format!("resolve {base_ref}"))?;
         if let (false, Some(dir)) = (explicit, &legacy_code) {
-            log += &format!("code of the imported parent: {} ({base_commit})\n", dir.display());
+            log += &format!("code of the imported parent: {} ({commit})\n", dir.display());
         }
-        self.db().update(id, &[("base_commit", s(base_commit.clone()))])?;
+        let mut base_commit = commit.clone();
+        if req.brought {
+            // The experiment is in the database since `create` and leaves it after its ref: no ref without an experiment
+            git::git_ok(repo, &["update-ref", &git::code_ref(id), &commit]).await?;
+            // Where it left main: the diff shows, and a rebase keeps, what came with it
+            base_commit = git::git_ok(repo, &["merge-base", "refs/heads/main", &commit]).await.unwrap_or(base_commit);
+        }
+        self.db().update(id, &[("base_commit", s(base_commit))])?;
         std::fs::create_dir_all(run_dir)?;
-        git::add_worktree(repo, worktree, &format!("exp/{id}"), &base_commit).await?;
-        log += &format!("worktree {} on exp/{id} at {base_ref} ({base_commit})\n", worktree.display());
+        let added = git::add_worktree(repo, worktree, &format!("exp/{id}"), &commit, !req.brought).await;
+        if added.is_err() && req.brought {
+            // A branch of that name from before is not this code: with the ref, a deletion would take it for that
+            git::git_ok(repo, &["update-ref", "-d", &git::code_ref(id)]).await?;
+        }
+        added?;
+        log += &format!("worktree {} on exp/{id} at {base_ref} ({commit})\n", worktree.display());
 
         // ... with the uncommitted changes of that legacy worktree
         if let (false, Some(dir)) = (explicit, &legacy_code) {
@@ -224,7 +264,7 @@ impl App {
             }
         }
         // The compiled extension, if cached for this version of the sources
-        match self.ext_from_cache(worktree, &base_commit).await? {
+        match self.ext_from_cache(worktree, &commit).await? {
             Some(file) => log += &format!("extension {file} from the cache\n"),
             None => log += "extension: not cached for these sources, it is built at start\n",
         }
@@ -244,8 +284,9 @@ impl App {
                     .to_string()
             }
         } else {
-            let files: Vec<&str> = config_files.iter().map(String::as_str).collect();
-            self.resolve_config(worktree, true, &files).await?.check("resolving the config")?.stdout
+            let own = if req.brought { repo_config_files(worktree, &req.config_files)? } else { config_files.to_vec() };
+            let files: Vec<&str> = own.iter().map(String::as_str).collect();
+            self.resolve_config(worktree, &files).await?.check("resolving the config")?.stdout
         };
         let config = self.manifest().adapter.rewrite_paths(&config, run_dir, repo);
         let path = worktree.join(config_rel);
@@ -302,7 +343,7 @@ impl App {
                 let worktree = e.worktree_dir()?;
                 // Only files of the repository (its worktrees included): the path ends up in the trainer's command line
                 let path = repo_config_file(&self.settings.repo, file)?.display().to_string();
-                self.resolve_config(&worktree, true, &[&path]).await?.check("resolving the config")?.stdout
+                self.resolve_config(&worktree, &[&path]).await?.check("resolving the config")?.stdout
             }
             _ => bail!("give a source experiment or a file"),
         };
@@ -341,14 +382,21 @@ impl App {
         Ok(value)
     }
 
-    /// Validate the config with the adapter's resolver (LightningCLI's --print_config parses and type-checks all of it;
-    /// without a resolver the config is only read)
-    pub async fn validate(&self, name: &str) -> Result<(bool, String)> {
+    /// Whether the config is valid by the adapter's `validate` command (lightning-cli: it parses and type-checks
+    /// all of it), and the reason if not. None: the adapter names no command, so nothing checked it
+    pub async fn validate(&self, name: &str) -> Result<(Option<bool>, String)> {
         let e = self.get(name)?;
         let worktree = e.worktree_dir()?;
-        let config = self.config_path(&e)?.display().to_string();
-        let out = self.resolve_config(&worktree, false, &[&config]).await?;
-        Ok((out.ok, if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
+        let config = self.config_path(&e)?;
+        let manifest = self.manifest();
+        let Some(command) = &manifest.adapter.validate else {
+            std::fs::read_to_string(&config).with_context(|| format!("read the config {}", config.display()))?;
+            return Ok((None, NOT_CHECKED.into()));
+        };
+        let mut vars = self.adapter_vars(&worktree);
+        vars.insert("config".into(), config.display().to_string());
+        let out = self.run_in(&worktree, &crate::jobs::expand_all(command, &vars)?).await?;
+        Ok((Some(out.ok), if out.ok { "valid".into() } else { procs::tail(&out.stderr, 6000) }))
     }
 
     /// Why `name` cannot be started now, by validation first (`validate`) or directly: checked before a start writes
@@ -394,14 +442,16 @@ impl App {
         let app = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
-            let _busy = busy;
             let result = app.validate(&name).await;
             {
                 let db = app.db();
+                drop(busy); // under the lock, as in `create`
                 match result {
-                    Ok((true, log)) => {
-                        let _ = db.job_end(job, true, &log, Some(&json!({"valid": true})));
-                        if then_enqueue {
+                    Ok((valid, log)) => {
+                        // A config that nothing checked (null) is queued too: only an invalid one is refused
+                        let refused = valid == Some(false);
+                        let _ = db.job_end(job, !refused, &log, Some(&json!({"valid": valid})));
+                        if then_enqueue && !refused {
                             if let Ok(e) = db.must_get(&name) {
                                 if e.status.editable() && e.status != Status::Queued {
                                     let _ = db.enqueue(&name);
@@ -409,15 +459,11 @@ impl App {
                             }
                         }
                     }
-                    Ok((false, log)) => {
-                        let _ = db.job_end(job, false, &log, Some(&json!({"valid": false})));
-                    }
                     Err(e) => {
                         let _ = db.job_end(job, false, &format!("{e:#}"), None);
                     }
                 }
             }
-            drop(_busy);
             app.wake.notify_one();
         });
         Ok(job)

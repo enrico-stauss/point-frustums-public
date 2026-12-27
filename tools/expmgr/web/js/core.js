@@ -45,6 +45,10 @@ export async function waitJob(id, onTick) {
   }
 }
 
+// Whether nothing checked the config of a validation (its `valid` is null): not the same as a valid one
+export const unchecked = (job) => job.result?.valid === null;
+export const queuedText = (name, job) => `${name} is queued${unchecked(job) ? " (its config was not checked)" : ""}`;
+
 export const now = () => Date.now() / 1000;
 export function dur(s) {
   if (s === null || s === undefined || !isFinite(s)) return "–";
@@ -56,7 +60,7 @@ export function dur(s) {
   return `${m}m`;
 }
 /* A size in bytes, short: "940 kB", "12 MB", "8.4 GB" */
-const size = (n) => {
+export const size = (n) => {
   const [v, u] = n >= 1e9 ? [n / 1e9, "GB"] : n >= 1e6 ? [n / 1e6, "MB"] : [n / 1e3, "kB"];
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u}`;
 };
@@ -268,9 +272,11 @@ export function parseHash() {
   return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), query: new URLSearchParams(query || "") };
 }
 
-/* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) */
+/* The project as GET /system describes it (manifest), loaded once per page load: the key metrics ([[summary]]) and what
+   the charts show ([[charts]]) */
 export let project = null;
 export const summaryDefs = () => (project && project.summary) || [];
+export const chartDefs = () => (project && project.charts) || [];
 export const summaryLabel = (d) => d.label || d.key;
 
 

@@ -174,7 +174,7 @@ pub fn expand(template: &str, vars: &Vars) -> Result<String> {
     Ok(out)
 }
 
-fn expand_all(templates: &[String], vars: &Vars) -> Result<Vec<String>> {
+pub(crate) fn expand_all(templates: &[String], vars: &Vars) -> Result<Vec<String>> {
     templates.iter().map(|t| expand(t, vars)).collect()
 }
 
@@ -231,7 +231,7 @@ impl App {
         let (own, config) = if e.kind == "managed" {
             (Some(e.worktree_dir()?), Some(self.config_path(&e)?))
         } else {
-            // The config LightningCLI saved next to the checkpoints of this version
+            // The config the training saved next to the checkpoints of this version
             let config = ckpt.as_ref().and_then(|c| c.ancestors().map(|d| d.join("config.yaml")).find(|p| p.starts_with(&run_dir) && p.is_file()));
             (self.legacy_code_dir(&e), config)
         };
@@ -408,9 +408,9 @@ impl App {
             None => None,
         };
         let config = t.config.as_ref().filter(|_| def.argv.iter().any(|a| a.contains("{config}")));
-        let mut stream = match config {
-            Some(c) => self.job_stream(c).await?,
-            None => None,
+        let mut stream = match (&t.experiment, config) {
+            (Some(e), Some(c)) => self.job_stream(e, c).await?,
+            _ => None,
         };
         let id = self.db().job_insert(experiment.as_deref(), &def.kind, def.slot.as_deref(), &def.executor, &params)?;
         let spec = (|| -> Result<JobSpec> {

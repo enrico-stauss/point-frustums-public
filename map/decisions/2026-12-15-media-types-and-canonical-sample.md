@@ -3,7 +3,7 @@ type: decision
 status: active
 date: 2026-12-15
 description: expmgr owns media types, writers and views; projects produce into them through one adapter per dataset; the current sample and box format is canonical, extended by what a sample labels
-related: [2026-12-13-expmgr-architecture.md, 2026-12-14-expmgr-framework-agnostic.md, ../objects/data/sample-format.md, ../objects/data/nuscenes-data.md, ../objects/tooling/expmgr.md]
+related: [2026-12-27-custom-views-in-a-sandbox.md, 2026-12-13-expmgr-architecture.md, 2026-12-14-expmgr-framework-agnostic.md, ../objects/data/sample-format.md, ../objects/data/nuscenes-data.md, ../objects/tooling/expmgr.md]
 superseded_by:
 ---
 
@@ -15,7 +15,8 @@ superseded_by:
 (image + calibration, projected onto a frame) and an object ledger (`expmgr.ledger/…`), the framework-free Python
 writers for them (the logger for live media, a ledger writer for analysis files), and the views (point cloud viewer,
 camera overlay, Duel, charts). A plugin system (a project shipping its own viewer) waits for a second project that
-needs a type expmgr lacks.
+needs a type expmgr lacks. (Changed on 2026-12-27: a project ships [views of its own](2026-12-27-custom-views-in-a-sandbox.md)
+for data expmgr has no type for; the types above stay expmgr's.)
 
 **The project owns the producers.** Live logging in `point_frustums/logging`; the analysis jobs (ledger, render, camera
 lookup) move to `point_frustums/analysis` and are declared as `[[jobs]]` in `expmgr.toml` (1-P5). The UI's buttons
@@ -78,5 +79,4 @@ costs a few fields; retrofitting them after ledgers and runs exist costs a migra
 
 ## Reopen when
 
-A second project needs a media type or view that expmgr does not have (then plugins), or a dataset's samples cannot be
-expressed in the canonical sample (then extend it, versioned).
+A dataset's samples cannot be expressed in the canonical sample (then extend it, versioned).

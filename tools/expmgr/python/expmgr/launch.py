@@ -33,12 +33,12 @@ import glob
 import os
 import re
 import sys
-import time
 
 from pytorch_lightning.cli import LightningCLI, SaveConfigCallback
 
-from . import environment, external_runs, interrupt_on_break
+from . import external_runs, interrupt_on_break
 from .lightning import ExpmgrCallback, ExpmgrLogger
+from .record import Run, exit_code, is_global_zero, store_path
 from .store import MetricsStore
 
 # The frame settings of the ExpmgrCallback before frames moved into the project's callback
@@ -50,27 +50,6 @@ def run_dir() -> str:
     if not path:
         raise SystemExit("EXPMGR_RUN_DIR is not set")
     return os.path.abspath(path)
-
-
-def db_path() -> str:
-    return os.environ.get("EXPMGR_DB") or os.path.join(run_dir(), "metrics.db")
-
-
-def is_global_zero() -> bool:
-    """Whether this process is the global rank 0, from the env of the launchers (Lightning's subprocess launcher sets
-    LOCAL_RANK and NODE_RANK for the ranks it starts, torchrun RANK); a process without them is a single one"""
-    return all(os.environ.get(key, "0") == "0" for key in ("RANK", "LOCAL_RANK", "NODE_RANK"))
-
-
-def config_args(argv: list[str]) -> list[str]:
-    """The paths of all `--config` arguments, in order"""
-    paths = []
-    for i, arg in enumerate(argv):
-        if arg == "--config" and i + 1 < len(argv):
-            paths.append(argv[i + 1])
-        elif arg.startswith("--config="):
-            paths.append(arg[len("--config=") :])
-    return paths
 
 
 def configured_loggers(config) -> list:
@@ -128,7 +107,7 @@ def continue_in(config, resume: dict) -> None:
         elif "ExpmgrLogger" in names:
             # main() truncates the run's store; a store elsewhere is truncated here
             path = init_args.get("path")
-            if path and is_global_zero() and os.path.abspath(path) != os.path.abspath(db_path()):
+            if path and is_global_zero() and os.path.abspath(path) != os.path.abspath(store_path()):
                 store = MetricsStore(path)
                 store.truncate_after(resume["step"])
                 store.close()
@@ -170,7 +149,7 @@ class ExpmgrCLI(LightningCLI):
         redirect_outputs(config, run_dir())
         if self.resume is not None:
             continue_in(config, self.resume)
-        self.record_external_runs = external_runs.prepare(configured_loggers(config), db_path(), run_dir(),
+        self.record_external_runs = external_runs.prepare(configured_loggers(config), store_path(), run_dir(),
                                                           resumed=self.resume is not None,
                                                           global_zero=is_global_zero())  # fmt: skip
 
@@ -178,10 +157,10 @@ class ExpmgrCLI(LightningCLI):
         trainer = super().instantiate_trainer(**kwargs)
         # A configured ExpmgrLogger (or any logger writing into the run's store) is the one: a second one would
         # duplicate every scalar
-        if not any(isinstance(lg, ExpmgrLogger) or _same_path(getattr(lg, "path", None), db_path())
+        if not any(isinstance(lg, ExpmgrLogger) or _same_path(getattr(lg, "path", None), store_path())
                    for lg in trainer.loggers):  # fmt: skip
             version = None if self.resume is None else self.resume["version"]
-            logger = ExpmgrLogger(db_path(), save_dir=run_dir(), version=version,
+            logger = ExpmgrLogger(store_path(), save_dir=run_dir(), version=version,
                                   flush_secs=float(os.environ.get("EXPMGR_FLUSH_SECS", "5")))  # fmt: skip
             trainer.loggers = [*trainer.loggers, logger]
         if not any(isinstance(cb, ExpmgrCallback) for cb in trainer.callbacks):
@@ -214,31 +193,14 @@ def main(args: list[str] | None = None) -> int:
                   **({"save_config_kwargs": {"overwrite": True}} if ExpmgrCLI.resume else {}))  # fmt: skip
         return 0
     warn_deprecated_env()
-    directory = run_dir()
-    os.makedirs(directory, exist_ok=True)
-    store = MetricsStore(db_path())
-    store.set_meta("launched", time.time())
-    store.set_meta("command", sys.argv)
-    configs = []
-    for path in config_args(sys.argv):
-        try:
-            with open(path, encoding="utf-8") as fp:
-                configs.append({"path": path, "text": fp.read()})
-        except OSError:
-            configs.append({"path": path, "text": None})
-    store.set_meta("configs", configs)
-    if configs and configs[0]["text"] is not None:
-        store.set_meta("config", configs[0]["text"])
-    environment.record(store, key_packages=("torch",))
-    # The record of an earlier launch of this run (a resume) must not describe this one
-    store.delete_meta("exit_code")
-    store.delete_meta("status")
+    os.makedirs(run_dir(), exist_ok=True)
+    store = MetricsStore(store_path())
+    record = Run(store)
+    record.launched(key_packages=("torch",))
     kwargs = {}
     if os.environ.get("EXPMGR_RESUME"):
         ExpmgrCLI.resume = resume_checkpoint(os.environ["EXPMGR_RESUME"])
-        deleted = store.truncate_after(ExpmgrCLI.resume["step"])
-        store.add_event("resume", ExpmgrCLI.resume["step"], ExpmgrCLI.resume["epoch"],
-                        {"checkpoint": os.path.relpath(ExpmgrCLI.resume["path"], directory), "deleted": deleted})  # fmt: skip
+        record.resumed(ExpmgrCLI.resume["step"], ExpmgrCLI.resume["epoch"], ExpmgrCLI.resume["path"])
         print(f"expmgr: resuming from {ExpmgrCLI.resume['path']} (step {ExpmgrCLI.resume['step']})", file=sys.stderr)
         # The config.yaml of the version directory exists already
         kwargs["save_config_kwargs"] = {"overwrite": True}
@@ -247,17 +209,12 @@ def main(args: list[str] | None = None) -> int:
     try:
         ExpmgrCLI(parser_kwargs={"parser_mode": "omegaconf"}, args=args, save_config_callback=SaveConfigToLoggerDir,
                   **kwargs)  # fmt: skip
-    except SystemExit as exit_:
-        code = exit_.code if isinstance(exit_.code, int) else (0 if exit_.code is None else 1)
-        raise
-    except BaseException:
-        code = 1
+    except BaseException as error:
+        code = exit_code(error)
         raise
     finally:
-        store = MetricsStore(db_path())
-        store.set_meta("exit_code", code)
-        if store.get_meta("status") in (None, "running"):
-            store.set_meta("status", "finished" if code == 0 else "failed")
+        store = MetricsStore(store_path())
+        Run(store).exited(code)
         store.close()
     return code
 

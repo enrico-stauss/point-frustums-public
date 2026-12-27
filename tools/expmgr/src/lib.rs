@@ -3,7 +3,9 @@
 pub mod adapter;
 pub mod api;
 pub mod app;
+pub mod artifacts;
 pub mod auth;
+pub mod charts;
 pub mod cli;
 pub mod configtree;
 pub mod data_jobs;
@@ -26,3 +28,4 @@ pub mod settings;
 pub mod ssh;
 pub mod ssh_config;
 pub mod summary;
+pub mod views;

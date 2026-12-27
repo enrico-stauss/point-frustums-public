@@ -93,6 +93,11 @@ fn normalize_code(code: &str) -> String {
 /// "iPhone · Safari" from a User-Agent
 pub fn device_label(user_agent: &str) -> String {
     let ua = user_agent;
+    // `expmgr login`: "expmgr/<version> (<host name>)"
+    if let Some((_, host)) = ua.strip_prefix("expmgr/").and_then(|rest| rest.split_once(" (")) {
+        let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || "-._".contains(*c)).take(40).collect();
+        return format!("expmgr CLI · {host}");
+    }
     let device = ["iPhone", "iPad", "Android", "Macintosh", "Windows", "Linux"]
         .into_iter()
         .find(|d| ua.contains(d))
@@ -173,11 +178,8 @@ impl Auth {
         self.sessions.lock().unwrap().retain(|_, s| s.kind != "cli");
         let (key, _) = self.insert("cli", "expmgr CLI (this machine only)", None)?;
         let _ = std::fs::remove_file(path);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(path).with_context(|| format!("create {path:?}"))?, key.as_bytes())?;
+        let mut file = crate::files::create_private(path).with_context(|| format!("create {path:?}"))?;
+        std::io::Write::write_all(&mut file, key.as_bytes())?;
         Ok(())
     }
 
@@ -353,6 +355,9 @@ mod tests {
         let (code, _) = a.pair("");
         let secret = a.redeem(&code.to_lowercase().replace('-', " "), "Mozilla/5.0 (iPhone; …) Safari/604.1", Some("192.168.178.20")).unwrap();
         assert!(a.redeem(&code, "", None).is_err(), "a code works once");
+        let (late, _) = a.pair("");
+        a.pairings.lock().unwrap()[0].expires = now();
+        assert!(a.redeem(&late, "", None).is_err(), "it has expired");
         let s = a.check(&secret, false, Some("192.168.178.20")).unwrap();
         assert_eq!((s.kind.as_str(), s.label.as_str()), ("device", "iPhone · Safari"));
         assert!(a.check("wrong", true, None).is_none());

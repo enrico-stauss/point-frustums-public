@@ -153,7 +153,12 @@ impl App {
             }
             self.forget_build_log(&e);
             // Where it runs, with the status: a restart finds a preparation with its executor
-            db.update(name, &[("status", s("preparing")), ("error", null()), ("executor", s(target))])?;
+            let mut fields = vec![("status", s("preparing")), ("error", null()), ("executor", s(target))];
+            // ... and with what it starts by: the run keeps this adapter for good, a resume goes on with it
+            if !super::recovery::resumes(&e.options) {
+                fields.push(("adapter", s(serde_json::to_string(&self.manifest().adapter)?)));
+            }
+            db.update(name, &fields)?;
         }
         let (app, name) = (self.clone(), name.to_string());
         tokio::spawn(async move {

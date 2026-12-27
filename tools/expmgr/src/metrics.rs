@@ -113,8 +113,8 @@ pub fn scalars(conn: &Connection, tag: &str) -> Result<Series> {
     Ok(out)
 }
 
-/// The epoch (0-based) of each step at which `tag` was logged. Lightning adds the scalar `epoch` to every write of
-/// metrics, so runs imported from TensorBoard have it too; empty for a training that does not log it
+/// The epoch (0-based) of each step at which `tag` was logged, from the scalar `epoch` that a training with epochs
+/// writes with its metrics (runs imported from TensorBoard have it too); empty for one that does not log it
 pub fn epochs_of(conn: &Connection, tag: &str) -> Result<HashMap<i64, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT e.step, e.value FROM scalars s JOIN scalars e ON e.step = s.step \
@@ -148,7 +148,8 @@ pub fn downsample(series: &Series, max_points: usize) -> Series {
 pub struct Beat {
     pub wall_time: f64,
     pub step: i64,
-    pub epoch: i64,
+    /// None: a training without epochs
+    pub epoch: Option<i64>,
     pub phase: String,
     pub batch: Option<i64>,
     pub batches: Option<i64>,
@@ -162,7 +163,8 @@ fn beats(conn: &Connection, limit: usize) -> Result<Vec<Beat>> {
         Ok(Beat {
             wall_time: r.get(0)?,
             step: r.get(1)?,
-            epoch: r.get(2)?,
+            // The column takes no null: a training without epochs writes -1
+            epoch: Some(r.get(2)?).filter(|epoch| *epoch >= 0),
             phase: r.get(3)?,
             batch: r.get(4)?,
             batches: r.get(5)?,
@@ -171,6 +173,59 @@ fn beats(conn: &Connection, limit: usize) -> Result<Vec<Beat>> {
     let mut out: Vec<Beat> = rows.collect::<rusqlite::Result<_>>()?;
     out.reverse();
     Ok(out)
+}
+
+/// The steps of the newest scalars, as heartbeats: all that a loop leaves that only logs scalars
+fn steps_logged(conn: &Connection) -> Result<Vec<Beat>> {
+    let mut stmt = conn.prepare("SELECT wall_time, step FROM scalars ORDER BY rowid DESC LIMIT 5000")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Beat { wall_time: r.get(0)?, step: r.get(1)?, epoch: None, phase: "train".into(), batch: None, batches: None })
+    })?;
+    let mut out: Vec<Beat> = rows.collect::<rusqlite::Result<_>>()?;
+    out.reverse();
+    out.dedup_by_key(|b| b.step);
+    Ok(out)
+}
+
+/// How long a run trains, from its meta `schedule`: `{total_steps, steps_per_epoch?, epochs?, eval_every_steps?}`, else
+/// the names of a Lightning trainer (the ExpmgrCallback, the TensorBoard import, every store from before those keys)
+struct Schedule {
+    total_steps: Option<i64>,
+    steps_per_epoch: Option<f64>,
+    epochs: Option<i64>,
+    eval_every_steps: Option<i64>,
+    /// A Lightning trainer validates after every n-th epoch
+    val_every_epochs: Option<i64>,
+    /// The batches of a step, where the heartbeats count batches
+    accumulate: i64,
+}
+
+impl Schedule {
+    fn of(meta: &BTreeMap<String, Value>) -> Self {
+        let key = |k: &str| meta.get("schedule").and_then(|s| s.get(k));
+        let int = |k: &str| key(k).and_then(Value::as_i64).filter(|n| *n > 0);
+        let accumulate = int("accumulate_grad_batches").unwrap_or(1);
+        // Whichever comes first ends the training
+        let trainer_steps = int("estimated_stepping_batches").into_iter().chain(int("max_steps")).min();
+        let trainer_epoch = int("num_training_batches").map(|batches| (batches as f64 / accumulate as f64).ceil());
+        Self {
+            total_steps: int("total_steps").or(trainer_steps),
+            steps_per_epoch: key("steps_per_epoch").and_then(Value::as_f64).filter(|n| *n > 0.0).or(trainer_epoch),
+            epochs: int("epochs").or(int("max_epochs")),
+            eval_every_steps: int("eval_every_steps"),
+            val_every_epochs: int("max_epochs").map(|_| int("check_val_every_n_epoch").unwrap_or(1)),
+            accumulate,
+        }
+    }
+
+    /// The validations still to come at a step or epoch, an ongoing one not counted
+    fn validations_left(&self, step: Option<i64>, epoch: Option<i64>, validating: bool) -> Option<i64> {
+        let left = |every: i64, done: i64, total: i64| (total / every - done / every).max(0);
+        if let Some(every) = self.eval_every_steps {
+            return Some(left(every, step?, self.total_steps?));
+        }
+        Some(left(self.val_every_epochs?, epoch? + i64::from(validating), self.epochs?))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -223,44 +278,37 @@ pub struct Progress {
 /// of the last heartbeat decides)
 pub fn progress(conn: &Connection, alive: Option<bool>, now: f64) -> Result<Progress> {
     let meta = meta(conn)?;
-    let schedule = meta.get("schedule").cloned().unwrap_or(Value::Null);
-    let int = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);
-    let max_epochs = int(&schedule, "max_epochs").filter(|e| *e > 0);
-    let batches_per_epoch = int(&schedule, "num_training_batches");
-    let accumulate = int(&schedule, "accumulate_grad_batches").unwrap_or(1).max(1);
-    let mut total_steps = int(&schedule, "estimated_stepping_batches").filter(|s| *s > 0);
-    if let Some(max_steps) = int(&schedule, "max_steps").filter(|s| *s > 0) {
-        total_steps = Some(total_steps.map_or(max_steps, |t| t.min(max_steps)));
-    }
-    let steps_per_epoch = batches_per_epoch.map(|b| (b as f64 / accumulate as f64).ceil());
-    let val_every = int(&schedule, "check_val_every_n_epoch").unwrap_or(1).max(1);
+    let schedule = Schedule::of(&meta);
+    let total_steps = schedule.total_steps;
 
-    let beats = beats(conn, 4 * SPEED_WINDOW)?;
+    let mut beats = beats(conn, 4 * SPEED_WINDOW)?;
+    if beats.is_empty() {
+        beats = steps_logged(conn)?;
+    }
     let events = events(conn)?;
     let status = meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
     let last = beats.last().cloned();
 
     let mut p = Progress {
         total_steps,
-        steps_per_epoch,
-        max_epochs,
+        steps_per_epoch: schedule.steps_per_epoch,
+        max_epochs: schedule.epochs,
         started: meta.get("started").and_then(Value::as_f64),
         ended: meta.get("ended").and_then(Value::as_f64),
         ..Default::default()
     };
     if let Some(b) = &last {
         p.step = Some(b.step);
-        p.epoch = Some(b.epoch);
+        p.epoch = b.epoch;
         p.batch = b.batch;
         p.batches = b.batches;
         p.last_beat = Some(b.wall_time);
     }
-    // Lightning logs the epoch counter with every metrics write; imported runs have no batch counters
     if let (Some(step), Some(total)) = (p.step, total_steps) {
         p.fraction = Some((step as f64 / total as f64).clamp(0.0, 1.0));
     }
 
-    p.s_per_step = seconds_per_step(&beats, accumulate);
+    p.s_per_step = seconds_per_step(&beats, schedule.accumulate);
 
     // Validation duration: the last complete validation (native: val_start..val_end; imported: the last training
     // heartbeat before val_end .. val_end)
@@ -291,11 +339,7 @@ pub fn progress(conn: &Connection, alive: Option<bool>, now: f64) -> Result<Prog
     }
 
     let validating = last.as_ref().is_some_and(|b| b.phase == "val");
-    // Validations still to come: after each epoch e (0-based) with (e + 1) % val_every == 0
-    if let (Some(epoch), Some(max_epochs)) = (p.epoch, max_epochs) {
-        let first = if validating { epoch + 1 } else { epoch };
-        p.validations_left = Some((first..max_epochs).filter(|e| (e + 1) % val_every == 0).count() as i64);
-    }
+    p.validations_left = schedule.validations_left(p.step, p.epoch, validating);
 
     let stale = last.as_ref().is_none_or(|b| now - b.wall_time > STALL_AFTER);
     let running = alive.unwrap_or(!stale);
@@ -360,7 +404,7 @@ fn seconds_per_step(beats: &[Beat], accumulate: i64) -> Option<f64> {
             // Across an epoch boundary: the rest of the previous epoch plus the batches of the new one
             let batches = match (w[0].batch, w[1].batch, w[0].batches) {
                 (Some(a), Some(b), _) if w[0].epoch == w[1].epoch => Some(b - a),
-                (Some(a), Some(b), Some(n)) if w[1].epoch == w[0].epoch + 1 => Some(n - a + b),
+                (Some(a), Some(b), Some(n)) if w[1].epoch == w[0].epoch.map(|e| e + 1) => Some(n - a + b),
                 _ => None,
             };
             let progress = batches.map_or((w[1].step - w[0].step) as f64, |b| b as f64 / accumulate as f64);
@@ -587,6 +631,54 @@ pub mod tests {
         assert_eq!(p.eta, Some(t + 150.0 * 2.0 + 50.0));
         assert_eq!(p.fraction, Some(250.0 / 400.0));
         assert_eq!(p.steps_per_epoch, Some(100.0));
+    }
+
+    /// 100 steps at 2 s/step, of which 40 are done, with an evaluation of 30 s every 20 steps
+    #[test]
+    fn a_neutral_schedule_gives_the_progress_with_or_without_epochs() {
+        let conn = store();
+        set_meta(&conn, "status", "running".into());
+        // The neutral keys win over a trainer's
+        let trainer = serde_json::json!({"max_epochs": 7, "num_training_batches": 9, "estimated_stepping_batches": 63});
+        let schedule = |keys: Value| {
+            let mut all = trainer.clone();
+            all.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+            set_meta(&conn, "schedule", all);
+        };
+        for step in 1..=40 {
+            conn.execute("INSERT INTO progress VALUES (?, ?, -1, 'train', NULL, NULL)", params![1000.0 + 2.0 * step as f64, step]).unwrap();
+        }
+        event(&conn, 1050.0, "val_start");
+        event(&conn, 1080.0, "val_end");
+        schedule(serde_json::json!({"total_steps": 100, "steps_per_epoch": 12.5, "epochs": 8, "eval_every_steps": 20}));
+        let p = progress(&conn, Some(true), 1080.0).unwrap();
+        assert_eq!((p.phase.as_str(), p.step, p.total_steps, p.fraction), ("training", Some(40), Some(100), Some(0.4)));
+        assert_eq!((p.epoch, p.steps_per_epoch, p.max_epochs), (None, Some(12.5), Some(8)));
+        // After the steps 60, 80 and 100
+        assert_eq!((p.validations_left, p.eta), (Some(3), Some(1080.0 + 60.0 * 2.0 + 3.0 * 30.0)));
+
+        set_meta(&conn, "schedule", serde_json::json!({"total_steps": 100}));
+        let p = progress(&conn, Some(true), 1080.0).unwrap();
+        assert_eq!((p.steps_per_epoch, p.max_epochs, p.validations_left, p.eta), (None, None, None, Some(1200.0)));
+    }
+
+    /// A loop that writes its scalars only, one tag after the other: they tell the step, the speed and a stall
+    #[test]
+    fn without_heartbeats_the_step_comes_from_the_newest_scalars() {
+        let conn = store();
+        set_meta(&conn, "schedule", serde_json::json!({"total_steps": 100}));
+        conn.execute("INSERT INTO tags VALUES (1, 'loss'), (2, 'lr')", []).unwrap();
+        for step in 1..=40 {
+            let t = 1000.0 + 2.0 * step as f64;
+            conn.execute("INSERT INTO scalars VALUES (2, ?1, ?2, 0.1), (1, ?1, ?2 + 0.01, 0.5)", params![step, t]).unwrap();
+        }
+        let p = progress(&conn, Some(true), 1080.0).unwrap();
+        assert_eq!((p.phase.as_str(), p.step, p.epoch, p.fraction), ("training", Some(40), None, Some(0.4)));
+        assert_eq!((p.s_per_step, p.eta, p.last_beat), (Some(2.0), Some(1200.0), Some(1080.0)));
+        assert_eq!(progress(&conn, Some(true), 1081.0 + STALL_AFTER).unwrap().phase, "stalled");
+        // Heartbeats, once there are any, say it
+        beat(&conn, 1082.0, 39, 0, "train", 1, 1);
+        assert_eq!(progress(&conn, Some(true), 1082.0).unwrap().step, Some(39));
     }
 
     #[test]

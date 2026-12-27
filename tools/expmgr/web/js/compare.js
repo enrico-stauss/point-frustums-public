@@ -3,7 +3,7 @@
 import { $, api, badge, color, enc, ep, esc, every, leftPage, morph, num, onCleanup, phaseOf, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { configTab, emptyNote, overviewTab, selectedRuns } from "./comparetabs.js";
 import { environmentNotice } from "./environment.js";
-import { isRunning } from "./experiments.js";
+import { howFar, isRunning } from "./experiments.js";
 import { setLastHash } from "./main.js";
 import { fillCharts, groupTags } from "./metrics.js";
 import { xAxisHtml } from "./xaxis.js";
@@ -120,7 +120,7 @@ function metricsTable(sel) {
   const defs = summaryDefs();
   return `<div class="table-wrap"><table><thead><tr><th>Experiment</th><th>Status</th><th class="n">Epochs</th>${defs.map((d, k) => `<th class="n">${esc(summaryLabel(d))}</th>${k ? "" : `<th class="n">best</th>`}`).join("")}</tr></thead><tbody>
     ${sel.map((x, i) => `<tr><td><span class="swatch" style="background:${color(i)}"></span><a href="#/exp/${ep(x.name)}/metrics">${esc(x.name)}</a>${x.metrics_error ? ` <span class="badge stalled" title="${esc(x.metrics_error)}">metrics not shown</span>` : ""}</td><td>${badge(phaseOf(x))}</td>
-      <td class="n">${x.progress?.epoch !== undefined && x.progress?.epoch !== null ? x.progress.epoch + 1 : "–"}/${x.progress?.max_epochs ?? "–"}</td>
+      <td class="n">${howFar(x.progress)}</td>
       ${defs.map((d, k) => `<td class="n">${num(x.summary?.[d.key]?.last, d.digits)}</td>${k ? "" : `<td class="n muted">${num(x.summary?.[d.key]?.best, d.digits)}</td>`}`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 

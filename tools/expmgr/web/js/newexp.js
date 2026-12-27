@@ -10,6 +10,21 @@ export function experimentOptions(list, selected, exclude) {
     .map((e) => `<option value="${esc(e.name)}" ${e.name === selected ? "selected" : ""}>${esc(shortOf(e.name))}${e.kind === "imported" ? " (TensorBoard: config only)" : ""}</option>`).join("")}</optgroup>`).join("");
 }
 
+/* What the form asks for, as POST /experiments takes it */
+function requestOf(f, mode) {
+  const text = (field) => field.value.trim();
+  const options = {};
+  if (text(f.val)) options.EXPMGR_VAL_SAMPLES = text(f.val);
+  if (text(f.train)) options.EXPMGR_TRAIN_PC_EVERY = text(f.train);
+  if (text(f.maxp)) options.EXPMGR_MAX_POINTS = text(f.maxp);
+  const body = { group: text(f.group), name: text(f.name), description: text(f.description), options };
+  if (text(f.base)) body.base_ref = text(f.base);
+  if (f.fetch.checked) body.fetch = true;
+  if (mode === "fork") body.parent = f.parent.value;
+  if (mode === "files") body.config_files = [...f.querySelectorAll("#files input:checked")].map((x) => x.value);
+  return body;
+}
+
 export async function newExperimentDialog({ parent, group }) {
   const [list, files, refs, groups, sys] = await Promise.all([api("/experiments"), api("/config-files"), api("/refs"), api("/groups"), api("/system")]);
   const baseConfig = sys.project.train.base_config, experimentsDir = sys.project.experiments;
@@ -32,6 +47,7 @@ export async function newExperimentDialog({ parent, group }) {
         <input id="file-filter" placeholder="Filter…"><div class="multi" id="files">${files.map((f) => `<label class="check"><input type="checkbox" value="${esc(f)}"> <span class="mono">${esc(f)}</span></label>`).join("")}</div></div></div>
       <label class="field">Code: branch or commit to start from
         <input name="base" list="refs" placeholder="default: the parent's code, else main"><datalist id="refs">${refs.map((r) => `<option value="${esc(r.name)}">${esc(r.commit)} ${esc(r.subject)}</option>`).join("")}</datalist></label>
+      <label class="check small" title="The server fetches it from the repository's git remote, with its own git configuration; no branch here changes"><input type="checkbox" name="fetch"> Fetch it from the git remote first: a pushed branch, a tag or a full commit id</label>
       <label class="field">Description <textarea name="description" rows="2" placeholder="What does this experiment test?"></textarea></label>
       <details><summary class="small muted">Point cloud logging</summary>
         <div class="row" style="margin-top:8px">
@@ -60,25 +76,22 @@ export async function newExperimentDialog({ parent, group }) {
   };
   form.group.addEventListener("input", () => { groupTouched = true; paths(); });
   form.name.addEventListener("input", paths);
+  form.fetch.addEventListener("change", () => { form.base.required = form.fetch.checked; });
   form.parent.addEventListener("change", () => { if (!groupTouched) { form.group.value = groupOf(form.parent.value); paths(); } });
   if (!form.group.value && mode.v === "fork" && form.parent.value) form.group.value = groupOf(form.parent.value);
   paths();
   $("#nf", d).onsubmit = async (ev) => {
     ev.preventDefault();
-    const f = ev.target, msg = $("#nf-msg", d), ok = $("#nf-ok", d);
-    const options = {};
-    if (f.val.value.trim()) options.EXPMGR_VAL_SAMPLES = f.val.value.trim();
-    if (f.train.value.trim()) options.EXPMGR_TRAIN_PC_EVERY = f.train.value.trim();
-    if (f.maxp.value.trim()) options.EXPMGR_MAX_POINTS = f.maxp.value.trim();
-    const body = { group: f.group.value.trim(), name: f.name.value.trim(), description: f.description.value.trim(), options };
+    const msg = $("#nf-msg", d), ok = $("#nf-ok", d);
+    const body = requestOf(ev.target, mode.v);
     const id = `${body.group}/${body.name}`;
-    if (f.base.value.trim()) body.base_ref = f.base.value.trim();
-    if (mode.v === "fork") body.parent = f.parent.value;
-    if (mode.v === "files") body.config_files = [...d.querySelectorAll("#files input:checked")].map((x) => x.value);
+    const info = (text) => { msg.innerHTML = `<div class="msg info">${esc(text)}</div>`; };
     ok.disabled = true;
-    msg.innerHTML = `<div class="msg info">Creating the worktree and resolving the config…</div>`;
+    if (body.fetch) info(`Fetching ${body.base_ref} from the git remote…`);
+    else info("Creating the worktree and resolving the config…");
     try {
       const r = await api("/experiments", { method: "POST", json: body });
+      if (body.fetch) info(`Fetched ${body.base_ref} (${r.commit.slice(0, 10)}). Creating the worktree and resolving the config…`);
       const job = await waitJob(r.job);
       if (job.status === "done") {
         d.close();

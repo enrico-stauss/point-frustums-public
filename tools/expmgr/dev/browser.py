@@ -8,7 +8,11 @@ The script is a JSON list of steps:
     {"device": "phone" | "desktop"}
     {"goto": "http://127.0.0.1:8770/login?code=...&next=/%23/"}  (code: expmgr pair)
     {"wait": 2.5}
+    {"until": "js expression"}                     -> waits until it holds, also over a redirect (an error after 30 s)
     {"eval": "js expression"}                      -> prints the result
+    {"frame_eval": "js expression"}                -> the same in the page's sandboxed frame, once there is one (null
+                                                      after 30 s without; the phone's device scale does not reach it: a
+                                                      shot shows a third of it)
     {"shot": "/path/out.png"}                       -> full page (viewport) screenshot
     {"touch_drag": [x0, y0, x1, y1]}               -> a touch drag (pointer events) in CSS pixels
     {"mouse_drag": [x0, y0, x1, y1]}
@@ -59,6 +63,7 @@ def find_chrome() -> str:
 
 
 CHROME = find_chrome()
+START_SECS = 90
 DEVICES = {
     "phone": {"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": True},
     "desktop": {"width": 1400, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
@@ -183,6 +188,31 @@ class Page:
             self.call("Input.dispatchMouseEvent", type="mouseReleased", x=x1, y=y1, button="left", clickCount=1)
 
 
+def until(poll, timeout: float = 30):
+    """The first result of `poll` that is not None. A page or frame that navigates or closes meanwhile is asked again"""
+    end = time.monotonic() + timeout
+    while True:
+        with contextlib.suppress(OSError, RuntimeError):
+            if (result := poll()) is not None:
+                return result
+        if time.monotonic() > end:
+            return None
+        time.sleep(0.1)
+
+
+def in_frame(port: int, expression: str) -> dict | None:
+    """What an expression gives in the page's frame; None without a frame in a process of its own"""
+    targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
+    frame = next((t for t in targets if t["type"] == "iframe"), None)
+    if frame is None:
+        return None
+    ws = WebSocket(frame["webSocketDebuggerUrl"])
+    try:
+        return Page(ws).call("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
+    finally:
+        ws.sock.close()
+
+
 def close(chrome: subprocess.Popen, profile: str):
     """End Chrome and delete its profile (about 170 MB)"""
     chrome.terminate()
@@ -214,8 +244,8 @@ def main(steps: list) -> int:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     try:
-        # Chrome's first start on a CI runner can take well over 10 s
-        page_target, deadline = None, time.monotonic() + 30
+        # Chrome's first start on a CI runner takes a few seconds as a rule, but 25 s and more happen
+        page_target, deadline = None, time.monotonic() + START_SECS
         while page_target is None:
             try:
                 with open(os.path.join(profile, "DevToolsActivePort"), encoding="utf-8") as fp:
@@ -228,7 +258,7 @@ def main(steps: list) -> int:
                         f"Chrome ({CHROME}) exited with code {chrome.returncode} before it served a page"
                     )
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"Chrome ({CHROME}) served no page within 30 s")
+                    raise RuntimeError(f"Chrome ({CHROME}) served no page within {START_SECS} s")
                 time.sleep(0.1)
         page = Page(WebSocket(page_target["webSocketDebuggerUrl"]))
         for domain in ("Page", "Runtime", "Log"):
@@ -243,6 +273,10 @@ def main(steps: list) -> int:
                 page.pump(step.get("settle", 2.5))
             elif "wait" in step:
                 page.pump(step["wait"])
+            elif "until" in step:
+                holds = lambda: page.call("Runtime.evaluate", expression=f"!!({step['until']})", returnByValue=True)["result"].get("value") or None  # noqa: E731, B023  # fmt: skip
+                if until(holds) is None:
+                    page.errors.append(f"until: not within 30 s: {step['until']}")
             elif "eval" in step:
                 result = page.call("Runtime.evaluate", expression=step["eval"], awaitPromise=True, returnByValue=True)
                 print("eval:", json.dumps(result.get("result", {}).get("value"))[:2000])
@@ -251,6 +285,9 @@ def main(steps: list) -> int:
                         "eval: " + json.dumps(result["exceptionDetails"].get("exception", {}).get("description"))
                     )
                 page.pump(step.get("settle", 0.5))
+            elif "frame_eval" in step:
+                result = until(lambda: in_frame(port, step["frame_eval"])) or {}  # noqa: B023
+                print("eval:", json.dumps(result.get("result", {}).get("value")))
             elif "shot" in step:
                 data = page.call("Page.captureScreenshot", format="png")["data"]
                 with open(step["shot"], "wb") as fp:

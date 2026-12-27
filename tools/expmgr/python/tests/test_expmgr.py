@@ -273,15 +273,17 @@ def test_importer_merges_resumed_versions(tmp_path):
     assert json.loads(meta["schedule"])["max_epochs"] == 3 and json.loads(meta["status"]) == "imported"
     # --if-changed skips the unchanged run
     assert main(["--logs", str(logs), "--out", str(tmp_path / "imported"), "--if-changed"]) == 0
-    # A re-import keeps the frames rendered from checkpoints (they exist only in the store)
+    # A re-import keeps what jobs made from checkpoints (it exists only in the store)
     from expmgr.store import MetricsStore
 
     store = MetricsStore(db)
     store.add_pointcloud(tag="val/1", step=5, epoch=0, source="checkpoint:last.ckpt", sample=None, n_points=1,
                          meta={}, points=b"x" * 8, boxes={})  # fmt: skip
+    store.add_artifact("toy/table@v1", 5, "a", None, b"x")
     store.close()
     assert main(["--logs", str(logs), "--out", str(tmp_path / "imported")]) == 0
     assert rows(db, "SELECT tag, source FROM pointclouds") == [("val/1", "checkpoint:last.ckpt")]
+    assert rows(db, "SELECT id, key, data FROM artifacts") == [(1, "a", b"x")]
     assert rows(db, "PRAGMA journal_mode")[0][0] == "delete"
 
 

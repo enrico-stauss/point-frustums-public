@@ -155,15 +155,16 @@ def import_run(name: str, versions: list[str], out_dir: str, repo: str, val_tags
     )
     store.set_meta("status", "imported")
     store.flush()
-    # Frames rendered from checkpoints exist only in the store: keep them
+    # What jobs made from checkpoints exists only in the store: keep it
     if os.path.exists(final):
         db = store._db  # pylint: disable=protected-access
         db.execute("ATTACH DATABASE ? AS previous", (final,))
-        try:
-            db.execute("INSERT INTO pointclouds SELECT * FROM previous.pointclouds")
-            db.commit()
-        except Exception:  # pylint: disable=broad-except
-            pass
+        for table in ("pointclouds", "artifacts"):
+            try:
+                db.execute(f"INSERT INTO {table} SELECT * FROM previous.{table}")
+                db.commit()
+            except Exception:  # pylint: disable=broad-except
+                pass
         db.execute("DETACH DATABASE previous")
     # A self-contained file (rollback journal, no -wal): readers of the replaced file may leave a -wal/-shm next to
     # it, which SQLite ignores for a database in rollback mode

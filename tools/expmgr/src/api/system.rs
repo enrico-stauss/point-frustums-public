@@ -117,6 +117,7 @@ fn project(app: &App) -> Value {
         "external": m.external,
         "env": m.env,
         "summary": m.summary,
+        "charts": m.charts,
         "jobs": m.jobs,
         "slots": m.slots(),
         "datasets": m.datasets,

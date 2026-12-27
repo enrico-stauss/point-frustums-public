@@ -21,6 +21,8 @@ pub struct Manifest {
     pub external: External,
     pub env: Env,
     pub summary: Vec<Summary>,
+    /// What the charts show and which tags are drawn together (charts.rs)
+    pub charts: Vec<crate::charts::Chart>,
     pub jobs: Vec<JobDef>,
     /// Capacity per slot name (counted per executor); merged over DEFAULT_SLOTS
     pub slots: BTreeMap<String, u32>,
@@ -42,6 +44,7 @@ impl Default for Manifest {
             external: External::default(),
             env: Env::default(),
             summary: vec![],
+            charts: vec![],
             jobs: vec![],
             slots: BTreeMap::new(),
             locks: Locks::default(),
@@ -664,6 +667,9 @@ impl Manifest {
             ensure!(!m.tag.is_empty(), "summary.tag of {:?} is empty", m.key);
             ensure!(m.digits <= 12, "summary.digits of {:?}: at most 12", m.key);
         }
+        for c in &self.charts {
+            c.validate()?;
+        }
         for g in &self.train.uv_groups {
             let plain = !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
             ensure!(plain, "train.uv_groups: {g:?} is no group name (letters, digits and ._- only)");
@@ -830,7 +836,7 @@ mod tests {
     fn the_repository_manifest_is_valid() {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let m = Manifest::load(&repo).unwrap();
-        assert!(!m.train.module.is_empty() && !m.build.key_paths.is_empty() && !m.summary.is_empty());
+        assert!(!m.train.module.is_empty() && !m.build.key_paths.is_empty() && !m.summary.is_empty() && !m.charts.is_empty());
         let d = Project::default();
         assert_eq!((&m.project.python, &m.project.state, &m.project.experiments), (&d.python, &d.state, &d.experiments));
     }

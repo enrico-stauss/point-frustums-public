@@ -75,6 +75,56 @@ fn retry_busy(mut op: impl FnMut() -> std::io::Result<()>, attempts: u32, pause:
     }
 }
 
+/// Create a file that only the user can read (Windows: it takes the rights of its directory, which in the user's profile
+/// are theirs)
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Replace a file as a whole by one that only the user could read at any time; if that fails, nothing of it is left
+pub fn replace_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension(format!("{:016x}", rand::random::<u64>()));
+    let written = create_private(&new).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    let replaced = written.and_then(|()| rename_retrying(&new, path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    replaced
+}
+
+/// Create a directory, and those above it that are missing, that only the user can enter (Windows: as `create_private`)
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
+/// A private directory for intermediate files, deleted when dropped
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(parent: &Path) -> std::io::Result<Self> {
+        let path = parent.join(format!("expmgr-{:016x}", rand::random::<u64>()));
+        create_private_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The user's home directory: `HOME`, else (Windows) `USERPROFILE`
 pub fn home_dir() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from)
@@ -211,6 +261,21 @@ mod tests {
         };
         assert!(super::retry_busy(missing, 20, pause).is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_private_file_is_replaced_or_nothing_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logins.json");
+        for text in ["one", "two"] {
+            super::replace_private(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // Nothing can be renamed onto a directory
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(super::replace_private(&taken, "secret").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

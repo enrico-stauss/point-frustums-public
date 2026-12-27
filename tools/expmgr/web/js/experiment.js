@@ -1,5 +1,5 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, setDirtyCheck, shortOf, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -7,16 +7,17 @@ import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
 import { metricsTab } from "./metrics.js";
 import { experimentOptions, newExperimentDialog } from "./newexp.js";
+import { viewsOffered, viewsTab } from "./views.js";
 
 // --- experiment page ----------------------------------------------------------------------------------------------------
-export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
+export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["views", "Views"], ["log", "Log"], ["code", "Code"]];
 
 export async function experimentPage(main, name, tab) {
   const left = leftPage();
-  const [e, groups, hosts] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts")]);
+  const [e, groups, hosts, offered] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts"), viewsOffered(name)]);
   if (left()) return;
   const managed = e.kind === "managed";
-  const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
+  const tabs = TABS.filter(([t]) => (managed || !["code"].includes(t)) && (t !== "views" || t === tab || (e.metrics_db && offered)));
   const group = groups.find((g) => g.name === e.group) || {};
   const isBaseline = group.baseline === e.name;
   main.innerHTML = `
@@ -68,20 +69,20 @@ export async function experimentPage(main, name, tab) {
   };
   const arch = $("#archive");
   if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
-  if (e.metrics_error && ["metrics", "pointclouds", "images"].includes(tab)) return; // the note above says why
+  if (e.metrics_error && ["metrics", "pointclouds", "images", "views"].includes(tab)) return; // the note above says why
   const el = $("#tab");
-  const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
+  const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, views: viewsTab, log: logTab, code: codeTab };
   await (pages[tab] || overviewTab)(el, e);
 }
 
 // Overview
-/* The datasets the run trained on (recorded at train start): id, splits with short fingerprints and whether each is
-   still the dataset's current snapshot, weight */
+/* The datasets the run trained on (recorded at train start): id (a link if a descriptor of it was read here), splits with
+   short fingerprints and whether each is still the dataset's current snapshot, weight */
 function dataBlock(ds) {
   if (!ds) return `<div class="faint small">Not recorded.</div>`;
-  const fp = (f) => esc(String(f || "").replace(/^sha1:/, "").slice(0, 10));
+  const fp = (f) => esc(String(f || "").replace(/^\w+:/, "").slice(0, 10));
   const flag = (c) => (c === true ? `<span class="faint">current</span>` : c === false ? `<span class="tag" title="the dataset has another snapshot of this split now">changed since</span>` : `<span class="faint">unknown</span>`);
-  return ds.map((d) => `<div class="small" style="margin-bottom:4px">${d.id ? `<a href="#/data/${ep(d.id)}">${esc(d.id)}</a>` : `<span class="mono">${esc(d.uri || "?")}</span>`}${d.stream ? ` <span class="faint">${esc(d.stream)}</span>` : ""} · weight ${num(d.weight, 2)}
+  return ds.map((d) => `<div class="small" style="margin-bottom:4px">${d.described ? `<a href="#/data/${ep(d.id)}">${esc(d.id)}</a>` : d.id ? esc(d.id) : `<span class="mono">${esc(d.uri || "?")}</span>`}${d.stream ? ` <span class="faint">${esc(d.stream)}</span>` : ""} · weight ${num(d.weight, 2)}
     ${Object.entries(d.splits || {}).map(([s, f]) => `<div>${esc(s)} <span class="mono" title="${esc(f)}">${fp(f)}</span> ${flag(d.current?.[s])}</div>`).join("")}</div>`).join("");
 }
 
@@ -226,7 +227,7 @@ export async function configTab(el, e) {
       ${editable ? `<select id="cfg-load" style="max-width:220px" aria-label="Load config from"><option value="">Load config from…</option>
           <optgroup label="Experiments">${all.filter((x) => x.name !== e.name).sort((a, b) => a.name.localeCompare(b.name)).map((x) => `<option value="exp:${esc(x.name)}">${esc(x.name)}</option>`).join("")}</optgroup>
           <optgroup label="Config files (overlays on the base config)" id="cfg-files"></optgroup></select>
-        <button title="Save the config (Cmd/Ctrl+S)" class="primary" id="save">Save</button><button title="Save, then check the config with LightningCLI" id="validate">Validate</button>
+        <button title="Save the config (Cmd/Ctrl+S)" class="primary" id="save">Save</button><button title="Save, then check the config ([adapter].validate of expmgr.toml)" id="validate">Validate</button>
         ${e.status === "draft" ? `<button title="Save, validate and add to the queue" id="save-start">Save &amp; queue</button>` : ""}<button title="Discard the unsaved edits" id="revert">Revert</button>` : ""}
     </div>
     ${editable ? "" : `<div class="muted small section">${e.kind === "imported" ? "The config this TensorBoard run was started with (read-only). Fork it to run it again." : "Read-only: the experiment has been started. Fork it to change the config."}</div>`}
@@ -476,11 +477,13 @@ export async function configTab(el, e) {
   $("#revert").onclick = () => { setText(st.saved); setDirty(); renderTree().then(decorate); };
   $("#validate").onclick = async () => {
     if (!(await save())) return;
-    msg("info", "Validating with LightningCLI (--print_config)…");
+    msg("info", "Checking the config…");
     try {
       const r = await api(`/experiments/${ep(e.name)}/validate`, { method: "POST" });
       const job = await waitJob(r.job);
-      job.status === "done" ? msg("ok", "The config is valid.") : msg("err", `Invalid config${copyBlock(job.log)}`);
+      if (job.status !== "done") msg("err", `Invalid config${copyBlock(job.log)}`);
+      else if (unchecked(job)) msg("warn", `The config was ${esc(job.log)}`);
+      else msg("ok", "The config is valid.");
     } catch (err) { msg("err", esc(err.message)); }
   };
   const ss = $("#save-start");
@@ -490,7 +493,7 @@ export async function configTab(el, e) {
     try {
       const r = await api(`/experiments/${ep(e.name)}/start`, { method: "POST" });
       const job = await waitJob(r.job);
-      if (job.status === "done") { toast(`${e.name} is queued`); setDirtyCheck(null); location.hash = "#/"; }
+      if (job.status === "done") { toast(queuedText(e.name, job)); setDirtyCheck(null); location.hash = "#/"; }
       else msg("err", `Invalid config — not started${copyBlock(job.log)}`);
     } catch (err) { msg("err", esc(err.message)); }
   };
@@ -513,10 +516,6 @@ export function showDiff(title, text) {
   d.showModal();
 }
 
-// Metrics
-/* What a metrics chart shows (by its title), for the (i) next to the title */
-export const ERR = { ATE: "translation error: centre distance in the ground plane (m)", ASE: "scale error: 1 − IoU of the aligned boxes",
-  AOE: "orientation error: yaw difference (rad)", AVE: "velocity error: L2 of the velocity difference (m/s)", AAE: "attribute error: 1 − attribute accuracy" };
 // Code
 export async function codeTab(el, e) {
   const left = leftPage();

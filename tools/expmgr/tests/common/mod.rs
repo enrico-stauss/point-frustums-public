@@ -33,6 +33,121 @@ pub fn sh(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Make the directory a repository with everything in it committed. The identity is in the repository's config, not per
+/// command: expmgr's own commits (the start snapshot) need it too, and a CI runner has no global one
+pub fn git_init(repo: &Path) {
+    for args in [
+        vec!["git", "init", "-q", "-b", "main"],
+        vec!["git", "config", "user.email", "test@example.com"],
+        vec!["git", "config", "user.name", "Test"],
+        vec!["git", "config", "commit.gpgsign", "false"],
+        vec!["git", "config", "core.autocrlf", "false"],
+        vec!["git", "add", "."],
+        vec!["git", "commit", "-q", "-m", "init"],
+    ] {
+        sh(repo, &args);
+    }
+}
+
+/// The manifest of the Lightning toy (python/tests/toy.py): its own module, base config and overlay directories, a linked
+/// machine-local file, no extension to build, its own key metrics
+pub const TOY_MANIFEST: &str = r#"
+[project]
+name = "toy"
+[train]
+module = "toy_project"
+base_config = "configs/toy.yaml"
+overlay_dirs = ["configs", "overlays-*"]
+[worktree]
+link = [".local.yaml"]
+[build]
+key_paths = []
+[external]
+patterns = ["toy_project fit"]
+[[summary]]
+key = "loss"
+tag = "Loss/sum/val"
+better = "min"
+digits = 3
+[[summary]]
+key = "score"
+tag = "Metric/NDS/val"
+label = "Score"
+"#;
+
+pub fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("toy_project")).unwrap();
+    std::fs::create_dir_all(p.join("configs")).unwrap();
+    std::fs::create_dir_all(p.join("overlays-a")).unwrap();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n*.so\n__pycache__/\n.local.yaml\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), TOY_MANIFEST).unwrap();
+    std::fs::write(p.join(".local.yaml"), "data_root: /nowhere\n").unwrap();
+    std::fs::write(p.join("overlays-a/longer.yaml"), "trainer:\n  max_epochs: 3\n").unwrap();
+    std::fs::write(p.join("toy_project/__init__.py"), "").unwrap();
+    std::fs::write(
+        p.join("toy_project/__main__.py"),
+        "from pytorch_lightning.cli import LightningCLI\nLightningCLI(parser_kwargs={'parser_mode': 'omegaconf'})\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("toy.py"), include_str!("../../python/tests/toy.py")).unwrap();
+    std::fs::write(
+        p.join("configs/toy.yaml"),
+        "seed_everything: 0\ntrainer:\n  accelerator: cpu\n  max_epochs: 1\n  log_every_n_steps: 2\n  enable_progress_bar: false\n  \
+         enable_model_summary: false\n  default_root_dir: /tmp/expmgr-should-be-rewritten\n  logger:\n  - class_path: pytorch_lightning.loggers.TensorBoardLogger\n    \
+         init_args:\n      save_dir: /tmp/expmgr-should-be-rewritten\nmodel:\n  class_path: toy.ToyModel\ndata:\n  class_path: toy.ToyData\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("overlay.yaml"), "trainer:\n  max_epochs: 2\n").unwrap();
+    git_init(p);
+    dir
+}
+
+/// A project without torch or Lightning: a numpy loop (python/tests/numpy_loop.py) run by the `argv` adapter, with
+/// directory checkpoints that are complete once their marker exists and a resume by checkpoint and step
+pub const NUMPY_MANIFEST: &str = r#"
+[project]
+name = "numpy-toy"
+[train]
+base_config = "toy.json"
+[build]
+key_paths = []
+[[summary]]
+key = "loss"
+tag = "loss"
+better = "min"
+[adapter]
+kind = "argv"
+train = ["{python}", "-P", "loop.py", "--config", "{config}"]
+resume_args = ["--resume-step", "{step}"]
+resume_env = { EXPMGR_RESUME = "{ckpt}" }
+stop_signal = "TERM"
+[adapter.checkpoints]
+pattern = "step_*"
+directory = true
+complete = "COMMITTED"
+step_after = "step_"
+newest = "step"
+"#;
+
+/// NUMPY_MANIFEST with a command that checks a config
+pub fn numpy_manifest_checked() -> String {
+    NUMPY_MANIFEST.replace("[adapter]\n", "[adapter]\nvalidate = [\"{python}\", \"-P\", \"loop.py\", \"--config\", \"{config}\", \"--check\"]\n")
+}
+
+pub fn numpy_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join(".gitignore"), "training_logs/\n__pycache__/\n").unwrap();
+    std::fs::write(p.join("expmgr.toml"), NUMPY_MANIFEST).unwrap();
+    std::fs::write(p.join("loop.py"), include_str!("../../python/tests/numpy_loop.py")).unwrap();
+    std::fs::write(p.join("toy.json"), r#"{"steps": 60, "every": 10, "lr": 0.1, "sleep": 0.1}"#).unwrap();
+    std::fs::write(p.join("train.txt"), "1 2 3 4\n").unwrap();
+    git_init(p);
+    dir
+}
+
 pub struct Harness {
     pub app: Arc<App>,
     pub router: axum::Router,
@@ -126,6 +241,14 @@ pub async fn harness_of(repo: &Path, executors: Vec<Arc<dyn Executor>>, tune: im
     Harness { router: api::router(app.clone()), app, token }
 }
 
+/// A server on a TCP port, for the CLI and the browser
+pub async fn listen(h: &Harness) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let service = h.router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    url
+}
 
 /// Until `f` holds (30 s at most)
 pub async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
@@ -163,6 +286,13 @@ pub fn imported_run(h: &Harness, group: &str, name: &str, steps_per_epoch: i64, 
         conn.execute("INSERT INTO progress VALUES (0, ?, ?, 'train', NULL, NULL)", [step, *epoch]).unwrap();
     }
     h.app.db().upsert_imported(&run, &dir.display().to_string(), &store.display().to_string()).unwrap()
+}
+
+/// Make an imported run one that trained without epochs
+pub fn without_epochs(h: &Harness, name: &str, total_steps: i64) {
+    let conn = rusqlite::Connection::open(h.app.get(name).unwrap().metrics_db.unwrap()).unwrap();
+    conn.execute_batch("DELETE FROM scalars WHERE tag_id = 1; DELETE FROM tags WHERE id = 1; UPDATE progress SET epoch = -1").unwrap();
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schedule'", [json!({"total_steps": total_steps}).to_string()]).unwrap();
 }
 
 /// macOS' `security`: no Keychain item while a file `security.fail` exists

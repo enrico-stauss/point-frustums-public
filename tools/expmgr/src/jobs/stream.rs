@@ -82,11 +82,10 @@ fn command_line(words: &[&str]) -> Result<String> {
 }
 
 impl App {
-    /// The bucket root of the stream in a config, if it has one
-    fn bucket_root(&self, config: &Path) -> Option<String> {
-        let key = self.manifest().adapter.stream.as_ref()?.root.clone();
-        let root = crate::adapter::key_value(&std::fs::read_to_string(config).ok()?, &key)?;
-        Scope::of(&root).map(|_| root)
+    /// The bucket root of the stream in the config of an experiment, if it has one
+    fn bucket_root(&self, e: &Experiment, config: &Path) -> Result<Option<String>> {
+        let (Some(keys), Ok(config)) = (self.adapter_of(e)?.stream, std::fs::read_to_string(config)) else { return Ok(None) };
+        Ok(crate::adapter::key_value(&config, &keys.root).filter(|root| Scope::of(root).is_some()))
     }
 
     async fn descriptors(self: &Arc<Self>) -> Result<Vec<Value>> {
@@ -124,9 +123,10 @@ impl App {
         Ok(Source::OwnAws)
     }
 
-    /// The stream of a job that runs with `config`, if that names a bucket; refused if this machine cannot read it
-    pub(super) async fn job_stream(self: &Arc<Self>, config: &Path) -> Result<Option<JobStream>> {
-        let Some(root) = self.bucket_root(config) else { return Ok(None) };
+    /// The stream of a job that runs with `config` of an experiment, if that names a bucket; refused if this machine
+    /// cannot read it
+    pub(super) async fn job_stream(self: &Arc<Self>, e: &Experiment, config: &Path) -> Result<Option<JobStream>> {
+        let Some(root) = self.bucket_root(e, config)? else { return Ok(None) };
         let source = self.stream_source(&root).await?.location(&root);
         Ok(Some(JobStream { config: config.to_path_buf(), copy: PathBuf::new(), root, source }))
     }
@@ -141,8 +141,9 @@ impl App {
         spec.env.retain(|(k, _)| !OVERRIDES.contains(&k.as_str()) && !profile_env.iter().any(|(p, _)| p == k));
         let note = match &source {
             Source::Local(uri) => {
-                let key = self.manifest().adapter.stream.as_ref().context("the manifest has no [adapter.stream] anymore")?.root.clone();
-                config = crate::adapter::set_keys(&config, &[(&key, &json!(uri).to_string())]);
+                let e = self.get(spec.experiment.as_deref().context("a stream belongs to an experiment's config")?)?;
+                let keys = self.adapter_of(&e)?.stream.with_context(|| format!("the adapter of {} has no [adapter.stream] anymore", e.name))?;
+                config = crate::adapter::set_keys(&config, &[(&keys.root, &json!(uri).to_string())]);
                 format!("data: the local copy {uri} (the same data as {})", stream.root)
             }
             Source::Minted(_) => {
@@ -172,8 +173,8 @@ impl App {
     }
 
     /// What the forms say about the data of an experiment's jobs: null for a run that did not train from a bucket
-    pub(crate) async fn stream_info(self: &Arc<Self>, config: &Path) -> Result<Value> {
-        let Some(root) = self.bucket_root(config) else { return Ok(Value::Null) };
+    pub(crate) async fn stream_info(self: &Arc<Self>, e: &Experiment, config: &Path) -> Result<Value> {
+        let Some(root) = self.bucket_root(e, config)? else { return Ok(Value::Null) };
         Ok(match self.stream_source(&root).await {
             Ok(Source::Local(uri)) => json!({"source": "local", "root": root, "uri": uri}),
             Ok(_) => {

@@ -137,13 +137,17 @@ fn kept(s: &Setup, id: i64) -> String {
 }
 
 /// A local copy with the same data is read without asking for credentials; the run's config stays as it is, and the
-/// job declares what it reads
+/// job declares what it reads. The key that names the stream is the one of the adapter the run started with
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_reads_the_local_copy_with_the_same_data() {
     let s = Setup::new().await;
     s.describe("v2");
     let h = s.server().await;
     let e = create(&h).await;
+    let started_with = serde_json::to_string(&h.app.manifest().adapter).unwrap();
+    h.app.db().update("g/a", &[("adapter", started_with.into())]).unwrap();
+    std::fs::write(s.repo.join("expmgr.toml"), MANIFEST.replace("root = \"root\"", "root = \"data_url\"")).unwrap();
+    h.send(Method::POST, "/api/reload", json!({})).await;
     let copy = s.copy.display().to_string();
     let info = h.get("/api/experiments/g/a/render-info").await;
     assert_eq!(info["data"], json!({"source": "local", "root": ROOT, "uri": copy}));

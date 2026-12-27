@@ -22,6 +22,7 @@ use crate::{environment, git, metrics, procs};
 
 mod assets;
 mod access;
+mod artifacts;
 mod experiments;
 mod queue;
 mod rundata;
@@ -31,9 +32,11 @@ mod groups;
 mod system;
 mod events;
 mod hosts;
+mod submit;
 
 use assets::*;
 use access::*;
+use artifacts::*;
 use experiments::*;
 use queue::*;
 use rundata::*;
@@ -43,6 +46,7 @@ use groups::*;
 use system::*;
 use events::*;
 use hosts::*;
+use submit::*;
 
 pub struct ApiError(StatusCode, String);
 
@@ -86,6 +90,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/pointclouds/{id}/boxes", get(pointcloud_boxes))
         .route("/experiments/{group}/{name}/images", get(images))
         .route("/experiments/{group}/{name}/images/{id}", get(image))
+        .route("/experiments/{group}/{name}/artifacts", get(artifacts_list).delete(artifacts_delete))
+        .route("/experiments/{group}/{name}/artifacts/{id}", get(artifact).delete(artifact_delete))
+        .route("/views", get(views_list))
+        .route("/views/{id}/document", get(view_document))
         .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
         .route("/experiments/{group}/{name}/pull", post(pull))
         .route("/experiments/{group}/{name}/render", post(render))
@@ -94,6 +102,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/ledgers/{file}", get(ledger_load).delete(ledger_delete))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}", get(ledger_frame))
         .route("/experiments/{group}/{name}/ledgers/{file}/frames/{idx}/points", get(ledger_points))
+        .route("/submissions", post(submit))
+        .route("/submissions/known", post(submission_known))
         .route("/ledgers", get(ledgers_all))
         .route("/camera-file", get(camera_file))
         .route("/experiments/{group}/{name}/config-from", get(config_from))
@@ -138,7 +148,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{id}", axum::routing::delete(revoke))
         .layer(middleware::from_fn_with_state(app.clone(), auth));
     Router::new()
-        .route("/", get(|| async { asset("index.html", INDEX, "text/html; charset=utf-8") }))
+        .route("/", get(index))
         .route("/login", get(login_page).post(login_form))
         .route("/logout", get(logout))
         .route("/js/{file}", get(js_module))

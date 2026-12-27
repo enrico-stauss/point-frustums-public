@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 mod group_delete;
 mod host;
+pub mod login;
+mod submit;
 pub use host::HostCommand;
 
 #[derive(Subcommand)]
@@ -34,10 +36,21 @@ pub enum ClientCommand {
         /// Fork this experiment (code and config)
         #[arg(long)]
         from: Option<String>,
-        /// Branch/commit to start from (default: the parent's, else main)
+        /// Branch/commit of the server's repository to start from (default: the parent's, else main)
         #[arg(long)]
         base: Option<String>,
-        /// Overlay config files (relative to the repository) resolved onto the base config (train.base_config)
+        /// Start from this branch, tag or full commit id of the repository's git remote: the server fetches it
+        #[arg(long, value_name = "REF", conflicts_with = "base")]
+        fetch: Option<String>,
+        /// Start from the working tree of the clone you are in, uncommitted changes included: they are sent to the server;
+        /// nothing changes in the clone
+        #[arg(long, conflicts_with_all = ["base", "fetch"])]
+        here: bool,
+        /// With --here: what to do with files that git neither tracks nor ignores (without it they are refused)
+        #[arg(long, requires = "here")]
+        untracked: Option<submit::Untracked>,
+        /// Overlay config files (relative to the repository; of the code given by --here or --fetch) resolved onto the base
+        /// config (train.base_config)
         #[arg(long = "config")]
         configs: Vec<String>,
         #[arg(long, default_value = "")]
@@ -142,13 +155,13 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         ckpt: String,
-        /// Dataset indices, nuScenes sample tokens or `random` (comma separated); default: a random sample
+        /// Dataset indices, the dataset's sample tokens or `random` (comma separated); default: a random sample
         #[arg(long, default_value = "")]
         indices: String,
         #[arg(long, default_value = "val")]
         split: String,
-        /// The worktree to run with, for this job only (default: the experiment's own; an imported run: the one chosen
-        /// before or named by the queue scripts)
+        /// The worktree on the server to run with, for this job only (default: the experiment's own; an imported run: the
+        /// one chosen before or named by the queue scripts)
         #[arg(long)]
         code: Option<String>,
     },
@@ -291,7 +304,7 @@ pub enum ClientCommand {
         /// Without the per-object probes
         #[arg(long)]
         no_probes: bool,
-        /// The worktree to run with, for this job only (default: as for `render`)
+        /// The worktree on the server to run with, for this job only (default: as for `render`)
         #[arg(long)]
         code: Option<String>,
         /// Wait until it has been built
@@ -303,6 +316,12 @@ pub enum ClientCommand {
         name: String,
         #[arg(long)]
         tag: String,
+    },
+    /// Delete the artifacts of a media type of an experiment's run
+    ArtifactsDelete {
+        name: String,
+        #[arg(long)]
+        media_type: String,
     },
     /// Set (or with --clear unset) the baseline of the experiment's group
     Baseline {
@@ -370,6 +389,11 @@ impl Client {
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
                 .unwrap_or(text);
+            if status == 401 {
+                if let Some(how) = login::refused(&self.base) {
+                    bail!("{status}: {how}");
+                }
+            }
             bail!("{status}: {msg}");
         }
         Ok(text)
@@ -579,18 +603,18 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),
-            ClientCommand::New { name, group, from, base, configs, description, options, wait } => {
+            ClientCommand::New { name, group, from, base, fetch, here, untracked, configs, description, options, wait } => {
                 let (group, name) = match name.split_once('/') {
                     Some((g, n)) => (Some(g.to_string()), n.to_string()),
                     None => (group, name),
                 };
                 let opts = parse_options(&options)?;
-                let r = c.send(
-                    "POST",
-                    "/api/experiments",
-                    Some(json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
-                                "description": description, "options": opts})),
-                )?;
+                let body = json!({"name": name, "group": group, "parent": from, "base_ref": fetch.as_ref().or(base.as_ref()),
+                                  "fetch": fetch.is_some(), "config_files": configs, "description": description, "options": opts});
+                let r = if here { submit::submit(c, &body, untracked)? } else { c.send("POST", "/api/experiments", Some(body))? };
+                if fetch.is_some() && r["commit"].is_null() {
+                    bail!("this server is too old for --fetch: it started from its own branch of that name; delete the experiment");
+                }
                 if wait {
                     let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
                     print(&job);
@@ -636,6 +660,9 @@ impl ClientCommand {
                     if job["status"] != "done" {
                         println!("{}", job["log"].as_str().unwrap_or(""));
                         bail!("not started: the config is invalid");
+                    }
+                    if job["result"]["valid"].is_null() {
+                        println!("{}", job["log"].as_str().unwrap_or(""));
                     }
                     println!("queued");
                 } else {
@@ -763,6 +790,9 @@ impl ClientCommand {
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
             }
+            ClientCommand::ArtifactsDelete { name, media_type } => {
+                print(&c.send("DELETE", &format!("/api/experiments/{}/artifacts?media_type={}", id_path(&name), enc(&media_type)), None)?)
+            }
             ClientCommand::PointcloudsDelete { name, tag } => {
                 print(&c.send("DELETE", &format!("/api/experiments/{}/pointclouds?tag={}", id_path(&name), enc(&tag)), None)?)
             }
@@ -865,17 +895,17 @@ mod tests {
     #[test]
     fn every_ui_action_has_a_command() {
         let ui_actions = [
-            "new", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
+            "new", "new --fetch", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
-            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
+            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "artifacts-delete", "devices", "revoke", "pull", "place",
             "host add", "host set", "host check", "host rm", "host ls", "host start", "host stop",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
         let has = |action: &str| {
-            let mut words = action.split(' ');
-            let top = cmd.find_subcommand(words.next().unwrap());
-            words.fold(top, |c, w| c.and_then(|c| c.find_subcommand(w))).is_some()
+            let (command, option) = action.split_once(" --").unwrap_or((action, ""));
+            let command = command.split(' ').try_fold(&cmd, |c, w| c.find_subcommand(w));
+            command.is_some_and(|c| option.is_empty() || c.get_arguments().any(|a| a.get_long() == Some(option)))
         };
         let missing: Vec<&str> = ui_actions.into_iter().filter(|a| !has(a)).collect();
         assert!(missing.is_empty(), "UI actions without a CLI command: {missing:?}");

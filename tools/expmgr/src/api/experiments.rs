@@ -68,10 +68,18 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
     Ok(Json(out))
 }
 
-pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
-    let name = req.name.clone();
+pub(super) async fn create(State(app): S, Json(mut req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
+    if req.fetch {
+        app.fetch_code(&mut req).await?;
+    }
+    start_creation(&app, req)
+}
+
+pub(super) fn start_creation(app: &Arc<App>, req: CreateRequest) -> ApiResult<Json<Value>> {
+    // The commit that was fetched or submitted
+    let (name, commit) = (req.name.clone(), req.base_ref.clone().filter(|_| req.brought));
     let job = app.create(req)?;
-    Ok(Json(json!({"name": name, "job": job})))
+    Ok(Json(json!({"name": name, "job": job, "commit": commit})))
 }
 
 /// One experiment with its jobs and run record; off the async threads (git, `ps`, a directory walk, SQLite). Its
@@ -96,6 +104,8 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experimen
     let mut v = experiment_json(app, &e, &legacy, &manifest.summary, baseline.as_ref());
     let jobs = app.db().jobs(Some(name), 10)?; // the DB lock is released before jobs_json
     v["jobs"] = jobs_json(app, jobs);
+    // What its run started with (null: not started, the manifest's counts); too large for the polled list
+    v["adapter"] = json!(e.adapter.as_deref().map(|text| serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text))));
     if e.metrics_db.as_deref().is_some_and(|p| Path::new(p).exists()) {
         let mut meta = crate::app::run_record(&e);
         v["datasets"] = app.run_datasets(meta.get("datasets"))?;

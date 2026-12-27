@@ -125,11 +125,15 @@ mod tests {
 
     /// What `MetricsStore.truncate_after` and the launcher do at a resume, then the start of the fit 60 s later
     fn resume(conn: &Connection, wall: f64, step: i64) {
+        resume_at(conn, wall, step);
+        event(conn, wall + 60.0, "fit_start", 0);
+    }
+
+    fn resume_at(conn: &Connection, wall: f64, step: i64) {
         for table in ["scalars", "progress"] {
             conn.execute(&format!("DELETE FROM {table} WHERE step > ?"), [step]).unwrap();
         }
         event(conn, wall, "resume", step);
-        event(conn, wall + 60.0, "fit_start", 0);
     }
 
     /// step -> seconds trained
@@ -197,6 +201,21 @@ mod tests {
         train(&conn, 2.0 * DAY + 200.0, 4, 6);
         conn.execute("DELETE FROM events WHERE kind = 'train_epoch_start' AND step = 3", []).unwrap();
         assert_eq!(elapsed(&conn)[3..], [(4, Some(60.0)), (5, Some(70.0)), (6, Some(80.0))]);
+    }
+
+    /// A plain loop loads its checkpoint, and so knows its step, after its launch was recorded
+    #[test]
+    fn a_resume_recorded_after_its_launch_counts_once() {
+        let conn = store();
+        event(&conn, DAY, "fit_start", 0);
+        let end = train(&conn, DAY + 30.0, 1, 7);
+        event(&conn, end, "fit_end", 7);
+        for (day, step) in [(2.0, 4), (3.0, 6)] {
+            event(&conn, day * DAY - 5.0, "fit_start", 0);
+            resume_at(&conn, day * DAY, step);
+            train(&conn, day * DAY + 200.0, step + 1, 8);
+        }
+        assert_eq!(elapsed(&conn), steady(1..=8));
     }
 
     #[test]
