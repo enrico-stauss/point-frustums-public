@@ -31,7 +31,7 @@ impl App {
     /// Check a submission (`dir`/BUNDLE) and bring the code of a request to start from it into the repository. An empty
     /// file: a commit that is here already
     pub async fn receive(&self, req: &mut CreateRequest, dir: &Scratch, commit: &str) -> Result<()> {
-        self.new_id(req)?;
+        self.check_new(req)?;
         ensure!(is_commit_id(commit), "{commit:?} is not a full commit id");
         let repo = &self.settings.repo;
         let bundle = dir.join(BUNDLE);
@@ -81,7 +81,7 @@ impl App {
 
     /// Fetch the `base_ref` of a request from the repository's remote. No branch, tag or file here changes
     pub async fn fetch_code(&self, req: &mut CreateRequest) -> Result<()> {
-        self.new_id(req)?;
+        self.check_new(req)?;
         let repo = &self.settings.repo;
         let name = req.base_ref.clone().unwrap_or_default();
         let remotes = git::git_ok(repo, &["remote"]).await?;
