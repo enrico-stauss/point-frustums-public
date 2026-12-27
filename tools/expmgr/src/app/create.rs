@@ -134,9 +134,9 @@ impl App {
         let job = self.db().job_start(Some(&id), "create")?;
         let app = self.clone();
         tokio::spawn(async move {
-            let _busy = busy;
             let result = app.create_inner(&req, &id, &worktree, &run_dir, &config_rel, &config_files).await;
             let db = app.db();
+            drop(busy); // under the lock: who sees the end of the job finds the experiment free
             match result {
                 Ok(log) => {
                     let _ = db.update(&id, &[("status", s("draft")), ("error", null())]);
@@ -405,10 +405,10 @@ impl App {
         let app = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
-            let _busy = busy;
             let result = app.validate(&name).await;
             {
                 let db = app.db();
+                drop(busy); // under the lock, as in `create`
                 match result {
                     Ok((valid, log)) => {
                         // A config that nothing checked (null) is queued too: only an invalid one is refused
@@ -427,7 +427,6 @@ impl App {
                     }
                 }
             }
-            drop(_busy);
             app.wake.notify_one();
         });
         Ok(job)
