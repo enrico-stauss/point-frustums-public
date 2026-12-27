@@ -236,6 +236,22 @@ there are no metrics, progress or ETA. Example: the numpy loop `python/tests/num
 `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is a `validate`. `tests/conformance.rs` puts it and a Lightning
 training through the same scenario.
 
+### Hugging Face `Trainer`
+
+`expmgr.huggingface.ExpmgrCallback` (needs transformers; example: [templates/huggingface](templates/huggingface/train.py))
+tells the run what only the `Trainer` knows: schedule, logs, evaluations and a resume.
+
+```python
+with expmgr.run() as run:
+    trainer = Trainer(..., args=TrainingArguments(output_dir=os.environ["EXPMGR_RUN_DIR"], ...), callbacks=[ExpmgrCallback(run)])
+    trainer.train(resume_from_checkpoint=run.resume)
+```
+
+A stop saves a checkpoint whatever the `save_strategy`, skips an evaluation that was due, and ends `train()`, in all
+processes at the same step. The `Trainer` writes `trainer_state.json` last into a `checkpoint-*` directory, so the adapter
+takes it as `complete`: a checkpoint that a kill cut short is not resumed. With several processes, ranks other than 0 write
+their random state (`rng_state_*.pth`) on their own, which the marker says nothing about.
+
 ### Artifacts and custom views
 
 A run logs data of any kind as artifacts, and the project shows them with views of its own on the experiment's Views tab.
@@ -1008,7 +1024,7 @@ tools/expmgr/
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
-  python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
+  python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), plain.py (any config as JSON values), huggingface.py (`Trainer` callback), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent
               on a remote host, stdlib only: launch, status, snapshot, stop, ckpts)
