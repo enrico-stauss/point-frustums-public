@@ -60,7 +60,7 @@ export function dur(s) {
   return `${m}m`;
 }
 /* A size in bytes, short: "940 kB", "12 MB", "8.4 GB" */
-const size = (n) => {
+export const size = (n) => {
   const [v, u] = n >= 1e9 ? [n / 1e9, "GB"] : n >= 1e6 ? [n / 1e6, "MB"] : [n / 1e3, "kB"];
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u}`;
 };

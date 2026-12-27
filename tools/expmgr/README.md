@@ -224,10 +224,10 @@ there are no metrics, progress or ETA. Example: the numpy loop `python/tests/num
 `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is a `validate`. `tests/conformance.rs` puts it and a Lightning
 training through the same scenario.
 
-### Artifacts
+### Artifacts and custom views
 
-A run logs data of any kind as artifacts. The server stores the bytes and does not read them, so a new kind needs no change
-of expmgr.
+A run logs data of any kind as artifacts, and the project shows them with views of its own on the experiment's Views tab.
+The server knows neither: a new kind needs no change of expmgr and no restart.
 
 ```python
 run.log_artifact("my-project/spectrogram@v1", step, key="val/clip-7", meta={"hz": 16000}, data=png)
@@ -239,13 +239,39 @@ run.log_artifact("my-project/spectrogram@v1", step, key="val/clip-7", meta={"hz"
   thing. **meta**: a small JSON object (up to 4 kB). **data**: bytes, a string, or a value stored as JSON.
 - **Limits**: one artifact may have 4 MB (`EXPMGR_ARTIFACT_MB`), all of a run 64 MB (`EXPMGR_ARTIFACTS_MB`), since the
   whole store of a run on a host is copied here again and again. A larger one is left out: the training goes on, `run.log`
-  says it once, and the store's meta `artifacts_skipped` holds how many were left out and why the last one was. A wrong
-  argument raises an error. The variables are options of an experiment (`--option EXPMGR_ARTIFACT_MB=8`); a job takes them from the server's
+  says it once, and the tab shows how many were left out and why the last one was. A wrong argument raises an error. The
+  variables are options of an experiment (`--option EXPMGR_ARTIFACT_MB=8`); a job takes them from the server's
   environment (as `[env].pass` allows).
 - **Resume**: artifacts after the checkpoint's step are dropped, like the scalars.
-- **Jobs**: a `[[jobs]]` entry (scope `experiment` or `checkpoint`) that `produces` a media type writes into
-  `{metrics_db}` (its code is kept in `meta.code`). For a run on a host this holds, as for rendered frames, only once the
+- **Jobs**: a `[[jobs]]` entry (scope `experiment` or `checkpoint`) that `produces` a media type gets a button on the tab
+  and writes into `{metrics_db}` (its code is kept in `meta.code`). For a run on a host this holds, as for rendered frames, only once the
   training has ended: until then the next copy of the host's store replaces what the job added.
+
+A view is a directory `.expmgr/views/<id>/` of the main checkout, meant to be committed: a `manifest.json` and one file
+without anything beside it (scripts, styles and images inline). Both are read at each request, so an edit shows when the
+page is loaded again. A broken view is named with its error on the tab and leaves the others alone.
+
+```json
+{"id": "spectrogram", "title": "Spectrograms", "media_types": ["my-project/spectrogram@v1"], "supports_compare": true, "entry": "index.html"}
+```
+
+`supports_compare` (default false): it also gets the runs chosen under "Compare with"; `entry` (default `index.html`, up
+to 5 MB): an `.html` document, or a `.js` file that gets an empty one. The server puts `window.expmgr` before the view's
+code; every call returns a promise:
+
+| Call | Result |
+|---|---|
+| `context()` | `{experiments, media_types, theme: "light" \| "dark", width, height}`; the first experiment is the page's |
+| `listArtifacts({experiment?, media_type?})` | `[{experiment, id, media_type, key, step, wall_time, meta, bytes}]`, the newest steps first, at most 2000; without arguments the page's experiment and all declared types |
+| `fetchArtifact(artifact)` | the `ArrayBuffer` of an entry of that list |
+| `ready()` | (no promise) says that the view is drawn. One that never does is ended after 20 s without a request |
+
+A view runs in a sandbox: its frame has an origin of its own, without cookies, storage, the API or the page around it, and
+its document may load nothing (`Content-Security-Policy`, `Connection-Allowlist`). It gets only the artifacts of its
+declared types from the experiments the page shows. Chromium enforces all of this (tested in Chrome); a browser that does
+not know `Connection-Allowlist` may still connect by `<link rel=preconnect>` or WebRTC, and one that runs the frame in the
+page's process is blocked by a view that loops. Without a view, or with "List of artifacts", the tab lists each artifact
+with a download.
 
 ### Jobs
 
@@ -907,6 +933,8 @@ All under `/api`, JSON unless noted:
 | GET | `/experiments/{group}/{name}/images/{id}` | one image |
 | GET, DELETE | `/experiments/{group}/{name}/artifacts` | the run's artifacts: `{types: {media type: count}, skipped, artifacts: [{id, media_type, key, step, wall_time, meta, bytes}]}`, the newest steps first (`?media_type=a,b&limit=`, at most 2000; `skipped`: the last one left out for its size, and how many, else null) / delete those of `?media_type=` |
 | GET, DELETE | `/experiments/{group}/{name}/artifacts/{id}` | its bytes, always as an `application/octet-stream` download (`X-Expmgr-Media-Type`: its media type) / delete it |
+| GET | `/views` | the project's custom views: `[{id, title, media_types, supports_compare, error}]` (a broken one: `id` and `error` only) |
+| GET | `/views/{id}/document` | a view's document, in a sandbox by its headers |
 | POST | `/experiments/{group}/{name}/render` | `{ckpt, indices? (dataset indices, sample tokens or `random`; empty: one random sample), split?, code? (the worktree to run with)}` → `{job}` |
 | GET | `/experiments/{group}/{name}/render-info` | the default code of renders and ledgers: `{code, main (the main checkout), jobs: {"frames/v1" / "ledger/v1": {lacks (what `code` lacks to run it, null: nothing), worktrees (the others that can)}}, data (where they read the data of a run that trained from a bucket, else null: {source: "local", root, uri}, {source: "bucket", root, bytes: {split: n}} or {source: null, root, error})}` |
 | GET, POST | `/experiments/{group}/{name}/ledgers` | object ledgers / `{ckpt, split?, frames? (600), probes? (true), code? (the worktree to run with)}` → `{job}` |
@@ -963,9 +991,9 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 ```
 tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
-              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs (a run's artifacts), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
-  web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
+  web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
               pointcloud.py (frame encoding), configdocs.py (parameter descriptions), job.py (progress and result of a job), remote.py (agent

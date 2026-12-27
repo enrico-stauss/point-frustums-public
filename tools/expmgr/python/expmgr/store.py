@@ -246,7 +246,7 @@ class MetricsStore:
         if reason and not self._skip_said:
             self._skip_said = True
             print(f"expmgr: left out the artifact {key!r} ({media_type}) of step {step}: {reason}. Later ones are only "
-                  "counted", file=sys.stderr)  # fmt: skip
+                  "counted, on the run's Views tab", file=sys.stderr)  # fmt: skip
         return not reason
 
     def close(self):

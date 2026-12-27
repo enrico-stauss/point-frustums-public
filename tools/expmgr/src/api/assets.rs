@@ -2,10 +2,18 @@
 
 use super::*;
 
-pub(super) const INDEX: &str = include_str!("../../web/index.html");
+const INDEX: &str = include_str!("../../web/index.html");
+
+/// The page. The frame of a custom view may navigate only within this server: an address elsewhere could carry what the
+/// view was given, and nothing in the frame's own policy forbids it
+pub(super) async fn index() -> Response {
+    let mut page = asset("index.html", INDEX, "text/html; charset=utf-8");
+    page.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-src 'self'"));
+    page
+}
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 17] = [
+const JS_MODULES: [(&str, &str); 18] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
@@ -14,6 +22,7 @@ const JS_MODULES: [(&str, &str); 17] = [
     ("metrics.js", include_str!("../../web/js/metrics.js")),
     ("xaxis.js", include_str!("../../web/js/xaxis.js")),
     ("media.js", include_str!("../../web/js/media.js")),
+    ("views.js", include_str!("../../web/js/views.js")),
     ("compare.js", include_str!("../../web/js/compare.js")),
     ("comparetabs.js", include_str!("../../web/js/comparetabs.js")),
     ("ticker.js", include_str!("../../web/js/ticker.js")),

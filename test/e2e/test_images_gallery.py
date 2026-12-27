@@ -74,6 +74,7 @@ EMPTY = {
     "/api/ledgers": [],
     "/api/sessions": {"sessions": [], "allow": [], "can_pair": False},
     "/api/storage": {"experiments": [], "ignored_runs": [], "disk_free": 0},
+    "/api/views": [{"id": "v", "title": "V", "media_types": ["toy/table@v1"], "supports_compare": True, "error": None}],
     "/api/compare": {"group/lead": {"series": {"lr-Adam": [[0, 0, 1.0], [1, 1, 0.5]]}, "steps_per_epoch": None}},
 }
 
@@ -120,6 +121,8 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         time.sleep(DELAYS.get(path.rsplit("/", 1)[-1], 0))
         if path in EMPTY:
             return self._json(EMPTY[path])
+        if path == "/api/views/v/document":
+            return self._bytes(b"<!doctype html>", "text/html")
         if path == "/api/system":
             return self._json(
                 {
@@ -145,6 +148,9 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json({"compare": COMPARE.get(name, [])})
             if parts[2] == "tags":
                 return self._json([{"name": "lr-Adam"}])
+            if parts[2] == "artifacts":
+                types = {"toy/table@v1": 1} if name == "group/lead" else {}
+                return self._json({"types": types, "skipped": None, "artifacts": []})
             if parts[2] == "diff":
                 return self._json({"code": "", "config": "", "base_commit": ""})
             if parts[2] == "checkpoints":
@@ -284,11 +290,12 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
 
 # Leaves each page for the Code tab (which has no timers and no charts), first with its first round of requests, then with
 # its second and so on, and last once it is loaded. Lists what went on afterwards: another page drawn over the tab,
-# timers, chart observers. The page is left as it asks, not after a time, so a slow machine leaves it at the same points
+# timers, chart observers, the listener of a custom view. The page is left as it asks, not after a time, so a slow machine
+# leaves it at the same points
 LEAVE = """(async () => {
   const CODE = '#/exp/group/lead/code';
-  const timers = new Set(), charts = new Set(), wait = (ms) => new Promise((done) => setTimeout(done, ms));
-  const { fetch, setInterval, clearInterval } = window;
+  const timers = new Set(), charts = new Set(), views = new Set(), wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const { fetch, setInterval, clearInterval, addEventListener, removeEventListener } = window;
   let round = 0, leaveAt = 0, asking = false, pending = 0, last = 0;
   window.fetch = async (...args) => {
     if (!asking) { // the requests sent together are one round
@@ -301,6 +308,8 @@ LEAVE = """(async () => {
   };
   window.setInterval = (...args) => { const id = setInterval(...args); timers.add(id); return id; };
   window.clearInterval = (id) => { timers.delete(id); clearInterval(id); };
+  window.addEventListener = (type, f, ...rest) => { if (type === 'message') views.add(f); addEventListener(type, f, ...rest); };
+  window.removeEventListener = (type, f, ...rest) => { if (type === 'message') views.delete(f); removeEventListener(type, f, ...rest); };
   window.ResizeObserver = class extends ResizeObserver {
     observe(...args) { charts.add(this); super.observe(...args); }
     disconnect() { charts.delete(this); super.disconnect(); }
@@ -311,7 +320,7 @@ LEAVE = """(async () => {
     do await wait(20); while (pending || performance.now() - last < 300);
   };
   const found = [], rounds = {};
-  let most = 0;
+  let most = 0, framed = 0;
   for (const page of PAGES) for (let k = 1, loaded = false; !loaded; k++) {
     round = 0;
     leaveAt = k;
@@ -319,24 +328,27 @@ LEAVE = """(async () => {
     loaded = location.hash !== CODE;
     if (loaded) {
       most = Math.max(most, charts.size);
+      framed = Math.max(framed, views.size);
       rounds[page] = k - 1;
       leaveAt = 0;
       await open(CODE);
     }
     const tab = document.querySelector('.tabs a.active')?.innerText;
-    if (tab !== 'Code' || location.hash !== CODE || timers.size || charts.size)
-      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts`);
+    if (tab !== 'Code' || location.hash !== CODE || timers.size || charts.size || views.size)
+      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts, ${views.size} views`);
     timers.forEach((id) => window.clearInterval(id));
     charts.forEach((c) => c.disconnect());
+    views.forEach((f) => window.removeEventListener('message', f));
   }
-  return JSON.stringify({ found, most, rounds });
+  return JSON.stringify({ found, most, framed, rounds });
 })()"""
-PAGES = ["#/", "#/data", "#/hosts", "#/system", "#/duel", "#/compare?names=group/lead", "#/exp/group/lead/metrics"]
+PAGES = ["#/", "#/data", "#/hosts", "#/system", "#/duel", "#/compare?names=group/lead", "#/exp/group/lead/metrics",
+         "#/exp/group/lead/views"]  # fmt: skip
 
 
 def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
-    """Ensure that a page left in any round of its requests neither draws over the next one nor leaves it a timer or a
-    chart."""
+    """Ensure that a page left in any round of its requests neither draws over the next one nor leaves it a timer, a
+    chart or a custom view."""
     monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
     steps = [
         {"device": "desktop"},
@@ -351,4 +363,5 @@ def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
     assert result.returncode == 0, result.stdout + result.stderr
     seen = json.loads(json.loads(result.stdout.splitlines()[0][len("eval: ") :]))
     assert seen["most"] > 0, "no page drew a chart: the test does not see them"
+    assert seen["framed"] > 0, "no page showed a view: the test does not see them"
     assert not seen["found"], "\n".join(seen["found"])

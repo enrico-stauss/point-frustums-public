@@ -656,3 +656,5 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
   header.top nav { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; gap: 2px; }
   header.top nav a { text-align: center; }
 }
+/* A custom view: its frame takes the height of the window, below the tab's controls */
+.custom-view iframe { display: block; width: 100%; height: max(420px, calc(100vh - 300px)); border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }

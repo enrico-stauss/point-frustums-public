@@ -2339,6 +2339,10 @@ async fn web_pages_have_no_errors() {
         "INSERT INTO pointclouds (tag, step, epoch, wall_time, source, sample, n_points, meta, points, boxes) VALUES ('val/0', 1, 0, 0, 'val', 's', 4, ?, ?, ?)",
         rusqlite::params![meta.to_string(), points, boxes.to_string()],
     ).unwrap();
+    // An artifact without a view: the Views tab lists it
+    rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap().execute(
+        "INSERT INTO artifacts (media_type, key, step, wall_time, meta, data) VALUES ('toy/<b>', 'val/sample-0123456789abcdef0123456789abcdef', 1, 0, '{}', x'00')", [],
+    ).unwrap();
 
     // Two copies of the run, the group's baseline trained in another environment and one from before the record; the
     // run itself changed it on a resume. In the lists right after the run (created microseconds before it), so that the Compare

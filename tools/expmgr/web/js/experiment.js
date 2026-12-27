@@ -7,16 +7,17 @@ import { route } from "./main.js";
 import { imagesTab, logTab, pointcloudsTab } from "./media.js";
 import { metricsTab } from "./metrics.js";
 import { experimentOptions, newExperimentDialog } from "./newexp.js";
+import { viewsOffered, viewsTab } from "./views.js";
 
 // --- experiment page ----------------------------------------------------------------------------------------------------
-export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["log", "Log"], ["code", "Code"]];
+export const TABS = [["overview", "Overview"], ["config", "Config"], ["metrics", "Metrics"], ["pointclouds", "Point clouds"], ["images", "Images"], ["views", "Views"], ["log", "Log"], ["code", "Code"]];
 
 export async function experimentPage(main, name, tab) {
   const left = leftPage();
-  const [e, groups, hosts] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts")]);
+  const [e, groups, hosts, offered] = await Promise.all([api(`/experiments/${ep(name)}`), api("/groups"), api("/hosts"), viewsOffered(name)]);
   if (left()) return;
   const managed = e.kind === "managed";
-  const tabs = TABS.filter(([t]) => managed || !["code"].includes(t));
+  const tabs = TABS.filter(([t]) => (managed || !["code"].includes(t)) && (t !== "views" || t === tab || (e.metrics_db && offered)));
   const group = groups.find((g) => g.name === e.group) || {};
   const isBaseline = group.baseline === e.name;
   main.innerHTML = `
@@ -68,9 +69,9 @@ export async function experimentPage(main, name, tab) {
   };
   const arch = $("#archive");
   if (arch) arch.onclick = async () => { await api(`/experiments/${ep(name)}`, { method: "PATCH", json: { archived: !e.archived } }); toast(e.archived ? "Unarchived" : "Archived (hidden from the list)"); route(); };
-  if (e.metrics_error && ["metrics", "pointclouds", "images"].includes(tab)) return; // the note above says why
+  if (e.metrics_error && ["metrics", "pointclouds", "images", "views"].includes(tab)) return; // the note above says why
   const el = $("#tab");
-  const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, log: logTab, code: codeTab };
+  const pages = { overview: overviewTab, config: configTab, metrics: metricsTab, pointclouds: pointcloudsTab, images: imagesTab, views: viewsTab, log: logTab, code: codeTab };
   await (pages[tab] || overviewTab)(el, e);
 }
 

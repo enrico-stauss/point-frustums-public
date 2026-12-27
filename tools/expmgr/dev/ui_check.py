@@ -321,7 +321,11 @@ def main() -> int:
         e = with_metrics[0] if with_metrics else names[0]
         pages += [(f"{tab}", f"#/exp/{e}/{tab}") for tab in ("overview", "config", "metrics", "log", "images")]
     if pc:
-        pages += [("pointclouds", f"#/exp/{pc}/pointclouds"), ("code", f"#/exp/{pc}/code")]
+        pages += [
+            ("pointclouds", f"#/exp/{pc}/pointclouds"),
+            ("code", f"#/exp/{pc}/code"),
+            ("views", f"#/exp/{pc}/views"),
+        ]
     # A run that trains without epochs next to one with them
     by_steps = [e["name"] for e in experiments if e.get("summary") and e["progress"]["epoch"] is None][:1]
     if by_steps:

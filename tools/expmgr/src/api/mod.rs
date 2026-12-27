@@ -92,6 +92,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/experiments/{group}/{name}/images/{id}", get(image))
         .route("/experiments/{group}/{name}/artifacts", get(artifacts_list).delete(artifacts_delete))
         .route("/experiments/{group}/{name}/artifacts/{id}", get(artifact).delete(artifact_delete))
+        .route("/views", get(views_list))
+        .route("/views/{id}/document", get(view_document))
         .route("/experiments/{group}/{name}/checkpoints", get(checkpoints))
         .route("/experiments/{group}/{name}/pull", post(pull))
         .route("/experiments/{group}/{name}/render", post(render))
@@ -146,7 +148,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{id}", axum::routing::delete(revoke))
         .layer(middleware::from_fn_with_state(app.clone(), auth));
     Router::new()
-        .route("/", get(|| async { asset("index.html", INDEX, "text/html; charset=utf-8") }))
+        .route("/", get(index))
         .route("/login", get(login_page).post(login_form))
         .route("/logout", get(logout))
         .route("/js/{file}", get(js_module))
