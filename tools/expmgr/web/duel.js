@@ -285,7 +285,7 @@
           if (st.a === idOf(l)) st.a = "";
           if (st.b === idOf(l)) st.b = "";
           render();
-        } catch (err) { toast(err.message); }
+        } catch (err) { showError(err.message); }
       }));
       $("#d-a").onchange = (e) => { st.a = e.target.value; loadDuel(); };
       $("#d-b").onchange = (e) => { st.b = e.target.value; loadDuel(); };
@@ -349,7 +349,7 @@
             await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" });
             toast(`Cancelling ledger job ${b.dataset.cancel}`);
             setTimeout(showJobs, 1500);
-          } catch (err) { toast(err.message); b.disabled = false; }
+          } catch (err) { showError(err.message); b.disabled = false; }
         };
       });
     }

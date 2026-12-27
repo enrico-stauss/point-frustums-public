@@ -374,7 +374,7 @@ pub enum ClientCommand {
 
 #[derive(clap::Args)]
 pub struct Force {
-    /// Also if it belongs to another user of the server
+    /// Also if it belongs to another user of the server (on one with admins: only they can)
     #[arg(long)]
     force: bool,
 }
@@ -601,8 +601,10 @@ impl ClientCommand {
             ClientCommand::Devices => {
                 let v = c.get("/api/sessions")?;
                 let sessions = v["sessions"].as_array().map_or(&[][..], Vec::as_slice);
-                if let Some(me) = v["user"].as_str() {
-                    println!("you are {me}\n");
+                match (v["user"].as_str(), v["admin"] == true) {
+                    (Some(me), admin) => println!("you are {me}{}\n", if admin { " (admin)" } else { "" }),
+                    (None, true) => println!("you are an admin: this is the server's own CLI key\n"),
+                    (None, false) => {}
                 }
                 let user = user_column(sessions, "user", "USER");
                 println!("{:<14} {:<34} {}{:<17} {}", "ID", "DEVICE", user(None), "LAST USED", "FROM");

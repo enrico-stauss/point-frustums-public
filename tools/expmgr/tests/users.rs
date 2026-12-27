@@ -51,7 +51,11 @@ async fn server(repo: &Path, tune: impl FnOnce(&mut expmgr::settings::Settings))
 
 /// The same server, asked by a device that was paired for `user`
 fn of(h: &Harness, user: &str) -> Harness {
-    let (code, _) = h.app.auth.pair("", Some(user.into()));
+    device(h, Some(user.into()))
+}
+
+fn device(h: &Harness, user: Option<String>) -> Harness {
+    let (code, _) = h.app.auth.pair("", user);
     Harness { app: h.app.clone(), router: h.router.clone(), token: h.app.auth.redeem(&code, "", None).unwrap() }
 }
 
@@ -241,14 +245,24 @@ async fn an_experiment_belongs_to_its_creator() {
     assert_eq!(owner("new").await, "alice", "what is nobody's anybody may take");
 }
 
-/// Each guarded change of alice's experiment, asked by bob and by a session without a name: refused with her name and
-/// nothing changed, done when forced, and never in the way of alice or of an experiment without an owner
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anothers_experiment_takes_force() {
+    the_guard_holds(&[], "bob").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_admins_only_they_force() {
+    the_guard_holds(&["carol", "dave"], "carol").await;
+}
+
+/// Each guarded change of alice's experiment, asked by bob and by a device without a name: refused with her name and
+/// nothing changed, done when `forcer` forces it, and never in the way of alice or of an experiment without an owner.
+/// With admins the others cannot force it, and are told whom to ask
+async fn the_guard_holds(admins: &[&str], forcer: &str) {
     let repo = project();
-    let h = server(repo.path(), |_| ()).await;
+    let h = server(repo.path(), |s| s.admins = admins.iter().map(|a| a.to_string()).collect()).await;
     hold(&h).await;
-    let (alice, bob) = (of(&h, "alice"), of(&h, "bob"));
+    let (alice, bob, nameless, forcer) = (of(&h, "alice"), of(&h, "bob"), device(&h, None), of(&h, forcer));
     let id = draft(&alice, "a").await;
     let run = h.app.settings.experiment_dir(&id).join("run");
     std::fs::create_dir_all(run.join("ledgers")).unwrap();
@@ -288,17 +302,23 @@ async fn anothers_experiment_takes_force() {
     for (status, method, path, body) in guarded {
         set(&h, &id, "status", status);
         let before = row();
-        for other in [&bob, &h] {
-            let (code, v) = other.call(method.clone(), &path, body.clone(), true).await;
-            assert_eq!(code, StatusCode::LOCKED, "{method} {path}: {v}");
-            assert!(v["error"].as_str().unwrap().starts_with(&format!("{id} belongs to alice (")), "{v}");
-            assert!(v["error"].as_str().unwrap().contains(" anyway: --force"), "{v}");
+        let forced = format!("{path}{}force=1", if path.contains('?') { '&' } else { '?' });
+        let mut asked = vec![(&forcer, &path, true), (&nameless, &path, admins.is_empty())];
+        if !admins.is_empty() {
+            asked.extend([(&nameless, &forced, false), (&bob, &path, false), (&bob, &forced, false)]);
+        }
+        for (other, path, forcible) in asked {
+            let (code, v) = other.call(method.clone(), path, body.clone(), true).await;
+            assert_eq!(code, if forcible { StatusCode::LOCKED } else { StatusCode::FORBIDDEN }, "{method} {path}: {v}");
+            let error = v["error"].as_str().unwrap();
+            assert!(error.starts_with(&format!("{id} belongs to alice (")), "{v}");
+            assert_eq!((error.contains(" anyway: --force"), error.contains("an admin (carol, dave) can ")), (forcible, !forcible), "{v}");
         }
         assert_eq!(row(), before, "{method} {path}");
         // Not in the way: what else may be wrong with the request (no metrics store, ...) is another error
-        let (forced, dry) = (format!("{path}{}force=1", if path.contains('?') { '&' } else { '?' }), ["/pointclouds", "/artifacts"].iter().any(|p| path.contains(p)));
-        let (code, v) = bob.call(method.clone(), &forced, body.clone(), true).await;
-        assert!(if dry { code != StatusCode::LOCKED } else { code.is_success() }, "{method} {forced}: {code} {v}");
+        let dry = ["/pointclouds", "/artifacts"].iter().any(|p| path.contains(p));
+        let (code, v) = forcer.call(method.clone(), &forced, body.clone(), true).await;
+        assert!(if dry { ![StatusCode::LOCKED, StatusCode::FORBIDDEN].contains(&code) } else { code.is_success() }, "{method} {forced}: {code} {v}");
         if let Some(job) = v["job"].as_i64() {
             h.wait_job(job).await;
         }
@@ -307,7 +327,7 @@ async fn anothers_experiment_takes_force() {
 
     // Her own, and what is nobody's
     let (hers, nobodys) = (draft(&alice, "hers").await, draft(&h, "nobodys").await);
-    for (by, name) in [(&alice, &hers), (&bob, &nobodys), (&h, &nobodys)] {
+    for (by, name) in [(&alice, &hers), (&bob, &nobodys), (&nameless, &nobodys)] {
         set(&h, name, "status", "queued");
         by.send(Method::POST, &format!("/api/experiments/{name}/stop"), json!({})).await;
     }
@@ -315,6 +335,48 @@ async fn anothers_experiment_takes_force() {
     // Left open: notes and the archive, which lose nothing
     let theirs = draft(&alice, "theirs").await;
     bob.send(Method::PATCH, &format!("/api/experiments/{theirs}"), json!({"description": "see g/a", "archived": true})).await;
+    // The group with hers in it
+    let confirm = json!({"confirm": h.get("/api/groups/g/deletion").await["confirm"], "with_run": false});
+    let (code, v) = nameless.call(Method::POST, "/api/groups/g/deletion", Some(confirm), true).await;
+    assert_eq!(code, if admins.is_empty() { StatusCode::LOCKED } else { StatusCode::FORBIDDEN }, "{v}");
+}
+
+/// Who counts as an admin, and is told so: by the name of the session, whoever gave it, and by the CLI key whatever its
+/// name. Without `--admin` nobody does
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_is_known_by_name_or_by_the_cli_key() {
+    let (repo, without) = (project(), project());
+    let tune = |s: &mut expmgr::settings::Settings| {
+        s.user_header = Some(HEADER.parse().unwrap());
+        s.user = Some("lab".into());
+    };
+    let h = server(repo.path(), |s| {
+        tune(s);
+        s.admins = vec!["carol".into()];
+    })
+    .await;
+    let bearer = |by: &Harness| format!("Bearer {}", by.token);
+    let (key, bob, carol, nameless) = (bearer(&h), bearer(&of(&h, "bob")), bearer(&of(&h, "carol")), bearer(&device(&h, None)));
+    let cases: [(&[(&str, &str)], &str, bool); 8] = [
+        (&[("Authorization", &key)], "lab", true),
+        (&[("Authorization", &carol)], "carol", true),
+        (&[("Authorization", &bob)], "bob", false),
+        (&[("Authorization", &nameless)], "", false),
+        (&[(HEADER, "Carol")], "carol", true),
+        (&[(HEADER, "bob")], "bob", false),
+        (&[("Authorization", &key), (HEADER, "bob")], "bob", false),   // through the proxy the key is nothing
+        (&[("Authorization", &bob), (HEADER, "carol")], "bob", false), // the name of the session wins
+    ];
+    draft(&of(&h, "alice"), "a").await;
+    for (headers, user, admin) in cases {
+        let (_, v) = ask(&h, "GET", "/api/sessions", PROXY, headers).await;
+        assert_eq!((v["user"].as_str().unwrap_or_default(), &v["admin"]), (user, &json!(admin)), "{headers:?}");
+        // (a draft cannot be stopped, which only an admin gets to hear)
+        let (code, v) = ask(&h, "POST", "/api/experiments/g/a/stop?force=1", PROXY, headers).await;
+        assert_eq!(code, if admin { StatusCode::BAD_REQUEST } else { StatusCode::FORBIDDEN }, "{headers:?}: {v}");
+    }
+    let h = server(without.path(), tune).await;
+    assert_eq!(h.get("/api/sessions").await["admin"], false);
 }
 
 /// The guard of a group deletion names every other owner, and deletes nothing
@@ -379,4 +441,62 @@ async fn the_cli_shows_users_and_forces() {
     assert!(ok && h.app.get("g/a").unwrap().status.as_str() == "draft", "{err}");
     let (ok, _, err) = cli(&alice.token, &["edit", "g/a", "--owner", "bob"]).await;
     assert!(ok && h.app.get("g/a").unwrap().owner.as_deref() == Some("bob"), "{err}");
+}
+
+/// `serve --admin` itself, used by commands only: the admins in their one spelling, what the refused read, and that an
+/// admin and the server's own CLI key still have to force
+#[test]
+fn a_server_with_admins_by_its_commands() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let (repo, logins) = (project(), tempfile::tempdir().unwrap());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap().to_string();
+    // Each user has a configuration directory, and so a login; without a login it is the CLI key
+    let command = |user: &str, args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_expmgr"));
+        cmd.args(args).current_dir(repo.path()).env("EXPMGR_URL", format!("http://{address}")).env("EXPMGR_CONFIG_DIR", logins.path().join(user));
+        cmd.env_remove("EXPMGR_TOKEN").env_remove("EXPMGR_REPO").env_remove("ALL_PROXY");
+        cmd
+    };
+    let cli = |user: &str, args: &[&str]| {
+        let out = command(user, args).output().unwrap();
+        let text = String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).to_string();
+        if out.status.success() { Ok(text) } else { Err(text) }
+    };
+    // (the port is taken meanwhile: a server that took the name would end too, not run on)
+    let bad = command("key", &["serve", "--bind", &address, "--admin", "not a name"]).output().unwrap();
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("not a user name"), "{bad:?}");
+    drop(port);
+    let serve = ["serve", "--no-import", "--no-block-on-external", "--bind", &address, "--admin", "Carol", "--admin", "dave"];
+    let _server = Server(command("key", &serve).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
+    let begin = std::time::Instant::now();
+    while cli("key", &["queue"]).is_err() {
+        assert!(begin.elapsed().as_secs() < 60, "no server: {:?}", cli("key", &["queue"]));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    for user in ["alice", "bob", "carol"] {
+        let said = cli("key", &["pair", "--user", user]).unwrap();
+        let code = said.strip_prefix("Pairing code ").unwrap().split(' ').next().unwrap();
+        cli(user, &["login", &format!("http://{address}"), code]).unwrap();
+    }
+    for name in ["g/a", "g/b"] {
+        cli("alice", &["new", name, "--wait"]).unwrap();
+    }
+    for args in [&["delete", "g/a", "--yes"][..], &["delete", "g/a", "--yes", "--force"]] {
+        let refused = cli("bob", args).unwrap_err();
+        assert!(refused.contains("403") && refused.contains("g/a belongs to alice (you are bob): only the owner or an admin (carol, dave) can delete it"), "{refused}");
+    }
+    for (admin, name, devices) in [("carol", "g/a", "you are carol (admin)\n"), ("key", "g/b", "you are an admin: ")] {
+        assert!(cli(admin, &["devices"]).unwrap().starts_with(devices));
+        let asked = cli(admin, &["delete", name, "--yes"]).unwrap_err();
+        assert!(asked.contains("belongs to alice") && asked.contains("to delete it anyway: --force"), "{asked}");
+        cli(admin, &["delete", name, "--yes", "--force"]).unwrap();
+    }
+    assert!(cli("bob", &["devices"]).unwrap().starts_with("you are bob\n"));
 }

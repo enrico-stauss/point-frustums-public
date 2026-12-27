@@ -65,14 +65,15 @@ FRAME = {"id": 1, "tag": "val/A", "step": 100, "epoch": 0, "sample": "A", "n_poi
 # the Point clouds tab at once: opened while the Overview loads, it is drawn and waits for its points when the Overview
 # goes on
 DELAYS = {"job-kinds": 1, "checkpoints": 1, "points": 2.5}
+LEDGER = {"experiment": "group/other", "file": "l.db", "bytes": 1, "meta": {"ckpt": "c", "epoch": 0, "split": "val"}}
 # What the pages without state of their own here ask for
 EMPTY = {
     "/api/job-kinds": [],
     "/api/environments": {},
     "/api/datasets": [],
     "/api/jobs": [],
-    "/api/ledgers": [],
-    "/api/sessions": {"sessions": [], "allow": [], "can_pair": False},
+    "/api/ledgers": [LEDGER],
+    "/api/sessions": {"sessions": [], "user": "carol", "admin": True, "allow": [], "can_pair": False},
     "/api/storage": {"experiments": [], "ignored_runs": [], "disk_free": 0},
     "/api/views": [{"id": "v", "title": "V", "media_types": ["toy/table@v1"], "supports_compare": True, "error": None}],
     "/api/compare": {"group/lead": {"series": {"lr-Adam": [[0, 0, 1.0], [1, 1, 0.5]]}, "steps_per_epoch": None}},
@@ -107,8 +108,11 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_DELETE(self):
-        """The guard: the point clouds belong to another user."""
+        """The guard: the point clouds belong to another user. What `other` has only an admin may delete."""
         url = urllib.parse.urlsplit(self.path)
+        if url.path.startswith("/api/experiments/group/other/"):
+            whose = "group/other belongs to alice (you are bob)"
+            return self._json({"error": f"{whose}: only the owner or an admin (carol) can delete it"}, 403)
         if "/pointclouds" in url.path and "force=1" not in url.query.split("&"):
             return self._json({"error": "group/lead belongs to alice (you are bob)\nto delete it anyway: --force"}, 423)
         return self._json({"deleted": 1})
@@ -313,17 +317,57 @@ def test_deleting_anothers_point_clouds_asks_first(web_server, tmp_path, button)
         _when("#force-yes", "el.click(); return 1;"),
         _when(".toast", toast),
     ]
+    evals = _evals(steps, tmp_path)
+    assert "belongs to alice" in evals[2] and "Delete it anyway" in evals[2], evals
+    assert evals[3] == "Nothing was changed", evals
+    assert evals[-1] in ("Frame deleted", "1 frames deleted"), evals
+
+
+@pytest.mark.parametrize(
+    "page, ready, button",
+    [
+        ("exp/group/other/pointclouds", "#pc-counts:not(:empty)", "#pc-del"),
+        ("exp/group/other/pointclouds", "#pc-counts:not(:empty)", "#pc-del-tag"),
+        ("duel", "[data-del-ledger]", "[data-del-ledger]"),
+    ],
+)
+def test_what_only_an_admin_may_delete_offers_no_force(web_server, tmp_path, page, ready, button):
+    """Ensure that a refusal which forcing does not help is shown with its whole reason, without a button to force it and
+    without an uncaught error."""
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/{page}", "settle": 0},
+        _when(ready, "window.confirm = () => true; return 1;"),
+        _when(button, "el.click(); return 1;"),
+        _when("dialog[open]", "return [el.innerText, [...el.querySelectorAll('button')].map((b) => b.innerText)];"),
+        {"eval": "document.querySelectorAll('dialog[open], .toast').length"},
+        _when("dialog[open] pre", "return el.scrollWidth <= el.clientWidth;"),
+    ]
+    text, buttons = (evals := _evals(steps, tmp_path))[2]
+    assert "group/other belongs to alice (you are bob): only the owner or an admin (carol) can delete" in text, evals
+    assert buttons == ["Copy", "Close"] and evals[3:] == [1, True], evals
+
+
+def test_the_system_page_tells_an_admin(web_server, tmp_path):
+    """Ensure that the System page says beside the user's name that they are an admin."""
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/system", "settle": 0},
+        _when("#sys h3 .faint", "return el.textContent;"),
+    ]
+    assert _evals(steps, tmp_path) == ["you are carol (admin), says the proxy"]
+
+
+def _evals(steps: list[dict], tmp_path) -> list:
+    """What the steps evaluate to, without an uncaught error. (Chrome itself logs each refused request, which makes the
+    exit code 1.)"""
     path = tmp_path / "script.json"
     path.write_text(json.dumps(steps), encoding="utf-8")
     result = subprocess.run(
         [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
     )
-    # Chrome itself logs each 423, which makes the exit code 1
     assert "ERROR exception" not in result.stdout, result.stdout + result.stderr
-    evals = [json.loads(line[len("eval: ") :]) for line in result.stdout.splitlines() if line.startswith("eval: ")]
-    assert "belongs to alice" in evals[2] and "Delete it anyway" in evals[2], result.stdout
-    assert evals[3] == "Nothing was changed", result.stdout
-    assert evals[-1] in ("Frame deleted", "1 frames deleted"), result.stdout
+    return [json.loads(line[len("eval: ") :]) for line in result.stdout.splitlines() if line.startswith("eval: ")]
 
 
 # Leaves each page for the Code tab (which has no timers and no charts), first with its first round of requests, then with

@@ -581,6 +581,15 @@ experiment without an owner is free for all; a device without a user needs `--fo
 starting a draft, placing and the order and hold of the queue are open to everybody. Users share the slots by the
 training time each used lately, by turns, or first in, first out (`--queue-policy`, see Slots).
 
+**Admins** (optional). With `expmgr serve --admin alice --admin bob` only these users can `--force`. Everybody else is
+refused another user's experiment, forced or not, and told its owner and the admins. An admin still has to force, so that
+nobody ends another's work by accident. The CLI key of the server's machine counts as an admin whatever its name; a
+browser or another machine only by its user (`pair --user`, or the proxy's). `expmgr devices` and the System page say
+whether you are one. Your own experiments and those without an owner stay as free as before, and so does what the guard
+leaves open. This prevents unwanted interference among people who trust each other. It is no isolation: whoever is paired
+can run code as the server's account, and so do all an admin can (the trust boundary above); and whoever may pair devices
+on the server's machine can pair one for an admin.
+
 **Login by a reverse proxy** (optional). A proxy that knows who somebody is can say so in a header:
 
 ```sh
@@ -595,7 +604,7 @@ expmgr serve --user-header X-Webauth-User --trusted-proxy 10.0.0.2 --bind 0.0.0.
 - A page of another site cannot make a browser change something here: the request's `Origin` has to be the address the
   browser used (the `Host` or `X-Forwarded-Host` the proxy sends, or `--public-url`).
 - **The proxy has to replace the header a client sends**, and answer only to its own host name. And **every process on the
-  proxy's machine can claim to be anybody**: on a machine with other people's accounts, pair instead.
+  proxy's machine can claim to be anybody, also an admin**: on a machine with other people's accounts, pair instead.
 
 ### Read-only preview
 
@@ -997,7 +1006,7 @@ expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] [--user NAME] ; expmgr devices ; expmgr revoke ID
 expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine (see From another machine)
-    # stop, resume, restart, rebase, set-config, edit, delete, group-delete, job-cancel, pointclouds-delete and artifacts-delete take --force: do it although it belongs to another user
+    # stop, resume, restart, rebase, set-config, edit, delete, group-delete, job-cancel, pointclouds-delete and artifacts-delete take --force: do it although it belongs to another user (on a server with admins only they can)
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
@@ -1045,7 +1054,8 @@ Use the CLI (or the HTTP API it wraps) rather than editing files of other experi
 ## HTTP API
 
 All under `/api`, JSON unless noted. What would interrupt or destroy another user's experiment answers 423 with its owner
-(`{error}`) unless the request has `?force=1` (see A shared server for a team):
+(`{error}`) unless the request has `?force=1`; on a server with admins everybody else gets 403, forced or not (see A
+shared server for a team):
 
 | Method | Path | |
 |---|---|---|
@@ -1123,7 +1133,7 @@ All under `/api`, JSON unless noted. What would interrupt or destroy another use
 | GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, without_epochs, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
 | GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
 | POST | `/pair` | `{label?, user?}` → `{code, user, expires, urls, qr_svg, qr_text}` (only from this machine) |
-| GET | `/sessions` | paired devices and the CLI key, each with its `user`; `user`: who asks |
+| GET | `/sessions` | paired devices and the CLI key, each with its `user`; `user`: who asks, `admin`: whether as an admin (`serve --admin`) |
 | DELETE | `/sessions/{id}` | end a device's session |
 
 A test (`every_api_route_is_documented_and_guarded`) compares this table with the router.

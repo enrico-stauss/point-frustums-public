@@ -48,6 +48,10 @@ enum Command {
         /// The user of this machine's CLI key, on a server that several people use (others: `pair --user`)
         #[arg(long)]
         user: Option<String>,
+        /// Only this user, and this machine's CLI key, may use --force on another user's experiment (repeatable; default:
+        /// everybody may)
+        #[arg(long, value_name = "NAME")]
+        admin: Vec<String>,
         /// A reverse proxy names the user it logged in with this header (Tailscale-User-Login, X-Webauth-User, ...): its
         /// requests need no pairing. The proxy has to replace what a client sends in it
         #[arg(long, value_name = "HEADER")]
@@ -173,7 +177,7 @@ async fn run() -> Result<()> {
     // A client speaks HTTP only; the repository just finds the key of a server on this machine
     let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
     match args.command {
-        Command::Serve { bind, allow, public_url, user, user_header, trusted_proxy, queue_policy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+        Command::Serve { bind, allow, public_url, user, admin, user_header, trusted_proxy, queue_policy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
             let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
@@ -200,6 +204,7 @@ async fn run() -> Result<()> {
             settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
             settings.public_url = public_url;
             settings.user = user.map(|u| expmgr::users::user_name(&u)).transpose()?;
+            settings.admins = admin.iter().map(|a| expmgr::users::user_name(a)).collect::<Result<_>>()?;
             settings.user_header = user_header.map(|h| h.parse().with_context(|| format!("--user-header {h}"))).transpose()?;
             if !trusted_proxy.is_empty() {
                 settings.trusted_proxies = trusted_proxy.iter().map(|n| n.parse()).collect::<Result<_>>()?;

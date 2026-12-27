@@ -385,10 +385,14 @@ document.addEventListener("click", async (ev) => {
 
 export function showError(title, detail) {
   if (title === KEPT) return toast(title);
-  // A long message without details: copyable as the detail
-  if (!detail && String(title).length > 80) [title, detail] = ["Error", title];
+  let style = "max-height:50vh";
+  // A long message without details: copyable as the detail, but no log, so its lines wrap (beside the Copy button)
+  if (!detail && String(title).length > 80) {
+    [title, detail] = ["Error", title];
+    style += "; white-space:pre-wrap; overflow-wrap:anywhere; padding-right:64px";
+  }
   const d = document.createElement("dialog");
-  d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", "max-height:50vh") : ""}</div>
+  d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", style) : ""}</div>
     <div class="dlg-foot"><button class="primary">Close</button></div>`;
   document.body.append(d);
   d.querySelector(".dlg-foot button").onclick = () => d.close();
