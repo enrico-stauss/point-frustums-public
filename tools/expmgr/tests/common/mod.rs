@@ -245,7 +245,7 @@ pub async fn harness_of(repo: &Path, executors: Vec<Arc<dyn Executor>>, tune: im
 pub async fn listen(h: &Harness) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let service = api::router(h.app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let service = h.router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
     url
 }

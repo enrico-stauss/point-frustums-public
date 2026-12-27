@@ -178,6 +178,7 @@ map.
 |---|---|
 | HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
 | Creation, config, validation | `src/app/create.rs` |
+| The CLI of another machine | `src/cli/login.rs` |
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 mod group_delete;
 mod host;
+pub mod login;
 pub use host::HostCommand;
 
 #[derive(Subcommand)]
@@ -34,7 +35,7 @@ pub enum ClientCommand {
         /// Fork this experiment (code and config)
         #[arg(long)]
         from: Option<String>,
-        /// Branch/commit to start from (default: the parent's, else main)
+        /// Branch/commit of the server's repository to start from (default: the parent's, else main)
         #[arg(long)]
         base: Option<String>,
         /// Overlay config files (relative to the repository) resolved onto the base config (train.base_config)
@@ -147,8 +148,8 @@ pub enum ClientCommand {
         indices: String,
         #[arg(long, default_value = "val")]
         split: String,
-        /// The worktree to run with, for this job only (default: the experiment's own; an imported run: the one chosen
-        /// before or named by the queue scripts)
+        /// The worktree on the server to run with, for this job only (default: the experiment's own; an imported run: the
+        /// one chosen before or named by the queue scripts)
         #[arg(long)]
         code: Option<String>,
     },
@@ -291,7 +292,7 @@ pub enum ClientCommand {
         /// Without the per-object probes
         #[arg(long)]
         no_probes: bool,
-        /// The worktree to run with, for this job only (default: as for `render`)
+        /// The worktree on the server to run with, for this job only (default: as for `render`)
         #[arg(long)]
         code: Option<String>,
         /// Wait until it has been built
@@ -370,6 +371,11 @@ impl Client {
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
                 .unwrap_or(text);
+            if status == 401 {
+                if let Some(how) = login::refused(&self.base) {
+                    bail!("{status}: {how}");
+                }
+            }
             bail!("{status}: {msg}");
         }
         Ok(text)

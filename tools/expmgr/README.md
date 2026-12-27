@@ -405,6 +405,24 @@ snapshot ("Not recorded" for older runs); a dataset's snapshot table lists the r
 - **The login cookie is named per port** (`expmgr_session` on 8770, `expmgr_session_<port>` on any other): browsers
   keep cookies per host, not per port, so two servers on one machine would otherwise replace each other's login.
 
+### From another machine
+
+```sh
+expmgr pair                                              # on the server's machine (or System → Pair a device): a code
+expmgr login http://mac.local:8770 CODE                  # on the other machine; without CODE it asks for it
+export EXPMGR_URL=http://mac.local:8770                  # or --url with each command
+```
+
+- **A paired device can run code on the server's machine**, as the user the server runs as: experiments are code. Pair
+  only the machines of people who may do that.
+- **The login is a paired device**: listed, revocable, and ended by `expmgr logout URL`. Its secret is kept in
+  `logins.json`, readable by you only, in `~/.config/expmgr` (`$XDG_CONFIG_HOME`; Windows: `%APPDATA%\expmgr`), or in
+  `$EXPMGR_CONFIG_DIR`. `EXPMGR_TOKEN` goes before it.
+- **Over plain HTTP everyone on the path can read this secret**, as they can the browser's cookie, and use it. A VPN such
+  as Tailscale or an HTTPS proxy in front of the server avoids that.
+- The commands speak HTTP only and need no repository. Only `serve`, `pair` and `r2-credentials` belong on the server's
+  machine; `open` just opens the login page of a server elsewhere. Paths (`worktree`, `--code`) are the server's.
+
 ### Read-only preview
 
 `expmgr serve --read-only --bind 0.0.0.0:8771 --allow 192.168.178.0/24` runs a second server next to the real one,
@@ -527,8 +545,8 @@ own points suffice), *void* without any points (the learned prior).
    from the code it ran with (the legacy worktree `training_logs/code-*` the queue scripts name, with its uncommitted
    changes), so its config validates.
 5. **Delete** removes the worktree (with uncommitted changes). The run directory goes with "with run directory"
-   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a branch
-   with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
+   (`?run=1`), or when nothing was written to it. The branch goes when it has no commits of its own (a draft); a
+   branch with snapshots of the code that ran is kept. A name is free again once neither run files nor such a branch remain.
 
 ## Housekeeping
 
@@ -778,6 +796,7 @@ expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
 expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
+expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine (see From another machine)
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
@@ -800,9 +819,10 @@ Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
 `trainer.callbacks` → `point_frustums.logging.LogFrames` (`val_samples`, `train_every_n_steps`, `max_points`).
 
-`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine. `--wait` waits until the
-job ends (a job held by a data lock can wait for hours); `--wait-timeout SECONDS` (or `EXPMGR_WAIT_TIMEOUT`) gives up
-earlier, leaving the job running. A server restart meanwhile is ridden out (up to two minutes without a connection).
+`EXPMGR_URL` / `EXPMGR_TOKEN` (its CLI key) point the CLI at another instance on this machine; for one elsewhere, log in.
+`--wait` waits until the job ends (a job held by a data lock can wait for hours); `--wait-timeout SECONDS` (or
+`EXPMGR_WAIT_TIMEOUT`) gives up earlier, leaving the job running. A server restart meanwhile is ridden out (up to
+two minutes without a connection).
 
 ## For agents
 
@@ -826,7 +846,7 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{job}` |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{name, job}` |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |
@@ -904,7 +924,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 ```
 tools/expmgr/
   src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
-              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs, main.rs
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, ...), main.rs
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
