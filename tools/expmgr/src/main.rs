@@ -55,6 +55,9 @@ enum Command {
         /// The address or network of that proxy (repeatable; default: this machine)
         #[arg(long, value_name = "NETWORK", requires = "user_header")]
         trusted_proxy: Vec<String>,
+        /// Whose experiment starts next when several users wait
+        #[arg(long, value_enum, default_value_t)]
+        queue_policy: app::QueuePolicy,
         /// Start experiments even while a training process that expmgr did not start is running
         #[arg(long)]
         no_block_on_external: bool,
@@ -163,7 +166,7 @@ async fn run() -> Result<()> {
     // A client speaks HTTP only; the repository just finds the key of a server on this machine
     let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
     match args.command {
-        Command::Serve { bind, allow, public_url, user, user_header, trusted_proxy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+        Command::Serve { bind, allow, public_url, user, user_header, trusted_proxy, queue_policy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
             let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
@@ -194,6 +197,7 @@ async fn run() -> Result<()> {
             if !trusted_proxy.is_empty() {
                 settings.trusted_proxies = trusted_proxy.iter().map(|n| n.parse()).collect::<Result<_>>()?;
             }
+            settings.queue_policy = queue_policy;
             settings.bind = bind.clone();
             let loopback = bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
             if !loopback && settings.allow.is_empty() {

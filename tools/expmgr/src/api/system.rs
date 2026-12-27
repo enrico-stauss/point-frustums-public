@@ -93,6 +93,7 @@ pub(super) async fn system(State(app): S) -> ApiResult<Json<Value>> {
         "queue": queue,
         // Whose they are, of those with an owner
         "queue_owners": owners,
+        "queue_policy": app.settings.queue_policy,
         "active": active,
         "queue_hold": app.queue_hold()?,
         // The queue head waits for a job that writes what it reads (locks)

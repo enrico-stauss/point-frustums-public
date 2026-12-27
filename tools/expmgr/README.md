@@ -574,8 +574,8 @@ interrupts or destroys the work of another user is refused and names the owner: 
 all other owners in it), restart, resume, rebase, a change of the config or the options, handing it over, cancelling its
 jobs, deleting its point clouds, artifacts and ledgers. `--force` does it anyway (the page asks, the API takes `?force=1`). An
 experiment without an owner is free for all; a device without a user needs `--force` for an owned one. Notes, archiving,
-starting a draft, placing and the order and hold of the queue are open to everybody. Users share the slots by turns (see
-Slots).
+starting a draft, placing and the order and hold of the queue are open to everybody. Users share the slots by turns, or
+first in, first out (`--queue-policy`, see Slots).
 
 **Login by a reverse proxy** (optional). A proxy that knows who somebody is can say so in a header:
 
@@ -778,11 +778,15 @@ running ones go on); one that does not answer, or whose last check failed and th
 either until a check reaches it. The queue's hold stops every placement; a training outside of expmgr only this
 machine's.
 
-With several users in the queue (see A shared server for a team) they take turns: the next start belongs to the user with
-the fewest active trainings, then to the one whose last start is longest ago, then to the first in the queue. So a later
-experiment may start before an earlier one of somebody else; within one user the order is the queue's, also after moving
-one or a resume, which goes first. Experiments without an owner count as one user. Whoever starts one falls behind
-everybody who waits, so the sweep of one user does not hold up the others.
+With several users in the queue (see A shared server for a team), `expmgr serve --queue-policy` says whose experiment
+starts next. With one user, or none, both policies are the queue's order.
+
+- `turns` (the default): the user with the fewest active trainings, then the one whose last start is longest ago, then the
+  first in the queue. So a later experiment may start before an earlier one of somebody else; within one user the order is
+  the queue's, also after moving one or a resume, which goes first. Experiments without an owner count as one user. Whoever
+  starts one falls behind everybody who waits, so the sweep of one user does not hold up the others. It counts starts, not
+  their length: with one slot, a user with short trainings waits for a long one of every other user before each start.
+- `fifo`: first in, first out, whoever they belong to.
 
 The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
 utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it.
@@ -1097,7 +1101,7 @@ All under `/api`, JSON unless noted. What would interrupt or destroy another use
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed); `{started, session}` |
 | POST | `/hosts/{alias}/stop` | a colab host: delete its secrets there (the R2 credentials), stop the runtime (`colab stop`); refused while trainings run on it |
-| GET | `/system` | trainings outside of expmgr, versions, disk, the queue (`queue_owners`: `{ID: owner}` of those that have one) |
+| GET | `/system` | trainings outside of expmgr, versions, disk, the queue (`queue_owners`: `{ID: owner}` of those that have one; `queue_policy`: `turns` or `fifo`) |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
 | GET | `/refs` | branches and commits to create from |

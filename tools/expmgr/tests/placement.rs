@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use common::{Harness, harness_of, sh, wait_until};
+use expmgr::app::QueuePolicy;
 use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, Poll, ProcSpec, RunState, Signal};
+use expmgr::settings::Settings;
 use serde_json::{Value, json};
 
 const MANIFEST: &str = r#"
@@ -129,11 +131,15 @@ fn project(hosts: &[(&str, i64)]) -> tempfile::TempDir {
 /// A server with these executors; a host it reaches itself (one changed through the API) is a directory that does
 /// not exist, never ssh
 async fn server(repo: &Path, fakes: &[Arc<FakeHost>], block_on_external: bool) -> Harness {
+    server_with(repo, fakes, |s| s.block_on_external = block_on_external).await
+}
+
+async fn server_with(repo: &Path, fakes: &[Arc<FakeHost>], tune: impl FnOnce(&mut Settings)) -> Harness {
     let executors = fakes.iter().map(|f| f.clone() as Arc<dyn Executor>).collect();
     let nowhere = repo.join("no-such-host-root");
     harness_of(repo, executors, move |s| {
         s.hosts_local_root = Some(nowhere);
-        s.block_on_external = block_on_external;
+        tune(s);
     })
     .await
 }
@@ -242,6 +248,26 @@ fn users_take_turns() {
     assert_eq!(a.started(), ["g/a1", "g/b1", "g/n1", "g/a2", "g/a3"]);
     drop(h);
     rt2.shutdown_background();
+}
+
+/// `--queue-policy fifo`: the queue order, whoever they belong to
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_in_first_out_knows_no_users() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let h = server_with(repo.path(), &[a.clone()], |s| s.queue_policy = QueuePolicy::Fifo).await;
+    assert_eq!(h.get("/api/system").await["queue_policy"], "fifo");
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    for (name, owner) in [("g/a1", "alice"), ("g/a2", "alice"), ("g/b1", "bob")] {
+        queue(&h, name, "a").await;
+        h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+    }
+    h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+    for name in ["g/a1", "g/a2", "g/b1"] {
+        wait_until(name, async || status(&h, name).await == "running").await;
+        a.end(name);
+    }
+    assert_eq!(a.started(), ["g/a1", "g/a2", "g/b1"]);
 }
 
 /// `any-remote` takes the first free host that is enabled and answers: a disabled host and one whose last check failed

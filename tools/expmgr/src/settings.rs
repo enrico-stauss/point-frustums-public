@@ -29,6 +29,8 @@ pub struct Settings {
     pub user_header: Option<axum::http::HeaderName>,
     /// Where that header counts from: whoever else reaches the port could send it
     pub trusted_proxies: Vec<crate::auth::Net>,
+    /// Whose experiment starts next when several users wait
+    pub queue_policy: crate::app::QueuePolicy,
     /// The address the server listens on (for the links `expmgr pair` prints)
     pub bind: String,
     /// Other machines may connect only from these networks (loopback always may)
@@ -107,6 +109,7 @@ impl Settings {
             user: None,
             user_header: None,
             trusted_proxies: ["127.0.0.0/8", "::1"].map(|n| n.parse().expect("a network")).to_vec(),
+            queue_policy: Default::default(),
             bind: "127.0.0.1:8770".into(),
             allow: vec![],
             public_url: None,
