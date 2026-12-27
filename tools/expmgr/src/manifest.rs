@@ -608,7 +608,11 @@ impl Manifest {
         match std::fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text).with_context(|| format!("{}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                bail!("no {FILE} in {}: it names the project's training module and base config (see tools/expmgr/README.md)", repo.display())
+                bail!(
+                    "no {FILE} in {}: it says how the project trains. `expmgr init` writes one with an example (`expmgr init --help`); \
+                     its keys are in tools/expmgr/README.md",
+                    repo.display()
+                )
             }
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 mod group_delete;
 mod host;
+pub mod init;
 pub mod login;
 mod submit;
 pub use host::HostCommand;

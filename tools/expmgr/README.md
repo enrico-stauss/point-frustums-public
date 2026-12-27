@@ -77,6 +77,15 @@ On macOS the server keeps the machine awake while it runs (`caffeinate -i -s -w 
 closed on AC power), not only during a training: otherwise it sleeps after a stop or with an empty queue and the
 dashboard becomes unreachable.
 
+### A new project (`expmgr init`)
+
+`expmgr init plain|torch|huggingface|jax|lightning`, in the root of a repository or of an empty directory, writes a small
+training that works as it is: `expmgr.toml`, `train.py`, its `config.toml` or `config.yaml`, and the lines `.gitignore`
+lacks. Then it prints the next commands, from the commit to the live charts. It needs no server and never overwrites: if
+one of the files exists with another content, it names it and writes nothing. The files are those of
+[templates/](templates/), which are also the examples for a script you have: it needs an `expmgr.toml` and
+`expmgr.run` (see A plain training loop).
+
 ### Platforms
 
 macOS and Linux, and Windows (CI runs the tests on all three). On Windows:
@@ -119,7 +128,7 @@ every worktree (`[worktree]`), the compiled extension (`[build]`), the command l
 experiment (`[[summary]]`: tag, label, `better = "max"|"min"`, digits), what the charts show (`[[charts]]`, see Charts) and
 the dataset descriptors and jobs (`[datasets]`, see Datasets). The file is required, and so is `train.base_config` (and `train.module` for the lightning-cli adapter); `train.uv_groups`
 names the uv dependency groups a training's environment on a host needs (ssh-host). Every other key is optional and
-assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr reload` (POST `/reload`) reads it
+assumes nothing about the project (no build, no linked files, no outside trainings, no key metrics). Flags of `expmgr serve` override it. `expmgr init` writes a first one. `expmgr reload` (POST `/reload`) reads it
 again; `[project]` paths need a restart. `GET /system` returns it under `project`.
 
 `train.base_config` may be YAML, JSON (`.json`) or TOML (`.toml`; every other extension is YAML). An experiment's config
@@ -224,7 +233,13 @@ with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
   the logged configs if every selected run has one, else the files. Everything logged is shown: leave secrets out.
 - **Several processes**: only the global rank 0 records (`RANK`, `LOCAL_RANK`, `NODE_RANK`); a launcher that sets none of
   them needs e.g. `main=jax.process_index() == 0`. The stop signal reaches every process of the run, not all at the same
-  step: a loop whose processes wait for each other agrees on `should_stop` itself.
+  step: a loop whose processes wait for each other agrees on `should_stop` itself, by an all-reduce per step, and keeps
+  the result in a variable (`any_process` in the torch and jax [templates](templates/)). It then calls `run.stop()`: the
+  main process may not have got the signal, and would record an early end as finished.
+- **`torchrun`**: `train = ["{python}", "-P", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4", "train.py",
+  "--config", "{config}"]`. It gives its workers 30 s from the stop signal to save and end, then kills them, and ends
+  with code 1 also after an orderly stop (the run is `stopped` all the same). The server's SIGKILL, its last resort,
+  reaches `torchrun` alone, as the workers have sessions of their own.
 - **Stop**: the first signal only sets `should_stop`, a second one acts as without expmgr. Forked data workers get the
   signal too: they go on after `INT` (the default `stop_signal`) but end on `TERM`, so keep `INT` for a loop that has them.
 - **Outside expmgr** nothing is recorded and the loop runs as it is; `path="run.db"` names a store to write. Images, point
@@ -232,7 +247,7 @@ with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
   `run.log_artifact` (below).
 
 A training that records nothing still runs: it finishes by its exit code (0), a stop is `stopped` whatever the code, and
-there are no metrics, progress or ETA. Example: the numpy loop `python/tests/numpy_loop.py` with its manifest
+there are no metrics, progress or ETA. Examples: [templates/](templates/) (`expmgr init`), and the numpy loop `python/tests/numpy_loop.py` with its manifest
 `NUMPY_MANIFEST` in `tests/common/mod.rs`; its `--check` is a `validate`. `tests/conformance.rs` puts it and a Lightning
 training through the same scenario.
 
@@ -856,6 +871,7 @@ mints when the AWS client asks, so again when they expire, and nothing secret is
 ## CLI (JSON output; for scripts and agents)
 
 ```sh
+expmgr init plain|torch|huggingface|jax|lightning   # the files of a new project, here; needs no server
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
 expmgr new GROUP/NAME --from PARENT [--base REF | --fetch REF | --here [--untracked include|skip]] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
@@ -1020,8 +1036,9 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), metrics.rs (run stores,
-              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (login.rs, submit.rs, ...), main.rs
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
+              progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (init.rs, login.rs, submit.rs, ...), main.rs
+  templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), plain.py (any config as JSON values), huggingface.py (`Trainer` callback), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
@@ -1041,7 +1058,7 @@ are `[build]` in `expmgr.toml`.
 
 ```sh
 cargo test                                               # unit tests + end-to-end lifecycle with a toy model + ssh_host (a host over the Local transport)
-../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer
+../../.venv/bin/python -m pytest python/tests            # store, encoding, launcher end to end, importer, templates (those whose libraries are installed; CI runs all)
 python dev/ui_check.py http://127.0.0.1:8770 "$(cat ../../training_logs/expmgr/cli-key)" /tmp/shots   # every page, phone + desktop, fails on JS errors and on cards or tables cut off or squeezed
 cargo test --test lifecycle -- --ignored web_pages       # the same against a test server with a finished toy run (needs Chrome; CI)
 cargo test --test group_delete -- --ignored web_pages    # the dialog that deletes a group (needs Chrome; CI)

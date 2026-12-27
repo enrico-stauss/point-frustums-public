@@ -239,8 +239,9 @@ mod tests {
         assert!(warning.is_some());
         // None at all: a server refuses to start, a client warns and uses the default state
         std::fs::remove_file(&file).unwrap();
-        assert!(Settings::new(&repo).is_err());
-        assert!(Settings::for_client(&repo).unwrap().1.unwrap().contains(crate::manifest::FILE));
+        for said in [Settings::new(&repo).unwrap_err().to_string(), Settings::for_client(&repo).unwrap().1.unwrap()] {
+            assert!(said.contains(crate::manifest::FILE) && said.contains("`expmgr init`"), "{said}");
+        }
     }
 }
 
