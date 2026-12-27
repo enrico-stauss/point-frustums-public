@@ -544,7 +544,8 @@ interrupts or destroys the work of another user is refused and names the owner: 
 all other owners in it), restart, resume, rebase, a change of the config or the options, handing it over, cancelling its
 jobs, deleting its point clouds, artifacts and ledgers. `--force` does it anyway (the page asks, the API takes `?force=1`). An
 experiment without an owner is free for all; a device without a user needs `--force` for an owned one. Notes, archiving,
-starting a draft, placing and the order and hold of the queue are open to everybody.
+starting a draft, placing and the order and hold of the queue are open to everybody. Users share the slots by turns (see
+Slots).
 
 **Login by a reverse proxy** (optional). A proxy that knows who somebody is can say so in a header:
 
@@ -745,7 +746,15 @@ later ones of its placement, but an `any-remote` one behind it may take that hos
 idles while something could run there. A host with `--disable` takes no new trainings (its
 running ones go on); one that does not answer, or whose last check failed and that has not answered since, takes none
 either until a check reaches it. The queue's hold stops every placement; a training outside of expmgr only this
-machine's. The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
+machine's.
+
+With several users in the queue (see A shared server for a team) they take turns: the next start belongs to the user with
+the fewest active trainings, then to the one whose last start is longest ago, then to the first in the queue. So a later
+experiment may start before an earlier one of somebody else; within one user the order is the queue's, also after moving
+one or a resume, which goes first. Experiments without an owner count as one user. Whoever starts one falls behind
+everybody who waits, so the sweep of one user does not hold up the others.
+
+The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
 utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it.
 
 ```sh
@@ -1075,7 +1084,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), users.rs (names, the guard for another user's experiment), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), users.rs (names, the guard for another user's experiment), app/ (one module per area: create, submit, queue, fair (whose turn it is), lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (init.rs, login.rs, submit.rs, ...), main.rs
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)

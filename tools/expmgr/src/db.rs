@@ -864,6 +864,16 @@ impl Db {
         Ok(())
     }
 
+    /// The last start of each owner's experiments, by the event log: it has every start, also one that failed in the
+    /// preparation or whose experiment was restarted since. No entry: never, or longer ago than `EVENTS_KEPT` events
+    pub fn last_starts(&self) -> Result<std::collections::HashMap<Option<String>, f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.owner, MAX(v.at) FROM events v JOIN experiments e ON e.name = v.experiment
+             WHERE v.kind = 'experiment.preparing' GROUP BY e.owner",
+        )?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     // --- scheduler state ---------------------------------------------------------------------------------------------
     pub fn state(&self, key: &str) -> Result<Option<serde_json::Value>> {
         let v: Option<String> = self.conn.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get(0)).optional()?;

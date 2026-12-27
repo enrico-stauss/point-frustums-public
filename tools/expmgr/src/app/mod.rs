@@ -23,6 +23,7 @@ mod configs;
 mod create;
 mod submit;
 mod queue;
+mod fair;
 mod lifecycle;
 mod preparation;
 mod rebase;

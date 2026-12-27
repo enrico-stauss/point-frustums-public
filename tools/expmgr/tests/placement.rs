@@ -211,6 +211,39 @@ fn each_host_runs_its_own_queue_in_order() {
     rt2.shutdown_background();
 }
 
+/// One slot and two users: alice's sweep was queued first, yet bob's only experiment starts after the first of it; a
+/// restart in between changes nothing, and alice's own keep their order
+#[test]
+fn users_take_turns() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let rt1 = runtime();
+    let h = rt1.block_on(server(repo.path(), &[a.clone()], false));
+    rt1.block_on(async {
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        for (name, owner) in [("g/a1", "alice"), ("g/a2", "alice"), ("g/a3", "alice"), ("g/b1", "bob"), ("g/n1", "")] {
+            queue(&h, name, "a").await;
+            h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+        }
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        wait_until("a1 runs", async || status(&h, "g/a1").await == "running").await;
+    });
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = runtime();
+    let h = rt2.block_on(server(repo.path(), &[a.clone()], false));
+    rt2.block_on(async {
+        for (ended, next) in [("g/a1", "g/b1"), ("g/b1", "g/n1"), ("g/n1", "g/a2"), ("g/a2", "g/a3")] {
+            a.end(ended);
+            wait_until(next, async || status(&h, next).await == "running").await;
+        }
+    });
+    assert_eq!(a.started(), ["g/a1", "g/b1", "g/n1", "g/a2", "g/a3"]);
+    drop(h);
+    rt2.shutdown_background();
+}
+
 /// `any-remote` takes the first free host that is enabled and answers: a disabled host and one whose last check failed
 /// take nothing, also when a training is placed on them by name
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
