@@ -153,6 +153,10 @@ flowchart LR
 Each step adds an **executor** (local → ssh-host → host-group → slurm) behind the same interface; the experiment
 itself does not change. Hardware (devices, strategy, nodes) is a launch overlay, not part of the experiment's config.
 
+Data expmgr has no type for is an **artifact**, bytes the server stores and never reads. A project shows it with a view
+of its own (`.expmgr/views/`), which runs in a sandboxed frame: it has neither the UI's origin nor the network and asks the
+page for artifacts by messages.
+
 Decided ahead, not built yet:
 
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
@@ -191,5 +195,6 @@ map.
 | Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`, the project's chart descriptions: `src/charts.rs`; writer `python/expmgr/store.py` |
+| Artifacts and a project's own views | writer `python/expmgr/artifacts.py`, reader `src/artifacts.rs`; the views and their sandbox: `src/views.rs`; the messages between a view and the page: `web/js/views.js`, `web/viewclient.js` |
 | Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
 | Web UI | `web/js/` (one module per page) |

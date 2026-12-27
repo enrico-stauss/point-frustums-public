@@ -1,6 +1,6 @@
 """
-What an artifact may be: any data of a run that has no table of its own (an overlay, a spectrogram, a table; README,
-Artifacts). The rows are written by `MetricsStore.add_artifact`.
+What an artifact may be: any data of a run that has no table of its own (an overlay, a spectrogram, a table), shown by the
+views of the project (README, Custom views). The rows are written by `MetricsStore.add_artifact`.
 
 While a run trains on a host its whole store is copied here again and again, so artifacts are bounded: one of them by
 EXPMGR_ARTIFACT_MB (default 4), all of a run by EXPMGR_ARTIFACTS_MB (default 64; 1 MB is 10^6 bytes). What does not fit

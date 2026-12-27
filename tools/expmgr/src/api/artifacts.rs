@@ -1,8 +1,8 @@
-//! A run's artifacts (artifacts.rs)
+//! A run's artifacts and the project's custom views of them (artifacts.rs, views.rs)
 
 use super::rundata::{store, store_if_any};
 use super::*;
-use crate::artifacts;
+use crate::{artifacts, views};
 
 #[derive(Deserialize)]
 pub(super) struct ArtifactsQuery {
@@ -31,6 +31,7 @@ pub(super) async fn artifact(State(app): S, UrlPath((g, n, id)): UrlPath<(String
         (header::X_CONTENT_TYPE_OPTIONS, text("nosniff")),
         (header::CONTENT_DISPOSITION, text(&format!("attachment; filename=\"artifact-{id}.bin\""))),
         (header::CACHE_CONTROL, text("no-store")),
+        // The page checks it against what the view declares
         (header::HeaderName::from_static("x-expmgr-media-type"), text(&media_type)),
     ];
     Ok((headers, data).into_response())
@@ -49,4 +50,23 @@ pub(super) struct ArtifactsDelete {
 pub(super) async fn artifacts_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ArtifactsDelete>) -> ApiResult<Json<Value>> {
     let deleted = blocking(move || artifacts::delete(&store(&app, &format!("{g}/{n}"))?, None, Some(&q.media_type))).await?;
     Ok(Json(json!({"deleted": deleted})))
+}
+
+pub(super) async fn views_list(State(app): S) -> ApiResult<Json<Value>> {
+    Ok(Json(blocking(move || Ok(Value::Array(views::list(&app.settings.repo)))).await?))
+}
+
+pub(super) async fn view_document(State(app): S, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+    let html = blocking(move || views::document(&app.settings.repo, &id)).await.map_err(|e| ApiError(StatusCode::NOT_FOUND, e.1))?;
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CONTENT_SECURITY_POLICY, views::CSP),
+        // No connection to anywhere, not even by what no CSP covers (<link rel=prerender> and preconnect, WebRTC). Of the
+        // browsers only Chromium knows it
+        (header::HeaderName::from_static("connection-allowlist"), "()"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    Ok((headers, html).into_response())
 }

@@ -1,5 +1,5 @@
 //! A run's artifacts (python/expmgr/artifacts.py): data of any media type under a key and a step. What it holds is not
-//! interpreted here.
+//! interpreted here; the project's views do that (views.rs).
 
 use std::collections::BTreeMap;
 

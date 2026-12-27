@@ -142,7 +142,7 @@ class Run:
 
     def log_artifact(self, media_type: str, step: int, key: str, meta: dict | None = None, data: Any = b"") -> None:
         """
-        Data of any other kind (an overlay, a spectrogram, a table), see the README, Artifacts.
+        Data of any other kind (an overlay, a spectrogram, a table), shown by a view of the project (README, Custom views).
 
         :param media_type: what a view reads it as, `<project>/<name>@v<version>`
         :param key: what it shows, e.g. a sample's name: the same key at another step or in another run is the same thing

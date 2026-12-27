@@ -70,6 +70,7 @@ def answers(charts: list[dict]) -> dict:
         f"{run}/tags": [{"name": tag} for tag in TAGS],
         f"{run}/scalars": VALUES,
         f"{run}/view": {},
+        f"{run}/artifacts": {"types": {}, "skipped": None, "artifacts": []},
         **{f"{run}/ledgers/{file}": ledger(evaluation) for file, evaluation in RULES.items()},
     }  # fmt: skip
 

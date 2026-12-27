@@ -1,6 +1,8 @@
-//! A run's artifacts over the HTTP API
+//! A run's artifacts and the project's views of them, over the HTTP API
 
 mod common;
+
+use std::path::Path;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
@@ -28,6 +30,13 @@ async fn response(h: &Harness, path: &str) -> (StatusCode, HeaderMap, String) {
     let req = Request::builder().uri(path).header("Authorization", format!("Bearer {}", h.token)).body(Body::empty()).unwrap();
     let (parts, body) = h.router.clone().oneshot(req).await.unwrap().into_parts();
     (parts.status, parts.headers, String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap())
+}
+
+fn view(repo: &Path, id: &str, script: &str) {
+    let dir = repo.join(".expmgr/views").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), json!({"id": id, "title": "V", "media_types": ["toy/table@v1"], "entry": "view.js"}).to_string()).unwrap();
+    std::fs::write(dir.join("view.js"), script).unwrap();
 }
 
 #[tokio::test]
@@ -98,15 +107,49 @@ async fn the_list_is_bounded() {
 }
 
 #[tokio::test]
-async fn a_preview_deletes_no_artifact() {
+async fn views_are_read_at_each_request_and_kept_in_a_sandbox() {
+    let repo = numpy_project();
+    let h = harness_of(repo.path(), vec![], |_| {}).await;
+    assert_eq!(h.get("/api/views").await, json!([]));
+    view(repo.path(), "good", "first()");
+    view(repo.path(), "broken", "");
+    std::fs::write(repo.path().join(".expmgr/views/broken/manifest.json"), "{").unwrap();
+    std::fs::write(repo.path().join(".expmgr/secret.js"), "SECRET").unwrap();
+    let found = h.get("/api/views").await;
+    assert_eq!((&found[0]["id"], &found[1]["id"], &found[1]["error"]), (&json!("broken"), &json!("good"), &Value::Null));
+    assert!(found[0]["error"].as_str().unwrap().starts_with("manifest.json"), "{found}");
+    assert_eq!(found[1]["media_types"], json!(["toy/table@v1"]));
+
+    let (status, headers, body) = response(&h, "/api/views/good/document").await;
+    assert!(status == StatusCode::OK && body.contains("first()") && body.contains("window.expmgr"), "{body}");
+    let csp = headers["content-security-policy"].to_str().unwrap();
+    for part in ["sandbox allow-scripts;", "default-src 'none';", "form-action 'none'"] {
+        assert!(csp.contains(part) && !csp.contains("allow-same-origin") && !csp.contains("connect-src"), "{csp}");
+    }
+    assert_eq!((&headers["connection-allowlist"], &headers["x-content-type-options"], &headers["cache-control"]), (&"()".parse().unwrap(), &"nosniff".parse().unwrap(), &"no-store".parse().unwrap()));
+    assert_eq!(response(&h, "/").await.1["content-security-policy"], "frame-src 'self'", "its frame goes nowhere else");
+
+    // An edit shows without a restart
+    view(repo.path(), "good", "second()");
+    assert!(response(&h, "/api/views/good/document").await.2.contains("second()"));
+    for id in ["none", "broken", "..", "%2e%2e", "..%2fviews%2fgood", "good%2f..%2fgood", "%2fgood", "..%5cviews%5cgood"] {
+        let (status, _, body) = response(&h, &format!("/api/views/{id}/document")).await;
+        assert!(status == StatusCode::NOT_FOUND && !body.contains("second()") && !body.contains("SECRET"), "{id}: {status} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_preview_shows_views_and_deletes_nothing() {
     let repo = numpy_project();
     let h = harness_of(repo.path(), vec![], |s| s.read_only = true).await;
     let list = format!("/api/experiments/{}/artifacts", old_run(&h));
     log(&h, "g/g-a", &[("toy/table@v1", "a", 1, "{}", "one")]);
+    view(repo.path(), "v", "");
+    assert_eq!((response(&h, "/api/views/v/document").await.0, response(&h, &format!("{list}/1")).await.2.as_str()), (StatusCode::OK, "one"));
     for path in [format!("{list}/1"), format!("{list}?media_type=toy/table@v1")] {
         assert_eq!(h.call(Method::DELETE, &path, None, true).await.0, StatusCode::FORBIDDEN, "{path}");
     }
-    assert_eq!(response(&h, &format!("{list}/1")).await.2, "one");
+    assert_eq!(h.get(&list).await["types"], json!({"toy/table@v1": 1}));
 }
 
 /// A job whose `produces` is a media type writes into the store of a run that has ended, naming its code
