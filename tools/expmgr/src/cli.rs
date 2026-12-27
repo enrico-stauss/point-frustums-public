@@ -530,6 +530,12 @@ fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
 
+/// A table's column with the user in `key` of its rows: its head (None) or a row's cell, "" if no row names one
+fn user_column(rows: &[Value], key: &'static str, head: &'static str) -> impl Fn(Option<&Value>) -> String {
+    let width = rows.iter().filter_map(|r| r[key].as_str()).map(|u| u.len().max(head.len())).max();
+    move |row| width.map(|w| format!("{:<w$} ", row.map_or(head, |r| r[key].as_str().unwrap_or("-")))).unwrap_or_default()
+}
+
 fn fmt_eta(eta: Option<f64>) -> String {
     let Some(eta) = eta else { return "-".into() };
     let left = eta - crate::db::now();
@@ -545,11 +551,16 @@ impl ClientCommand {
         match self {
             ClientCommand::Devices => {
                 let v = c.get("/api/sessions")?;
-                println!("{:<14} {:<34} {:<17} {}", "ID", "DEVICE", "LAST USED", "FROM");
-                for d in v["sessions"].as_array().into_iter().flatten() {
+                let sessions = v["sessions"].as_array().map_or(&[][..], Vec::as_slice);
+                if let Some(me) = v["user"].as_str() {
+                    println!("you are {me}\n");
+                }
+                let user = user_column(sessions, "user", "USER");
+                println!("{:<14} {:<34} {}{:<17} {}", "ID", "DEVICE", user(None), "LAST USED", "FROM");
+                for d in sessions {
                     let ago = crate::db::now() - d["last_seen"].as_f64().unwrap_or(0.0);
                     let ago = if ago < 3600.0 { format!("{:.0} min ago", ago / 60.0) } else if ago < 86400.0 { format!("{:.0} h ago", ago / 3600.0) } else { format!("{:.0} d ago", ago / 86400.0) };
-                    println!("{:<14} {:<34} {:<17} {}", d["id"].as_str().unwrap_or(""), d["label"].as_str().unwrap_or(""), ago, d["last_ip"].as_str().unwrap_or("this machine"));
+                    println!("{:<14} {:<34} {}{:<17} {}", d["id"].as_str().unwrap_or(""), d["label"].as_str().unwrap_or(""), user(Some(d)), ago, d["last_ip"].as_str().unwrap_or("this machine"));
                 }
             }
             ClientCommand::Revoke { id } => print(&c.send("DELETE", &format!("/api/sessions/{}", enc(&id)), None)?),

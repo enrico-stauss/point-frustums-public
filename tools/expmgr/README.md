@@ -509,10 +509,10 @@ expmgr new GROUP/NAME --fetch BRANCH --wait              # a branch, tag or full
 ```
 
 - **A paired device can run code on the server's machine**, as the user the server runs as: experiments are code. Pair
-  only the machines of people who may do that.
+  only the machines of people who may do that (several people: see A shared server for a team).
 - **The login is a paired device**: listed, revocable, and ended by `expmgr logout URL`. Its secret is kept in
   `logins.json`, readable by you only, in `~/.config/expmgr` (`$XDG_CONFIG_HOME`; Windows: `%APPDATA%\expmgr`), or in
-  `$EXPMGR_CONFIG_DIR`. `EXPMGR_TOKEN` goes before it.
+  `$EXPMGR_CONFIG_DIR`. `EXPMGR_TOKEN` (such a secret, or on the server's machine its CLI key) goes before it.
 - **Over plain HTTP everyone on the path can read this secret**, as they can the browser's cookie, and use it. A VPN such
   as Tailscale or an HTTPS proxy in front of the server avoids that.
 - The commands speak HTTP only and need no repository. Only `serve`, `pair` and `r2-credentials` belong on the server's
@@ -525,6 +525,34 @@ expmgr new GROUP/NAME --fetch BRANCH --wait              # a branch, tag or full
   the only one) with its own git login, for two minutes at most. No branch or file of the server's checkout changes.
 - Either way the code is kept as `refs/expmgr/GROUP/NAME` until the experiment is deleted, `--config` names files of that
   code, and the diff and a rebase count from where it left `main`. Both sides need git 2.31 or newer.
+
+### A shared server for a team
+
+For a handful of people who trust each other. As long as no device names a user, a server behaves as if this section did
+not exist.
+
+**People.** `expmgr pair --user alice@lab.example.org` on the server's machine (or the field next to System → Pair a
+device) makes a code whose session belongs to that user, one code per browser and per CLI. A name is letters, digits
+and `. _ + - @`, in lower case. It comes from the server's side only; a device cannot name itself or change its name.
+Devices from before have none until they are paired again. `expmgr serve --user NAME` names the user of the CLI key,
+for a server on somebody's own machine. A script gets a session of its own: log it in once, then give it the secret
+from `logins.json` as `EXPMGR_TOKEN` (sent as `Authorization: Bearer`).
+
+**Login by a reverse proxy** (optional). A proxy that knows who somebody is can say so in a header:
+
+```sh
+expmgr serve --public-url https://mac.tailnet.ts.net --user-header Tailscale-User-Login   # behind `tailscale serve`
+expmgr serve --user-header X-Webauth-User --trusted-proxy 10.0.0.2 --bind 0.0.0.0:8770 --allow 10.0.0.2   # a proxy elsewhere
+```
+
+- Such a request is logged in as that user without pairing. It is never this machine's own: it cannot pair devices. A
+  paired session that has a name keeps it; one without gets the proxy's.
+- The header counts only from the trusted proxies (default: this machine) and is ignored from everywhere else. More than
+  one value, an empty one or something that is no name is refused.
+- A page of another site cannot make a browser change something here: the request's `Origin` has to be the address the
+  browser used (the `Host` or `X-Forwarded-Host` the proxy sends, or `--public-url`).
+- **The proxy has to replace the header a client sends**, and answer only to its own host name. And **every process on the
+  proxy's machine can claim to be anybody**: on a machine with other people's accounts, pair instead.
 
 ### Read-only preview
 
@@ -902,7 +930,7 @@ expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its s
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
 expmgr job-run KIND [--experiment ID] [--ckpt C] [--param N=V ...] [--wait] ; expmgr job-log ID [--tail BYTES]
-expmgr pair [--label NAME] ; expmgr devices ; expmgr revoke ID
+expmgr pair [--label NAME] [--user NAME] ; expmgr devices ; expmgr revoke ID
 expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine (see From another machine)
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
@@ -1026,8 +1054,8 @@ All under `/api`, JSON unless noted:
 | GET | `/config-files` | the config files of the repository in the format of the base config |
 | GET | `/compare` | `?names=a,b&tags=x,y&max_points=&time=`: per run `{steps_per_epoch, without_epochs, time_from, series: {tag: [[step, wall_time, value, elapsed], ...]}}`; `elapsed` (with `time=true`, else null): seconds trained (null without a usable wall time), counted from `time_from`: `launch`, `first_point` or null |
 | GET | `/environments` | `?names=a,b`: per run Python, platform, key packages, lock, the number of packages and the `changes` from the first recorded run (`against`); null: not recorded |
-| POST | `/pair` | `{label?}` → `{code, expires, urls, qr_svg, qr_text}` (only from this machine) |
-| GET | `/sessions` | paired devices and the CLI key |
+| POST | `/pair` | `{label?, user?}` → `{code, user, expires, urls, qr_svg, qr_text}` (only from this machine) |
+| GET | `/sessions` | paired devices and the CLI key, each with its `user`; `user`: who asks |
 | DELETE | `/sessions/{id}` | end a device's session |
 
 A test (`every_api_route_is_documented_and_guarded`) compares this table with the router.
@@ -1036,7 +1064,7 @@ A test (`every_api_route_is_documented_and_guarded`) compares this table with th
 
 ```
 tools/expmgr/
-  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
+  src/        server: api/ (HTTP, one module per area: experiments, rundata, analysis, jobs, groups, hosts, queue, system, access, assets), auth.rs (pairing, sessions, networks), users.rs (their names), app/ (one module per area: create, submit, queue, lifecycle, rebase, extcache, legacy, analysis, storage, group_delete), jobs/ (detached jobs; runner.rs: the runner), locks.rs (locks, disk check), datasets.rs (dataset descriptors), environment.rs (what two runs' environments differ in), executor/ (where processes run: local/, ssh_host/), ssh.rs (transport: an argv on a host, over ssh or locally), hosts.rs (hosts, `host check`), db.rs (central DB, groups), configtree.rs (config diff tree, table of several configs), configformat.rs (YAML, JSON, TOML: reading and editing in place), metrics.rs (run stores,
               progress/ETA), summary.rs (key metrics, comparison with the baseline), charts.rs (`[[charts]]`), artifacts.rs and views.rs (artifacts and the project's views of them), git.rs (worktrees, snapshot), procs/ (processes: unix.rs, windows.rs), cli.rs and cli/ (init.rs, login.rs, submit.rs, ...), main.rs
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)

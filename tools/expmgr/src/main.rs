@@ -7,7 +7,7 @@ use expmgr::{api, app, cli, db, settings};
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -45,6 +45,16 @@ enum Command {
         /// The URL other devices open, for the pairing links (default: this machine's address in its network)
         #[arg(long)]
         public_url: Option<String>,
+        /// The user of this machine's CLI key, on a server that several people use (others: `pair --user`)
+        #[arg(long)]
+        user: Option<String>,
+        /// A reverse proxy names the user it logged in with this header (Tailscale-User-Login, X-Webauth-User, ...): its
+        /// requests need no pairing. The proxy has to replace what a client sends in it
+        #[arg(long, value_name = "HEADER")]
+        user_header: Option<String>,
+        /// The address or network of that proxy (repeatable; default: this machine)
+        #[arg(long, value_name = "NETWORK", requires = "user_header")]
+        trusted_proxy: Vec<String>,
         /// Start experiments even while a training process that expmgr did not start is running
         #[arg(long)]
         no_block_on_external: bool,
@@ -81,6 +91,9 @@ enum Command {
         /// A name for the device (default: from its browser, e.g. "iPhone · Safari")
         #[arg(long, default_value = "")]
         label: String,
+        /// Whose device it is: a name, or an e-mail address (default: nobody's)
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Use the server at URL from this machine: redeems a pairing code made next to the server (`expmgr pair`) and keeps
     /// the session in the user's configuration directory
@@ -150,7 +163,7 @@ async fn run() -> Result<()> {
     // A client speaks HTTP only; the repository just finds the key of a server on this machine
     let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
     match args.command {
-        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+        Command::Serve { bind, allow, public_url, user, user_header, trusted_proxy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
             let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
@@ -176,6 +189,11 @@ async fn run() -> Result<()> {
             }
             settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
             settings.public_url = public_url;
+            settings.user = user.map(|u| expmgr::users::user_name(&u)).transpose()?;
+            settings.user_header = user_header.map(|h| h.parse().with_context(|| format!("--user-header {h}"))).transpose()?;
+            if !trusted_proxy.is_empty() {
+                settings.trusted_proxies = trusted_proxy.iter().map(|n| n.parse()).collect::<Result<_>>()?;
+            }
             settings.bind = bind.clone();
             let loopback = bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
             if !loopback && settings.allow.is_empty() {
@@ -198,7 +216,10 @@ async fn run() -> Result<()> {
         Command::Open => {
             let mut url = args.url.trim_end_matches('/').to_string();
             if cli::login::is_local(&url) {
-                let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
+                let c = client()?;
+                // The browser of whoever has the key
+                let me = &c.get("/api/sessions")?["user"];
+                let p = c.send("POST", "/api/pair", Some(serde_json::json!({"label": "", "user": me})))?;
                 url += &format!("/login?code={}", p["code"].as_str().unwrap_or(""));
             } else {
                 println!("a browser that is not paired yet needs a code: run expmgr pair on the server's machine");
@@ -215,9 +236,13 @@ async fn run() -> Result<()> {
             println!("opened {}", args.url);
             Ok(())
         }
-        Command::Pair { label } => {
-            let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
-            println!("Pairing code {}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
+        Command::Pair { label, user } => {
+            let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": label, "user": user})))?;
+            if user.is_some() && p.get("user").is_none() {
+                anyhow::bail!("this server is too old for --user: restart it with this version, then pair again");
+            }
+            let whose = p["user"].as_str().map(|u| format!(" for {u}")).unwrap_or_default();
+            println!("Pairing code {}{whose}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
             for u in p["urls"].as_array().into_iter().flatten() {
                 println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
             }

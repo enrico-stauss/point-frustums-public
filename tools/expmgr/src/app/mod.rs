@@ -193,6 +193,7 @@ impl App {
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
+        auth.name_cli_key(settings.user.as_deref())?;
         let app = Arc::new(Self {
             manifest: RwLock::new(Arc::new(settings.manifest.clone())),
             settings,
