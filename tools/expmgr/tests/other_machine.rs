@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{Method, StatusCode};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -64,7 +65,8 @@ fn contents(repo: &Path) -> String {
 }
 
 /// Another machine, with a clone and a configuration of its own. It knows the server by a name that means nothing here,
-/// which a tunnel leads to it, so that nothing but HTTP can reach it; the server sees it at an address of the network
+/// which a tunnel leads to it, so that nothing but HTTP can reach it; the server sees it at an address of the network. A
+/// proxy in between sets a cookie of its own
 struct Machine {
     dir: tempfile::TempDir,
     tunnel: String,
@@ -74,7 +76,13 @@ impl Machine {
     async fn new(h: &Harness, address: &'static str) -> Self {
         let seen_at = move |mut request: Request, next: Next| async move {
             request.extensions_mut().insert(ConnectInfo::<SocketAddr>(address.parse().unwrap()));
-            next.run(request).await
+            let mut response = next.run(request).await;
+            // As an HTTPS proxy does that sends each client to the same backend: its cookie comes first
+            let own = response.headers_mut().remove(SET_COOKIE);
+            for cookie in std::iter::once(HeaderValue::from_static("proxy=1; Path=/")).chain(own) {
+                response.headers_mut().append(SET_COOKIE, cookie);
+            }
+            response
         };
         let url = listen(&Harness { app: h.app.clone(), router: h.router.clone().layer(from_fn(seen_at)), token: String::new() }).await;
         let server = url.strip_prefix("http://").unwrap().to_string();
