@@ -18,6 +18,7 @@ use crate::settings::Settings;
 use crate::{git, metrics};
 
 
+mod configs;
 mod create;
 mod submit;
 mod queue;

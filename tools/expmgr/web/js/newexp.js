@@ -72,7 +72,7 @@ export async function newExperimentDialog({ parent, group }) {
   let groupTouched = !!group;
   const paths = () => {
     const id = `${form.group.value.trim() || "<group>"}/${form.name.value.trim() || "<name>"}`;
-    $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config <code>experiments/${esc(id)}/config.yaml</code>, worktree and run in <code>${esc(experimentsDir)}/${esc(id)}/</code>.`;
+    $("#nf-paths", d).innerHTML = `Branch <code>exp/${esc(id)}</code>, config in <code>experiments/${esc(id)}/</code>, worktree and run in <code>${esc(experimentsDir)}/${esc(id)}/</code>.`;
   };
   form.group.addEventListener("input", () => { groupTouched = true; paths(); });
   form.name.addEventListener("input", paths);

@@ -222,7 +222,8 @@ impl App {
         let defaults_after = self.resolve_defaults(&worktree).await;
         report["default_changes"] = match (defaults_before, defaults_after) {
             (Ok(a), Ok(b)) => {
-                let (a, b) = (crate::configtree::parse(&a)?, crate::configtree::parse(&b)?);
+                let format = self.base_format();
+                let (a, b) = (format.parse(&a)?, format.parse(&b)?);
                 let tree = crate::configtree::tree(&b, Some(&a));
                 let changes: Vec<Value> = crate::configtree::differences(&tree)
                     .into_iter()

@@ -62,7 +62,7 @@ pub enum ClientCommand {
         #[arg(long)]
         wait: bool,
     },
-    /// Print the config (complete YAML)
+    /// Print the config (the complete file)
     Config { name: String },
     /// Replace the config with the content of a file ('-' for stdin)
     SetConfig { name: String, file: String },

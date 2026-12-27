@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod charts;
 pub mod cli;
+pub mod configformat;
 pub mod configtree;
 pub mod data_jobs;
 pub mod datasets;

@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::configformat::Format;
 use crate::executor::{Ckpt, Signal};
 use crate::manifest::{glob_match, placeholders};
 
@@ -335,90 +336,45 @@ impl Adapter {
         Ok(HardwareOverlay { args, file })
     }
 
+    /// The format of a new experiment's config: the base config's, which is stored as given or resolved into it. The
+    /// lightning-cli resolver prints YAML whatever it reads
+    pub fn config_format(&self, base_config: &str) -> Format {
+        match self.kind {
+            Kind::LightningCli => Format::Yaml,
+            Kind::Argv => Format::of(base_config),
+        }
+    }
+
     /// The config with its output directories pointed at the run directory and relative `path_keys` resolved against
     /// `repo`
-    pub fn rewrite_paths(&self, config: &str, run_dir: &Path, repo: &Path) -> String {
+    pub fn rewrite_paths(&self, format: Format, config: &str, run_dir: &Path, repo: &Path) -> String {
         let run = run_dir.display().to_string();
-        let mut out: Vec<String> = config
-            .lines()
-            .map(|line| {
-                let trimmed = line.trim_start();
-                let indent = &line[..line.len() - trimmed.len()];
-                for key in &self.output_keys {
-                    if let Some(rest) = yaml_key_rest(trimmed, key) {
-                        let value = rest.trim();
-                        if !value.is_empty() && value != "null" {
-                            return format!("{indent}{key}: {run}");
-                        }
-                    }
-                }
-                for key in &self.path_keys {
-                    if let Some(rest) = yaml_key_rest(trimmed, key) {
-                        if let Some(resolved) = resolve_relative_yaml_path(rest, repo) {
-                            return format!("{indent}{key}: {resolved}");
-                        }
-                    }
-                }
-                line.to_string()
-            })
-            .collect();
-        if config.ends_with('\n') {
-            out.push(String::new());
-        }
-        out.join("\n")
-    }
-}
-
-/// The config with the `key: value` lines of each key in `values` set to its value (every line of that key, at any
-/// depth); the other lines stay as they are
-pub fn set_keys(config: &str, values: &[(&str, &str)]) -> String {
-    let mut out: Vec<String> = config
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            let indent = &line[..line.len() - trimmed.len()];
-            match values.iter().find(|(key, _)| yaml_key_rest(trimmed, key).is_some()) {
-                Some((key, value)) => format!("{indent}{key}: {value}"),
-                None => line.to_string(),
+        format.edit(config, |key, value| {
+            let value = value?;
+            if self.output_keys.iter().any(|k| k == key) {
+                return Some(format.quoted(&run));
             }
+            self.path_keys.iter().any(|k| k == key).then(|| resolve_relative_path(value, repo)).flatten().map(|p| format.quoted(&p))
         })
-        .collect();
-    if config.ends_with('\n') {
-        out.push(String::new());
     }
-    out.join("\n")
 }
 
-/// The first value of `key` in the config (unquoted, without a comment); None if it has none or it is null
-pub fn key_value(config: &str, key: &str) -> Option<String> {
-    let rest = config.lines().find_map(|l| yaml_key_rest(l.trim_start(), key))?;
-    let v = rest.split(" #").next().unwrap_or(rest).trim().trim_matches(['"', '\'']);
-    (!v.is_empty() && !matches!(v, "null" | "~")).then(|| v.to_string())
+/// The config with every value of each key in `values` set to its string; the rest of the text stays as it is
+pub fn set_keys(format: Format, config: &str, values: &[(&str, &str)]) -> String {
+    format.edit(config, |key, _| values.iter().find(|(k, _)| *k == key).map(|(_, value)| format.quoted(value)))
 }
 
-/// The value portion of a `key: ...` YAML mapping line
-fn yaml_key_rest<'a>(trimmed: &'a str, key: &str) -> Option<&'a str> {
-    let rest = trimmed.strip_prefix(key)?.strip_prefix(':')?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
-}
-
-/// Resolve a relative local path from a YAML scalar against `base`; absolute paths, URIs and nulls stay as given
-fn resolve_relative_yaml_path(raw: &str, base: &Path) -> Option<String> {
-    let v = raw.trim();
-    let unquoted = match (v.as_bytes().first(), v.as_bytes().last()) {
-        (Some(b'\''), Some(b'\'')) if v.len() >= 2 => &v[1..v.len() - 1],
-        (Some(b'"'), Some(b'"')) if v.len() >= 2 => &v[1..v.len() - 1],
-        _ => v.split(" #").next().unwrap_or(v).trim(),
-    };
-    if unquoted.is_empty() || matches!(unquoted, "null" | "~") || unquoted.contains("://") {
+/// Resolve a relative local path of a config against `base`; absolute paths, URIs and nothing stay as given
+fn resolve_relative_path(value: &str, base: &Path) -> Option<String> {
+    if value.is_empty() || value.contains("://") {
         return None;
     }
-    let p = Path::new(unquoted);
+    let p = Path::new(value);
     // Rooted without a drive (`/data` on Windows) is the user's absolute path too, not one below the repository
     if p.is_absolute() || p.has_root() {
         return None;
     }
-    let joined = if let Some(rest) = unquoted.strip_prefix("~/") {
+    let joined = if let Some(rest) = value.strip_prefix("~/") {
         crate::files::home_dir()?.join(rest)
     } else {
         base.join(p)
@@ -426,8 +382,7 @@ fn resolve_relative_yaml_path(raw: &str, base: &Path) -> Option<String> {
     if !joined.is_absolute() {
         return None;
     }
-    let resolved = crate::locks::canonical(&joined).display().to_string();
-    Some(if resolved.contains([' ', ':', '#']) { format!("{resolved:?}") } else { resolved })
+    Some(crate::locks::canonical(&joined).display().to_string())
 }
 
 /// `[adapter]` of a manifest: the defaults of its `kind` with the given keys over them; an unknown key is refused
@@ -596,7 +551,7 @@ mod tests {
         let repo = crate::files::canonicalize(dir.path()).unwrap();
         let config = "data:\n  init_args:\n    streaming_data_root: litdata/./foo/../stream\n    abs_root: /abs/stream\n";
         let a = parse("[adapter]\npath_keys = [\"streaming_data_root\", \"abs_root\"]\n").unwrap();
-        let out = a.rewrite_paths(config, Path::new("C:/new/run"), &repo);
+        let out = a.rewrite_paths(Format::Yaml, config, Path::new("C:/new/run"), &repo);
         let root: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
         let args = &root["data"]["init_args"];
         assert_eq!(args["streaming_data_root"].as_str(), Some(repo.join("litdata").join("stream").to_str().unwrap()), "{out}");
@@ -637,7 +592,7 @@ mod tests {
              \"abs_root\", \"data_root\", \"quoted_root\", \"commented_root\", \"empty_root\"]\n",
         )
         .unwrap();
-        let out = a.rewrite_paths(config, Path::new("/new/run"), dir.path());
+        let out = a.rewrite_paths(Format::Yaml, config, Path::new("/new/run"), dir.path());
         assert_eq!(
             out,
             format!(
@@ -664,19 +619,19 @@ mod tests {
                 r = repo.display()
             )
         );
-        assert_eq!(Adapter::defaults(Kind::Argv).rewrite_paths(config, Path::new("/new/run"), &repo), config);
+        assert_eq!(Adapter::defaults(Kind::Argv).rewrite_paths(Format::Yaml, config, Path::new("/new/run"), &repo), config);
     }
 
     #[test]
     fn keys_are_set_at_any_depth() {
         let config = "data:\n  init_args:\n    streaming_cache_dir: null  # a note\n    streaming_cache_size: 16GB\n    other_cache_dir: x\n";
-        let set = set_keys(config, &[("streaming_cache_dir", "/c/cache"), ("streaming_cache_size", "100TB")]);
+        let set = set_keys(Format::Yaml, config, &[("streaming_cache_dir", "/c/cache"), ("streaming_cache_size", "100TB")]);
         assert_eq!(set, "data:\n  init_args:\n    streaming_cache_dir: /c/cache\n    streaming_cache_size: 100TB\n    other_cache_dir: x\n");
         let a = parse("[adapter.stream]\nroot = \"r\"\ncache_dir = \"d\"\ncache_size = \"s\"\n").unwrap();
         assert_eq!(a.stream, Some(StreamKeys { root: "r".into(), cache_dir: "d".into(), cache_size: "s".into() }));
         let config = "data:\n  streaming_data_root: 's3://b/nuscenes/v1'  # bucket\n  streaming_cache_dir: null\n";
-        assert_eq!(key_value(config, "streaming_data_root").as_deref(), Some("s3://b/nuscenes/v1"));
-        assert_eq!(key_value(config, "streaming_cache_dir"), None);
+        assert_eq!(Format::Yaml.value(config, "streaming_data_root").as_deref(), Some("s3://b/nuscenes/v1"));
+        assert_eq!(Format::Yaml.value(config, "streaming_cache_dir"), None);
     }
 
     #[test]

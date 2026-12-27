@@ -41,8 +41,8 @@ argv = ["{python}", "read.py", "{config}"]
 
 /// Says what it reads, and asks for credentials twice as botocore does (at the first request, and after they expired)
 const READ: &str = r#"
-import configparser, json, os, shlex, subprocess, sys
-print("root", next(l for l in open(sys.argv[1]) if l.startswith("root:")).split(": ", 1)[1].strip())
+import configparser, json, os, shlex, subprocess, sys, yaml
+print("root", yaml.safe_load(open(sys.argv[1]))["root"])
 if "AWS_PROFILE" in os.environ:
     config = configparser.RawConfigParser()
     config.read(os.environ["AWS_CONFIG_FILE"])
@@ -153,7 +153,7 @@ async fn a_job_reads_the_local_copy_with_the_same_data() {
     assert_eq!(info["data"], json!({"source": "local", "root": ROOT, "uri": copy}));
     let job = h.wait_done(submit(&h).await).await;
     let log = job["log"].as_str().unwrap();
-    assert!(log.contains(&format!("root \"{copy}\"")) && log.contains("data: the local copy") && !log.contains("endpoint"), "{log}");
+    assert!(log.contains(&format!("root {copy}\n")) && log.contains("data: the local copy") && !log.contains("endpoint"), "{log}");
     assert_eq!(job["spec"]["reads"], json!([copy]));
     let config = Path::new(e["worktree"].as_str().unwrap()).join(e["config_rel"].as_str().unwrap());
     assert!(std::fs::read_to_string(config).unwrap().contains(ROOT));

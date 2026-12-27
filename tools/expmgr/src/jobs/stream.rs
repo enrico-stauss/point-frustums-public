@@ -11,6 +11,7 @@
 //! long for its slot, and a copy may have changed meanwhile.
 
 use super::*;
+use crate::configformat::Format;
 use crate::locks::Location;
 use crate::r2::{PROFILE, Scope};
 
@@ -84,8 +85,8 @@ fn command_line(words: &[&str]) -> Result<String> {
 impl App {
     /// The bucket root of the stream in the config of an experiment, if it has one
     fn bucket_root(&self, e: &Experiment, config: &Path) -> Result<Option<String>> {
-        let (Some(keys), Ok(config)) = (self.adapter_of(e)?.stream, std::fs::read_to_string(config)) else { return Ok(None) };
-        Ok(crate::adapter::key_value(&config, &keys.root).filter(|root| Scope::of(root).is_some()))
+        let (Some(keys), Ok(text)) = (self.adapter_of(e)?.stream, std::fs::read_to_string(config)) else { return Ok(None) };
+        Ok(Format::of(config).value(&text, &keys.root).filter(|root| Scope::of(root).is_some()))
     }
 
     async fn descriptors(self: &Arc<Self>) -> Result<Vec<Value>> {
@@ -143,7 +144,7 @@ impl App {
             Source::Local(uri) => {
                 let e = self.get(spec.experiment.as_deref().context("a stream belongs to an experiment's config")?)?;
                 let keys = self.adapter_of(&e)?.stream.with_context(|| format!("the adapter of {} has no [adapter.stream] anymore", e.name))?;
-                config = crate::adapter::set_keys(&config, &[(&keys.root, &json!(uri).to_string())]);
+                config = crate::adapter::set_keys(Format::of(&stream.config), &config, &[(&keys.root, uri)]);
                 format!("data: the local copy {uri} (the same data as {})", stream.root)
             }
             Source::Minted(_) => {

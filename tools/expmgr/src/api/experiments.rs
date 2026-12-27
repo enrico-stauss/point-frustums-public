@@ -195,7 +195,7 @@ pub(super) async fn delete(State(app): S, UrlPath((g, n)): UrlPath<(String, Stri
 pub(super) async fn get_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Response> {
     let name = format!("{g}/{n}");
     let text = app.read_config(&name)?;
-    Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
 
 pub(super) async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: String) -> ApiResult<Json<Value>> {

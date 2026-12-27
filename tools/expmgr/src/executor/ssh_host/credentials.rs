@@ -15,6 +15,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::SshHost;
+use crate::configformat::Format;
 use crate::executor::LaunchSpec;
 use crate::r2::{PROFILE, Scope, TTL_SECONDS};
 
@@ -35,8 +36,8 @@ const WRITE_SECRET: &str = r#"umask 077; mkdir -p "$1" && chmod 700 "$1" && cat 
 /// The scope of a launch's stream: its root in the configs, if it is an `s3://` one
 fn scope_of(s: &LaunchSpec) -> Option<Scope> {
     let keys = s.stream.as_ref()?;
-    let texts = s.configs.iter().filter_map(|c| std::fs::read_to_string(c).ok());
-    texts.into_iter().find_map(|text| crate::adapter::key_value(&text, &keys.root)).and_then(|r| Scope::of(&r))
+    let root = |c: &std::path::PathBuf| Format::of(c).value(&std::fs::read_to_string(c).ok()?, &keys.root);
+    s.configs.iter().find_map(root).and_then(|r| Scope::of(&r))
 }
 
 impl SshHost {

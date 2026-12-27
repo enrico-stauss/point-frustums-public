@@ -288,7 +288,7 @@ async fn a_training_waiting_for_a_job_leaves_its_host_to_any_remote() {
     wait_until("the writer runs", async || h.get(&format!("/api/jobs/{writer}")).await["progress"]["started"].is_f64()).await;
 
     create(&h, "g/reads").await;
-    h.send(Method::PUT, "/api/experiments/g/reads/config", Value::String(format!("data_root: {}\n", data.join("x").display()))).await;
+    h.send(Method::PUT, "/api/experiments/g/reads/config", Value::String(json!({"data_root": data.join("x")}).to_string())).await;
     h.send(Method::POST, "/api/experiments/g/reads/start?validate=0&on=a", json!({})).await;
     queue(&h, "g/on-a", "a").await;
     wait_until("reads waits for the job", async || h.get("/api/system").await["queue_waiting"]["experiment"] == "g/reads").await;
