@@ -27,8 +27,19 @@ pub(super) struct SubmitQuery {
 pub(super) async fn submit(State(app): S, Query(q): Query<SubmitQuery>, body: Body) -> ApiResult<Json<Value>> {
     let mut req: CreateRequest = serde_json::from_str(&q.request).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("request: {e}")))?;
     let dir = app.upload_dir()?;
-    store(body, &dir.join(BUNDLE), app.settings.submit_max).await?;
-    app.receive(&mut req, &dir, &q.commit).await?;
+    let received: ApiResult<()> = async {
+        store(body, &dir.join(BUNDLE), app.settings.submit_max).await?;
+        Ok(app.receive(&mut req, &dir, &q.commit).await?)
+    }
+    .await;
+    // Not on an async thread: it can be 100 MB and what git unpacked of them. Only a client that leaves meanwhile has it
+    // deleted where the request ends
+    blocking(move || {
+        drop(dir);
+        Ok(())
+    })
+    .await?;
+    received?;
     start_creation(&app, req)
 }
 

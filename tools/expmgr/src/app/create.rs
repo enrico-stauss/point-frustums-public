@@ -89,24 +89,34 @@ pub struct CreateRequest {
     pub options: Value,
 }
 
-impl App {
-    /// The id of a new experiment; refused if the name is not valid or taken
-    pub(super) fn new_id(&self, req: &CreateRequest) -> Result<String> {
-        validate_name(&req.name)?;
-        let group = match (&req.group, &req.parent) {
+impl CreateRequest {
+    /// The id of the experiment; refused if the name is not valid
+    fn id(&self) -> Result<String> {
+        validate_name(&self.name)?;
+        let group = match (&self.group, &self.parent) {
             (Some(g), _) if !g.is_empty() => g.clone(),
             (_, Some(p)) => split_id(p)?.0.to_string(),
             _ => "default".into(),
         };
         validate_name(&group)?;
-        let id = format!("{group}/{}", req.name);
-        ensure!(self.db().get(&id)?.is_none(), "an experiment {id} exists already");
-        Ok(id)
+        Ok(format!("{group}/{}", self.name))
+    }
+}
+
+fn ensure_free(db: &Db, id: &str) -> Result<()> {
+    ensure!(db.get(id)?.is_none(), "an experiment {id} exists already");
+    Ok(())
+}
+
+impl App {
+    /// Refuse a request whose name is not valid or taken, before the work of getting its code. `create` looks again
+    pub(super) fn check_new(&self, req: &CreateRequest) -> Result<()> {
+        ensure_free(&self.db(), &req.id()?)
     }
 
     /// Register the experiment and prepare it in the background; returns the job id
     pub fn create(self: &Arc<Self>, req: CreateRequest) -> Result<i64> {
-        let id = self.new_id(&req)?;
+        let id = req.id()?;
         let config_files = if req.brought { vec![] } else { repo_config_files(&self.settings.repo, &req.config_files)? };
         // Everything an experiment writes into its branch lives under its own path: branches of different
         // experiments merge without conflicts
@@ -117,6 +127,7 @@ impl App {
         let busy = self.mark_busy_for_task(&id)?;
         {
             let db = self.db();
+            ensure_free(&db, &id)?; // under the lock that also inserts it: two requests may name the same one
             // Empty directories (left by a deleted draft) do not count; files do (the run of a deleted experiment)
             if dir.exists() && !only_empty_dirs(&dir) {
                 bail!("{dir:?} exists already and holds files (the run of a deleted experiment?): choose another name, or delete it");
