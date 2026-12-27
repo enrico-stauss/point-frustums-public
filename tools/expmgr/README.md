@@ -209,13 +209,19 @@ with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
     save(state)
 ```
 
-- **What it records**: the config, environment, schedule, start and end; the end is finished, interrupted (stopped before
-  its last step) or failed with the exception, which is raised again. The process may still fail after the block: its exit
+- **What it records**: the `--config` file, environment, schedule, start and end; the end is finished, interrupted
+  (stopped before its last step) or failed with the exception, which is raised again. The process may still fail after the block: its exit
   code counts. A process that is killed leaves no end, which makes the run resumable.
 - **Steps** count the updates done, the current one included. `steps_per_epoch` is optional: without it the run has no
   epochs, and the UI shows and compares it by its steps. Lightning numbers steps from 0 (its validation after 1,000 steps
   is at step 999), so a loop to be compared with a Lightning run needs `steps_per_epoch`: epochs match, steps do not.
-  `eval_every_steps` puts the evaluations into the ETA.
+  `eval_every_steps` puts the evaluations into the ETA. A loop that knows its schedule only inside the block calls
+  `run.scheduled(total_steps, steps_per_epoch=k, eval_every_steps=m)` there, before the first step.
+- **`run.log_config(config)`** records the config that the run really uses, where the `--config` file is not all of it
+  (Hydra, tyro, argparse, defaults in the code): a mapping, dataclass or namespace; paths, enums and numpy scalars become
+  text and numbers. It wins over the file in the run's record, its Config tree and `config-diff`; the file stays what the
+  editor shows and a fork starts from. The last call counts, and each launch, so also a resume, logs its own. Compare uses
+  the logged configs if every selected run has one, else the files. Everything logged is shown: leave secrets out.
 - **Several processes**: only the global rank 0 records (`RANK`, `LOCAL_RANK`, `NODE_RANK`); a launcher that sets none of
   them needs e.g. `main=jax.process_index() == 0`. The stop signal reaches every process of the run, not all at the same
   step: a loop whose processes wait for each other agrees on `should_stop` itself.
@@ -530,7 +536,9 @@ the other value struck through; "Only differences" hides the rest. Output locati
 are derived from the experiment's own code by `python/expmgr/configdocs.py`: it follows the `class_path`s and the type
 hints of the constructors (dataclasses included) and reads their docstrings (reST, Google, numpydoc) and dataclass field
 comments. In the editor, "Load config from…" replaces the text with another experiment's config or with overlay files
-resolved onto the base config (not saved until Save), to refine from there.
+resolved onto the base config (not saved until Save), to refine from there. Of a run that logged its effective config
+(`run.log_config`), the tree shows that one and says so; the text beside it is the file. JSON and TOML are edited as plain
+text, without folding and parameter descriptions.
 
 ## Compare and the running experiments
 
