@@ -217,14 +217,67 @@ fn each_host_runs_its_own_queue_in_order() {
     rt2.shutdown_background();
 }
 
-/// One slot and two users: alice's sweep was queued first, yet bob's only experiment starts after the first of it; a
-/// restart in between changes nothing, and alice's own keep their order
+/// The default: whoever trained least lately. Bob trained for ten hours, alice for a moment after that, so both of hers
+/// start before his next one, although it is first in the queue. The deletion of what bob trained and a restart of the
+/// server do not change it
+#[test]
+fn the_user_who_trained_least_is_next() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let add = async |h: &Harness, name: &str, owner: &str| {
+        queue(h, name, "a").await;
+        h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+    };
+    let run = async |h: &Harness, name: &str| {
+        wait_until(name, async || status(h, name).await == "running").await;
+        a.end(name);
+        wait_until(name, async || status(h, name).await == "finished").await;
+    };
+    let rt1 = runtime();
+    let h = rt1.block_on(server(repo.path(), &[a.clone()], false));
+    rt1.block_on(async {
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        add(&h, "g/b0", "bob").await;
+        add(&h, "g/a0", "alice").await;
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        run(&h, "g/b0").await;
+        run(&h, "g/a0").await;
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        h.send(Method::DELETE, "/api/experiments/g/b0?force=1", json!({})).await;
+    });
+    drop(h);
+    rt1.shutdown_background();
+    let db = expmgr::db::Db::open(&Settings::new(repo.path()).unwrap().db_path()).unwrap();
+    let earlier = "UPDATE events SET at = at - 36000 WHERE experiment = 'g/b0' AND kind = 'experiment.preparing'";
+    assert_eq!(db.conn.execute(earlier, []).unwrap(), 1);
+    drop(db);
+
+    let rt2 = runtime();
+    let h = rt2.block_on(server(repo.path(), &[a.clone()], false));
+    rt2.block_on(async {
+        assert_eq!(h.get("/api/system").await["queue_policy"], "time");
+        for (name, owner) in [("g/b1", "bob"), ("g/a1", "alice"), ("g/a2", "alice")] {
+            add(&h, name, owner).await;
+        }
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        for name in ["g/a1", "g/a2", "g/b1"] {
+            run(&h, name).await;
+        }
+    });
+    assert_eq!(a.started(), ["g/b0", "g/a0", "g/a1", "g/a2", "g/b1"]);
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// `--queue-policy turns`, one slot and two users: alice's sweep was queued first, yet bob's only experiment starts after
+/// the first of it; a restart in between changes nothing, and alice's own keep their order
 #[test]
 fn users_take_turns() {
     let repo = project(&[("a", 1)]);
     let a = FakeHost::new("a");
+    let turns = |s: &mut Settings| s.queue_policy = QueuePolicy::Turns;
     let rt1 = runtime();
-    let h = rt1.block_on(server(repo.path(), &[a.clone()], false));
+    let h = rt1.block_on(server_with(repo.path(), &[a.clone()], turns));
     rt1.block_on(async {
         h.send(Method::POST, "/api/queue/hold", json!({})).await;
         for (name, owner) in [("g/a1", "alice"), ("g/a2", "alice"), ("g/a3", "alice"), ("g/b1", "bob"), ("g/n1", "")] {
@@ -238,7 +291,7 @@ fn users_take_turns() {
     rt1.shutdown_background();
 
     let rt2 = runtime();
-    let h = rt2.block_on(server(repo.path(), &[a.clone()], false));
+    let h = rt2.block_on(server_with(repo.path(), &[a.clone()], turns));
     rt2.block_on(async {
         for (ended, next) in [("g/a1", "g/b1"), ("g/b1", "g/n1"), ("g/n1", "g/a2"), ("g/a2", "g/a3")] {
             a.end(ended);

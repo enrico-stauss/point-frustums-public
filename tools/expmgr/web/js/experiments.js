@@ -58,8 +58,12 @@ export async function experimentsPage(main) {
 }
 
 /* Why a later experiment may start first; only if the queue has experiments of several users (src/app/fair.rs) */
-const turnsHint = (sys, queue) => (sys.queue_policy !== "turns" || new Set(queue.map((e) => e.owner)).size < 2 ? ""
-  : " Users take turns: next is the one with the fewest active trainings, then the one whose last start is longest ago. The order here counts among each user's own.");
+const TURNS = {
+  time: "Next is the user who used the least training time lately (it halves every 24 hours).",
+  turns: "Users take turns: next is the one with the fewest active trainings, then the one whose last start is longest ago.",
+};
+const turnsHint = (sys, queue) => (!TURNS[sys.queue_policy] || new Set(queue.map((e) => e.owner)).size < 2 ? ""
+  : ` ${TURNS[sys.queue_policy]} The order here counts among each user's own.`);
 
 export function queueHint(sys, queue) {
   if (!queue.length) return "";
