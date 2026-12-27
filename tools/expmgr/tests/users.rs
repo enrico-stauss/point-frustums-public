@@ -1,6 +1,6 @@
 //! A server that several people share: whose a session is (pairing, a reverse proxy), whose an experiment is, and the
 //! guard that keeps one from stopping or deleting another's by accident. No training runs here: the statuses are set by
-//! the tests
+//! the tests. Whose turn it is in the queue: placement.rs and src/app/fair.rs
 
 mod common;
 

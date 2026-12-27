@@ -2,12 +2,56 @@
 //! slot (one per executor: local 1, a host its `slots`)
 
 use super::*;
+use super::fair::Turns;
 use super::hosts::{ANY_REMOTE, placement_of};
 
 /// The free slots of each executor, and the hosts `any-remote` takes, in the order it tries them
-struct Slots {
-    free: HashMap<String, i64>,
-    remote: Vec<String>,
+pub(super) struct Slots {
+    pub(super) free: HashMap<String, i64>,
+    pub(super) remote: Vec<String>,
+}
+
+/// Start the queued experiments the free slots allow, each where its placement has a free slot, in the order of `turns`
+/// (with one user the queue order). FIFO within a placement (a later experiment never passes the first one of its
+/// placement that waits); a busy host holds back only the experiments placed on it. The first one that waits for a job,
+/// if one does
+pub(super) fn walk(
+    mut queued: Vec<Experiment>,
+    mut turns: Turns,
+    mut slots: Slots,
+    mut blocked: impl FnMut(&str) -> bool,
+    gate: impl Fn(&Experiment) -> Option<String>,
+    mut launch: impl FnMut(&Experiment, &str) -> Result<bool>,
+) -> Result<Option<(String, String)>> {
+    let (mut waits, mut waiting) = (HashSet::new(), None);
+    while let Some(e) = turns.next(&mut queued) {
+        let placement = placement_of(&e).to_string();
+        if waits.contains(&placement) {
+            continue;
+        }
+        let candidates = if placement == ANY_REMOTE { slots.remote.clone() } else { vec![placement.clone()] };
+        let free: Vec<String> = candidates.into_iter().filter(|id| slots.free.get(id).is_some_and(|n| *n > 0)).collect();
+        if free.is_empty() {
+            waits.insert(placement);
+            continue;
+        }
+        // Experiments marked to ignore outside trainings (a small CPU debug run next to a GPU training) pass the
+        // others of their placement while one runs
+        let ignores = e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
+        let Some(target) = free.into_iter().find(|id| ignores || !blocked(id)) else { continue };
+        // It waits while a job writes what it reads, and so do the others placed where it is (FIFO there). An
+        // any-remote one behind it may still take that host's free slot: work-conserving, intended
+        if let Some(reason) = gate(&e) {
+            waiting.get_or_insert((e.name.clone(), reason));
+            waits.insert(placement);
+            continue;
+        }
+        if launch(&e, &target)? {
+            *slots.free.entry(target).or_default() -= 1;
+            turns.started(&e);
+        }
+    }
+    Ok(waiting)
 }
 
 impl App {
@@ -77,46 +121,22 @@ impl App {
         Ok(())
     }
 
-    /// Start the queued experiments the free slots allow, in queue order: each where its placement has a free slot.
-    /// FIFO within a placement (a later experiment never passes the first one of its placement that waits); a busy
-    /// host holds back only the experiments placed on it. The queue head that waits for a job, if one does
+    /// Start what the free slots allow (`walk`)
     fn start_queued(self: &Arc<Self>) -> Result<Option<(String, String)>> {
         let active: Vec<Experiment> = self.db().list(true)?.into_iter().filter(|e| e.status.active()).collect();
-        let mut slots = self.slots(&active)?;
+        let slots = self.slots(&active)?;
         // A training outside expmgr blocks the machine it runs on (asked once per tick, and only if needed)
         let mut outside: HashMap<String, bool> = HashMap::new();
-        let mut blocked = |id: &str| {
+        let blocked = |id: &str| {
             *outside.entry(id.to_string()).or_insert_with(|| self.settings.block_on_external && !self.external_on(id, &active).is_empty())
         };
-        let (mut waits, mut waiting) = (HashSet::new(), None);
-        let queued = self.db().with_status(Status::Queued)?;
-        for e in queued {
-            let placement = placement_of(&e).to_string();
-            if waits.contains(&placement) {
-                continue;
-            }
-            let candidates = if placement == ANY_REMOTE { slots.remote.clone() } else { vec![placement.clone()] };
-            let free: Vec<String> = candidates.into_iter().filter(|id| slots.free.get(id).is_some_and(|n| *n > 0)).collect();
-            if free.is_empty() {
-                waits.insert(placement);
-                continue;
-            }
-            // Experiments marked to ignore outside trainings (a small CPU debug run next to a GPU training) pass the
-            // others of their placement while one runs
-            let ignores = e.options.get("ignore_external").and_then(Value::as_bool) == Some(true);
-            let Some(target) = free.into_iter().find(|id| ignores || !blocked(id)) else { continue };
-            // It waits while a job writes what it reads, and so do the others placed where it is (FIFO there). An
-            // any-remote one behind it may still take that host's free slot: work-conserving, intended
-            if let Some(reason) = self.queue_gate(&e) {
-                waiting.get_or_insert((e.name.clone(), reason));
-                waits.insert(placement);
-                continue;
-            }
-            if self.launch_queued(&e.name, &target)? {
-                *slots.free.entry(target).or_default() -= 1;
-            }
-        }
-        Ok(waiting)
+        let (queued, turns) = {
+            let db = self.db();
+            let queued = db.with_status(Status::Queued)?;
+            let turns = Turns::of(&db, &active, &queued)?;
+            (queued, turns)
+        };
+        walk(queued, turns, slots, blocked, |e| self.queue_gate(e), |e, target| self.launch_queued(&e.name, target))
     }
 
     /// One slot per executor; a host has its `slots` while it is enabled, answers and is not being stopped, else none.

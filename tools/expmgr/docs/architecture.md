@@ -189,7 +189,7 @@ map.
 | A new project | `src/cli/init.rs`, `templates/` |
 | Code from another machine | the client: `src/cli/login.rs`, `src/cli/submit.rs`; the server: `src/api/submit.rs`, `src/app/submit.rs` (checks, fetch) |
 | Users: their names, the guard for another user's experiment | `src/users.rs` (every guarded change asks `Actor::may` under its own lock); who a request is: `src/api/access.rs` |
-| Queue and scheduler tick | `src/app/queue.rs` |
+| Queue and scheduler tick | `src/app/queue.rs`; whose turn it is among several users: `src/app/fair.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
