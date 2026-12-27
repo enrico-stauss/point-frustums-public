@@ -23,7 +23,7 @@ export async function experimentsPage(main) {
       ${recoveryBanner(sys, queue)}
       <div class="section"><div class="section-head"><h2>Running</h2></div>
         <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
-      <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}${turnsHint(queue)}</span>
+      <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}${turnsHint(sys, queue)}</span>
         ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
         <ol class="queue" id="queue">${queue.map((e, i) => queueItem(e, i, hosts)).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
       <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
@@ -58,7 +58,7 @@ export async function experimentsPage(main) {
 }
 
 /* Why a later experiment may start first; only if the queue has experiments of several users (src/app/fair.rs) */
-const turnsHint = (queue) => (new Set(queue.map((e) => e.owner)).size < 2 ? ""
+const turnsHint = (sys, queue) => (sys.queue_policy !== "turns" || new Set(queue.map((e) => e.owner)).size < 2 ? ""
   : " Users take turns: next is the one with the fewest active trainings, then the one whose last start is longest ago. The order here counts among each user's own.");
 
 export function queueHint(sys, queue) {

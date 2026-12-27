@@ -24,6 +24,7 @@ mod create;
 mod submit;
 mod queue;
 mod fair;
+pub use fair::QueuePolicy;
 mod lifecycle;
 mod preparation;
 mod rebase;

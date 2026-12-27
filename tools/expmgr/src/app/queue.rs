@@ -133,7 +133,7 @@ impl App {
         let (queued, turns) = {
             let db = self.db();
             let queued = db.with_status(Status::Queued)?;
-            let turns = Turns::of(&db, &active, &queued)?;
+            let turns = Turns::of(self.settings.queue_policy, &db, &active, &queued)?;
             (queued, turns)
         };
         walk(queued, turns, slots, blocked, |e| self.queue_gate(e), |e, target| self.launch_queued(&e.name, target))
