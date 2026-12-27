@@ -72,11 +72,14 @@ pub struct CreateRequest {
     pub parent: Option<String>,
     /// The commit/branch to create the experiment branch from (default: the parent's, else main)
     pub base_ref: Option<String>,
-    /// `base_ref` is a commit that was submitted for this experiment (see submit.rs; no request sets it)
+    /// Fetch `base_ref` from the repository's git remote first: a branch, a tag or a full commit id there
+    #[serde(default)]
+    pub fetch: bool,
+    /// `base_ref` is a commit that was submitted or fetched for this experiment (see submit.rs; no request sets it)
     #[serde(skip)]
     pub brought: bool,
     /// Resolve the config from the base config and these overlay files (paths relative to the repository, those of a
-    /// submitted commit to its files)
+    /// submitted or fetched commit to its files)
     #[serde(default)]
     pub config_files: Vec<String>,
     /// Use this complete config text

@@ -412,6 +412,7 @@ expmgr pair                                              # on the server's machi
 expmgr login http://mac.local:8770 CODE                  # on the other machine; without CODE it asks for it
 export EXPMGR_URL=http://mac.local:8770                  # or --url with each command
 expmgr new GROUP/NAME --here --untracked skip --wait     # the clone you are in, uncommitted changes included
+expmgr new GROUP/NAME --fetch BRANCH --wait              # a branch, tag or full commit id of the git remote
 ```
 
 - **A paired device can run code on the server's machine**, as the user the server runs as: experiments are code. Pair
@@ -427,8 +428,10 @@ expmgr new GROUP/NAME --here --untracked skip --wait     # the clone you are in,
   and sends what the server lacks of it as a git bundle. It names the untracked files and asks for `--untracked include`
   or `skip`. It refuses new files whose names look like secrets (`.env*`, keys, credentials), submodules, Git LFS, a clone
   of another repository, and more than 100 MB. The server checks the bundle beside its repository before it takes it.
-- The code is kept as `refs/expmgr/GROUP/NAME` until the experiment is deleted, `--config` names files of that code, and
-  the diff and a rebase count from where it left `main`. Both sides need git 2.31 or newer.
+- **`--fetch`** (also in the New experiment dialog) lets the server fetch from its repository's own remote (`origin`, or
+  the only one) with its own git login, for two minutes at most. No branch or file of the server's checkout changes.
+- Either way the code is kept as `refs/expmgr/GROUP/NAME` until the experiment is deleted, `--config` names files of that
+  code, and the diff and a rebase count from where it left `main`. Both sides need git 2.31 or newer.
 
 ### Read-only preview
 
@@ -534,8 +537,8 @@ own points suffice), *void* without any points (the learned prior).
 
 1. **New experiment** (UI button, `expmgr new GROUP/NAME`, or `POST /api/experiments`): fork an experiment (its code — the commit
    it ran, or its branch with uncommitted changes — and its config), or resolve overlay config files onto
-   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit, also your
-   clone as it is (`--here`, see [From another machine](#from-another-machine)).
+   `configs/point_frustums.yaml`, or start from the base config. The code base can be any branch/commit, also one of the
+   git remote (`--fetch`) or your clone as it is (`--here`, see [From another machine](#from-another-machine)).
 2. **Edit** the config in the UI (or `expmgr config NAME > f.yaml; …; expmgr set-config NAME f.yaml`) and the code in
    the worktree. The Code tab shows the diff against the base, the Config tab the diff against the parent.
    **Rebase onto main** (experiment page, `expmgr rebase NAME [--onto REF]`, `--group GROUP` for all drafts and queued
@@ -775,7 +778,7 @@ mints when the AWS client asks, so again when they expire, and nothing secret is
 ```sh
 expmgr ls                                   # table; --json for everything
 expmgr show GROUP/NAME                      # experiments are addressed by their id <group>/<name>
-expmgr new GROUP/NAME --from PARENT [--base REF | --here [--untracked include|skip]] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
+expmgr new GROUP/NAME --from PARENT [--base REF | --fetch REF | --here [--untracked include|skip]] [--config overlay.yaml ...] [--description ...] [--option K=V ...] --wait
 expmgr edit GROUP/NAME [--description ...] [--option K=V ...] [--archive|--unarchive]   # K= removes an option; not while it runs
 expmgr groups ; expmgr baseline GROUP/NAME [--clear]
 expmgr config-diff GROUP/NAME [--against ID]  # changed values (default: against the group's baseline)
@@ -854,7 +857,7 @@ All under `/api`, JSON unless noted:
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, config_files?, config_text?, description?, options?}` → `{name, job}` |
+| GET, POST | `/experiments` | list with progress and key metrics (`?archived=1`; `metrics_error`: why they are missing, else null; `summary.<key>`: `{last, best, n, vs_baseline?}`, where `vs_baseline` is `{epoch, value, baseline}` at the last common epoch, 0-based, `{step, value, baseline}` if one of the two trains without epochs, or `{reason}` without a common one) / create: `{group, name, parent?, base_ref?, fetch?, config_files?, config_text?, description?, options?}` → `{name, job, commit}` (`fetch`: get `base_ref`, a branch, tag or full commit id, from the git remote first; `commit`: what was fetched, else null) |
 | GET, PATCH, DELETE | `/experiments/{group}/{name}` | details (+ jobs, meta, `adapter`: the one stored at its start, null for one not started, `datasets`: the run's datasets resolved against the snapshots, null if not recorded, and `environment`: the run's environment and its changes from the group's baseline) / `{description?, archived?, options? (merged: only the keys named change, `null` removes one; `resume_from` and the launcher's paths are the server's), group? (imported runs)}` / delete (`?run=1` with the run dir) |
 | GET, PUT | `/experiments/{group}/{name}/config` | the complete YAML (text) |
 | GET, PUT | `/experiments/{group}/{name}/view` | the web UI's view settings (a JSON object the UI owns) |

@@ -38,7 +38,7 @@ pub async fn branch_is_redundant(repo: &Path, branch: &str) -> Result<bool> {
     Ok(refs.lines().any(|r| r.trim() != format!("refs/heads/{branch}")))
 }
 
-/// The ref that keeps the code which was submitted for an experiment: as long as the experiment exists
+/// The ref that keeps the code which was submitted or fetched for an experiment: as long as the experiment exists
 pub fn code_ref(id: &str) -> String {
     format!("refs/expmgr/{id}")
 }
@@ -159,7 +159,8 @@ pub async fn check_self_contained(repo: &Path, tree: &str, env: &[(&str, String)
     let lfs = ["grep", "-l", "-F", "-e", "filter=lfs", tree, "--", ":(glob)**/.gitattributes"];
     let lfs = run("git", &lfs, repo, env).await?.stdout;
     let lfs = lfs.lines().next().and_then(|l| l.split_once(':'));
-    ensure!(lfs.is_none(), "{} uses Git LFS: its files are not in git, so they cannot be submitted", lfs.unwrap_or_default().1);
+    ensure!(lfs.is_none(), "{} uses Git LFS: its files are not in git, so they cannot be submitted; push the branch and create \
+             the experiment from it (expmgr new --fetch BRANCH)", lfs.unwrap_or_default().1);
     Ok(())
 }
 

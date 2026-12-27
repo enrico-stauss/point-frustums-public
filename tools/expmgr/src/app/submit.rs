@@ -1,5 +1,6 @@
-//! Code from elsewhere for a new experiment: a git bundle that a client sent (`expmgr new --here`). It is checked
-//! and stored here, before the experiment exists; `create` then starts from its commit and keeps it under `refs/expmgr/<id>` for as long as the experiment exists.
+//! Code from elsewhere for a new experiment: a git bundle that a client sent (`expmgr new --here`), or a branch that
+//! was pushed to the repository's remote (`--fetch`). It is checked and stored here, before the experiment exists;
+//! `create` then starts from its commit and keeps it under `refs/expmgr/<id>` for as long as the experiment exists.
 //! What is refused or cut short leaves no ref: at most objects that git's next garbage collection removes
 
 use super::*;
@@ -76,5 +77,50 @@ impl App {
         let roots: Vec<String> = roots.lines().map(String::from).collect();
         ensure!(!self.known_commits(&roots).await?.is_empty(), "it is from another repository: they share no commit");
         git::check_self_contained(repo, commit, &env).await
+    }
+
+    /// Fetch the `base_ref` of a request from the repository's remote. No branch, tag or file here changes
+    pub async fn fetch_code(&self, req: &mut CreateRequest) -> Result<()> {
+        self.new_id(req)?;
+        let repo = &self.settings.repo;
+        let name = req.base_ref.clone().unwrap_or_default();
+        let remotes = git::git_ok(repo, &["remote"]).await?;
+        let remotes: Vec<&str> = remotes.lines().collect();
+        let remote = match remotes[..] {
+            [one] => one,
+            [] => bail!("the server's repository has no git remote to fetch from; submit your clone instead (expmgr new --here)"),
+            _ => *remotes.iter().find(|r| **r == "origin").context("the server's repository has several remotes and none is named origin")?,
+        };
+        let commit = if is_commit_id(&name) {
+            name.clone()
+        } else {
+            // Also keeps out options, patterns and refspecs
+            let valid = !name.starts_with('-') && git::git(repo, &["check-ref-format", &format!("refs/heads/{name}")]).await?.ok;
+            ensure!(valid, "{name:?} cannot be fetched: give a branch, a tag or a full commit id");
+            let refs = [format!("refs/heads/{name}"), format!("refs/tags/{name}")];
+            let found = self.ask_remote(&["ls-remote", remote, &refs[0], &refs[1]]).await?;
+            let of = |r: &String| found.lines().filter_map(|l| l.split_once('\t')).find(|(_, n)| n == r).map(|(id, _)| id.to_string());
+            refs.iter().find_map(of).with_context(|| format!("{remote} has no branch or tag {name}: push it first, and give its name there"))?
+        };
+        let quiet = ["--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-gc"];
+        self.ask_remote(&[&["fetch"], &quiet[..], &[remote, &commit]].concat()).await.with_context(|| format!("fetch {name} from {remote}"))?;
+        req.base_ref = Some(git::resolve_commit(repo, &commit).await?);
+        req.brought = true;
+        Ok(())
+    }
+
+    /// A git command that talks to the remote with the server's own configuration: it cannot ask for anything, and ends
+    /// after `fetch_timeout`
+    async fn ask_remote(&self, args: &[&str]) -> Result<String> {
+        let repo = &self.settings.repo;
+        let mut env: git::Env = vec![("GIT_TERMINAL_PROMPT", "0".into()), ("GIT_ASKPASS", String::new()), ("GCM_INTERACTIVE", "never".into())];
+        let own_ssh = ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|k| std::env::var_os(k).is_some());
+        if !own_ssh && !git::git(repo, &["config", "core.sshCommand"]).await?.ok {
+            env.push(("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=30".into()));
+        }
+        let limit = self.settings.fetch_timeout;
+        let out = tokio::time::timeout(limit, run("git", args, repo, &env)).await;
+        let out = out.with_context(|| format!("the git remote did not answer within {} s", limit.as_secs()))??;
+        Ok(out.check(&format!("git {}", args[0]))?.stdout)
     }
 }

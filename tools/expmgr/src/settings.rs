@@ -38,6 +38,8 @@ pub struct Settings {
     pub listing_ttl: std::time::Duration,
     /// The largest code submission (`expmgr new --here`), in bytes
     pub submit_max: u64,
+    /// How long the repository's remote may take to answer (`expmgr new --fetch`)
+    pub fetch_timeout: std::time::Duration,
     /// Re-import running legacy (TensorBoard) runs at this interval
     pub reimport_every: std::time::Duration,
     /// Wrap training processes in `caffeinate -i -s` (macOS), so that the machine does not sleep
@@ -103,6 +105,7 @@ impl Settings {
             stop_grace: [std::time::Duration::from_secs(120), std::time::Duration::from_secs(30)],
             listing_ttl: std::time::Duration::from_secs(60),
             submit_max: 100 << 20,
+            fetch_timeout: std::time::Duration::from_secs(120),
             reimport_every: std::time::Duration::from_secs(300),
             caffeinate: cfg!(target_os = "macos"),
             read_only: false,

@@ -68,12 +68,15 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
     Ok(Json(out))
 }
 
-pub(super) async fn create(State(app): S, Json(req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
+pub(super) async fn create(State(app): S, Json(mut req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
+    if req.fetch {
+        app.fetch_code(&mut req).await?;
+    }
     start_creation(&app, req)
 }
 
 pub(super) fn start_creation(app: &Arc<App>, req: CreateRequest) -> ApiResult<Json<Value>> {
-    // The commit that was submitted
+    // The commit that was fetched or submitted
     let (name, commit) = (req.name.clone(), req.base_ref.clone().filter(|_| req.brought));
     let job = app.create(req)?;
     Ok(Json(json!({"name": name, "job": job, "commit": commit})))

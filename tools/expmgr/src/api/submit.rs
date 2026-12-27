@@ -17,7 +17,7 @@ pub(super) async fn submission_known(State(app): S, Json(b): Json<KnownBody>) ->
 
 #[derive(Deserialize)]
 pub(super) struct SubmitQuery {
-    /// What `POST /experiments` takes, as JSON; `base_ref` does not count
+    /// What `POST /experiments` takes, as JSON; `base_ref` and `fetch` do not count
     request: String,
     /// The commit to start from: the only head of the bundle
     commit: String,
