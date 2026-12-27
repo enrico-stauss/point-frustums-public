@@ -41,8 +41,9 @@ pub(super) async fn job(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<J
     Ok(Json(v))
 }
 
-pub(super) async fn job_cancel(State(app): S, UrlPath(id): UrlPath<i64>) -> ApiResult<Json<Value>> {
-    let status = app.cancel_job(id).await.map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
+pub(super) async fn job_cancel(State(app): S, UrlPath(id): UrlPath<i64>, by: Actor) -> ApiResult<Json<Value>> {
+    let refused = |e: anyhow::Error| if e.is::<Owned>() { e.into() } else { ApiError(StatusCode::CONFLICT, format!("{e:#}")) };
+    let status = app.cancel_job(id, &by).await.map_err(refused)?;
     Ok(Json(json!({ "status": status })))
 }
 

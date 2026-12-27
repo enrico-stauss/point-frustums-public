@@ -33,7 +33,8 @@ fn ledger_path(app: &App, name: &str, file: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) async fn ledger_delete(State(app): S, UrlPath((g, n, file)): UrlPath<(String, String, String)>) -> ApiResult<Json<Value>> {
+pub(super) async fn ledger_delete(State(app): S, UrlPath((g, n, file)): UrlPath<(String, String, String)>, by: Actor) -> ApiResult<Json<Value>> {
+    by.may("delete its ledger", [&app.get(&format!("{g}/{n}"))?])?;
     let path = ledger_path(&app, &format!("{g}/{n}"), &file)?;
     std::fs::remove_file(&path).map_err(anyhow::Error::from)?;
     Ok(Json(json!({"deleted": file})))

@@ -71,12 +71,12 @@ pub(super) struct GroupDeletionBody {
 }
 
 /// Delete the group with the experiments that were listed, in the background → {job}
-pub(super) async fn group_deletion_start(State(app): S, UrlPath(group): UrlPath<String>, Json(b): Json<GroupDeletionBody>) -> ApiResult<Json<Value>> {
-    let job = blocking(move || app.delete_group_job(&group, &b.confirm, b.with_run)).await?;
+pub(super) async fn group_deletion_start(State(app): S, UrlPath(group): UrlPath<String>, by: Actor, Json(b): Json<GroupDeletionBody>) -> ApiResult<Json<Value>> {
+    let job = blocking(move || app.delete_group_job(&group, &b.confirm, b.with_run, &by)).await?;
     Ok(Json(json!({"job": job})))
 }
 
-pub(super) async fn rebase_group(State(app): S, UrlPath(group): UrlPath<String>, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
+pub(super) async fn rebase_group(State(app): S, UrlPath(group): UrlPath<String>, by: Actor, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
     let onto = body.map(|b| b.0).unwrap_or_default().onto;
-    Ok(Json(json!({"job": app.rebase_group_job(&group, onto.as_deref())?})))
+    Ok(Json(json!({"job": app.rebase_group_job(&group, onto.as_deref(), &by)?})))
 }

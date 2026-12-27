@@ -106,6 +106,13 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             return self._api(path)
         super().do_GET()
 
+    def do_DELETE(self):
+        """The guard: the point clouds belong to another user."""
+        url = urllib.parse.urlsplit(self.path)
+        if "/pointclouds" in url.path and "force=1" not in url.query.split("&"):
+            return self._json({"error": "group/lead belongs to alice (you are bob)\nto delete it anyway: --force"}, 423)
+        return self._json({"deleted": 1})
+
     def _json(self, obj, status=200):
         self._bytes(json.dumps(obj).encode(), "application/json", status)
 
@@ -286,6 +293,37 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
     evals = [line[len("eval: ") :] for line in result.stdout.splitlines() if line.startswith("eval: ")]
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(json.loads(evals[-1])) == {"error": None, "tab": "Point clouds", "modes": 4}, result.stdout
+
+
+@pytest.mark.parametrize("button", ["#pc-del", "#pc-del-tag"])
+def test_deleting_anothers_point_clouds_asks_first(web_server, tmp_path, button):
+    """Ensure that the deletion of another user's point clouds ends with a note when it is not forced, not with an uncaught
+    error, and is done when it is."""
+    toast = "return document.querySelector('.toast').textContent;"
+    gone = {"until": "!document.querySelector('.toast')"}
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/pointclouds", "settle": 0},
+        _when("#pc-counts:not(:empty)", "window.confirm = () => true; return 1;"),
+        _when(button, "el.click(); return 1;"),
+        _when("#force-no", "const text = el.closest('dialog').innerText; el.click(); return text;"),
+        _when(".toast", toast),
+        gone,
+        _when(button, "el.click(); return 1;"),
+        _when("#force-yes", "el.click(); return 1;"),
+        _when(".toast", toast),
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(steps), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
+    )
+    # Chrome itself logs each 423, which makes the exit code 1
+    assert "ERROR exception" not in result.stdout, result.stdout + result.stderr
+    evals = [json.loads(line[len("eval: ") :]) for line in result.stdout.splitlines() if line.startswith("eval: ")]
+    assert "belongs to alice" in evals[2] and "Delete it anyway" in evals[2], result.stdout
+    assert evals[3] == "Nothing was changed", result.stdout
+    assert evals[-1] in ("Frame deleted", "1 frames deleted"), result.stdout
 
 
 # Leaves each page for the Code tab (which has no timers and no charts), first with its first round of requests, then with

@@ -68,14 +68,16 @@ pub(super) async fn list(State(app): S, Query(q): Query<ListQuery>) -> ApiResult
     Ok(Json(out))
 }
 
-pub(super) async fn create(State(app): S, Json(mut req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
+pub(super) async fn create(State(app): S, by: Actor, Json(mut req): Json<CreateRequest>) -> ApiResult<Json<Value>> {
     if req.fetch {
         app.fetch_code(&mut req).await?;
     }
-    start_creation(&app, req)
+    start_creation(&app, req, by)
 }
 
-pub(super) fn start_creation(app: &Arc<App>, req: CreateRequest) -> ApiResult<Json<Value>> {
+/// Every new experiment comes through here, and belongs to who asks for it
+pub(super) fn start_creation(app: &Arc<App>, mut req: CreateRequest, by: Actor) -> ApiResult<Json<Value>> {
+    req.owner = by.user;
     // The commit that was fetched or submitted
     let (name, commit) = (req.name.clone(), req.base_ref.clone().filter(|_| req.brought));
     let job = app.create(req)?;
@@ -133,6 +135,8 @@ pub(super) struct PatchBody {
     description: Option<String>,
     archived: Option<bool>,
     options: Option<Value>,
+    /// Hand it over to this user ("": to nobody)
+    owner: Option<String>,
 }
 
 /// A PATCH of `options` changes only the keys it names (a `null` removes one), so a client that knows only some
@@ -149,7 +153,7 @@ fn merge_options(current: &Value, patch: &Value) -> Value {
     Value::Object(merged)
 }
 
-pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
+pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Json(body): Json<PatchBody>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     let e = app.get(&name)?;
     let mut set: Vec<(&str, rusqlite::types::Value)> = vec![];
@@ -171,14 +175,28 @@ pub(super) async fn patch(State(app): S, UrlPath((g, n)): UrlPath<(String, Strin
         crate::app::check_policies(&merged).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
         set.push(("options", merged.to_string().into()));
     }
-    // No move while it is being deleted under its present id
-    let _busy = body.group.is_some().then(|| app.mark_busy(&name)).transpose()?;
-    app.db().update(&name, &set)?;
+    let guarded = body.owner.is_some() || set.iter().any(|(column, _)| *column == "options");
+    // No move while it is being deleted under its present id, no other owner while a guarded change goes on
+    let _busy = (body.group.is_some() || body.owner.is_some()).then(|| app.mark_busy(&name)).transpose()?;
+    let mut answer = json!({"ok": true});
+    if let Some(owner) = body.owner {
+        let owner = if owner.is_empty() { None } else { Some(crate::users::user_name(&owner)?) };
+        answer["owner"] = json!(owner);
+        set.push(("owner", owner.into()));
+    }
+    {
+        let db = app.db();
+        if guarded {
+            by.may("change it", [&db.must_get(&name)?])?;
+        }
+        db.update(&name, &set)?;
+    }
     let mut id = name.clone();
     if let Some(group) = body.group {
         id = app.db().regroup_imported(&name, &group)?;
     }
-    Ok(Json(json!({"ok": true, "id": id})))
+    answer["id"] = json!(id);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -186,9 +204,9 @@ pub(super) struct DeleteQuery {
     run: Option<u8>,
 }
 
-pub(super) async fn delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
+pub(super) async fn delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    app.delete(&name, q.run == Some(1)).await?;
+    app.delete(&name, q.run == Some(1), &by).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -198,9 +216,9 @@ pub(super) async fn get_config(State(app): S, UrlPath((g, n)): UrlPath<(String, 
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
 
-pub(super) async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: String) -> ApiResult<Json<Value>> {
+pub(super) async fn put_config(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, body: String) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    let status = app.write_config(&name, &body)?;
+    let status = app.write_config(&name, &body, &by)?;
     Ok(Json(json!({"ok": true, "status": status.as_str()})))
 }
 
@@ -297,19 +315,19 @@ pub(super) struct ResumeQuery {
     on: Option<String>,
 }
 
-pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<ResumeQuery>) -> ApiResult<Json<Value>> {
+pub(super) async fn resume(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Query(q): Query<ResumeQuery>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    Ok(Json(json!({"checkpoint": app.resume(&name, q.on.as_deref()).await?})))
+    Ok(Json(json!({"checkpoint": app.resume(&name, q.on.as_deref(), &by).await?})))
 }
 
-pub(super) async fn restart(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+pub(super) async fn restart(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    Ok(Json(json!({"old_run": app.restart(&name)?})))
+    Ok(Json(json!({"old_run": app.restart(&name, &by)?})))
 }
 
-pub(super) async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
+pub(super) async fn stop(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
-    Ok(Json(json!({"result": app.stop(&name)?})))
+    Ok(Json(json!({"result": app.stop(&name, &by)?})))
 }
 
 #[derive(Deserialize, Default)]
@@ -318,10 +336,10 @@ pub(super) struct RebaseBody {
     pub(super) onto: Option<String>,
 }
 
-pub(super) async fn rebase(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
+pub(super) async fn rebase(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, body: Option<Json<RebaseBody>>) -> ApiResult<Json<Value>> {
     let name = format!("{g}/{n}");
     let onto = body.map(|b| b.0).unwrap_or_default().onto;
-    Ok(Json(json!({"job": app.rebase_job(&name, onto.as_deref())?})))
+    Ok(Json(json!({"job": app.rebase_job(&name, onto.as_deref(), &by)?})))
 }
 
 pub(super) async fn diff(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {

@@ -24,9 +24,35 @@ export async function api(path, opts = {}) {
   if (opts.raw) { if (!res.ok) throw new Error(res.status + ""); return res; }
   const type = res.headers.get("content-type") || "";
   const body = type.includes("json") ? await res.json() : await res.text();
+  // The guard: it belongs to another user. The server decides this, so every action asks, also one from a stale page
+  if (res.status === 423) {
+    if (!(await askForce(body.error))) throw new Error(KEPT);
+    return api(`${path}${path.includes("?") ? "&" : "?"}force=1`, opts);
+  }
   if (!res.ok) throw new Error(body && body.error ? body.error : res.status + " " + body);
   return body;
 }
+
+/* What an action ends with that was not forced after all */
+export const KEPT = "Nothing was changed";
+/* Whether to do it although it is somebody else's. `error`: whose it is, then "to <do it> anyway: <how in the CLI>" */
+function askForce(error) {
+  const [whose, how = ""] = error.split("\n");
+  const act = how.match(/^to (.+) anyway/)?.[1] || "do it";
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.innerHTML = `<div class="dlg-head"><b>Not your experiment</b></div><div class="dlg-body" style="overflow-wrap:anywhere">${esc(whose)}.</div>
+      <div class="dlg-foot"><button id="force-no" title="Change nothing">Cancel</button><button id="force-yes" class="danger solid" title="The owner is not asked">${esc(act[0].toUpperCase() + act.slice(1))} anyway</button></div>`;
+    document.body.append(d);
+    let force = false;
+    $("#force-no", d).onclick = () => d.close();
+    $("#force-yes", d).onclick = () => { force = true; d.close(); };
+    d.addEventListener("close", () => { d.remove(); resolve(force); });
+    d.showModal();
+  });
+}
+/* The owner of an experiment (nothing if it has none) */
+export const ownerTag = (e) => (e.owner ? `<span class="tag owner" title="Belongs to ${esc(e.owner)}">${esc(e.owner)}</span>` : "");
 
 export function toast(msg, ms = 3500) {
   const t = document.createElement("div");

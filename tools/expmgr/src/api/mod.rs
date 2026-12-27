@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, CreateRequest};
 use crate::db::{Experiment, Status};
+use crate::users::{Actor, Owned};
 use crate::{environment, git, metrics, procs};
 
 mod assets;
@@ -59,7 +60,12 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let msg = format!("{e:#}");
-        let code = if msg.starts_with("no experiment named") { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        let code = match msg.starts_with("no experiment named") {
+            true => StatusCode::NOT_FOUND,
+            // The guard, and nothing else: the web UI asks whether to force it, then sends the request again
+            false if e.is::<Owned>() => StatusCode::LOCKED,
+            false => StatusCode::BAD_REQUEST,
+        };
         ApiError(code, msg)
     }
 }

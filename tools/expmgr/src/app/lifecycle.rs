@@ -413,10 +413,11 @@ impl App {
         Ok(())
     }
 
-    pub fn stop(self: &Arc<Self>, name: &str) -> Result<String> {
+    pub fn stop(self: &Arc<Self>, name: &str, by: &Actor) -> Result<String> {
         let (msg, wake) = {
             let db = self.db();
             let e = db.must_get(name)?;
+            by.may("stop it", [&e])?;
             match e.status {
                 Status::Queued => {
                     let mut options = e.options.clone();
@@ -471,12 +472,13 @@ impl App {
     /// Start an interrupted, failed or stopped training over: its run directory is kept under a new name next to it
     /// (`run.<status>-<time>`), and the experiment is a draft again, with the same branch and code, so that its config
     /// can be changed before it is queued. Returns where the old run went (None: it had no run directory yet)
-    pub fn restart(&self, name: &str) -> Result<Option<String>> {
+    pub fn restart(&self, name: &str, by: &Actor) -> Result<Option<String>> {
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be restarted in status {} (only an interrupted, failed or stopped one)", e.status.as_str());
         }
+        by.may("restart it", [&e])?;
         let run_dir = e.run_path()?;
         let kept = if run_dir.exists() {
             let mut target = run_dir.with_file_name(format!("run.{}-{}", e.status.as_str(), now() as u64));
@@ -519,12 +521,13 @@ impl App {
     /// gets it as the adapter says (lightning-cli: EXPMGR_RESUME, continued in the same log directory by expmgr.launch).
     /// Returns the checkpoint. `on` another executor than the run's (this machine: `local`) resumes there from the
     /// newest checkpoint pulled into the run directory, e.g. when its host is gone
-    pub async fn resume(&self, name: &str, on: Option<&str>) -> Result<String> {
+    pub async fn resume(&self, name: &str, on: Option<&str>, by: &Actor) -> Result<String> {
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
         if e.kind != "managed" || !matches!(e.status, Status::Interrupted | Status::Failed | Status::Stopped) {
             bail!("{name} cannot be resumed in status {}", e.status.as_str());
         }
+        by.may("resume it", [&e])?;
         let adapter = self.adapter_of(&e)?;
         let moved = on.filter(|o| *o != e.executor);
         if let Some(o) = moved {

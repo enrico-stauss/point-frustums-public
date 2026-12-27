@@ -15,6 +15,7 @@ use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalE
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
+use crate::users::Actor;
 use crate::{git, metrics};
 
 
