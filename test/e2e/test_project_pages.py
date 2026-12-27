@@ -174,3 +174,21 @@ def test_the_duel_compares_ledgers_of_one_matching_rule(web_server, tmp_path):
     found = [meta.split("found = matched by ")[1].split(" at the run's")[0] for _, meta in seen]
     assert found == ["centre distance < 2 m"] * 2 + ["<b>IoU</b> ≥ 0.5", "centres < 2 m", "<b>IoU</b> ≥ 0.5",
                      "centres < 2 m", "iou_3d (car = 0.7, bus = 0.5)"]  # fmt: skip
+
+
+def test_the_queue_says_the_rule_between_its_users(web_server, tmp_path):
+    """Ensure that the queue names the rule that is on (`serve --queue-policy`), and only if several users wait."""
+
+    def hint(policy: str, *owners: str) -> str:
+        web_server.answers = answers([])
+        web_server.answers["/api/system"]["queue_policy"] = policy
+        queued = {"kind": "managed", "status": "queued", "metrics_db": False}
+        web_server.answers["/api/experiments"] = [
+            RUN | queued | {"name": f"g/{i}", "queue_pos": i, "owner": owner} for i, owner in enumerate(owners)
+        ]
+        return read(web_server, tmp_path, ("", "#queue li", "document.querySelector('.hint').innerText"))[0]
+
+    assert "least training time lately" in hint("time", "alice", "bob")
+    assert "fewest active trainings" in hint("turns", "alice", "bob")
+    others = hint("fifo", "alice", "bob") + hint("time", "bob", "bob")
+    assert "next is" not in others.lower()
