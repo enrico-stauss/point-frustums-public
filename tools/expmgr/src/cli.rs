@@ -317,6 +317,12 @@ pub enum ClientCommand {
         #[arg(long)]
         tag: String,
     },
+    /// Delete the artifacts of a media type of an experiment's run
+    ArtifactsDelete {
+        name: String,
+        #[arg(long)]
+        media_type: String,
+    },
     /// Set (or with --clear unset) the baseline of the experiment's group
     Baseline {
         id: String,
@@ -784,6 +790,9 @@ impl ClientCommand {
                 let id = r["job"].as_i64().context("no job")?;
                 if wait { print(&c.wait_job(id)?) } else { print(&r) }
             }
+            ClientCommand::ArtifactsDelete { name, media_type } => {
+                print(&c.send("DELETE", &format!("/api/experiments/{}/artifacts?media_type={}", id_path(&name), enc(&media_type)), None)?)
+            }
             ClientCommand::PointcloudsDelete { name, tag } => {
                 print(&c.send("DELETE", &format!("/api/experiments/{}/pointclouds?tag={}", id_path(&name), enc(&tag)), None)?)
             }
@@ -889,7 +898,7 @@ mod tests {
             "new", "new --fetch", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
-            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
+            "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "artifacts-delete", "devices", "revoke", "pull", "place",
             "host add", "host set", "host check", "host rm", "host ls", "host start", "host stop",
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
