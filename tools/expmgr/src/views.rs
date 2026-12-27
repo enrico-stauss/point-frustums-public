@@ -23,6 +23,10 @@ pub const CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'un
 /// What the page and the view say to each other, the view's side
 const CLIENT: &str = include_str!("../web/viewclient.js");
 
+/// All that a coding agent needs to write a view and what logs its data (`expmgr view-spec`), with the example of
+/// view-spec/ in it
+pub const SPEC: &str = include_str!("../view-spec/SKILL.md");
+
 /// `<project>/<name>@v<version>`: MEDIA_TYPE of python/expmgr/artifacts.py
 const MEDIA_TYPE: &str = "[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}@v[1-9][0-9]{0,3}";
 const ID: &str = "[a-z0-9][a-z0-9_-]{0,63}";
@@ -117,6 +121,8 @@ fn full_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
 
     const GOOD: &str = r#"{"id": "v", "title": "V", "media_types": ["toy/table@v1"], "entry": "view.js"}"#;
@@ -201,6 +207,57 @@ mod tests {
             assert!(page.ends_with(&format!("{CLIENT}</script>\n{rest}")), "{page}");
         }
         assert!(!CLIENT.contains("</script"));
+    }
+
+    /// Who writes a view with the spec reads no code: its example is the one that test/e2e/test_views.py runs, and its
+    /// calls, keys and numbers are those of the code
+    #[test]
+    fn the_spec_says_what_the_code_does() {
+        let [spec, readme, producer, manifest, view] = [
+            SPEC,
+            include_str!("../README.md"),
+            include_str!("../view-spec/heatmap.py"),
+            include_str!("../view-spec/heatmap/manifest.json"),
+            include_str!("../view-spec/heatmap/index.html"),
+        ]
+        .map(|text| text.replace("\r\n", "\n"));
+        for (language, file) in [("python", producer), ("json", manifest.clone()), ("html", view)] {
+            assert!(spec.contains(&format!("\n```{language}\n{file}```\n")), "view-spec/SKILL.md shows another {language} file than view-spec/ has");
+        }
+        let front: BTreeMap<String, String> = serde_yaml::from_str(spec.split("---\n").nth(1).unwrap()).unwrap();
+        assert!(front.keys().eq(["description", "name"]));
+
+        // As the README says it, with every call that a view has
+        let table = |text: &str| text.split("\n| Call |").nth(1).unwrap().split("\n\n").next().unwrap().to_string();
+        assert_eq!(table(&spec), table(&readme));
+        let calls = CLIENT.split("Object.freeze({").nth(1).unwrap().lines().filter_map(|l| Some(l.trim().split_once(": (")?.0));
+        assert!(calls.eq(table(&spec).lines().filter_map(|l| Some(l.strip_prefix("| `")?.split_once('(')?.0))));
+        // The example has every key of a manifest
+        let unknown = serde_json::from_str::<Manifest>(r#"{"": 0}"#).err().unwrap().to_string();
+        let keys: BTreeSet<&str> = unknown.split_once("expected one of").unwrap().1.split('`').skip(1).step_by(2).collect();
+        assert!(keys.into_iter().eq(serde_json::from_str::<BTreeMap<String, Value>>(&manifest).unwrap().keys()));
+        let job = spec.split("```toml\n").nth(1).unwrap().split("```").next().unwrap();
+        let project = crate::manifest::Manifest::parse(&format!("[train]\nmodule = \"m\"\nbase_config = \"c\"\n{job}")).unwrap();
+        assert!(project.producer("my-project/heatmap@v1").is_some_and(|j| j.kind == "heatmap.make"));
+
+        let number = |text: &str, before: &str| -> u64 {
+            let digits: String = text.split_once(before).expect(before).1.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().expect(before)
+        };
+        let limits = include_str!("../python/expmgr/artifacts.py");
+        let words = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+        for fact in [
+            format!("{} MB per artifact, {} MB per run", number(limits, "(\"ARTIFACT\", "), number(limits, "(\"ARTIFACTS\", ")),
+            format!("up to {} characters", number(limits, "KEY_CHARS = ")),
+            format!("up to {} bytes", number(limits, "META_BYTES = ")),
+            format!("at most {};", number(include_str!("artifacts.rs"), "LIST_MAX: usize = ")),
+            format!("up to {} MB", ENTRY_BYTES >> 20),
+            format!("after {} s without a request", number(include_str!("../web/js/views.js"), "READY_MS = ") / 1000),
+            format!("up to {} more", number(include_str!("../web/js/metrics.js"), "COMPARE_MAX = ")),
+            format!("`window.expmgr` (version {})", number(CLIENT, "version: ")),
+        ] {
+            assert!(words.contains(&fact), "view-spec/SKILL.md does not say: {fact}");
+        }
     }
 
     #[test]
