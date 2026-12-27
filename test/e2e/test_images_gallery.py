@@ -295,6 +295,8 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
 LEAVE = """(async () => {
   const CODE = '#/exp/group/lead/code';
   const timers = new Set(), charts = new Set(), views = new Set(), wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  // The UI has started (window.expmgr is its last line): the timer of its header is no page's
+  while (!window.expmgr || !document.querySelector('.tabs a.active')) await wait(20);
   const { fetch, setInterval, clearInterval, addEventListener, removeEventListener } = window;
   let round = 0, leaveAt = 0, asking = false, pending = 0, last = 0;
   window.fetch = async (...args) => {
@@ -352,7 +354,7 @@ def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
     steps = [
         {"device": "desktop"},
-        {"goto": f"{web_server}/index.html#/exp/group/lead/code", "settle": 2},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/code", "settle": 0},
         {"eval": LEAVE.replace("PAGES", json.dumps(PAGES))},
     ]
     path = tmp_path / "script.json"
