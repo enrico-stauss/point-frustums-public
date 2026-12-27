@@ -100,14 +100,25 @@ pub(super) async fn auth(State(app): S, mut request: Request, next: Next) -> Res
     next.run(request).await
 }
 
-/// Who asks, for the routes the guard covers: the session's user, and `?force=1`
-impl<T: Sync> axum::extract::FromRequestParts<T> for Actor {
+/// Whether this session is an admin's (`serve --admin`): by its user, or by the CLI key, whose holder owns the server
+fn is_admin(settings: &Settings, session: &Session) -> bool {
+    let named = session.user.as_ref().is_some_and(|user| settings.admins.contains(user));
+    !settings.admins.is_empty() && (named || session.kind == "cli")
+}
+
+/// Who asks, for the routes the guard covers: the session's user, `?force=1`, and whether that is theirs to use
+impl axum::extract::FromRequestParts<Arc<App>> for Actor {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &T) -> Result<Self, Self::Rejection> {
-        let user = parts.extensions.get::<Session>().and_then(|s| s.user.clone());
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
+        let session = parts.extensions.get::<Session>(); // none only without `Settings::auth`
+        let user = session.and_then(|s| s.user.clone());
         let force = parts.uri.query().is_some_and(|q| q.split('&').any(|p| p == "force=1"));
-        Ok(Self { user, force })
+        let ask_admins = match session {
+            Some(s) if !is_admin(&app.settings, s) => app.settings.admins.clone(),
+            _ => vec![],
+        };
+        Ok(Self { user, force, ask_admins })
     }
 }
 
@@ -252,6 +263,7 @@ pub(super) async fn pair(State(app): S, Extension(peer): Extension<Peer>, body: 
 }
 
 pub(super) async fn sessions(State(app): S, Extension(peer): Extension<Peer>, current: Option<Extension<Session>>) -> Json<Value> {
+    let admin = current.as_ref().is_some_and(|c| is_admin(&app.settings, c));
     let (current, user) = current.map(|c| (c.0.id, c.0.user)).unzip();
     let list: Vec<Value> = app
         .auth
@@ -263,7 +275,7 @@ pub(super) async fn sessions(State(app): S, Extension(peer): Extension<Peer>, cu
             v
         })
         .collect();
-    Json(json!({"sessions": list, "user": user.flatten(), "allow": app.settings.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "bind": app.settings.bind, "can_pair": peer.local}))
+    Json(json!({"sessions": list, "user": user.flatten(), "admin": admin, "allow": app.settings.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "bind": app.settings.bind, "can_pair": peer.local}))
 }
 
 pub(super) async fn revoke(State(app): S, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {

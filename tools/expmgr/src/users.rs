@@ -1,6 +1,7 @@
 //! Who somebody is on a server that several people share: a name, given on the server's side when a device is paired
 //! (auth.rs) or by a trusted proxy (api/access.rs). A name is no permission: whoever has a session may do everything.
-//! The guard keeps people from ending or changing each other's experiments by accident, and gives way when forced
+//! The guard keeps people from ending or changing each other's experiments by accident, and gives way when forced: by
+//! everybody, or where the server has admins (`serve --admin`) by them alone. Neither is isolation
 
 use anyhow::{Result, ensure};
 
@@ -24,11 +25,13 @@ pub fn user_name(text: &str) -> Result<String> {
 pub struct Actor {
     pub user: Option<String>,
     pub force: bool,
+    /// Whom to ask instead: the server's admins, for everybody who is not one and so cannot force. Empty: forcing helps
+    pub ask_admins: Vec<String>,
 }
 
 impl Actor {
     /// The server itself: the guard is for people
-    pub const SERVER: Self = Self { user: None, force: true };
+    pub const SERVER: Self = Self { user: None, force: true, ask_admins: Vec::new() };
 
     /// The guard: refuse to `act` (such as "stop") on experiments of others, naming all their owners. Each change it
     /// covers asks this itself, under the lock (the database's, a busy mark) under which it then happens. An experiment
@@ -36,21 +39,29 @@ impl Actor {
     pub fn may<'a>(&self, act: &str, experiments: impl IntoIterator<Item = &'a Experiment>) -> Result<()> {
         let others = experiments.into_iter().filter(|e| e.owner != self.user);
         let owned: Vec<String> = others.filter_map(|e| Some(format!("{} belongs to {}", e.name, e.owner.as_ref()?))).collect();
-        if self.force || owned.is_empty() {
+        let forcible = self.ask_admins.is_empty();
+        if owned.is_empty() || (forcible && self.force) {
             return Ok(());
         }
         let you = self.user.as_ref().map_or("your login has no user name".into(), |u| format!("you are {u}"));
-        Err(Owned(format!("{} ({you})\nto {act} anyway: --force (in the API ?force=1)", owned.join(", "))).into())
+        let how = match forcible {
+            true => format!("\nto {act} anyway: --force (in the API ?force=1)"),
+            false => format!(": only the owner or an admin ({}) can {act}", self.ask_admins.join(", ")),
+        };
+        Err(Owned { reason: format!("{} ({you}){how}", owned.join(", ")), forcible }.into())
     }
 }
 
-/// Refused by the guard: the first line says whose it is, the second how to go on
+/// Refused by the guard. If who asked can force it, the first line says whose it is and the second how
 #[derive(Debug)]
-pub struct Owned(String);
+pub struct Owned {
+    reason: String,
+    pub forcible: bool,
+}
 
 impl std::fmt::Display for Owned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 

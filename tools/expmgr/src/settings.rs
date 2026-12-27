@@ -25,6 +25,8 @@ pub struct Settings {
     pub auth: bool,
     /// The user of this machine's CLI key (users.rs)
     pub user: Option<String>,
+    /// Who alone may force something on another user's experiment, besides the CLI key (empty: everybody)
+    pub admins: Vec<String>,
     /// The header in which a reverse proxy names the user it logged in, e.g. Tailscale-User-Login (None: no such login)
     pub user_header: Option<axum::http::HeaderName>,
     /// Where that header counts from: whoever else reaches the port could send it
@@ -107,6 +109,7 @@ impl Settings {
             block_on_external: true,
             auth: true,
             user: None,
+            admins: vec![],
             user_header: None,
             trusted_proxies: ["127.0.0.0/8", "::1"].map(|n| n.parse().expect("a network")).to_vec(),
             queue_policy: Default::default(),

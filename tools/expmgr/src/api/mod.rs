@@ -60,11 +60,12 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let msg = format!("{e:#}");
-        let code = match msg.starts_with("no experiment named") {
-            true => StatusCode::NOT_FOUND,
+        let code = match e.downcast_ref::<Owned>() {
             // The guard, and nothing else: the web UI asks whether to force it, then sends the request again
-            false if e.is::<Owned>() => StatusCode::LOCKED,
-            false => StatusCode::BAD_REQUEST,
+            Some(owned) if owned.forcible => StatusCode::LOCKED,
+            Some(_) => StatusCode::FORBIDDEN,
+            None if msg.starts_with("no experiment named") => StatusCode::NOT_FOUND,
+            None => StatusCode::BAD_REQUEST,
         };
         ApiError(code, msg)
     }
