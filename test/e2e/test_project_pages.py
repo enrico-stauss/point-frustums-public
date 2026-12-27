@@ -5,7 +5,6 @@ driven in headless Chrome (tools/expmgr/dev/browser.py). Skipped without Chrome.
 """
 
 import functools
-import http.server
 import json
 import subprocess
 import sys
@@ -13,7 +12,7 @@ import threading
 
 import pytest
 
-from .test_images_gallery import BROWSER, WEB, _chrome, _Handler, _when
+from .test_images_gallery import BROWSER, WEB, _chrome, _Handler, _Server, _when
 
 RUN = {"id": 1, "name": "g/a", "group": "g", "kind": "managed", "status": "finished", "metrics_db": True, "progress": {}}  # fmt: skip
 TAGS = ["Score/AP/cat", "Score/AP/dog", "Score/Err/cat", "Score/all/val", "Loss/a/train", "Loss/a/val", "Hits/L 0",
@@ -88,7 +87,7 @@ class _Answers(_Handler):
 def web_server():
     if _chrome() is None:
         pytest.skip("needs Chrome")
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Answers, directory=WEB))
+    httpd = _Server(("127.0.0.1", 0), functools.partial(_Answers, directory=WEB))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         yield httpd
