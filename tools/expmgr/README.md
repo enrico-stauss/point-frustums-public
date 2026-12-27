@@ -531,12 +531,42 @@ expmgr new GROUP/NAME --fetch BRANCH --wait              # a branch, tag or full
 For a handful of people who trust each other. As long as no device names a user, a server behaves as if this section did
 not exist.
 
-**People.** `expmgr pair --user alice@lab.example.org` on the server's machine (or the field next to System → Pair a
-device) makes a code whose session belongs to that user, one code per browser and per CLI. A name is letters, digits
-and `. _ + - @`, in lower case. It comes from the server's side only; a device cannot name itself or change its name.
-Devices from before have none until they are paired again. `expmgr serve --user NAME` names the user of the CLI key,
-for a server on somebody's own machine. A script gets a session of its own: log it in once, then give it the secret
-from `logins.json` as `EXPMGR_TOKEN` (sent as `Authorization: Bearer`).
+**The trust boundary: whoever is paired can run code as the account the server runs as, and so read every run, use its
+SSH keys and its git login, and change the server itself.** Names, owners and the guard below prevent accidents, not
+intent. Pair only people to whom you would give a shell on that account.
+
+1. **An account of its own**, e.g. `expmgr`, not somebody's: everything the account can read, every experiment can.
+   It needs a clone of the repository (the state is in its `training_logs/`; `--state` and `--experiments` put it
+   elsewhere), read access to the git remote for `--fetch` (a deploy key), and, for trainings on hosts, its own key and
+   the hosts' entries in its `~/.ssh/config`. Nobody is there to answer a prompt: `sudo -u expmgr -H ssh ALIAS true` has
+   to work.
+2. **A start at boot** by the operating system: a systemd service, a LaunchDaemon with `UserName` (macOS), a task "at
+   startup" (Windows). Under systemd `KillMode=process` is needed, or a restart of the server ends the trainings too.
+   After a reboot the queue waits for you if trainings were lost (see Crash, reboot and resume).
+   ```ini
+   # /etc/systemd/system/expmgr.service
+   [Unit]
+   Wants=network-online.target
+   After=network-online.target
+   [Service]
+   User=expmgr
+   WorkingDirectory=/srv/expmgr/repo
+   ExecStart=/srv/expmgr/bin/expmgr serve --bind 0.0.0.0:8770 --allow 10.0.0.0/24
+   KillMode=process
+   Restart=on-failure
+   [Install]
+   WantedBy=multi-user.target
+   ```
+3. **A VPN or HTTPS**, since plain HTTP shows every session to the network (see From another machine): bind to the VPN's
+   address and `--allow` its network, or leave `--bind` on loopback, put an HTTPS proxy on the same machine and name its
+   address with `--public-url`. The proxy has to send `X-Forwarded-For` (nginx: `proxy_set_header`): else its requests
+   look like this machine's own, which may pair devices and use the CLI key.
+4. **People.** `expmgr pair --user alice@lab.example.org` on the server's machine (or the field next to System → Pair a
+   device) makes a code whose session belongs to that user, one code per browser and per CLI. A name is letters, digits
+   and `. _ + - @`, in lower case. It comes from the server's side only; a device cannot name itself or change its name.
+   Devices from before have none until they are paired again. `expmgr serve --user NAME` names the user of the CLI key,
+   for a server on somebody's own machine. A script gets a session of its own: log it in once, then give it the secret
+   from `logins.json` as `EXPMGR_TOKEN` (sent as `Authorization: Bearer`).
 
 **Owners and the guard.** An experiment belongs to the user who created it, however it was created, and stays theirs until
 `expmgr edit NAME --owner USER` (or Hand over on its page) gives it away; `--owner ""` makes it everybody's. What
