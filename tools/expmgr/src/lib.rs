@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod api;
 pub mod app;
+pub mod artifacts;
 pub mod auth;
 pub mod charts;
 pub mod cli;

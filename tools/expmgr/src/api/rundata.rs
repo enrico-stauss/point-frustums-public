@@ -4,12 +4,12 @@ use super::*;
 use crate::elapsed::Clock;
 
 /// The metrics store of an experiment, None if it has none yet
-fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
+pub(super) fn store_if_any(app: &App, name: &str) -> anyhow::Result<Option<rusqlite::Connection>> {
     let e = app.get(name)?;
     e.metrics_db.as_deref().map(Path::new).filter(|p| p.exists()).map(metrics::open_known).transpose()
 }
 
-fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
+pub(super) fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connection> {
     store_if_any(app, name)?.ok_or_else(|| anyhow::anyhow!("no metrics yet"))
 }
 
