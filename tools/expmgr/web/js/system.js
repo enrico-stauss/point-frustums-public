@@ -13,6 +13,7 @@ export async function systemPage(main) {
     const globalKinds = (s.project.jobs || []).filter((k) => k.scope === "global");
     if ($("#pairing")?.childElementCount) return; // keep a shown pairing code
     const root = $("#sys");
+    const users = sess.sessions.some((d) => d.user);
     root.innerHTML = `
       <div class="grid2 section">
         <div class="card"><h3>Scheduler</h3><dl class="kv">
@@ -26,10 +27,12 @@ export async function systemPage(main) {
           ${s.external_processes.length ? s.external_processes.map((p) => `<div class="small" style="margin-bottom:4px; overflow-wrap:anywhere"><span class="tag">${esc(p.kind)}</span> <b class="mono">${p.pid}</b> <span class="mono faint">${esc(p.command.slice(0, 220))}</span></div>`).join("") : `<div class="empty">None.</div>`}
           <div class="small faint" style="margin-top:6px">While any of these run, queued experiments wait (unless marked to ignore them).</div>
           ${s.legacy_running.length ? `<div class="small" style="margin-top:8px">Shown as: ${s.legacy_running.map((n) => `<a href="#/exp/${ep(n)}">${esc(n)}</a>`).join(", ")} (re-imported every 5 min)</div>` : ""}</div></div>
-      <div class="card section"><div class="row"><h3 class="grow">Devices</h3>${sess.can_pair ? `<button title="Show a one-time code to log in another device" id="pair">Pair a device</button>` : ""}</div>
+      <div class="card section"><div class="row"><h3 class="grow">Devices${sess.user ? ` <span class="small faint" style="text-transform:none; letter-spacing:0">you are ${esc(sess.user)}${sess.sessions.some((d) => d.current) ? "" : ", says the proxy"}</span>` : ""}</h3>${sess.can_pair ? `<div style="display:flex; gap:8px; min-width:0">
+          <input id="pair-user" placeholder="user (optional)" aria-label="User of the device" title="On a server for several people: whose device it is, a name or an e-mail address" autocapitalize="off" autocomplete="off" spellcheck="false" style="width:180px; min-width:0">
+          <button title="Show a one-time code to log in another device" id="pair">Pair a device</button></div>` : ""}</div>
         <div id="pairing"></div>
-        <div class="table-wrap"><table><thead><tr><th>Device</th><th>Paired</th><th>Last used</th><th>From</th><th></th></tr></thead><tbody>
-        ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td><td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
+        <div class="table-wrap"><table><thead><tr><th>Device</th>${users ? "<th>User</th>" : ""}<th>Paired</th><th>Last used</th><th>From</th><th></th></tr></thead><tbody>
+        ${sess.sessions.map((d) => `<tr><td>${esc(d.label)}${d.current ? ` <span class="tag">this one</span>` : ""}</td>${users ? `<td>${esc(d.user || "–")}</td>` : ""}<td class="small">${clock(d.created)}</td><td class="small">${clock(d.last_seen)}</td>
           <td class="small mono">${esc(d.last_ip || (d.kind === "cli" ? "this machine" : "–"))}</td><td>${d.kind === "device" ? `<button class="icon" data-revoke="${esc(d.id)}">${d.current ? "Log out" : "Revoke"}</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
         <div class="small faint" style="margin-top:6px">Other devices may connect from: ${sess.allow.length ? sess.allow.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ") : "none (the server listens on this machine only)"}. A session ends 90 days after its last use.</div></div>
       ${globalKinds.length ? `<div class="card section"><h3>Jobs of the project</h3><div class="row">${globalKinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}${k.slot ? ` (slot ${esc(k.slot)})` : ""}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
@@ -53,11 +56,11 @@ export async function systemPage(main) {
     }));
     if ($("#pair")) $("#pair").onclick = async () => {
       let p;
-      try { p = await api("/pair", { method: "POST", json: {} }); } catch (e) { toast(e.message || String(e)); return; }
+      try { p = await api("/pair", { method: "POST", json: { user: $("#pair-user").value.trim() } }); } catch (e) { toast(e.message || String(e)); return; }
       const box = $("#pairing");
       box.innerHTML = `<div class="pairing">
         <div class="qr">${p.qr_svg.replace(/^<\?xml[^>]*>/, "")}</div>
-        <div><div class="small muted">Scan with the phone's camera, or open the link, or enter the code on its login page. One device, valid for 10 minutes.</div>
+        <div>${p.user ? `<div>For <b>${esc(p.user)}</b></div>` : ""}<div class="small muted">Scan with the phone's camera, or open the link, or enter the code on its login page. One device, valid for 10 minutes.</div>
           <div class="mono" style="font-size:22px; letter-spacing:.08em; margin:8px 0">${esc(p.code)}</div>
           ${p.urls.map((u) => `<div class="small"><span class="faint">${esc(u.kind)}:</span> <span class="mono" style="overflow-wrap:anywhere">${esc(u.url)}</span></div>`).join("")}
           <button title="Hide the code" id="pair-done" style="margin-top:8px">Done</button></div></div>`;
@@ -69,7 +72,7 @@ export async function systemPage(main) {
   $("#import").onclick = async () => { await api("/import", { method: "POST", json: {} }); toast("Import started (takes ~15 s per run)"); setTimeout(draw, 1500); };
   await draw();
   if (left()) return;
-  every(8000, draw);
+  every(8000, () => { if (!$("#pair-user")?.value && document.activeElement?.id !== "pair-user") draw(); });
   storageViews($("#disk"), $("#storage"), left);
 }
 

@@ -23,6 +23,12 @@ pub struct Settings {
     pub block_on_external: bool,
     /// Require a session (paired device) or the CLI key for every API request (the default)
     pub auth: bool,
+    /// The user of this machine's CLI key (users.rs)
+    pub user: Option<String>,
+    /// The header in which a reverse proxy names the user it logged in, e.g. Tailscale-User-Login (None: no such login)
+    pub user_header: Option<axum::http::HeaderName>,
+    /// Where that header counts from: whoever else reaches the port could send it
+    pub trusted_proxies: Vec<crate::auth::Net>,
     /// The address the server listens on (for the links `expmgr pair` prints)
     pub bind: String,
     /// Other machines may connect only from these networks (loopback always may)
@@ -98,6 +104,9 @@ impl Settings {
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
+            user: None,
+            user_header: None,
+            trusted_proxies: ["127.0.0.0/8", "::1"].map(|n| n.parse().expect("a network")).to_vec(),
             bind: "127.0.0.1:8770".into(),
             allow: vec![],
             public_url: None,

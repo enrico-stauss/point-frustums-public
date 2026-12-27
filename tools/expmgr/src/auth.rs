@@ -9,6 +9,8 @@
 //! - The server stores only SHA-256 hashes of session secrets, CLI key and pairing codes (secrets are 256 bit random,
 //!   so a plain hash is enough; there is nothing to guess or to crack).
 //! - Requests from other machines are only answered if they come from an allowed network (`serve --allow`).
+//! - A session may belong to a **user** (users.rs): the name is bound to the pairing code on this machine (`expmgr pair
+//!   --user`), or to the CLI key by `serve --user`. No request names its own user.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -52,11 +54,21 @@ pub struct Session {
     pub created: f64,
     pub last_seen: f64,
     pub last_ip: Option<String>,
+    /// Whose it is; None: made without a name, or before there were users
+    pub user: Option<String>,
+}
+
+impl Session {
+    /// Of a request that a reverse proxy logged in: kept nowhere, the proxy says it anew each time
+    pub fn of_proxy() -> Self {
+        Self { id: String::new(), kind: "proxy".into(), label: String::new(), created: now(), last_seen: now(), last_ip: None, user: None }
+    }
 }
 
 struct Pairing {
     hash: String,
     label: String,
+    user: Option<String>,
     expires: f64,
 }
 
@@ -123,9 +135,13 @@ impl Auth {
         let conn = Connection::open(db_path).with_context(|| format!("open {db_path:?}"))?;
         conn.pragma_update(None, "busy_timeout", 10000)?;
         conn.execute_batch(SCHEMA)?;
+        let named = "SELECT COUNT(*) > 0 FROM pragma_table_info('sessions') WHERE name = 'user'";
+        if !conn.query_row(named, [], |r| r.get::<_, bool>(0))? {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN user TEXT;")?;
+        }
         conn.execute("DELETE FROM sessions WHERE kind = 'device' AND last_seen < ?", params![now() - SESSION_SECS])?;
         let sessions = {
-            let mut stmt = conn.prepare("SELECT hash, id, kind, label, created, last_seen, last_ip FROM sessions")?;
+            let mut stmt = conn.prepare("SELECT hash, id, kind, label, created, last_seen, last_ip, user FROM sessions")?;
             stmt.query_map([], |r| {
                 let s = Session {
                     id: r.get(1)?,
@@ -134,6 +150,7 @@ impl Auth {
                     created: r.get(4)?,
                     last_seen: r.get(5)?,
                     last_ip: r.get(6)?,
+                    user: r.get(7)?,
                 };
                 Ok((r.get::<_, String>(0)?, s))
             })?
@@ -147,7 +164,7 @@ impl Auth {
         })
     }
 
-    fn insert(&self, kind: &str, label: &str, ip: Option<&str>) -> Result<(String, Session)> {
+    fn insert(&self, kind: &str, label: &str, user: Option<String>, ip: Option<&str>) -> Result<(String, Session)> {
         let secret = new_secret();
         let h = hash(&secret);
         let t = now();
@@ -158,10 +175,11 @@ impl Auth {
             created: t,
             last_seen: t,
             last_ip: ip.map(str::to_string),
+            user,
         };
         self.conn.lock().unwrap().execute(
-            "INSERT INTO sessions (id, hash, kind, label, created, last_seen, last_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![s.id, h, s.kind, s.label, s.created, s.last_seen, s.last_ip],
+            "INSERT INTO sessions (id, hash, kind, label, created, last_seen, last_ip, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![s.id, h, s.kind, s.label, s.created, s.last_seen, s.last_ip, s.user],
         )?;
         self.sessions.lock().unwrap().insert(h, s.clone());
         Ok((secret, s))
@@ -176,10 +194,19 @@ impl Auth {
         }
         self.conn.lock().unwrap().execute("DELETE FROM sessions WHERE kind = 'cli'", [])?;
         self.sessions.lock().unwrap().retain(|_, s| s.kind != "cli");
-        let (key, _) = self.insert("cli", "expmgr CLI (this machine only)", None)?;
+        let (key, _) = self.insert("cli", "expmgr CLI (this machine only)", None, None)?;
         let _ = std::fs::remove_file(path);
         let mut file = crate::files::create_private(path).with_context(|| format!("create {path:?}"))?;
         std::io::Write::write_all(&mut file, key.as_bytes())?;
+        Ok(())
+    }
+
+    /// The user of the CLI key, as `serve --user` says at every start (None: nobody)
+    pub fn name_cli_key(&self, user: Option<&str>) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE sessions SET user = ? WHERE kind = 'cli'", [user])?;
+        for s in self.sessions.lock().unwrap().values_mut().filter(|s| s.kind == "cli") {
+            s.user = user.map(String::from);
+        }
         Ok(())
     }
 
@@ -209,13 +236,13 @@ impl Auth {
         Some(s.clone())
     }
 
-    /// A new one-time pairing code: (code, expiry)
-    pub fn pair(&self, label: &str) -> (String, f64) {
+    /// A new one-time pairing code for a device of `user`: (code, expiry)
+    pub fn pair(&self, label: &str, user: Option<String>) -> (String, f64) {
         let code = new_code();
         let expires = now() + PAIRING_SECS;
         let mut p = self.pairings.lock().unwrap();
         p.retain(|x| x.expires > now());
-        p.push(Pairing { hash: hash(&normalize_code(&code)), label: label.trim().into(), expires });
+        p.push(Pairing { hash: hash(&normalize_code(&code)), label: label.trim().into(), user, expires });
         (code, expires)
     }
 
@@ -244,7 +271,7 @@ impl Auth {
             bail!("the code is not valid (mistyped, expired or already used)");
         };
         let label = if pairing.label.is_empty() { device_label(user_agent) } else { pairing.label };
-        Ok(self.insert("device", &label, ip)?.0)
+        Ok(self.insert("device", &label, pairing.user, ip)?.0)
     }
 
     /// All sessions, most recently used first
@@ -352,10 +379,10 @@ mod tests {
     #[test]
     fn pairing_is_one_time_and_stores_no_secrets() {
         let (dir, a) = auth();
-        let (code, _) = a.pair("");
+        let (code, _) = a.pair("", None);
         let secret = a.redeem(&code.to_lowercase().replace('-', " "), "Mozilla/5.0 (iPhone; …) Safari/604.1", Some("192.168.178.20")).unwrap();
         assert!(a.redeem(&code, "", None).is_err(), "a code works once");
-        let (late, _) = a.pair("");
+        let (late, _) = a.pair("", None);
         a.pairings.lock().unwrap()[0].expires = now();
         assert!(a.redeem(&late, "", None).is_err(), "it has expired");
         let s = a.check(&secret, false, Some("192.168.178.20")).unwrap();
@@ -388,10 +415,29 @@ mod tests {
         assert!(a.revoke(&a.list()[0].id).is_err());
     }
 
+    /// A database from before users: its sessions go on without a name, and the older server can use it again
+    #[test]
+    fn sessions_from_before_users_name_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let add = "INSERT INTO sessions (id, hash, kind, label, created, last_seen) VALUES (?, ?, 'device', 'phone', 1, ?)";
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(add, params!["old", hash("old"), now()]).unwrap();
+        let a = Auth::open(&path).unwrap();
+        let (code, _) = a.pair("", Some("alice".into()));
+        let secret = a.redeem(&code, "", None).unwrap();
+        conn.execute(add, params!["older server", hash("older server"), now()]).unwrap();
+        drop(a);
+        let a = Auth::open(&path).unwrap();
+        let user = |secret: &str| a.check(secret, false, None).expect("a session").user;
+        assert_eq!((user("old"), user("older server"), user(&secret).as_deref()), (None, None, Some("alice")));
+    }
+
     #[test]
     fn wrong_codes_are_limited() {
         let (_dir, a) = auth();
-        let (code, _) = a.pair("phone");
+        let (code, _) = a.pair("phone", None);
         for _ in 0..MAX_FAILURES {
             assert!(a.redeem("AAAAA-AAAAA", "", None).is_err());
         }

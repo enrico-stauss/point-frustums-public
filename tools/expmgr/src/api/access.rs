@@ -1,6 +1,8 @@
-//! Access: allowed networks, sessions, login and device pairing (see auth.rs)
+//! Access: allowed networks, sessions, login by a pairing code or by a reverse proxy, device pairing (see auth.rs)
 
 use super::*;
+use crate::auth::Session;
+use crate::settings::Settings;
 
 /// Where a request comes from: `local` = this machine, not through a proxy (requests without connection info, i.e.
 /// tests, count as local)
@@ -11,9 +13,12 @@ pub struct Peer {
 }
 
 impl Peer {
-    fn of(request: &Request) -> Self {
+    fn of(request: &Request, settings: &Settings) -> Self {
         let ip = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
-        let proxied = request.headers().contains_key("x-forwarded-for") || request.headers().contains_key(header::FORWARDED);
+        let headers = request.headers();
+        // A proxy on this machine that names its users is told by that alone: not every one sends X-Forwarded-For
+        let names_user = settings.user_header.as_ref().is_some_and(|h| headers.contains_key(h));
+        let proxied = names_user || headers.contains_key("x-forwarded-for") || headers.contains_key(header::FORWARDED);
         Self { ip, local: !proxied && ip.is_none_or(|ip| ip.is_loopback()) }
     }
 
@@ -24,7 +29,7 @@ impl Peer {
 
 /// Answer other machines only from the allowed networks (`serve --allow`)
 pub(super) async fn network(State(app): S, mut request: Request, next: Next) -> Response {
-    let peer = Peer::of(&request);
+    let peer = Peer::of(&request, &app.settings);
     if let Some(ip) = peer.ip {
         if !ip.is_loopback() && !app.settings.allow.iter().any(|n| n.contains(ip)) {
             tracing::warn!("refused a request from {ip} (not in an allowed network)");
@@ -69,14 +74,60 @@ pub(super) async fn auth(State(app): S, mut request: Request, next: Next) -> Res
     if !app.settings.auth {
         return next.run(request).await;
     }
-    let peer = Peer::of(&request);
-    match presented_secret(request.headers(), &app.settings.cookie_name()).and_then(|t| app.auth.check(&t, peer.local, peer.ip_text().as_deref())) {
-        Some(session) => {
-            request.extensions_mut().insert(session);
-            next.run(request).await
+    let peer = Peer::of(&request, &app.settings);
+    let headers = request.headers();
+    let secret = presented_secret(headers, &app.settings.cookie_name());
+    let mut session = secret.and_then(|t| app.auth.check(&t, peer.local, peer.ip_text().as_deref()));
+    // A session that names its user wins over the proxy's header: it was given to this very browser or CLI, e.g. to a
+    // script that has a name of its own on somebody's machine. One without a name says only that it may come in
+    if session.as_ref().is_none_or(|s| s.user.is_none()) {
+        match proxy_user(&app.settings, headers, &peer) {
+            Err(refused) => return refused.into_response(),
+            Ok(None) => {}
+            Ok(Some(user)) => {
+                // No cookie of ours came along, so its SameSite did not stop a page of another site from sending this
+                if session.is_none() && !matches!(*request.method(), Method::GET | Method::HEAD) && from_other_site(headers, &app.settings) {
+                    return ApiError(StatusCode::FORBIDDEN, "refused: a page of another site sent this request".into()).into_response();
+                }
+                session.get_or_insert_with(Session::of_proxy).user = Some(user);
+            }
         }
-        None => ApiError(StatusCode::UNAUTHORIZED, "unauthorized: pair this device (expmgr pair on the Mac)".into()).into_response(),
     }
+    let Some(session) = session else {
+        return ApiError(StatusCode::UNAUTHORIZED, "unauthorized: pair this device (expmgr pair on the Mac)".into()).into_response();
+    };
+    request.extensions_mut().insert(session);
+    next.run(request).await
+}
+
+/// The user a reverse proxy names in the header of `serve --user-header`. From any other address than a trusted proxy's
+/// the header does not count, and is no error: whoever reaches the port can send it
+fn proxy_user(settings: &Settings, headers: &HeaderMap, peer: &Peer) -> ApiResult<Option<String>> {
+    let Some(name) = &settings.user_header else { return Ok(None) };
+    let trusted = peer.ip.is_some_and(|ip| settings.trusted_proxies.iter().any(|n| n.contains(ip)));
+    let values: Vec<&HeaderValue> = headers.get_all(name).iter().collect();
+    let user = match values[..] {
+        _ if !trusted => return Ok(None),
+        [] => return Ok(None),
+        [value] => crate::users::user_name(&String::from_utf8_lossy(value.as_bytes())),
+        _ => Err(anyhow::anyhow!("it has {} values", values.len())), // a client's own beside the proxy's?
+    };
+    user.map(Some).map_err(|e| ApiError(StatusCode::FORBIDDEN, format!("the proxy's {name} header names no user: {e:#}")))
+}
+
+/// Whether a page of another site made the browser send this. The browser says so itself (`Sec-Fetch-Site`, over HTTPS
+/// and on localhost), else the page's `Origin` has to be the address the browser used: the `Host`, if the proxy passes
+/// it on, what the proxy says it was, or `--public-url`. A page can forge none of these. The CLI sends neither
+fn from_other_site(headers: &HeaderMap, settings: &Settings) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return !matches!(site.as_bytes(), b"same-origin" | b"none");
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else { return false };
+    let host_of = |url: &str| url.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_ascii_lowercase());
+    let hosts = [header::HOST, HeaderName::from_static("x-forwarded-host")].into_iter().filter_map(|h| headers.get(h)?.to_str().ok());
+    let mut ours: Vec<String> = hosts.flat_map(|v| v.split(',')).map(|h| h.trim().to_ascii_lowercase()).collect();
+    ours.extend(settings.public_url.as_deref().and_then(host_of));
+    !origin.to_str().ok().and_then(host_of).is_some_and(|o| ours.contains(&o))
 }
 
 fn session_cookie(cookie: &str, secret: &str, secure: bool) -> HeaderValue {
@@ -144,6 +195,8 @@ pub(super) async fn logout(State(app): S, headers: HeaderMap) -> Response {
 pub(super) struct PairBody {
     #[serde(default)]
     label: String,
+    /// Whose device it is
+    user: Option<String>,
 }
 
 /// The base URLs devices can open: the configured public URL, else this machine's address in its network and its
@@ -175,19 +228,20 @@ pub(super) async fn pair(State(app): S, Extension(peer): Extension<Peer>, body: 
     if !peer.local {
         return Err(ApiError(StatusCode::FORBIDDEN, "devices can only be paired on the machine expmgr runs on".into()));
     }
-    let label = body.map(|b| b.0.label).unwrap_or_default();
-    let (code, expires) = app.auth.pair(&label);
+    let PairBody { label, user } = body.map(|b| b.0).unwrap_or_default();
+    let user = user.filter(|u| !u.is_empty()).map(|u| crate::users::user_name(&u)).transpose()?;
+    let (code, expires) = app.auth.pair(&label, user.clone());
     let urls: Vec<Value> = base_urls(&app)
         .into_iter()
         .map(|(kind, base)| json!({"kind": kind, "url": format!("{base}/login?code={code}")}))
         .collect();
     let first = urls[0]["url"].as_str().unwrap_or_default().to_string();
     let (svg, text) = crate::auth::qr(&first)?;
-    Ok(Json(json!({"code": code, "expires": expires, "urls": urls, "qr_svg": svg, "qr_text": text})))
+    Ok(Json(json!({"code": code, "user": user, "expires": expires, "urls": urls, "qr_svg": svg, "qr_text": text})))
 }
 
-pub(super) async fn sessions(State(app): S, Extension(peer): Extension<Peer>, current: Option<Extension<crate::auth::Session>>) -> Json<Value> {
-    let current = current.map(|c| c.0.id);
+pub(super) async fn sessions(State(app): S, Extension(peer): Extension<Peer>, current: Option<Extension<Session>>) -> Json<Value> {
+    let (current, user) = current.map(|c| (c.0.id, c.0.user)).unzip();
     let list: Vec<Value> = app
         .auth
         .list()
@@ -198,7 +252,7 @@ pub(super) async fn sessions(State(app): S, Extension(peer): Extension<Peer>, cu
             v
         })
         .collect();
-    Json(json!({"sessions": list, "allow": app.settings.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "bind": app.settings.bind, "can_pair": peer.local}))
+    Json(json!({"sessions": list, "user": user.flatten(), "allow": app.settings.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "bind": app.settings.bind, "can_pair": peer.local}))
 }
 
 pub(super) async fn revoke(State(app): S, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {
