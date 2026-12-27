@@ -59,6 +59,7 @@ def find_chrome() -> str:
 
 
 CHROME = find_chrome()
+START_SECS = 90
 DEVICES = {
     "phone": {"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": True},
     "desktop": {"width": 1400, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
@@ -214,8 +215,8 @@ def main(steps: list) -> int:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     try:
-        # Chrome's first start on a CI runner can take well over 10 s
-        page_target, deadline = None, time.monotonic() + 30
+        # Chrome's first start on a CI runner takes a few seconds as a rule, but 25 s and more happen
+        page_target, deadline = None, time.monotonic() + START_SECS
         while page_target is None:
             try:
                 with open(os.path.join(profile, "DevToolsActivePort"), encoding="utf-8") as fp:
@@ -228,7 +229,7 @@ def main(steps: list) -> int:
                         f"Chrome ({CHROME}) exited with code {chrome.returncode} before it served a page"
                     )
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"Chrome ({CHROME}) served no page within 30 s")
+                    raise RuntimeError(f"Chrome ({CHROME}) served no page within {START_SECS} s")
                 time.sleep(0.1)
         page = Page(WebSocket(page_target["webSocketDebuggerUrl"]))
         for domain in ("Page", "Runtime", "Log"):
