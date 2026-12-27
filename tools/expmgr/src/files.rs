@@ -75,6 +75,24 @@ fn retry_busy(mut op: impl FnMut() -> std::io::Result<()>, attempts: u32, pause:
     }
 }
 
+/// Create a file that only the user can read (Windows: it takes the rights of its directory, which in the user's profile
+/// are theirs)
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Create a directory, and those above it that are missing, that only the user can enter (Windows: as `create_private`)
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
 /// The user's home directory: `HOME`, else (Windows) `USERPROFILE`
 pub fn home_dir() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"].iter().find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty())).map(PathBuf::from)

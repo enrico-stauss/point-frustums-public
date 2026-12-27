@@ -16,7 +16,7 @@ struct Args {
     /// The repository (main checkout or any of its worktrees); default: the current directory
     #[arg(long, global = true, env = "EXPMGR_REPO")]
     repo: Option<PathBuf>,
-    /// The server address for client commands
+    /// The server address for client commands (another machine's: see `login`)
     #[arg(long, global = true, env = "EXPMGR_URL", default_value = "http://127.0.0.1:8770")]
     url: String,
     /// How long client commands with --wait wait for their job, in seconds (default: until it ends)
@@ -76,7 +76,21 @@ enum Command {
         #[arg(long, default_value = "")]
         label: String,
     },
-    /// Log in the browser of this machine: opens the UI with a fresh pairing code
+    /// Use the server at URL from this machine: redeems a pairing code made next to the server (`expmgr pair`) and keeps
+    /// the session in the user's configuration directory
+    Login {
+        #[arg(value_name = "URL")]
+        server: String,
+        /// Asked for if not given
+        code: Option<String>,
+    },
+    /// End the session of `login` and forget it
+    Logout {
+        #[arg(value_name = "URL")]
+        server: String,
+    },
+    /// Log in the browser of this machine: opens the UI with a fresh pairing code (a server on another machine: its login
+    /// page)
     #[command(alias = "url")]
     Open,
     /// Print read-only credentials for a bucket prefix as an AWS `credential_process` does (jobs that read a run's bucket
@@ -121,19 +135,12 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let cwd = std::env::current_dir()?;
-    let repo = settings::main_checkout(args.repo.as_deref().unwrap_or(&cwd))?;
-    // The server refuses an invalid manifest; client commands only need the CLI key and go on with a warning
-    let mut settings = if matches!(args.command, Command::Serve { .. }) {
-        settings::Settings::new(&repo)?
-    } else {
-        let (settings, warning) = settings::Settings::for_client(&repo)?;
-        if let Some(w) = warning {
-            eprintln!("warning: {}", w.replace('\n', " "));
-        }
-        settings
-    };
+    let dir = args.repo.as_deref().unwrap_or(&cwd);
+    // A client speaks HTTP only; the repository just finds the key of a server on this machine
+    let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
     match args.command {
         Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+            let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
                 std::fs::create_dir_all(&p)?;
@@ -175,10 +182,16 @@ async fn run() -> Result<()> {
             serve(settings, &bind, !no_import && !read_only).await
         }
         Command::R2Credentials { .. } => unreachable!("handled above"),
+        Command::Login { server, code } => cli::login::login(&server, code),
+        Command::Logout { server } => cli::login::logout(&server),
         Command::Open => {
-            let client = cli::Client::new(&args.url, &client_key(&settings)?);
-            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
-            let url = format!("{}/login?code={}", args.url.trim_end_matches('/'), p["code"].as_str().unwrap_or(""));
+            let mut url = args.url.trim_end_matches('/').to_string();
+            if cli::login::is_local(&url) {
+                let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
+                url += &format!("/login?code={}", p["code"].as_str().unwrap_or(""));
+            } else {
+                println!("a browser that is not paired yet needs a code: run expmgr pair on the server's machine");
+            }
             // The default browser (Windows: explorer hands a URL to it; Linux: xdg-open)
             let opener = if cfg!(windows) {
                 "explorer"
@@ -192,28 +205,19 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Command::Pair { label } => {
-            let client = cli::Client::new(&args.url, &client_key(&settings)?);
-            let p = client.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
+            let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
             println!("Pairing code {}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
             for u in p["urls"].as_array().into_iter().flatten() {
                 println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
             }
-            println!("\nScan with the phone (the first link), or open /login there and type the code:\n");
+            println!("\nThe expmgr CLI of another machine: expmgr login URL CODE, with the first link up to its port as the URL");
+            println!("Scan with the phone (the first link), or open /login there and type the code:\n");
             println!("{}", p["qr_text"].as_str().unwrap_or(""));
             Ok(())
         }
         Command::Client(command) => {
-            let client = cli::Client::new(&args.url, &client_key(&settings)?).with_wait_timeout(args.wait_timeout);
-            command.run(&client)
+            command.run(&client()?.with_wait_timeout(args.wait_timeout))
         }
-    }
-}
-
-/// The CLI key of this repository's server, unless given (e.g. for a server with another --state)
-fn client_key(settings: &settings::Settings) -> Result<String> {
-    match std::env::var("EXPMGR_TOKEN") {
-        Ok(t) if !t.is_empty() => Ok(t),
-        _ => settings.cli_key(),
     }
 }
 
