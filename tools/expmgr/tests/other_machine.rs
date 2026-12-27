@@ -1,8 +1,9 @@
-//! Code from elsewhere: the CLI of another machine (`expmgr login`), its working tree (`new --here`), and what a
-//! bad bundle or a server restart leaves (nothing)
+//! Code from elsewhere: the CLI of another machine (`expmgr login`), its working tree (`new --here`), a branch pushed to
+//! the git remote (`new --fetch`), and what a bad bundle or a server restart leaves (nothing)
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
@@ -48,6 +49,7 @@ async fn server(repo: &Path) -> Harness {
     harness_tuned(repo, None, |s| {
         s.allow = vec!["192.168.178.0/24".parse().unwrap()];
         s.submit_max = 2 << 20;
+        s.fetch_timeout = Duration::from_secs(2);
     })
     .await
 }
@@ -375,7 +377,7 @@ async fn secrets_and_what_git_lacks_are_not_sent() {
 
     write(".gitattributes", "*.bin filter=lfs -text\n");
     let err = m.refused("g/a", &here).await;
-    assert!(err.contains(".gitattributes uses Git LFS"), "{err}");
+    assert!(err.contains(".gitattributes uses Git LFS") && err.contains("--fetch"), "{err}");
     std::fs::remove_file(clone.join(".gitattributes")).unwrap();
     crate::clone(&clone, &clone.join("vendored"));
     assert!(m.refused("g/a", &here).await.contains("vendored is a submodule"));
@@ -562,4 +564,47 @@ fn a_submission_cut_short_by_a_restart_leaves_nothing_for_good() {
     });
     drop(h);
     rt.shutdown_background();
+}
+
+/// `new --fetch`: from the server repository's own remote, and nothing of the server's repository moves but for the
+/// experiment's refs
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pushed_branch_is_fetched() {
+    let repo = repository();
+    let h = server(repo.path()).await;
+    let m = Machine::with_clone(&h).await;
+    assert!(m.refused("g/a", &["--fetch", "main"]).await.contains("no git remote"));
+    let shared = m.dir.path().join("shared.git");
+    sh(m.dir.path(), &["git", "init", "-q", "--bare", "-b", "main", "shared.git"]);
+    let shared = shared.display().to_string();
+    sh(repo.path(), &["git", "remote", "add", "origin", &shared]);
+    std::fs::write(m.clone().join("overlay.json"), r#"{"lr": 0.7}"#).unwrap();
+    let older = commit(&m.clone(), "pushed");
+    std::fs::write(m.clone().join("train.txt"), "7\n").unwrap();
+    let tip = commit(&m.clone(), "pushed too");
+    sh(&m.clone(), &["git", "tag", "-a", "v1", "-m", "a tag", &older]);
+    sh(&m.clone(), &["git", "push", "-q", &shared, "HEAD:refs/heads/team/feature", "v1"]);
+
+    let before = (refs(repo.path()), sh(repo.path(), &["git", "status", "--porcelain"]), sh(repo.path(), &["git", "symbolic-ref", "HEAD"]));
+    for (name, reference, commit) in [("branch", "team/feature", &tip), ("commit", older.as_str(), &older), ("tag", "v1", &older)] {
+        m.create(&format!("g/{name}"), &["--fetch", reference, "--config", "overlay.json"]).await;
+        assert_eq!(&sh(repo.path(), &["git", "rev-parse", &format!("refs/expmgr/g/{name}")]), commit, "{name}");
+        assert_eq!(h.get(&format!("/api/experiments/g/{name}/config")).await["lr"], 0.7, "{name}");
+        h.send(Method::DELETE, &format!("/api/experiments/g/{name}"), json!({})).await;
+    }
+    let after = (refs(repo.path()), sh(repo.path(), &["git", "status", "--porcelain"]), sh(repo.path(), &["git", "symbolic-ref", "HEAD"]));
+    assert!(before == after && !repo.path().join(".git/FETCH_HEAD").exists(), "{after:?}");
+
+    assert!(m.refused("g/a", &["--fetch", "nothing"]).await.contains("origin has no branch or tag nothing"));
+    for bad in ["--fetch=--upload-pack=touch x", "--fetch=https://example.org/x.git", "--fetch=main:refs/heads/main", "--fetch=refs/heads/*", "--fetch=+main", "--fetch="] {
+        let err = m.refused("g/a", &[bad]).await;
+        assert!(err.contains("cannot be fetched") || err.contains("has no branch or tag +main"), "{bad}: {err}");
+    }
+    sh(repo.path(), &["git", "remote", "set-url", "origin", &format!("{shared}.gone")]);
+    assert!(m.refused("g/a", &["--fetch", "main"]).await.contains("git ls-remote failed"));
+    // One that takes the connection and says nothing
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    sh(repo.path(), &["git", "remote", "set-url", "origin", &format!("git://{}/x", silent.local_addr().unwrap())]);
+    assert!(m.refused("g/a", &["--fetch", "main"]).await.contains("did not answer within 2 s"));
+    assert_eq!((experiments(&h).await, refs(repo.path())), (0, before.0));
 }

@@ -39,14 +39,17 @@ pub enum ClientCommand {
         /// Branch/commit of the server's repository to start from (default: the parent's, else main)
         #[arg(long)]
         base: Option<String>,
+        /// Start from this branch, tag or full commit id of the repository's git remote: the server fetches it
+        #[arg(long, value_name = "REF", conflicts_with = "base")]
+        fetch: Option<String>,
         /// Start from the working tree of the clone you are in, uncommitted changes included: they are sent to the server;
         /// nothing changes in the clone
-        #[arg(long, conflicts_with = "base")]
+        #[arg(long, conflicts_with_all = ["base", "fetch"])]
         here: bool,
         /// With --here: what to do with files that git neither tracks nor ignores (without it they are refused)
         #[arg(long, requires = "here")]
         untracked: Option<submit::Untracked>,
-        /// Overlay config files (relative to the repository; of the clone's with --here) resolved onto the base
+        /// Overlay config files (relative to the repository; of the code given by --here or --fetch) resolved onto the base
         /// config (train.base_config)
         #[arg(long = "config")]
         configs: Vec<String>,
@@ -594,15 +597,18 @@ impl ClientCommand {
                 }
             }
             ClientCommand::Show { name } => print(&c.get(&format!("/api/experiments/{}", id_path(&name)))?),
-            ClientCommand::New { name, group, from, base, here, untracked, configs, description, options, wait } => {
+            ClientCommand::New { name, group, from, base, fetch, here, untracked, configs, description, options, wait } => {
                 let (group, name) = match name.split_once('/') {
                     Some((g, n)) => (Some(g.to_string()), n.to_string()),
                     None => (group, name),
                 };
                 let opts = parse_options(&options)?;
-                let body = json!({"name": name, "group": group, "parent": from, "base_ref": base, "config_files": configs,
-                                  "description": description, "options": opts});
+                let body = json!({"name": name, "group": group, "parent": from, "base_ref": fetch.as_ref().or(base.as_ref()),
+                                  "fetch": fetch.is_some(), "config_files": configs, "description": description, "options": opts});
                 let r = if here { submit::submit(c, &body, untracked)? } else { c.send("POST", "/api/experiments", Some(body))? };
+                if fetch.is_some() && r["commit"].is_null() {
+                    bail!("this server is too old for --fetch: it started from its own branch of that name; delete the experiment");
+                }
                 if wait {
                     let job = c.wait_job(r["job"].as_i64().context("no job")?)?;
                     print(&job);
@@ -880,7 +886,7 @@ mod tests {
     #[test]
     fn every_ui_action_has_a_command() {
         let ui_actions = [
-            "new", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
+            "new", "new --fetch", "start", "stop", "resume", "restart", "rebase", "delete", "edit", "config", "set-config", "validate",
             "queue", "hold", "continue", "job-run", "job-check", "job-cancel", "job-log", "render", "ledger", "ledgers",
             "checkpoints", "storage", "restore", "groups", "group-new", "group-delete", "baseline", "config-diff",
             "import", "reload", "datasets", "datasets-refresh", "pointclouds-delete", "devices", "revoke", "pull", "place",
@@ -888,9 +894,9 @@ mod tests {
         ];
         let cmd = super::ClientCommand::augment_subcommands(clap::Command::new("expmgr"));
         let has = |action: &str| {
-            let mut words = action.split(' ');
-            let top = cmd.find_subcommand(words.next().unwrap());
-            words.fold(top, |c, w| c.and_then(|c| c.find_subcommand(w))).is_some()
+            let (command, option) = action.split_once(" --").unwrap_or((action, ""));
+            let command = command.split(' ').try_fold(&cmd, |c, w| c.find_subcommand(w));
+            command.is_some_and(|c| option.is_empty() || c.get_arguments().any(|a| a.get_long() == Some(option)))
         };
         let missing: Vec<&str> = ui_actions.into_iter().filter(|a| !has(a)).collect();
         assert!(missing.is_empty(), "UI actions without a CLI command: {missing:?}");
