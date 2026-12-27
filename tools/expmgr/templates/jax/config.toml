@@ -1,0 +1,3 @@
+# What `Config` in train.py sets otherwise; the run logs all of it
+steps = 600
+lr = 0.01

@@ -118,6 +118,16 @@ jobs:
         run: EXPMGR_TEST_PYTHON="$(command -v python)" cargo test --locked
       - name: Python tests
         run: python -m pytest python/tests -k "$PYTEST_DESELECT" -rs
+      # What `expmgr init` writes, trained with libraries that the project does not have: in an environment of its own.
+      # Torch and Lightning are in the project's, so the step above ran their templates
+      - name: Templates (Hugging Face, JAX)
+        if: runner.os == 'Linux'
+        run: |
+          uv venv --python 3.14 "$RUNNER_TEMP/templates"
+          uv pip install --python "$RUNNER_TEMP/templates" --torch-backend cpu pytest pyyaml "torch>=2.16,<3" \
+            "transformers>=5.27,<6" "accelerate>=1.16,<2" "jax>=0.12.2,<0.13" "flax>=0.12.12,<0.13" "optax>=0.2.9,<0.3"
+          "$RUNNER_TEMP/templates/bin/python" -m pytest python/tests/test_templates.py python/tests/test_huggingface.py \
+            -k "huggingface or trainer or jax" -rs
       # Every page of the web UI in headless Chrome (preinstalled on the runner), against a test server with a toy
       # run; fails on JavaScript errors
       - name: Web UI check

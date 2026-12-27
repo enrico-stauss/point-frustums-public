@@ -162,7 +162,9 @@ Decided ahead, not built yet:
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
   adapter-defined entries (a file or a directory, with a completeness marker and a step), and a training reports itself
   through one contract, `expmgr.run` (status, schedule, scalars, resume, stop), which imports no framework and which the
-  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario, and
+  Lightning launcher and callback and the Hugging Face callback use too. A config is YAML, JSON or TOML by its extension,
+  which an experiment takes over from the base config; a run may log its effective one. `expmgr init` writes a project per
+  framework from `templates/`, whose scripts CI trains with the real libraries. A test takes a numpy loop and a Lightning training through one scenario, and
   another refuses framework and dataset names in the server and the UI. A run is read by the adapter stored at its start, not by
   today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
   (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
@@ -183,7 +185,8 @@ map.
 | Concern | Start at |
 |---|---|
 | HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
-| Creation, config, validation | `src/app/create.rs` |
+| Creation, config, validation | `src/app/create.rs`; config formats `src/configformat.rs`, the config that is shown and compared `src/app/configs.rs` |
+| A new project | `src/cli/init.rs`, `templates/` |
 | Code from another machine | the client: `src/cli/login.rs`, `src/cli/submit.rs`; the server: `src/api/submit.rs`, `src/app/submit.rs` (checks, fetch) |
 | Queue and scheduler tick | `src/app/queue.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |

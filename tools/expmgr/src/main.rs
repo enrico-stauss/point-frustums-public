@@ -28,6 +28,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write a project that trains at once into this directory (or --repo): expmgr.toml, train.py and its config. Replaces
+    /// no file, needs no server, and prints the next commands
+    Init {
+        #[arg(value_enum)]
+        template: cli::init::Template,
+    },
     /// Run the server
     Serve {
         /// The address to listen on; 0.0.0.0:8770 for other devices (then give --allow)
@@ -135,6 +141,11 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let cwd = std::env::current_dir()?;
+    if let Command::Init { template } = args.command {
+        let expmgr = std::env::args().next().unwrap_or_else(|| "expmgr".into());
+        print!("{}", cli::init::init(template, args.repo.as_deref().unwrap_or(&cwd), &expmgr)?);
+        return Ok(());
+    }
     let dir = args.repo.as_deref().unwrap_or(&cwd);
     // A client speaks HTTP only; the repository just finds the key of a server on this machine
     let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
@@ -181,7 +192,7 @@ async fn run() -> Result<()> {
             }
             serve(settings, &bind, !no_import && !read_only).await
         }
-        Command::R2Credentials { .. } => unreachable!("handled above"),
+        Command::Init { .. } | Command::R2Credentials { .. } => unreachable!("handled above"),
         Command::Login { server, code } => cli::login::login(&server, code),
         Command::Logout { server } => cli::login::logout(&server),
         Command::Open => {
