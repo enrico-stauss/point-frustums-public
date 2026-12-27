@@ -88,6 +88,11 @@ def _chrome():
     return path if path and os.path.exists(path) else None
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    # Chrome opens 6 connections at once, and a new one for each file. Of the default, 5 may wait: Windows refuses the next
+    request_queue_size = 128
+
+
 class _Handler(http.server.SimpleHTTPRequestHandler):
     """The web directory as files, plus the API routes the Images route of the app calls."""
 
@@ -163,7 +168,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
 def web_server():
     if _chrome() is None:
         pytest.skip("needs Chrome")
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Handler, directory=WEB))
+    httpd = _Server(("127.0.0.1", 0), functools.partial(_Handler, directory=WEB))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}"
