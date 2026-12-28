@@ -2313,6 +2313,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "codespell" },
+    { name = "jsonschema" },
     { name = "moto", extra = ["s3", "server"] },
     { name = "pre-commit" },
     { name = "pylint" },
@@ -2345,6 +2346,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "codespell", specifier = ">=2.4.1" },
+    { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "moto", extras = ["s3", "server"], specifier = ">=5.1" },
     { name = "pre-commit", specifier = ">=4.3.0" },
     { name = "pylint", specifier = ">=3.3.8" },

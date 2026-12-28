@@ -2386,7 +2386,7 @@ async fn web_pages_have_no_errors() {
     let out = tempfile::tempdir().unwrap();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev/ui_check.py");
     let token = h.token.trim().to_string();
-    let run = tokio::process::Command::new("python3")
+    let run = tokio::process::Command::new(&h.app.settings.python)
         .arg(&script)
         .args([url.as_str(), token.as_str(), out.path().to_str().unwrap(), "g/a"])
         .output()

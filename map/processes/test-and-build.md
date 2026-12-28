@@ -35,7 +35,7 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 | Job | Runner | What |
 |---|---|---|
 | Lint | ubuntu | the pre-commit hooks on the files changed against the base (`main` does not pass them on all files yet) |
-| CPU tests | ubuntu, macos-15 (arm64), windows | build the extension in place, `pytest test -k "not mps and not metal and not accelerator"`; Windows is `continue-on-error` (unsupported, shows what breaks) |
+| CPU tests | ubuntu, macos-15 (arm64), windows | build the extension in place, `pytest test -k "not mps and not metal and not accelerator"` |
 | CUDA build | ubuntu in `nvidia/cuda:13.2.1-devel` | `FORCE_CUDA=1` compile with the locked PyPI torch (CUDA 13.2) and an import; no GPU, no tests |
 | expmgr | ubuntu, macos-15, windows | `cargo test --locked` (`EXPMGR_TEST_PYTHON` = the CI venv) and `pytest python/tests`; the web UI check (headless Chrome) and the Data page e2e on all three |
 
