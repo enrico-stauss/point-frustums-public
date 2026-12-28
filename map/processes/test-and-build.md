@@ -26,7 +26,7 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 2. A fresh worktree has no `_C*.so`. Without one, the editable install would load the main checkout's binary, which may be older than the worktree's `ops/csrc`; `point_frustums/__init__.py` (`_check_extension`) now refuses that at import (2026-12-12: a stale main-checkout binary made `test_nms_matches_reference[0.3-cpu]` fail). Copy `_C*.so` only from expmgr's cache entry for the same csrc state (`training_logs/expmgr/ext/`, keyed by the sources), never from the main checkout; else build in place with `python setup.py build_ext --inplace` (CPU compile, no GPU). CUDA builds only with `FORCE_CUDA=1` or a CUDA device.
 3. Lint: `pre-commit run --files <changed files>` (ruff check, ruff format, pycln; line length 120). Never skip hooks.
 4. MPS/Metal tests run only when no training is running and the user agrees.
-5. Tests that need nuScenes v1.0-mini (the NDS cases, the incremental build) skip without it: they look the root up with `stored_data_root` (reads `.data-root.yaml`, never asks or writes), not `data_root_getter`. A new test that reads the raw dataset does the same.
+5. Tests that need nuScenes v1.0-mini (the NDS cases on real boxes, the incremental build) skip without it: they look the root up with `stored_data_root` (reads `.data-root.yaml`, never asks or writes), not `data_root_getter`. A new test that reads the raw dataset does the same.
 
 ## CI (GitHub Actions)
 
