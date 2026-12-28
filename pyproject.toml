@@ -25,6 +25,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "codespell>=2.4.1",
+    "jsonschema>=4.26.0",
     "moto[s3,server]>=5.1",
     "pre-commit>=4.3.0",
     "pylint>=3.3.8",

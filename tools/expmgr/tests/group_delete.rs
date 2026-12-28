@@ -564,7 +564,7 @@ async fn web_pages_delete_a_group() {
     let script = repo.path().join("training_logs/steps.json");
     std::fs::write(&script, json!(steps).to_string()).unwrap();
     let browser = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev/browser.py");
-    let run = tokio::process::Command::new("python3").arg(browser).arg(&script).output().await.unwrap();
+    let run = tokio::process::Command::new(&h.app.settings.python).arg(browser).arg(&script).output().await.unwrap();
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{out}\n{}", String::from_utf8_lossy(&run.stderr));
     for device in ["phone", "desktop"] {

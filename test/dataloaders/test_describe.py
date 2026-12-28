@@ -2,8 +2,6 @@ import hashlib
 import json
 import os
 import shutil
-import socket
-import uuid
 
 import pytest
 import torch
@@ -16,7 +14,6 @@ from .test_build_streaming import CONFIG, _mini_root
 
 SCHEMA = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "expmgr", "schema", "dataset-1.json")
 CLASSES = ["car", "pedestrian", "barrier"]
-SECRET = "pf-test-secret-7d2e4b"
 
 
 def append_chunk(root, split, items=4, size=1000, tokens=None, part=1):
@@ -82,7 +79,7 @@ except ImportError:
 
 
 def validate(descriptor):
-    """Validate against the schema file if jsonschema is installed (test_schema_is_checked fails loudly otherwise)."""
+    """Validate against the schema file if jsonschema is installed, as in CI (else test_schema_is_checked is skipped)."""
     if jsonschema is not None:
         with open(SCHEMA, encoding="utf-8") as f:
             jsonschema.Draft202012Validator(json.load(f)).validate(descriptor)
@@ -270,7 +267,7 @@ def test_main_writes_atomically(stream, tmp_path, capsys):
     assert (stream / "dataset.json").exists()
 
 
-# Remote locations, against a local S3 server (moto); skipped if moto is not installed
+# Remote locations, against a local S3 server (moto, test/conftest.py); skipped if moto is not installed
 
 
 def test_build_hook_keeps_remote_and_never_raises(stream, monkeypatch):
@@ -294,32 +291,6 @@ def test_build_hook_keeps_remote_and_never_raises(stream, monkeypatch):
     assert json.loads(path.read_text()) == descriptor
 
 
-@pytest.fixture(scope="module")
-def endpoint():
-    moto_server = pytest.importorskip("moto.server")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = moto_server.ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
-    server.start()
-    yield f"http://127.0.0.1:{port}"
-    server.stop()
-
-
-@pytest.fixture
-def bucket(endpoint, monkeypatch, tmp_path):
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
-    monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    name = f"describe-{uuid.uuid4().hex[:12]}"
-    storage.s3_client().create_bucket(Bucket=name)
-    return f"s3://{name}/stream"
-
-
 def test_remote_compared_by_hash(stream, bucket, tmp_path):
     """Ensure that a remote copy is read with its catalogs and compared with the local copy by chunk hash."""
     assert stream_sync.main([str(stream), bucket]) == 0
@@ -335,7 +306,7 @@ def test_remote_compared_by_hash(stream, bucket, tmp_path):
     assert r2["status"] == "ok" and r2["kind"] == "s3" and r2["parts"] == ["1", "2"] and "note" not in r2
     assert r2["splits"]["train"]["items"] == 12 and r2["splits"]["train"]["objects"][0] == 4 * (1 + 2 + 3)
     assert r2["compare"]["train"] == {"same": 2, "only_here": 1, "only_local": 0, "conflicts": []}
-    assert not descriptor["warnings"] and SECRET not in json.dumps(descriptor)
+    assert not descriptor["warnings"] and os.environ["AWS_SECRET_ACCESS_KEY"] not in json.dumps(descriptor)
 
     # A local chunk that differs from the remote one
     (local / "train" / "chunk-0-1.bin").write_bytes(b"x")
@@ -386,7 +357,8 @@ def test_remote_absent_and_unreachable(stream, bucket, monkeypatch):
     descriptor = describe.describe(str(stream), remote=bucket, remote_id="r2")
     validate(descriptor)
     r2 = locations(descriptor)["r2"]
-    assert r2["status"] == "unreachable" and r2["error"] and SECRET not in json.dumps(descriptor)
+    assert r2["status"] == "unreachable" and r2["error"]
+    assert os.environ["AWS_SECRET_ACCESS_KEY"] not in json.dumps(descriptor)
 
 
 @pytest.mark.skipif(_mini_root() is None, reason="NuScenes v1.0-mini is not available")
