@@ -69,7 +69,7 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
 - Forward and all gradients match a dense float64 reference to ~1e-6 on CPU and MPS, including with dropout (the
   mask is reproduced by a Python port of the hash).
 - CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`), with runs too
-  (2026-12-25, `map/findings/2026-12-25-neighbor-attention-on-t4.md`).
+  (2026-12-25 and 2026-12-28, `map/findings/2026-12-25-neighbor-attention-on-t4.md`).
 - MPS: the same tests pass, with runs too (2026-12-25). Not rerun since the number of runs is a constant of the
   compiled kernels (2026-12-28).
 

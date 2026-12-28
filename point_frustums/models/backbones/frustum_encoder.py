@@ -305,8 +305,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         assert neighbor_offsets is None or "neighbors" in self.attention_scope, (
             "neighbor_offsets has no effect without a 'neighbors' block in attention_scope."
         )
-        neighbor_offsets = NEIGHBORS_3X3 if neighbor_offsets is None else neighbor_offsets
-        self.neighbor_offsets = [(row, column) for row, column in neighbor_offsets]
+        self.neighbor_offsets = NEIGHBORS_3X3 if neighbor_offsets is None else neighbor_offsets
         self._check_attention_scope(rope, rope_neighbors)
 
         # Rotary position encoding: the frequency and the axis of each rotation pair

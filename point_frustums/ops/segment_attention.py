@@ -75,18 +75,21 @@ def check_grid_offsets(offsets: Sequence[tuple[int, int]], n_columns: int) -> No
     Refuse the (row, column) offsets of the neighbors on a grid that is closed along the columns if they would give an
     invalid table of runs: the backward pass needs a symmetric relation that names every cell once.
     """
-    columns = [column for _, column in offsets]
+    offsets = [(row, column) for row, column in offsets]  # A config may give lists
     if (0, 0) not in offsets:
-        raise ValueError(f"The offsets of the neighbors need the cell itself, (0, 0), got {list(offsets)}.")
+        raise ValueError(f"The offsets of the neighbors need the cell itself, (0, 0), got {offsets}.")
     if missing := [(-row, -column) for row, column in offsets if (-row, -column) not in offsets]:
         raise ValueError(f"The offsets of the neighbors must be symmetric: add {missing}.")
     if len({*offsets}) < len(offsets):
-        raise ValueError(f"The offsets of the neighbors must differ, got {list(offsets)}.")
-    if max(columns) - min(columns) >= n_columns:
-        raise ValueError(
-            f"The neighbors span {max(columns) - min(columns) + 1} columns, but the closed grid has only {n_columns}: a "
-            f"cell would appear twice."
-        )
+        raise ValueError(f"The offsets of the neighbors must differ, got {offsets}.")
+    for d_row in {row for row, _ in offsets}:
+        columns = [column for row, column in offsets if row == d_row]
+        span = max(columns) - min(columns) + 1
+        if span > n_columns:
+            raise ValueError(
+                f"The neighbors in a row span {span} columns, but the closed grid has only {n_columns}: a cell could "
+                f"appear twice."
+            )
 
 
 def grid_neighbor_runs(

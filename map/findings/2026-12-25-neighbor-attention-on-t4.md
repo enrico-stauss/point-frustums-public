@@ -24,6 +24,14 @@ superseded_by:
   - The table of runs takes 1.6 ms, once per frame.
   - With checkpointing the forward pass runs twice, so a neighbor layer costs about 36 ms.
 - **Whole encoder** (32 channels, 3 blocks, 2 readout queries, checkpointed, batches of 4): 304 ms per frame with `[frustum, neighbors, frustum]` against 269 ms with the own frustum only. The peak memory is 2.50 instead of 2.42 GiB.
+- **Windows along the azimuth** (2026-12-28, another T4, same layouts, forward + backward per layer):
+
+| own | 1x3 | 1x5 | 1x7 | 3x3 |
+|---|---|---|---|---|
+| 8.3–8.5 ms | 14.1 ms | 20.0 ms | 25.7 ms | 27.1 ms |
+
+  - The whole encoder takes 294 ms per frame with one 1x5 block, against 305 ms with 3x3 and 271 ms with the own frustum only.
+  - All 26 CUDA cases of the tests pass, 1x5 included, and the encoder with a 1x5 block agrees between CPU and CUDA to 3e-4 (relative; gradients that are zero up to rounding left out).
 - **Registers (ptxas):** nearly unchanged; at D = 16 64 / 95 / 124 (forward / query / key-value) against 64 / 94 / 127 before.
 - **Metal:** the 20 MPS cases of the same tests pass, and the encoder agrees with the CPU to 3e-4. Forward + backward takes 32 ms with the 3x3 frustums. Within the frustum it takes 9.3–9.7 ms against 9.1–9.4 ms before, so the loop over runs costs about 2–3 % of the kernel there.
 - **Rotary encoding with absolute azimuths:** angles up to 1508 rad in float32 give an error of the relative angle of at most 0.00012 rad on CUDA, the same as on the CPU. The angles don't need to be wrapped.
@@ -32,7 +40,7 @@ superseded_by:
 
 - Runs: Colab T4 through the Colab CLI. No training.
 - Code: branch `tfe-neighbor-attention`, compared with `tfe-multiquery` @ 4c23638a in the same session.
-- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `results-2026-12-25.txt`
+- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `results-2026-12-25.txt`, `results-2026-12-28.txt`
 
 ## Caveats
 
