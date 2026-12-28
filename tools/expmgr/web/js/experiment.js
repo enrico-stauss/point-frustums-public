@@ -396,7 +396,9 @@ export async function configTab(el, e) {
     if (st.onlyDiff && st.against && n.n === 0) return "";
     const doc = st.docs ? st.docs[n.p] : null;
     const key = `<span class="ck" ${doc ? `title="${esc(doc)}"` : ""}>${esc(n.k)}</span>${doc ? `<button class="ci" data-doc="${esc(n.p)}" aria-label="Description" title="${esc(doc)}">i</button>` : ""}`;
-    const mark = n.s !== "same" ? `<span class="cm" title="${n.s}">${glyph[n.s]}</span>` : "";
+    // Compared, every row has the column of the mark, so that the keys of a level stay aligned
+    const mark = !st.against ? "" : n.s === "same" ? `<span class="cm"></span>`
+      : `<span class="cm" title="${n.s}">${glyph[n.s]}</span>`;
     if (n.c && n.c.length) {
       // Open: every node with differences below it (at any depth); without a comparison the top level
       const dflt = st.against ? n.n > 0 : depth === 0;

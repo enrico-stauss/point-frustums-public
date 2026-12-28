@@ -83,6 +83,10 @@ class _Answers(_Handler):
             return self._json(self.server.answers[path])
         return self._json({"error": f"no answer to {path}"}, 404)
 
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._api(self.path)
+
 
 @pytest.fixture
 def web_server():
@@ -192,3 +196,37 @@ def test_the_queue_says_the_rule_between_its_users(web_server, tmp_path):
     assert "fewest active trainings" in hint("turns", "alice", "bob")
     others = hint("fifo", "alice", "bob") + hint("time", "bob", "bob")
     assert "next is" not in others.lower()
+
+
+def node(key: str, status: str, *children: dict) -> dict:
+    """A node of the tree that POST /config-tree returns: a map with children, else a value"""
+    below = sum(c["n"] for c in children) if children else int(status != "same")
+    return {"k": key, "p": key, "t": "map" if children else "scalar", "s": status, "n": below, "v": 1, "o": 1, "c": children}  # fmt: skip
+
+
+# Per row of the config tree its key, where the key starts, and the space between the arrow and the mark (null without)
+TREE_ROWS = """[...document.querySelectorAll('#tree summary, #tree .leaf')].map((row) => {
+  const left = (el) => el.getBoundingClientRect().left, mark = row.querySelector('.cm[title]');
+  const arrow = row.matches('summary') ? parseFloat(getComputedStyle(row, '::before').width) : 0;
+  const end = left(row) + parseFloat(getComputedStyle(row).paddingLeft) + arrow;
+  return [row.querySelector('.ck').textContent, left(row.querySelector('.ck')), mark && left(mark) - end];
+})"""
+
+
+def test_the_marks_of_the_config_tree_have_their_own_column(web_server, tmp_path):
+    """Ensure that the mark of a difference stands beside the arrow of its row, and that the keys of a level align."""
+    level = [node(f"{kind}-{s}", s, *([node(f"in-{s}", s)] if kind == "map" else []))
+             for kind in ("map", "value") for s in ("same", "changed", "added", "removed")]  # fmt: skip
+    web_server.answers = answers([])
+    web_server.answers |= {
+        "/api/groups": [{"name": "g", "baseline": "g/base"}],
+        "/api/experiments/g/a": RUN | {"config_rel": "a.yaml"},
+        "/api/experiments/g/a/config": "",
+        "/api/experiments/g/a/config-docs": {},
+        "/api/config-tree": {"tree": node("", "same", *level), "logged": False},
+    }
+    (rows,) = read(web_server, tmp_path, ("exp/g/a/config", "#tree .leaf", TREE_ROWS))
+    assert len(rows) == 12
+    assert all(space >= 0 for _, _, space in rows if space is not None), rows
+    assert sum(space is not None for _, _, space in rows) == 9
+    assert len({start for key, start, _ in rows if not key.startswith("in-")}) == 1, rows

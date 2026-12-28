@@ -432,8 +432,7 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 .ctree .cv { color: var(--ink-2); overflow-wrap: anywhere; }
 .ctree .cv.new { color: var(--ink); font-weight: 650; }
 .ctree .cv.old { text-decoration: line-through; color: var(--ink-3); }
-.ctree .cm { width: 12px; text-align: center; font-weight: 700; margin-left: -16px; }
-.ctree .leaf .cm { margin-left: -16px; }
+.ctree .cm { flex: none; width: 12px; text-align: center; font-weight: 700; }
 .ctree .s-changed > .cm, .ctree .s-changed > summary > .cm { color: var(--serious); }
 .ctree .s-added > .cm, .ctree .s-added > summary > .cm, .ctree .s-added .ck { color: var(--good-ink); }
 .ctree .s-removed > .cm, .ctree .s-removed > summary > .cm, .ctree .s-removed .ck { color: var(--critical); }
