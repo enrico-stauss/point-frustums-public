@@ -231,7 +231,8 @@ _SEGMENT_ATTENTION_HEADER = "segment_attention/segment_attention_utils.h"
 
 # One thread per (head, point) row, see csrc/segment_attention/segment_attention_utils.h. The rows are ordered
 # head-major, so the threads of a SIMD group mostly belong to the same segment and read the same keys. The runs of
-# segment s start at runs + s * run_stride, see _segment_runs.
+# segment s start at runs + s * run_stride, see _segment_runs. Their number is a constant of the compiled kernel, so the
+# loop over them costs nothing where a segment has one, i.e. attends to itself.
 _SEGMENT_ATTENTION_KERNELS = """
 #line 1 "metal.py:_SEGMENT_ATTENTION_KERNELS"
 kernel void segment_attention_forward(
@@ -248,14 +249,13 @@ kernel void segment_attention_forward(
     constant float& p_drop [[buffer(10)]],
     constant long& seed [[buffer(11)]],
     constant long& run_stride [[buffer(12)]],
-    constant long& n_runs [[buffer(13)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
   }
   const long h = row / N, i = row % N;
   const long s = segment_ids[i];
-  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, runs + s * run_stride, n_runs, H, scale, p_drop,
+  segment_attention::ForwardRow<HEAD_DIM>(q, k, v, out, lse, i, h, runs + s * run_stride, N_RUNS, H, scale, p_drop,
                                           static_cast<uint>(seed));
 }
 
@@ -275,7 +275,6 @@ kernel void segment_attention_backward_query(
     constant float& p_drop [[buffer(12)]],
     constant long& seed [[buffer(13)]],
     constant long& run_stride [[buffer(14)]],
-    constant long& n_runs [[buffer(15)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
@@ -283,7 +282,7 @@ kernel void segment_attention_backward_query(
   const long h = row / N, i = row % N;
   const long s = segment_ids[i];
   segment_attention::BackwardQueryRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_q, i, h, runs + s * run_stride,
-                                                n_runs, H, scale, p_drop, static_cast<uint>(seed));
+                                                N_RUNS, H, scale, p_drop, static_cast<uint>(seed));
 }
 
 kernel void segment_attention_backward_key_value(
@@ -303,7 +302,6 @@ kernel void segment_attention_backward_key_value(
     constant float& p_drop [[buffer(13)]],
     constant long& seed [[buffer(14)]],
     constant long& run_stride [[buffer(15)]],
-    constant long& n_runs [[buffer(16)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= N * H) {
     return;
@@ -311,17 +309,21 @@ kernel void segment_attention_backward_key_value(
   const long h = row / N, j = row % N;
   const long s = segment_ids[j];
   segment_attention::BackwardKeyValueRow<HEAD_DIM>(grad_out, q, k, v, lse, delta, grad_k, grad_v, j, h,
-                                                   runs + s * run_stride, n_runs, H, scale, p_drop,
+                                                   runs + s * run_stride, N_RUNS, H, scale, p_drop,
                                                    static_cast<uint>(seed));
 }
 """
 
 
 @cache
-def _segment_attention_library(head_dim: int):
-    """The kernels are compiled for every head dimension (a template parameter, so the rows fit in registers)."""
+def _segment_attention_library(head_dim: int, n_runs: int):
+    """
+    The kernels are compiled for every head dimension (a template parameter, so the rows fit in registers) and number of
+    runs per segment.
+    """
     source = "#include <metal_stdlib>\nusing namespace metal;\n"
-    source += f"#define HEAD_DIM {head_dim}\n" + _read_header(_SEGMENT_ATTENTION_HEADER, (_SEGMENT_ATTENTION_HEADER,))
+    source += f"#define HEAD_DIM {head_dim}\n#define N_RUNS {n_runs}\n"
+    source += _read_header(_SEGMENT_ATTENTION_HEADER, (_SEGMENT_ATTENTION_HEADER,))
     return torch.mps.compile_shader(source + _SEGMENT_ATTENTION_KERNELS)
 
 
@@ -401,9 +403,9 @@ def segment_attention_forward(
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         segment_ids = segment_ids.contiguous()
         runs, run_stride, n_runs = _segment_runs(cu_seqlens, runs)
-        _segment_attention_library(d).segment_attention_forward(
+        _segment_attention_library(d, n_runs).segment_attention_forward(
             *(q, k, v, segment_ids, runs, out, lse),
-            *(n, h, float(scale), float(dropout_p), int(seed), run_stride, n_runs),
+            *(n, h, float(scale), float(dropout_p), int(seed), run_stride),
             threads=n * h,
         )
     return out, lse
@@ -441,9 +443,9 @@ def segment_attention_backward(  # pylint: disable=too-many-arguments
         segment_ids = segment_ids.contiguous()
         runs, run_stride, n_runs = _segment_runs(cu_seqlens, runs)
         delta = (grad_out * out).sum(-1).contiguous()
-        lib = _segment_attention_library(d)
+        lib = _segment_attention_library(d, n_runs)
         args = (grad_out, q, k, v, lse, delta, segment_ids, runs)
-        hyper = (n, h, float(scale), float(dropout_p), int(seed), run_stride, n_runs)
+        hyper = (n, h, float(scale), float(dropout_p), int(seed), run_stride)
         lib.segment_attention_backward_query(*args, grad_q, *hyper, threads=n * h)
         lib.segment_attention_backward_key_value(*args, grad_k, grad_v, *hyper, threads=n * h)
     return grad_q, grad_k, grad_v

@@ -4,7 +4,7 @@ cluster: ops
 universe: live
 status: verified
 description: Exact attention over packed frustum segments, or from each segment to a list of runs (its neighbors); CPU, Metal (MPS) and CUDA from one header
-verified: 2026-12-25 @ tfe-neighbor-attention
+verified: 2026-12-28 @ tfe-neighbor-attention
 entity: point_frustums/ops/segment_attention.py
 ---
 
@@ -19,9 +19,9 @@ Frustum sizes are very uneven (tens to ~650 points). Padded SDPA does not fit on
 ## Shape
 
 - Python entry: `segment_attention` (`point_frustums/ops/segment_attention.py::segment_attention`), autograd `SegmentAttentionFunction`; `segment_softmax_pooling` (`segment_softmax_pooling`, the cross attention, plain scatter ops).
-- Kernels: `point_frustums/ops/csrc/segment_attention/segment_attention_utils.h` (algorithm), `segment_attention_cpu.cpp`, `segment_attention_cuda.cu`; Metal compiled via `torch.mps.compile_shader` in `point_frustums/ops/metal.py::_segment_attention_library`.
+- Kernels: `point_frustums/ops/csrc/segment_attention/segment_attention_utils.h` (algorithm), `segment_attention_cpu.cpp`, `segment_attention_cuda.cu`; Metal compiled via `torch.mps.compile_shader` in `point_frustums/ops/metal.py::_segment_attention_library`, once per head dim and number of runs.
 - Registered as `torch.ops.point_frustums.segment_attention_{forward,backward}` (`point_frustums/ops/csrc/ext.cpp::TORCH_LIBRARY`).
-- `runs` `[S, R, 2]`: the ranges of points each segment attends to, instead of itself. `grid_neighbor_runs` (`point_frustums/ops/segment_attention.py::grid_neighbor_runs`) builds them for the 3x3 frustums, closed in azimuth. They must be disjoint and symmetric, else the gradients are wrong (checked in the tests only, `test/ops/test_segment_attention.py::assert_valid_runs`).
+- `runs` `[S, R, 2]`: the ranges of points each segment attends to, instead of itself. `grid_neighbor_runs` (`point_frustums/ops/segment_attention.py::grid_neighbor_runs`) builds them from the (row, column) offsets of the neighbors (3x3 by default), on a grid closed in azimuth; `check_grid_offsets` refuses offsets that are not symmetric. The runs must be disjoint and symmetric, else the gradients are wrong (for a hand-built table checked in the tests only, `test/ops/test_segment_attention.py::assert_valid_runs`).
 - Head dims D = channels / heads in {4, 8, 16, 32, 64}; half inputs are computed in float32. The TFE runs use 64 channels over 4 heads, D = 16.
 - CUDA: one thread per (point, head) row. Tested on a T4, where D = 16 is clean (63–127 registers); D = 32 needs up to 216 registers and D = 64 spills ([finding](../../findings/2026-12-18-cuda-ops-tested-on-t4.md)). With the 3x3 runs a layer takes 28 ms forward + backward instead of 8 ms ([finding](../../findings/2026-12-25-neighbor-attention-on-t4.md)).
 

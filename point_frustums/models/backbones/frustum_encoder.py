@@ -16,7 +16,13 @@ from point_frustums.config_dataclasses.point_frustums import (
     ConfigTransformerFrustumEncoder,
     ConfigVectorize,
 )
-from point_frustums.ops.segment_attention import grid_neighbor_runs, segment_attention, segment_softmax_pooling
+from point_frustums.ops.segment_attention import (
+    NEIGHBORS_3X3,
+    check_grid_offsets,
+    grid_neighbor_runs,
+    segment_attention,
+    segment_softmax_pooling,
+)
 
 
 def symmetrize_max(  # pylint: disable=too-many-arguments
@@ -213,6 +219,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         n_queries: int = 1,
         attention_scope: Sequence[Literal["frustum", "neighbors"]] | None = None,
         rope_neighbors: Sequence[Mapping] | None = None,
+        neighbor_offsets: Sequence[tuple[int, int]] | None = None,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
@@ -220,8 +227,8 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         cross attention with a learnable query/decoder parameter.
 
         Attention is restricted to the points within a frustum (block-diagonal attention), or in the blocks with the
-        scope "neighbors" to those of the frustum and of the 8 around it. It is evaluated exactly on the packed points,
-        without padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for
+        scope "neighbors" to those of the frustum and of its neighbors on the grid. It is evaluated exactly on the
+        packed points, without padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for
         CPU, CUDA and MPS), so the memory is linear in the number of points regardless of how unevenly they are
         distributed over the frustums. The cross attention of the row queries reduces each frustum with a segment
         softmax.
@@ -262,7 +269,11 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             the neighbors around it on the grid, which is closed in azimuth ("neighbors"); None for the own frustum
             everywhere. The reduction always reads the own frustum only, so that its features stay local.
         :param rope_neighbors: The axes of the rotary position encoding of the "neighbors" blocks (as rope). The
-            positions of points of different frustums are compared, so the axes must not depend on the frustum.
+            positions of points of different frustums are compared, so the axes must not depend on the frustum. Two
+            points that are a wavelength apart look the same: along each angle, one wavelength must span at least
+            2 (k + 1) frustums to tell neighbors up to k frustums away apart; one frustum only gives the position within.
+        :param neighbor_offsets: The (row, column) offsets on the grid of the frustums that the points of the
+            "neighbors" blocks attend to: the own one (0, 0), and with each offset its opposite. None for 3x3 frustums.
         """
         super().__init__()
 
@@ -291,6 +302,11 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
 
         self.attention_scope = ["frustum"] * self.n_encoders if attention_scope is None else list(attention_scope)
+        assert neighbor_offsets is None or "neighbors" in self.attention_scope, (
+            "neighbor_offsets has no effect without a 'neighbors' block in attention_scope."
+        )
+        neighbor_offsets = NEIGHBORS_3X3 if neighbor_offsets is None else neighbor_offsets
+        self.neighbor_offsets = [(row, column) for row, column in neighbor_offsets]
         self._check_attention_scope(rope, rope_neighbors)
 
         # Rotary position encoding: the frequency and the axis of each rotation pair
@@ -381,9 +397,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         if "neighbors" not in self.attention_scope:
             assert not rope_neighbors, "rope_neighbors has no effect without a 'neighbors' block in attention_scope."
             return
-        assert self.n_splits_azi >= 3, (
-            f"'neighbors' blocks need at least 3 frustums in azimuth, got {self.n_splits_azi}."
-        )
+        check_grid_offsets(self.neighbor_offsets, n_columns=self.n_splits_azi)
         assert rope_neighbors or not rope, (
             "With rope, the 'neighbors' blocks need their own axes: set rope_neighbors (e.g. azimuthal, polar, radial)."
         )
@@ -572,7 +586,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         if "neighbors" in self.attention_scope:
             per_scope["neighbors"] = (
                 self._rotation("neighbors", positions_neighbors, None),
-                grid_neighbor_runs(i_unique, counts, n_columns=self.n_splits_azi, n_rows=self.n_splits_pol),
+                grid_neighbor_runs(i_unique, counts, self.n_splits_azi, self.n_splits_pol, self.neighbor_offsets),
             )
 
         # SELF ATTENTION (THE POINTS ARE ENRICHED WITH THE CONTEXT OF THEIR FRUSTUM, AND OF ITS NEIGHBORS)

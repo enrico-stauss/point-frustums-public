@@ -6,7 +6,7 @@ the set of points of one frustum. It computes the same thing as xFormers `memory
 implementation.
 
 The points of a segment can also attend to a list of **runs**, i.e. ranges of points, instead of their own segment. The
-TFE uses this to let a frustum attend to its 8 neighbors on the grid as well (`attention_scope: neighbors`).
+TFE uses this to let a frustum attend to its neighbors on the grid as well (`attention_scope: neighbors`).
 
 ## Why a custom kernel
 
@@ -34,10 +34,12 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
     does.
   - It stores only the output and the log-sum-exp (LSE) per row.
 - **Runs** (`runs`, `[S, R, 2]`): the points of segment `s` attend to the points in `[runs[s, r, 0], runs[s, r, 1])`.
-  - As the points are sorted by frustum in row-major order, the three frustums of a row are one run. The 3×3 frustums
-    are three runs, and up to six at the seam in azimuth (`grid_neighbor_runs`). A run may be empty.
+  - As the points are sorted by frustum in row-major order, adjacent frustums of a row are one run, or two across
+    the seam in azimuth. `grid_neighbor_runs` builds the table from the offsets of the neighbors: six runs for 3×3
+    frustums, two for any window within the row. A run may be empty.
   - Every kernel loops over runs. Without a table, the runs are the pairs of adjacent elements of `cu_seqlens`, so there
-    is one kernel for both cases.
+    is one kernel for both cases. On Metal the number of runs is a constant of the compiled kernel, so that the loop
+    disappears where there is only one.
   - The runs of a segment must not overlap, and the relation must be symmetric. The backward pass of a key looks up the
     queries that attend to it in the runs of its own segment, so an asymmetric table gives wrong gradients. The kernels
     don't check this; `assert_valid_runs` in `test/ops/test_segment_attention.py` does, for the test of a new table.
@@ -68,7 +70,8 @@ The points per frustum are very uneven. On nuScenes mini at 360x40, a sample has
   mask is reproduced by a Python port of the hash).
 - CUDA: the same tests pass on a T4 (2026-12-18, `map/findings/2026-12-18-cuda-ops-tested-on-t4.md`), with runs too
   (2026-12-25, `map/findings/2026-12-25-neighbor-attention-on-t4.md`).
-- MPS: the same tests pass, with runs too (2026-12-25).
+- MPS: the same tests pass, with runs too (2026-12-25). Not rerun since the number of runs is a constant of the
+  compiled kernels (2026-12-28).
 
 **Performance:**
 - MPS, synthetic layout: 232k points, 7000 segments up to 650 points (Σn² = 22M), H = 2, D = 16.

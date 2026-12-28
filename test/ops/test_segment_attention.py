@@ -5,6 +5,7 @@ import torch
 
 import point_frustums  # noqa: F401  # pylint: disable=unused-import  # loads the C++ extension
 from point_frustums.ops.segment_attention import (
+    NEIGHBORS_3X3,
     SegmentAttentionFunction,
     grid_neighbor_runs,
     segment_attention,
@@ -175,19 +176,29 @@ def test_needs_input_grad_partial(device, req):
 
 
 N_ROWS, N_COLUMNS = 5, 7
+# The offsets of the neighbors and the number of runs per cell that they need
+OFFSETS = {
+    "3x3": (NEIGHBORS_3X3, 6),
+    "1x3": ([(0, -1), (0, 0), (0, 1)], 2),
+    "1x5": ([(0, 2), (0, 0), (0, -1), (0, 1), (0, -2)], 2),
+    "whole row": ([(0, d) for d in range(-3, 4)], 2),
+    "dilated": ([(0, -3), (0, -1), (0, 0), (0, 1), (0, 3)], 4),
+    "cross": ([(-1, 0), (0, -1), (0, 0), (0, 1), (1, 0)], 4),
+    "diagonal": ([(-2, 1), (0, 0), (2, -1)], 3),
+}
 
 
-def _grid_layout(seed=0):
+def _grid_layout(seed=0, offsets=NEIGHBORS_3X3):
     """Points on a grid with empty cells, the last points at the seam: cu_seqlens, the runs, and the pairs [N, N]."""
     counts = torch.randint(0, 9, (N_ROWS * N_COLUMNS,), generator=torch.Generator().manual_seed(seed))
     counts[[0, 9, 10, N_COLUMNS + 6]] = torch.tensor([4, 0, 0, 5])  # Points on both sides of the seam, a gap within
     counts[2 * N_COLUMNS + 3] = 40
     i_unique = counts.nonzero()[:, 0]
-    runs = grid_neighbor_runs(i_unique, counts[i_unique], n_columns=N_COLUMNS, n_rows=N_ROWS)
+    runs = grid_neighbor_runs(i_unique, counts[i_unique], n_columns=N_COLUMNS, n_rows=N_ROWS, offsets=offsets)
     cell = torch.repeat_interleave(torch.arange(len(counts)), counts)
     row, column = cell // N_COLUMNS, cell % N_COLUMNS
-    d_column = (column[:, None] - column[None]).abs()
-    pairs = ((row[:, None] - row[None]).abs() <= 1) & (torch.minimum(d_column, N_COLUMNS - d_column) <= 1)
+    d_row, d_column = row[None] - row[:, None], column[None] - column[:, None]
+    pairs = torch.stack([(d_row == dr) & ((d_column - dc) % N_COLUMNS == 0) for dr, dc in offsets]).any(0)
     return torch.nn.functional.pad(counts[i_unique].cumsum(0), (1, 0)), runs, pairs
 
 
@@ -208,10 +219,28 @@ def assert_valid_runs(runs, cu_seqlens):
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_grid_neighbor_runs_cover_the_cells_around_each_cell_once(seed):
-    """Ensure that the runs of a cell hold the points of its 3x3 cells once each, across the seam and at the edges."""
-    cu_seqlens, runs, pairs = _grid_layout(seed)
+@pytest.mark.parametrize("offsets, n_runs", OFFSETS.values(), ids=OFFSETS.keys())
+def test_grid_neighbor_runs_cover_the_cells_around_each_cell_once(seed, offsets, n_runs):
+    """Ensure that the runs of a cell hold the points at the offsets once each, across the seam and at the edges."""
+    cu_seqlens, runs, pairs = _grid_layout(seed, offsets)
     assert torch.equal(assert_valid_runs(runs, cu_seqlens), pairs)
+    assert runs.shape[1] == n_runs
+
+
+@pytest.mark.parametrize(
+    "offsets, message",
+    [
+        ([], "need the cell itself"),
+        ([(0, -1), (0, 1)], "need the cell itself"),
+        ([(0, 0), (0, 1)], r"symmetric: add \[\(0, -1\)\]"),
+        ([(0, -1), (0, 0), (0, 0), (0, 1)], "must differ"),
+        ([(0, -4), (0, 0), (0, 4)], "span 9 columns"),
+    ],
+)
+def test_offsets_that_give_invalid_runs_are_refused(offsets, message):
+    """Ensure that offsets without the cell itself or an opposite, and those that meet around the grid, are refused."""
+    with pytest.raises(ValueError, match=message):
+        _grid_layout(offsets=offsets)
 
 
 @pytest.mark.parametrize(
@@ -234,16 +263,17 @@ def test_grid_neighbor_runs_of_degenerate_grids():
     assert grid_neighbor_runs(empty, empty, n_columns=7, n_rows=5).shape == (0, 6, 2)
     runs = grid_neighbor_runs(torch.arange(3), torch.tensor([2, 1, 4]), n_columns=3, n_rows=1)
     assert torch.equal((runs[..., 1] - runs[..., 0]).sum(1), torch.tensor([7, 7, 7]))
-    with pytest.raises(ValueError, match="at least 3 columns"):
+    with pytest.raises(ValueError, match="closed grid has only 2"):
         grid_neighbor_runs(torch.arange(2), torch.tensor([2, 1]), n_columns=2, n_rows=1)
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("head_dim", [4, 16, 64])
 @pytest.mark.parametrize("p_drop", [0.0, 0.3])
-def test_neighbor_runs_match_dense_reference(device, head_dim, p_drop):
+@pytest.mark.parametrize("offsets", ["3x3", "1x5"])
+def test_neighbor_runs_match_dense_reference(device, head_dim, p_drop, offsets):
     """Ensure that attention to the neighbor cells and all its gradients equal dense attention with a mask."""
-    cu_seqlens, runs, pairs = _grid_layout()
+    cu_seqlens, runs, pairs = _grid_layout(offsets=OFFSETS[offsets][0])
     n, scale, seed = len(pairs), 0.25, 1234
     q, k, v = _inputs(device, n, head_dim=head_dim)
     segment_ids = segment_ids_from_cu_seqlens(cu_seqlens).to(device)

@@ -9,10 +9,14 @@ attention matrix is never stored, the memory is linear in the number of points r
 
 import itertools
 import math
+from collections.abc import Sequence
 
 import torch
 
 from point_frustums.ops import metal
+
+# The (row, column) offsets of a cell and the 8 around it
+NEIGHBORS_3X3 = tuple(itertools.product((-1, 0, 1), repeat=2))
 
 
 def _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs):
@@ -66,35 +70,67 @@ def segment_ids_from_cu_seqlens(cu_seqlens: torch.Tensor, n_points: int | None =
     return torch.repeat_interleave(torch.arange(len(counts), device=cu_seqlens.device), counts, output_size=n_points)
 
 
-def grid_neighbor_runs(i_unique: torch.Tensor, counts: torch.Tensor, n_columns: int, n_rows: int) -> torch.Tensor:
+def check_grid_offsets(offsets: Sequence[tuple[int, int]], n_columns: int) -> None:
     """
-    The runs for the attention from each nonempty cell of a grid to the points of the 3x3 cells around it. The grid is
+    Refuse the (row, column) offsets of the neighbors on a grid that is closed along the columns if they would give an
+    invalid table of runs: the backward pass needs a symmetric relation that names every cell once.
+    """
+    columns = [column for _, column in offsets]
+    if (0, 0) not in offsets:
+        raise ValueError(f"The offsets of the neighbors need the cell itself, (0, 0), got {list(offsets)}.")
+    if missing := [(-row, -column) for row, column in offsets if (-row, -column) not in offsets]:
+        raise ValueError(f"The offsets of the neighbors must be symmetric: add {missing}.")
+    if len({*offsets}) < len(offsets):
+        raise ValueError(f"The offsets of the neighbors must differ, got {list(offsets)}.")
+    if max(columns) - min(columns) >= n_columns:
+        raise ValueError(
+            f"The neighbors span {max(columns) - min(columns) + 1} columns, but the closed grid has only {n_columns}: a "
+            f"cell would appear twice."
+        )
+
+
+def grid_neighbor_runs(
+    i_unique: torch.Tensor,
+    counts: torch.Tensor,
+    n_columns: int,
+    n_rows: int,
+    offsets: Sequence[tuple[int, int]] = NEIGHBORS_3X3,
+) -> torch.Tensor:
+    """
+    The runs for the attention from each nonempty cell of a grid to the points of the cells around it. The grid is
     closed along the columns (the last one neighbors the first one, as in azimuth), and ends at the first and last row.
-    The points are sorted by cell in row-major order, so the three cells of a row are one run, or two at the seam.
+    The points are sorted by cell in row-major order, so adjacent cells of a row are one run, or two across the seam.
     :param i_unique: The indices of the nonempty cells, column + row * n_columns, ascending [S]
     :param counts: The number of points of each nonempty cell [S]
-    :param n_columns: At least 3, else a cell would be its own neighbor
+    :param n_columns:
     :param n_rows:
-    :return: The ranges [begin, end) of points, empty ones where there is no neighbor [S, 6, 2]
+    :param offsets: The (row, column) offsets of the cells to attend to, see check_grid_offsets
+    :return: The ranges [begin, end) of points, empty ones where there is no neighbor [S, R, 2]. R counts two per
+        interval of adjacent columns and one per single column: 6 for 3x3 cells, 2 for any window within the row
     """
-    if n_columns < 3:
-        raise ValueError(f"The neighbors on a closed grid need at least 3 columns, got {n_columns}.")
+    check_grid_offsets(offsets, n_columns)
     cell_counts = counts.new_zeros(n_rows * n_columns).index_add(0, i_unique, counts)
     # The start of each cell among the points; the end is the start of the next one
     start = torch.nn.functional.pad(torch.cumsum(cell_counts, dim=0), (1, 0))
     row, column = torch.div(i_unique, n_columns, rounding_mode="floor"), torch.remainder(i_unique, n_columns)
-    at_seam = (column == 0) | (column == n_columns - 1)
-    first, last = (column - 1).clamp(min=0), (column + 1).clamp(max=n_columns - 1)
-    across = torch.where(column == 0, n_columns - 1, 0)
     runs = []
-    for offset in (0, -1, 1):
-        exists = (row + offset >= 0) & (row + offset < n_rows)
-        row_start = (row + offset).clamp(0, n_rows - 1) * n_columns
-        for begin, end, valid in (
-            (start[row_start + first], start[row_start + last + 1], exists),
-            (start[row_start + across], start[row_start + across + 1], exists & at_seam),
-        ):
-            runs.append(torch.stack((begin, torch.where(valid, end, begin)), dim=1))
+
+    def add_run(first_cell, last_cell, valid):
+        begin = start[first_cell]
+        runs.append(torch.stack((begin, torch.where(valid, start[last_cell + 1], begin)), dim=1))
+
+    for d_row, d_columns in itertools.groupby(sorted(offsets), key=lambda offset: offset[0]):
+        exists = (row + d_row >= 0) & (row + d_row < n_rows)
+        row_start = (row + d_row).clamp(0, n_rows - 1) * n_columns
+        # Adjacent columns have the same difference to their position in the sorted list
+        for _, interval in itertools.groupby(enumerate(d_columns), key=lambda item: item[1][1] - item[0]):
+            interval = [d_column for _, (_, d_column) in interval]
+            first = torch.remainder(column + interval[0], n_columns)
+            last = torch.remainder(column + interval[-1], n_columns)
+            across_seam = first > last
+            add_run(row_start + first, row_start + torch.where(across_seam, n_columns - 1, last), exists)
+            if len(interval) > 1:
+                add_run(row_start, row_start + last, exists & across_seam)
     return torch.stack(runs, dim=1)
 
 

@@ -83,8 +83,9 @@ def random_point_cloud(n_points=300, seed=0):
 
 
 @pytest.mark.parametrize("neighbor", [(1, 2), (N_AZI - 1, 1), (N_AZI - 1, 3)])
-def test_a_frustum_sees_its_neighbors_and_nothing_beyond(neighbor):
-    """Ensure that a point changes the features of the 3x3 frustums around it, across the seam, and of no others."""
+@pytest.mark.parametrize("offsets, reach", [(None, (1, 1)), ([[0, d] for d in range(-2, 3)], (0, 2))])
+def test_a_frustum_sees_its_neighbors_and_nothing_beyond(neighbor, offsets, reach):
+    """Ensure that a point changes the features of the frustums that attend to it, across the seam, and of no others."""
     # Every frustum has two points, the last point of the cloud is the one that changes
     column, row = torch.meshgrid(torch.arange(N_AZI), torch.arange(N_POL), indexing="ij")
     cells = torch.stack((column.flatten(), row.flatten()), 1).repeat(2, 1)
@@ -93,10 +94,11 @@ def test_a_frustum_sees_its_neighbors_and_nothing_beyond(neighbor):
     changed = pc.clone()
     changed[-1, 3] += 1.0  # The intensity, so that the point stays where it is
 
-    encoder = make_encoder()
+    encoder = make_encoder(neighbor_offsets=offsets)
     difference = (encoder([pc]) - encoder([changed]))[0].abs().amax(0)  # [H, W]
     d_column = (torch.arange(N_AZI) - neighbor[0]).abs()
-    near = (torch.minimum(d_column, N_AZI - d_column) <= 1) & ((torch.arange(N_POL) - neighbor[1]).abs() <= 1)[:, None]
+    near_column = torch.minimum(d_column, N_AZI - d_column) <= reach[1]
+    near = near_column & ((torch.arange(N_POL) - neighbor[1]).abs() <= reach[0])[:, None]
     assert (difference[near] > 1e-6).all()
     assert (difference[~near] == 0).all()
 
@@ -182,6 +184,9 @@ def test_scopes_keep_the_parameters_and_the_default():
         ({"rope_neighbors": None}, "set rope_neighbors"),
         ({"scope": None}, "rope_neighbors has no effect"),
         ({"scope": ["neighbors"] * 3}, "rope has no effect"),
+        ({"scope": None, "rope_neighbors": None, "neighbor_offsets": [[0, 0]]}, "neighbor_offsets has no effect"),
+        ({"neighbor_offsets": []}, "need the cell itself"),
+        ({"neighbor_offsets": [[0, 0], [0, 1]]}, "must be symmetric"),
         ({"rope_neighbors": ROPE}, "cannot use longitudinal"),
         ({"rope_neighbors": [ConfigRotaryAxis(axis="azimuthal", wavelengths=[0.01309])]}, "use 0.0130899694"),
         ({"rope_neighbors": [ConfigRotaryAxis(axis="range", wavelengths=[1.0])]}, "Invalid rotary axis range"),
@@ -190,5 +195,5 @@ def test_scopes_keep_the_parameters_and_the_default():
 )
 def test_configs_without_a_meaning_are_refused(kwargs, message):
     """Ensure that a scope or an encoding that cannot work is refused with what to change."""
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises((AssertionError, ValueError), match=message):
         make_encoder(**kwargs)
