@@ -65,6 +65,8 @@ FRAME = {"id": 1, "tag": "val/A", "step": 100, "epoch": 0, "sample": "A", "n_poi
 # the Point clouds tab at once: opened while the Overview loads, it is drawn and waits for its points when the Overview
 # goes on
 DELAYS = {"job-kinds": 1, "checkpoints": 1, "points": 2.5}
+# Seconds between the headers of an answer and its body, by the last part of the path
+BODY_DELAYS = {}
 LEDGER = {"experiment": "group/other", "file": "l.db", "bytes": 1, "meta": {"ckpt": "c", "epoch": 0, "split": "val"}}
 # What the pages without state of their own here ask for
 EMPTY = {
@@ -125,6 +127,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        time.sleep(BODY_DELAYS.get(self.path.rsplit("/", 1)[-1], 0))
         self.wfile.write(body)
 
     def _api(self, path):
@@ -388,7 +391,12 @@ LEAVE = """(async () => {
       if (++round === leaveAt) location.hash = CODE;
     }
     pending++;
-    try { const r = await fetch(...args); await wait(50); return r; } finally { pending--; last = performance.now(); }
+    try { // until the body is there: on a slow machine it comes well after the headers
+      const r = await fetch(...args);
+      await r.clone().arrayBuffer();
+      await wait(50);
+      return r;
+    } finally { pending--; last = performance.now(); }
   };
   window.setInterval = (...args) => { const id = setInterval(...args); timers.add(id); return id; };
   window.clearInterval = (id) => { timers.delete(id); clearInterval(id); };
@@ -398,10 +406,13 @@ LEAVE = """(async () => {
     observe(...args) { charts.add(this); super.observe(...args); }
     disconnect() { charts.delete(this); super.disconnect(); }
   };
+  const tab = () => document.querySelector('.tabs a.active')?.innerText;
+  // Until the page asks for nothing more, and the Code tab is drawn if it is the one shown (10 s: another page is there)
   const open = async (hash) => {
-    last = performance.now();
+    const start = last = performance.now();
     location.hash = hash;
-    do await wait(20); while (pending || performance.now() - last < 300);
+    const undrawn = () => location.hash === CODE && tab() !== 'Code' && performance.now() - start < 10000;
+    do await wait(20); while (pending || performance.now() - last < 300 || undrawn());
   };
   const found = [], rounds = {};
   let most = 0, framed = 0;
@@ -417,9 +428,8 @@ LEAVE = """(async () => {
       leaveAt = 0;
       await open(CODE);
     }
-    const tab = document.querySelector('.tabs a.active')?.innerText;
-    if (tab !== 'Code' || location.hash !== CODE || timers.size || charts.size || views.size)
-      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts, ${views.size} views`);
+    if (tab() !== 'Code' || location.hash !== CODE || timers.size || charts.size || views.size)
+      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab()}, ${location.hash}, ${timers.size} timers, ${charts.size} charts, ${views.size} views`);
     timers.forEach((id) => window.clearInterval(id));
     charts.forEach((c) => c.disconnect());
     views.forEach((f) => window.removeEventListener('message', f));
@@ -434,6 +444,7 @@ def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
     """Ensure that a page left in any round of its requests neither draws over the next one nor leaves it a timer, a
     chart or a custom view."""
     monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
+    monkeypatch.setattr(sys.modules[__name__], "BODY_DELAYS", {"lead": 0.4})  # the Code tab comes as on a slow machine
     steps = [
         {"device": "desktop"},
         {"goto": f"{web_server}/index.html#/exp/group/lead/code", "settle": 0},
