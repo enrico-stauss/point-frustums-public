@@ -2239,6 +2239,7 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+    assert_eq!(h.get("/api/experiments/g/q/tags").await, json!([]), "a run without metrics has no tags, which is no error");
     let config = h.app.read_config("g/q").unwrap();
 
     assert_eq!(h.app.write_config("g/q", &config, &expmgr::users::Actor::SERVER).unwrap().as_str(), "queued", "unchanged");
