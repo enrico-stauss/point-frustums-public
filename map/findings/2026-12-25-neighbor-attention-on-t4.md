@@ -40,17 +40,19 @@ superseded_by:
 | 8.8–9.1 ms | 8.8–9.0 ms | 14.9 ms | 20.6 ms | 26.1 ms | 28.5 ms |
 
   - The first version read the number of runs from a buffer, and attention within the frustum was 2–3 % slower. With the number as a constant of the compiled kernel that is gone.
+  - The whole encoder takes 638 ms per frame with the own frustum only, 662 ms with 1x3 in all three blocks (+4 %), 685 ms with 1x5 (+7 %) and 731 ms with 3x3 (+15 %).
 - **Rotary encoding with absolute azimuths:** angles up to 1508 rad in float32 give an error of the relative angle of at most 0.00012 rad on CUDA, the same as on the CPU. The angles don't need to be wrapped.
 
 ## How it was measured
 
 - Runs: Colab T4 through the Colab CLI. No training.
 - Code: branch `tfe-neighbor-attention`, compared with `tfe-multiquery` @ 4c23638a in the same session.
-- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `bench_mps_offsets.py`, `enc_mps.py`, `results-2026-12-25.txt`, `results-2026-12-28.txt`
+- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `bench_mps_offsets.py`, `bench_encoder_mps.py`, `enc_mps.py`, `results-2026-12-25.txt`, `results-2026-12-28.txt`
 
 ## Caveats
 
 - The points per frustum are real, the points themselves random; the times don't depend on the values.
+- The times of the whole encoder on the T4 are for one block with neighbors and two without, which the config no longer offers.
 - One T4. One M1 Pro, with no training on it, `main` and the branch in turns (3 rounds).
 - This says nothing about the detection quality, which needs a training.
 

@@ -31,9 +31,10 @@ Validation at the end of the training (epoch 19). The only difference is the sec
 
 ## Caveats
 
+- Only one of the three blocks attended to the neighbors. Since 2026-12-29 the choice per block is gone: with `neighbor_offsets` all blocks do, so this config cannot be set any more.
 - One run each, so differences of this size may be noise.
-- `rope_neighbors` was not the encoding of the other blocks at a wider reach: its finest radial wavelength was 1 m instead of 0.25 m, and one of its two azimuthal wavelengths was a single frustum, which looks the same in every frustum. The channels per head (16) were used up. The result holds for the 3x3 frustums with this encoding.
+- The encoding of the neighbor block was not that of the other blocks at a wider reach: its finest radial wavelength was 1 m instead of 0.25 m, and one of its two azimuthal wavelengths was a single frustum, which looks the same in every frustum. The channels per head (16) were used up. The result holds for the 3x3 frustums with this encoding.
 
 ## Implies
 
-- The own frustum only stays the default. `attention_scope` and `neighbor_offsets` are there for a test of a wider reach in azimuth ([open question](../uncertainties/2026-12-28-wider-reach-in-azimuth.md)).
+- The own frustum only stays the default. `neighbor_offsets` is there for a test of a wider reach in azimuth ([open question](../uncertainties/2026-12-28-wider-reach-in-azimuth.md)).

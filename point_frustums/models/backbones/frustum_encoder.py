@@ -12,12 +12,10 @@ from point_frustums.config_dataclasses.point_frustums import (
     ConfigDecorate,
     ConfigDiscretize,
     ConfigReduce,
-    ConfigRotaryAxis,
     ConfigTransformerFrustumEncoder,
     ConfigVectorize,
 )
 from point_frustums.ops.segment_attention import (
-    NEIGHBORS_3X3,
     check_grid_offsets,
     grid_neighbor_runs,
     segment_attention,
@@ -217,8 +215,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
         rope: Sequence[Mapping] | None = None,
         n_queries: int = 1,
-        attention_scope: Sequence[Literal["frustum", "neighbors"]] | None = None,
-        rope_neighbors: Sequence[Mapping] | None = None,
         neighbor_offsets: Sequence[tuple[int, int]] | None = None,
     ):
         """
@@ -226,12 +222,11 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         semantically richer pointcloud is then projected to the output space and reduced to a pseudo-image by applying
         cross attention with a learnable query/decoder parameter.
 
-        Attention is restricted to the points within a frustum (block-diagonal attention), or in the blocks with the
-        scope "neighbors" to those of the frustum and of its neighbors on the grid. It is evaluated exactly on the
-        packed points, without padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for
-        CPU, CUDA and MPS), so the memory is linear in the number of points regardless of how unevenly they are
-        distributed over the frustums. The cross attention of the row queries reduces each frustum with a segment
-        softmax.
+        Attention is restricted to the points within a frustum (block-diagonal attention), or with neighbor_offsets to
+        those of the frustum and of its neighbors on the grid. It is evaluated exactly on the packed points, without
+        padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for CPU, CUDA
+        and MPS), so the memory is linear in the number of points regardless of how unevenly they are distributed over
+        the frustums. The cross attention of the row queries reduces each frustum with a segment softmax.
         Optionally, at most max_points_per_frustum points per frustum enter the encoder: a random subset during
         training, an evenly spaced one otherwise.
         :param n_splits_azi:
@@ -265,15 +260,13 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param n_queries: The learnable queries per row of the cross attention, each gives n_channels_projection
             channels. With more than one, each has a learnable depth preference (a bias on the logits, linear in the
             distance to the closest point of the frustum), so that they can keep surfaces at different depths apart.
-        :param attention_scope: Per encoder block, whether the points attend to their own frustum ("frustum") or also to
-            the neighbors around it on the grid, which is closed in azimuth ("neighbors"); None for the own frustum
-            everywhere. The reduction always reads the own frustum only, so that its features stay local.
-        :param rope_neighbors: The axes of the rotary position encoding of the "neighbors" blocks (as rope). The
-            positions of points of different frustums are compared, so the axes must not depend on the frustum. Two
-            points that are a wavelength apart look the same: along each angle, one wavelength must span at least
-            2 (k + 1) frustums to tell neighbors up to k frustums away apart; one frustum only gives the position within.
-        :param neighbor_offsets: The (row, column) offsets on the grid of the frustums that the points of the
-            "neighbors" blocks attend to: the own one (0, 0), and with each offset its opposite. None for 3x3 frustums.
+        :param neighbor_offsets: The (row, column) offsets on the grid, which is closed in azimuth, of the frustums that
+            the points attend to in every encoder block: the own one (0, 0), and with each offset its opposite. None for
+            the own frustum only. The reduction always reads the own frustum only, so that its features stay local.
+            With neighbors, the positions of points of different frustums are compared, so the axes of rope must not
+            depend on the frustum. Two points that are a wavelength apart look the same: along each angle, one
+            wavelength must span at least 2 (k + 1) frustums to tell neighbors up to k frustums away apart; one frustum
+            only gives the position within.
         """
         super().__init__()
 
@@ -301,24 +294,20 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
 
-        self.attention_scope = ["frustum"] * self.n_encoders if attention_scope is None else list(attention_scope)
-        assert neighbor_offsets is None or "neighbors" in self.attention_scope, (
-            "neighbor_offsets has no effect without a 'neighbors' block in attention_scope."
-        )
-        self.neighbor_offsets = NEIGHBORS_3X3 if neighbor_offsets is None else neighbor_offsets
-        self._check_attention_scope(rope, rope_neighbors)
+        self.neighbor_offsets = neighbor_offsets
+        if neighbor_offsets is not None:
+            check_grid_offsets(neighbor_offsets, n_columns=self.n_splits_azi)
+            self._check_rope_across_frustums(rope or [])
 
         # Rotary position encoding: the frequency and the axis of each rotation pair
-        self.rope_axes = [axis["axis"] for axis in rope or []]
-        self.rope_neighbors_axes = [axis["axis"] for axis in rope_neighbors or []]
-        for name, axes in (("rope", rope or []), ("rope_neighbors", rope_neighbors or [])):
-            frequencies = [2 * math.pi / w for axis in axes for w in axis["wavelengths"]]
-            axis_index = [i for i, axis in enumerate(axes) for _ in axis["wavelengths"]]
-            assert 2 * len(frequencies) <= self.n_channels_per_head, (
-                f"{name} needs {2 * len(frequencies)} channels per head, there are {self.n_channels_per_head}."
-            )
-            self.register_buffer(f"{name}_frequency", torch.tensor(frequencies, dtype=torch.float32), persistent=False)
-            self.register_buffer(f"{name}_axis", torch.tensor(axis_index, dtype=torch.long), persistent=False)
+        self.rope_axes = [axis["axis"] for axis in rope] if rope else []
+        frequencies = [2 * math.pi / w for axis in rope or [] for w in axis["wavelengths"]]
+        axis_index = [i for i, axis in enumerate(rope or []) for _ in axis["wavelengths"]]
+        assert 2 * len(frequencies) <= self.n_channels_per_head, (
+            f"The rotary encoding needs {2 * len(frequencies)} channels per head, there are {self.n_channels_per_head}."
+        )
+        self.register_buffer("rope_frequency", torch.tensor(frequencies, dtype=torch.float32), persistent=False)
+        self.register_buffer("rope_axis", torch.tensor(axis_index, dtype=torch.long), persistent=False)
 
         self.fc_pre = None
         if self.n_channels_in != self.n_channels_embedding:
@@ -384,33 +373,20 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 nn.init.zeros_(layer.weight)
                 nn.init.zeros_(layer.bias)
 
-    def _check_attention_scope(self, rope: Sequence[Mapping] | None, rope_neighbors: Sequence[Mapping] | None) -> None:
-        assert len(self.attention_scope) == self.n_encoders and {*self.attention_scope} <= {"frustum", "neighbors"}, (
-            f"attention_scope must name 'frustum' or 'neighbors' for each of the {self.n_encoders} encoder blocks, got "
-            f"{self.attention_scope}."
-        )
-        assert not rope or "frustum" in self.attention_scope, (
-            "rope has no effect without a 'frustum' block in attention_scope: unset it (the 'neighbors' blocks use "
-            "rope_neighbors)."
-        )
-        if "neighbors" not in self.attention_scope:
-            assert not rope_neighbors, "rope_neighbors has no effect without a 'neighbors' block in attention_scope."
-            return
-        check_grid_offsets(self.neighbor_offsets, n_columns=self.n_splits_azi)
-        assert rope_neighbors or not rope, (
-            "With rope, the 'neighbors' blocks need their own axes: set rope_neighbors (e.g. azimuthal, polar, radial)."
-        )
-        for axis in rope_neighbors or []:
+    @staticmethod
+    def _check_rope_across_frustums(rope: Sequence[Mapping]) -> None:
+        for axis in rope:
             assert axis["axis"] not in ("longitudinal", "lateral"), (
-                f"rope_neighbors cannot use {axis['axis']}, which is relative to the frustum of the point: use an input "
-                f"channel (e.g. azimuthal, polar, radial)."
+                f"With neighbor_offsets, rope cannot use {axis['axis']}, which is relative to the frustum of a point: use "
+                f"an input channel (e.g. azimuthal, polar, radial)."
             )
             for wavelength in axis["wavelengths"] if axis["axis"] == "azimuthal" else ():
                 # Else the encoding jumps at the seam; the tolerance is a phase of 0.001 rad there
                 n_waves = 2 * math.pi / wavelength
                 assert abs(n_waves - round(n_waves)) < 1.6e-4, (
-                    f"The azimuthal wavelength {wavelength} of rope_neighbors does not divide the full circle: use "
-                    f"{2 * math.pi / max(round(n_waves), 1):.10f} (2 pi / {max(round(n_waves), 1)})."
+                    f"With neighbor_offsets, the azimuthal wavelengths of rope must divide the full circle: use "
+                    f"{2 * math.pi / max(round(n_waves), 1):.10f} (2 pi / {max(round(n_waves), 1)}) instead of "
+                    f"{wavelength}."
                 )
 
     def _pool(
@@ -448,30 +424,23 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         return feats
 
     def _rotation(
-        self, scope: Literal["frustum", "neighbors"], positions: torch.Tensor | None, reference: torch.Tensor | None
+        self, positions: torch.Tensor | None, cu_seqlens: torch.Tensor, segment_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """
         The cosine and sine of the rotation angle of each point and rotation pair [N, 1, P], None without rope.
-        :param scope: The scope of the encoder blocks, selects the axes
-        :param positions: The positions along these axes [N, A]
-        :param reference: The index of a point per point, which its position is taken relative to [N]. The same one for
-            all points that attend to each other leaves the logits unchanged (they depend on the differences only), but
-            keeps the angles small and precise in float32. Across frustums there is no such point, hence None: angular
-            wavelengths of a frustum width give up to ~1500 rad, where float32 is still precise to ~0.0003 rad.
+        Within a frustum, the positions are taken relative to its first point: the logits depend on the differences only
+        (so the result is unchanged), but the angles stay small and precise in float32. Across frustums there is no such
+        common point: angular wavelengths of a frustum width give up to ~1500 rad, where float32 is still precise to
+        ~0.0003 rad.
         """
-        axes, frequency, axis = (
-            (self.rope_axes, self.rope_frequency, self.rope_axis)
-            if scope == "frustum"
-            else (self.rope_neighbors_axes, self.rope_neighbors_frequency, self.rope_neighbors_axis)
-        )
-        if not axes:
+        if not self.rope_axes:
             return None
-        assert positions is not None and positions.shape[1] == len(axes), (
-            f"The rotary encoding needs the positions along {axes}."
+        assert positions is not None and positions.shape[1] == len(self.rope_axes), (
+            f"The rotary encoding needs the positions along {self.rope_axes}."
         )
-        if reference is not None:
-            positions = positions - positions[reference]
-        angle = positions[:, axis].float() * frequency
+        if self.neighbor_offsets is None:
+            positions = positions - positions[cu_seqlens[:-1][segment_ids]]
+        angle = positions[:, self.rope_axis].float() * self.rope_frequency
         return torch.cos(angle)[:, None, :], torch.sin(angle)[:, None, :]
 
     def _select_points(self, i_inv: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
@@ -532,7 +501,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         positions: torch.Tensor | None = None,
         radial_raw: torch.Tensor | None = None,
         return_radial: bool = False,
-        positions_neighbors: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Enrich the pointcloud with the local context and then apply a reduction to the pseudo-image by performing cross
@@ -545,7 +513,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param radial_raw: Optional raw spherical radial distance (meters) per point [N]
         :param return_radial: When True (and pooling is None), also return the attention-weighted radial anchor [M]
             from query 0 (0.0 for empty frustums)
-        :param positions_neighbors: As positions, along the axes of rope_neighbors [N, A'] (required with it)
         :return: The featuremap [M, K * L], or ([M, K * L], [M]) when return_radial=True
         """
         # For brevity, the comments use:
@@ -572,25 +539,18 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             x, segment_ids = pc[point_index], i_inv[point_index]
             counts = counts.clamp(max=self.max_points_per_frustum)
             positions = positions[point_index] if positions is not None else None
-            if positions_neighbors is not None:
-                positions_neighbors = positions_neighbors[point_index]
             radial_raw = radial_raw[point_index] if radial_raw is not None else None
         n_points, n_frustums = x.shape[0], counts.shape[0]
         cu_seqlens = torch.nn.functional.pad(torch.cumsum(counts, dim=0), (1, 0))
         dropout_p = self.dropout if self.training else 0.0
-        # The rotation and the runs of the blocks of each scope (without runs, the points attend to their own frustum)
-        per_scope = {}
-        if "frustum" in self.attention_scope:
-            per_scope["frustum"] = (self._rotation("frustum", positions, cu_seqlens[:-1][segment_ids]), None)
-        if "neighbors" in self.attention_scope:
-            per_scope["neighbors"] = (
-                self._rotation("neighbors", positions_neighbors, None),
-                grid_neighbor_runs(i_unique, counts, self.n_splits_azi, self.n_splits_pol, self.neighbor_offsets),
-            )
+        rotation = self._rotation(positions, cu_seqlens, segment_ids)
+        runs = None  # The points attend to their own frustum
+        if self.neighbor_offsets is not None:
+            runs = grid_neighbor_runs(i_unique, counts, self.n_splits_azi, self.n_splits_pol, self.neighbor_offsets)
 
         # SELF ATTENTION (THE POINTS ARE ENRICHED WITH THE CONTEXT OF THEIR FRUSTUM, AND OF ITS NEIGHBORS)
-        for i_encoder, scope in enumerate(self.attention_scope):
-            args = (x, cu_seqlens, segment_ids, i_encoder, dropout_p, *per_scope[scope])
+        for i_encoder in range(self.n_encoders):
+            args = (x, cu_seqlens, segment_ids, i_encoder, dropout_p, rotation, runs)
             if self.checkpointing and self.training and torch.is_grad_enabled():
                 # The CPU RNG state is restored on recomputation, hence the same dropout seed is drawn
                 x = torch.utils.checkpoint.checkpoint(self._encoder_block, *args, use_reentrant=False)
@@ -802,15 +762,15 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         self.tfe = transformer_frustum_encoder
         self.transformer_frustum_encoder_config = transformer_frustum_encoder
         self.dropout = dropout
+        for axis in (transformer_frustum_encoder.rope or []) if transformer_frustum_encoder is not None else []:
+            assert axis.axis in ("longitudinal", "lateral") or axis.axis in channels_in, (
+                f"Invalid rotary axis {axis.axis}: 'longitudinal', 'lateral' or one of {list(channels_in)}."
+            )
 
         if self.tfe is not None:
-            for axis in (*(self.tfe.rope or []), *(self.tfe.rope_neighbors or [])):
-                assert axis.axis in ("longitudinal", "lateral") or axis.axis in channels_in, (
-                    f"Invalid rotary axis {axis.axis}: 'longitudinal', 'lateral' or one of {list(channels_in)}."
-                )
-            if "neighbors" in (self.tfe.attention_scope or []):
+            if self.tfe.neighbor_offsets is not None:
                 assert math.isclose(self.discretize.range_azi, 2 * math.pi, rel_tol=1e-5), (
-                    f"'neighbors' in attention_scope needs a full circle in azimuth, the field of view has "
+                    f"neighbor_offsets needs a full circle in azimuth, the field of view has "
                     f"{math.degrees(self.discretize.range_azi):.1f} deg."
                 )
             self.tfe = TransformerFrustumEncoder(
@@ -926,16 +886,13 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         counts_padded[i_unique] = counts
         return i_unique, i_inv, counts, counts_padded
 
-    def rope_positions(
-        self, pc: torch.Tensor, i_frustum: torch.Tensor, axes: Sequence[ConfigRotaryAxis] | None
-    ) -> torch.Tensor | None:
+    def rope_positions(self, pc: torch.Tensor, i_frustum: torch.Tensor) -> torch.Tensor:
         """
-        The positions of the points along the axes of a rotary encoding of the TFE [N, A], None without axes:
-        "longitudinal" and "lateral" in the horizontal frame of the frustum (along and perpendicular to its center ray,
-        from x and y, m), any other axis is an input channel scaled by its std (back to its unit).
+        The positions of the points along the axes of the rotary encoding of the TFE [N, A]: "longitudinal" and
+        "lateral" in the horizontal frame of the frustum (along and perpendicular to its center ray, from x and y, m),
+        any other axis is an input channel scaled by its std (back to its unit).
         """
-        if not axes:
-            return None
+        axes = self.transformer_frustum_encoder_config.rope
         if any(axis.axis in ("longitudinal", "lateral") for axis in axes):
             i_azi = torch.remainder(i_frustum, self.discretize.n_splits_azi)
             azimuth = self.discretize.fov_azi[0] + (i_azi.to(pc.dtype) + 0.5) * self.discretize.delta_azi
@@ -1064,7 +1021,6 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
         positions: torch.Tensor | None = None,
         radial_raw: torch.Tensor | None = None,
         return_radial: bool = False,
-        positions_neighbors: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # If the number of symmetric functions (other than the TFE is nonzero, apply vectorization and symmetric fn
         featuremap = []
@@ -1091,7 +1047,6 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
                 positions=positions,
                 radial_raw=radial_raw,
                 return_radial=return_radial,
-                positions_neighbors=positions_neighbors,
             )
             if return_radial:
                 tfe_feats, r_anchor = tfe_out
@@ -1149,11 +1104,7 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
             # Squash irregular number of points to regular array by applying symmetric function
             # PyTorch automatically assigns tensors C-contiguous which matches the creation of the global index
-            config = self.transformer_frustum_encoder_config
-            positions = self.rope_positions(pc, i_frustum, config.rope if config is not None else None)
-            positions_neighbors = self.rope_positions(
-                pc, i_frustum, config.rope_neighbors if config is not None else None
-            )
+            positions = self.rope_positions(pc, i_frustum) if self.tfe is not None and self.tfe.rope_axes else None
             radial_raw = self._raw_radial(pc) if needs_radial and pc.shape[0] > 0 else None
             squashed = self.vectorize_and_squash(
                 decorated,
@@ -1165,7 +1116,6 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
                 positions=positions,
                 radial_raw=radial_raw,
                 return_radial=return_radial,
-                positions_neighbors=positions_neighbors,
             )
             if return_radial:
                 squashed, radial_map = squashed

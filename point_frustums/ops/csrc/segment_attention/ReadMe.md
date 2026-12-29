@@ -6,7 +6,7 @@ the set of points of one frustum. It computes the same thing as xFormers `memory
 implementation.
 
 The points of a segment can also attend to a list of **runs**, i.e. ranges of points, instead of their own segment. The
-TFE uses this to let a frustum attend to its neighbors on the grid as well (`attention_scope: neighbors`).
+TFE uses this to let a frustum attend to its neighbors on the grid as well (`neighbor_offsets`).
 
 ## Why a custom kernel
 

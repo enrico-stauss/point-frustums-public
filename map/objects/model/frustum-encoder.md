@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: FrustumEncoder - points to a frustum featuremap; PointNet-like symmetric pooling or the TFE
-verified: 2026-12-28 @ tfe-neighbor-attention
+verified: 2026-12-29 @ tfe-neighbor-attention
 entity: point_frustums/models/backbones/frustum_encoder.py
 ---
 
@@ -20,8 +20,8 @@ A spherical grid matches how the lidar samples, so a frustum is never half empty
 
 - Config: `discretize` (`n_splits_azi`, `n_splits_pol`, FOVs), `decorate` (per-point features relative to the frustum: `distance_to_mean`, `relative_angle`, `distance_to_mean_local`, `distance_to_min`), `vectorize` (per-point MLP of the symmetric functions, not built without them), `symmetrize` (list of `max`/`mean`/`std`, empty for the TFE alone), `reduce` (MLP after pooling), optional TFE.
 - Symmetric functions: `symmetrize_max` (scatter `amax` onto a zero init, so negative maxima clip to 0 on `main`), `symmetrize_mean`, `symmetrize_std`.
-- TFE: self attention via the segment-attention op, per block within the frustum or also to its neighbors (`attention_scope`, e.g. `[frustum, neighbors, frustum]`; which ones: `neighbor_offsets`, 3x3 by default), then a cross attention with `n_queries` learned queries per frustum row (`segment_softmax_pooling`), or symmetric functions instead (`pooling`). More than one query multiplies the output channels; each then has a learned depth preference (`query_depth_scale`, a logit bias in the distance to the closest point), so that surfaces at different depths stay apart.
-- Rotary encoding of the TFE: `rope` for the blocks within a frustum (may use its own frame, `longitudinal`/`lateral`), `rope_neighbors` for the others, whose axes must mean the same in every frustum and be periodic in azimuth. A wavelength of one frustum does not tell in which frustum a point is; the longest one per angle must span at least 2 (k + 1) frustums for neighbors up to k away. The readout sees the own frustum only.
+- TFE: self attention via the segment-attention op, within the frustum, or in every block also to the neighbors given by `neighbor_offsets` (off by default), then a cross attention with `n_queries` learned queries per frustum row (`segment_softmax_pooling`), or symmetric functions instead (`pooling`). More than one query multiplies the output channels; each then has a learned depth preference (`query_depth_scale`, a logit bias in the distance to the closest point), so that surfaces at different depths stay apart.
+- Rotary encoding of the TFE (`rope`): may use the frame of the frustum (`longitudinal`/`lateral`), but not with `neighbor_offsets`: then the axes must mean the same in every frustum and be periodic in azimuth. A wavelength of one frustum does not tell in which frustum a point is; the longest one per angle must span at least 2 (k + 1) frustums for neighbors up to k away. The readout sees the own frustum only.
 - Radial anchor: `forward_with_radial` also returns one distance per frustum (m, 0 where empty): the attention-weighted depth of query 0 with row queries (differentiable), the closest point otherwise. `compute_radial_map` gives the closest point without the encoder.
 
 Citations: `point_frustums/models/backbones/frustum_encoder.py::FrustumEncoder`, `TransformerFrustumEncoder` (TFE), `_encoder_block` (self attention), `_pool` (pooling), `symmetrize_max` and `frustum_max` (max with zero init), `point_frustums/config_dataclasses/point_frustums.py::ConfigDiscretize`, `ConfigTransformerFrustumEncoder`.
