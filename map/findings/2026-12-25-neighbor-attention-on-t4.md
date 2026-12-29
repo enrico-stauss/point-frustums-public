@@ -33,19 +33,25 @@ superseded_by:
   - The whole encoder takes 294 ms per frame with one 1x5 block, against 305 ms with 3x3 and 271 ms with the own frustum only.
   - All 26 CUDA cases of the tests pass, 1x5 included, and the encoder with a 1x5 block agrees between CPU and CUDA to 3e-4 (relative; gradients that are zero up to rounding left out).
 - **Registers (ptxas):** nearly unchanged; at D = 16 64 / 95 / 124 (forward / query / key-value) against 64 / 94 / 127 before.
-- **Metal:** the 20 MPS cases of the same tests pass, and the encoder agrees with the CPU to 3e-4. Forward + backward takes 32 ms with the 3x3 frustums. Within the frustum it takes 9.3–9.7 ms against 9.1–9.4 ms before, so the loop over runs costs about 2–3 % of the kernel there.
+- **Metal (M1 Pro, 2026-12-29):** all MPS cases of the tests pass, 1x5 included, and the encoder agrees with the CPU to 2e-4. Forward + backward per layer:
+
+| own, `main` | own | 1x3 | 1x5 | 1x7 | 3x3 |
+|---|---|---|---|---|---|
+| 8.8–9.1 ms | 8.8–9.0 ms | 14.9 ms | 20.6 ms | 26.1 ms | 28.5 ms |
+
+  - The first version read the number of runs from a buffer, and attention within the frustum was 2–3 % slower. With the number as a constant of the compiled kernel that is gone.
 - **Rotary encoding with absolute azimuths:** angles up to 1508 rad in float32 give an error of the relative angle of at most 0.00012 rad on CUDA, the same as on the CPU. The angles don't need to be wrapped.
 
 ## How it was measured
 
 - Runs: Colab T4 through the Colab CLI. No training.
 - Code: branch `tfe-neighbor-attention`, compared with `tfe-multiquery` @ 4c23638a in the same session.
-- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `results-2026-12-25.txt`, `results-2026-12-28.txt`
+- Script and output: `training_logs/colab-cuda/neighbors/bench.py`, `enc.py`, `bench_mps.py`, `bench_mps_offsets.py`, `enc_mps.py`, `results-2026-12-25.txt`, `results-2026-12-28.txt`
 
 ## Caveats
 
 - The points per frustum are real, the points themselves random; the times don't depend on the values.
-- One T4. The MPS times were measured while a training used the same GPU, old and new in turns (3 rounds).
+- One T4. One M1 Pro, with no training on it, `main` and the branch in turns (3 rounds).
 - This says nothing about the detection quality, which needs a training.
 
 ## Implies
