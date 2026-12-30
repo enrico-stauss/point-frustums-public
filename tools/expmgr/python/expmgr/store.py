@@ -26,6 +26,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from . import artifacts
@@ -119,6 +120,18 @@ class MetricsStore:
         with self._lock:
             row = self._db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return default if row is None else json.loads(row[0])
+
+    def define_metrics(self, better: Mapping[str, str]):
+        """
+        Which direction of a scalar is better, so that a comparison can mark its best value.
+
+        :param better: per tag "max" or "min"; tags defined before stay
+        :raise ValueError: for another direction
+        """
+        wrong = {tag: direction for tag, direction in better.items() if direction not in ("max", "min")}
+        if wrong:
+            raise ValueError(f'expmgr: define_metrics takes "max" or "min" per tag, not {wrong}')
+        self.set_meta("metrics_better", {**self.get_meta("metrics_better", {}), **better})
 
     # --- scalars and heartbeats (buffered) ------------------------------------------------------------------------
     def delete_meta(self, key: str):

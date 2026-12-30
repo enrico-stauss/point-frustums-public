@@ -1,5 +1,6 @@
 /* expmgr web UI: The Overview and Config tabs of the Compare page */
 import { api, badge, color, enc, ep, esc, fmtVal, morph, phaseOf } from "./core.js";
+import { runTables } from "./classtable.js";
 import { runCard } from "./experiments.js";
 
 /* The selected runs that exist, in the order of selection */
@@ -8,14 +9,18 @@ export const emptyNote = (cmp) => `<div class="empty">${cmp.running ? "Nothing i
 
 const swatch = (i) => `<span class="swatch" style="background:${color(i)}"></span>`;
 
-/* A card per run with its state */
-export function overviewTab(side, cmp) {
+/* A card per run with its state, below them the metrics of the runs side by side */
+export function overviewTab(side, cmp, below) {
   side.className = "grid2 cmp-cards";
-  const draw = () => {
+  const tables = runTables(below);
+  const cards = () => {
     const card = (x, i) => runCard(x, swatch(i) + badge(phaseOf(x)));
     morph(side, selectedRuns(cmp).map(card).join("") || emptyNote(cmp));
   };
-  return { draw, refresh: draw };
+  return {
+    draw: () => { cards(); return tables.draw(selectedRuns(cmp)); },
+    refresh: () => { cards(); tables.refresh(selectedRuns(cmp)); },
+  };
 }
 
 /* The keys in which the configs of the runs differ, as rows; the runs as columns */

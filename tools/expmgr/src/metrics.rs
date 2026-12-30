@@ -7,8 +7,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::manifest::Better;
 
 /// A heartbeat older than this means the process hangs (or the machine slept)
 pub const STALL_AFTER: f64 = 900.0;
@@ -72,22 +74,30 @@ pub fn meta(conn: &Connection) -> Result<BTreeMap<String, Value>> {
     Ok(out)
 }
 
+/// The `meta` entry with the better direction per tag
+pub const DIRECTIONS: &str = "metrics_better";
+
 #[derive(Serialize, Debug, Clone)]
 pub struct TagInfo {
     pub name: String,
     pub count: i64,
     pub last_step: Option<i64>,
     pub last_value: Option<f64>,
+    /// The better direction, if the run logged it (`MetricsStore.define_metrics`)
+    pub better: Option<Better>,
 }
 
 pub fn tags(conn: &Connection) -> Result<Vec<TagInfo>> {
+    let defined = meta_key(conn, DIRECTIONS)?.unwrap_or_default();
     let mut stmt = conn.prepare(
         "SELECT t.name, COUNT(s.step), MAX(s.step), \
          (SELECT value FROM scalars WHERE tag_id = t.id ORDER BY step DESC LIMIT 1) \
          FROM tags t LEFT JOIN scalars s ON s.tag_id = t.id GROUP BY t.id ORDER BY t.name",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok(TagInfo { name: r.get(0)?, count: r.get(1)?, last_step: r.get(2)?, last_value: r.get(3)? })
+        let name: String = r.get(0)?;
+        let better = defined.get(&name).and_then(|d| Better::deserialize(d).ok());
+        Ok(TagInfo { name, count: r.get(1)?, last_step: r.get(2)?, last_value: r.get(3)?, better })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -753,6 +763,10 @@ pub mod tests {
         assert_eq!(d.iter().map(|p| (p.0, p.2)).collect::<Vec<_>>(), [(2, Some(2.0)), (4, Some(5.0))]);
         assert_eq!(downsample(&s, 10).len(), 4);
         let t = tags(&conn).unwrap();
-        assert_eq!((t[0].count, t[0].last_step, t[0].last_value), (5, Some(4), Some(5.0)));
+        assert_eq!((t[0].count, t[0].last_step, t[0].last_value, t[0].better), (5, Some(4), Some(5.0), None));
+        set_meta(&conn, DIRECTIONS, serde_json::json!({"loss": "min"}));
+        assert_eq!(tags(&conn).unwrap()[0].better, Some(Better::Min));
+        set_meta(&conn, DIRECTIONS, serde_json::json!({"loss": "smaller"}));
+        assert_eq!(tags(&conn).unwrap()[0].better, None, "a word of another version is no direction");
     }
 }

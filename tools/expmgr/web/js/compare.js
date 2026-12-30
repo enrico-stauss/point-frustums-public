@@ -6,6 +6,7 @@ import { environmentNotice } from "./environment.js";
 import { howFar, isRunning } from "./experiments.js";
 import { setLastHash } from "./main.js";
 import { fillCharts, groupTags } from "./metrics.js";
+import { bindVariant, splitVariant, variantHtml } from "./variant.js";
 import { xAxisHtml } from "./xaxis.js";
 
 // --- compare ------------------------------------------------------------------------------------------------------------
@@ -126,13 +127,13 @@ function metricsTable(sel) {
 
 /* The key metrics as a table and every chart with the runs overlaid */
 function metricsTab(side, cmp, below) {
-  const st = { x: "epoch", smooth: 0.6, robust: true };
+  const st = { x: "epoch", smooth: 0.6, robust: true, variant: false, highlight: new Charts.Highlight() };
   side.className = "card";
   side.id = "c-table";
   side.style.padding = 0;
   below.innerHTML = `<div id="c-env"></div>
     <div class="row section">
-      ${xAxisHtml(st.x)}
+      ${xAxisHtml(st.x)}<span id="c-variant" class="row"></span>
       <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="0.6" style="width:110px"></label>
       <label class="check small"><input type="checkbox" id="robust" checked> Ignore outliers</label>
       <span class="grow"></span><span class="small faint">Drag over a chart to zoom, double-click to reset</span>
@@ -153,7 +154,7 @@ function metricsTab(side, cmp, below) {
     const my = ++token;
     instances.splice(0).forEach((c) => c.destroy());
     loaded = new Map();
-    box.innerHTML = "";
+    box.innerHTML = $("#c-variant").innerHTML = "";
     refresh();
     const sel = selectedRuns(cmp);
     const environment = await environmentNotice(sel.map((x) => x.name));
@@ -164,7 +165,11 @@ function metricsTab(side, cmp, below) {
     const tagLists = await Promise.all(sel.filter((x) => x.metrics_db && !x.metrics_error).map((x) => api(`/experiments/${ep(x.name)}/tags`).catch(() => [])));
     if (my !== token) return;
     const byName = new Map(tagLists.flat().map((t) => [t.name, t]));
-    const g = groupTags([...byName.values()]);
+    const { base, has } = splitVariant([...byName.values()]);
+    st.variant &&= has;
+    $("#c-variant").innerHTML = has ? variantHtml(st.variant) : "";
+    bindVariant($("#c-variant"), (on) => { st.variant = on; refill(); });
+    const g = groupTags(base);
     const ids = sel.map((x) => x.name);
     box.innerHTML = `<div class="charts" id="c-key"></div>
       ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}"><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;

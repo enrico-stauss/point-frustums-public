@@ -10,6 +10,7 @@ def runtime(lr: float, warmup_steps: int, schedule: str = "constant") -> SimpleN
     """The attributes that the schedule methods of PointFrustums use, without building the model."""
     module = SimpleNamespace(lr=lr, lr_schedule=schedule, warmup_steps=warmup_steps)
     module._warmup_factor = lambda step: PointFrustums._warmup_factor(module, step)
+    module._define_metrics = lambda: None
     return module
 
 

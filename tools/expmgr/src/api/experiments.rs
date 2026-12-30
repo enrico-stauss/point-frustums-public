@@ -114,6 +114,7 @@ fn show_blocking(app: &Arc<App>, name: &str) -> anyhow::Result<(Value, Experimen
         v["environment"] = environment_view(app, &e, meta.get("environment"))?;
         meta.remove("config");
         meta.remove("hparams");
+        meta.remove(metrics::DIRECTIONS);
         v["meta"] = serde_json::to_value(meta).unwrap();
     }
     Ok((v, e))

@@ -7,6 +7,7 @@ import torch
 from point_frustums.config_dataclasses.point_frustums import Logging, Predictions
 from point_frustums.geometry.rotation_matrix import rotation_matrix_to_yaw, rz_from_yaw
 from point_frustums.geometry.utils import angle_to_neg_pi_to_pi
+from point_frustums.metrics.detection.nds import NuScenesDetectionScore
 from point_frustums.models.point_pillars import PillarFeatureNet, PointPillars, PointPillarsModel, limit_period
 
 # pylint: disable=protected-access
@@ -185,6 +186,26 @@ def test_positives_are_counted_per_level():
     first = step(empty, targets())
     assert sum(first) == n > 0
     assert sum(step(targets(), targets())) == 3 * n
+
+
+def test_the_loggers_learn_which_direction_is_better():
+    """Ensure that at the start of a training each logged detection metric has its direction, for the loggers that take
+    it, and that another logger is left alone."""
+    names = ["car", "bus"]
+    classes = SimpleNamespace(from_index=lambda i: SimpleNamespace(name=names[i]), from_name={}.__getitem__)
+    metrics = [NuScenesDetectionScore(SimpleNamespace(classes=classes), n_classes=2, tag=t) for t in ("Metric", "MetricRange")]  # fmt: skip
+    m, defined = module(lr_schedule="one_cycle"), {}
+    m.nds_val, m.nds_val_range = metrics
+    m._trainer = SimpleNamespace(loggers=[object(), SimpleNamespace(define_metrics=defined.update)])
+    m.on_train_start()
+    values = dict.fromkeys(NuScenesDetectionScore.log_metrics, 0.0)
+    values["per_class_value"] = {k: dict.fromkeys(names, 0.0) for k in NuScenesDetectionScore.log_per_class_metrics}
+    assert all(set(metric.log_dict(values, mode="val")) <= set(defined) for metric in metrics)
+    highest = {name for name, direction in defined.items() if direction == "max" and name.startswith("MetricRange/")}
+    assert highest == {f"MetricRange/{k}/{mode}" for k in ("NDS", "mAP") for mode in ("train", "test", "val")} | {
+        "MetricRange/AP/car",
+        "MetricRange/AP/bus",
+    }
 
 
 @pytest.mark.parametrize("optimizer", ["adamw", "muon"])

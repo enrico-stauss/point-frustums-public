@@ -197,15 +197,23 @@ pre.diff .file { color: var(--ink); font-weight: 700; }
 .gal-cap { margin: 2px 0 8px; font-variant-numeric: tabular-nums; min-height: 2.6em; }
 .gallery img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: var(--radius); background: var(--surface); }
 .chart-card .chart-title { font-weight: 650; font-size: 13px; margin-bottom: 2px; display: flex; gap: 8px; align-items: baseline; }
-.chart-card .chart-title .sub { color: var(--ink-3); font-weight: 500; font-size: 12px; }
+.chart-card .chart-title .sub, .chart-card .chart-title .set { color: var(--ink-3); font-weight: 500; font-size: 12px; }
 .chart { position: relative; height: 220px; touch-action: pan-y; }
 .chart canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
 .legend .entry { display: block; font: inherit; color: inherit; text-align: left; white-space: normal; border: 0; padding: 0; min-height: 0; background: none; }
 /* A finger needs more than the text's height: the rows' gap becomes part of the entries */
-@media (pointer: coarse) { .chart + .legend { row-gap: 0; align-items: center; } .legend .entry { padding: 7px 6px; margin: 0 -6px; } }
+@media (pointer: coarse) { .chart + .legend, .dots + .legend { row-gap: 0; align-items: center; } .legend .entry { padding: 7px 6px; margin: 0 -6px; } }
 .legend .sw { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
 .legend .sw.dash { border-top-style: dashed; }
+/* A dot per run and class (rows.js) */
+.dots { position: relative; touch-action: pan-y; }
+.dots svg { display: block; width: 100%; }
+.dots text { font-size: 11px; fill: var(--ink-2); }
+.dots text.row { fill: var(--ink); }
+.dots line.grid { stroke: var(--grid); }
+.dots circle { stroke-width: 1.5; }
+.legend .dot, .tooltip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
 .chart-tools { margin-left: auto; display: flex; gap: 4px; }
 .chart-tools button { font-size: 11px; padding: 1px 7px; min-height: 0; line-height: 18px; border-radius: 5px; }
 .chart-tools button.on { background: var(--ink); color: var(--surface); border-color: var(--ink); }
@@ -610,6 +618,18 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .cfg-table td { font-family: var(--mono); font-size: 12px; }
 .cfg-table th:first-child { position: sticky; left: 0; z-index: 1; min-width: 150px; background: var(--surface); box-shadow: inset -1px 0 var(--border); }
 .cfg-table tbody th { color: var(--ink); font: 500 12px/1.45 var(--mono); }
+
+/* The per-class metrics on Compare: a strong row per metric, the classes in smaller rows below it */
+.run-table { border-radius: var(--radius); }
+.run-table table { border-collapse: separate; border-spacing: 0; } /* collapsed lines vanish at the sticky column */
+.run-table th { white-space: normal; min-width: 92px; }
+.run-table th:first-child { position: sticky; left: 0; z-index: 1; width: 1%; min-width: 150px; white-space: nowrap; background: var(--surface); box-shadow: inset -1px 0 var(--border); }
+.run-table .strong th:first-child, .run-table .strong td { background: var(--surface-2); color: var(--ink); font-size: 14px; line-height: 20px; }
+.run-table .strong th { font-weight: 700; }
+.run-table .sub th, .run-table .sub td { padding-top: 3px; padding-bottom: 3px; font-size: 12px; line-height: 18px; font-weight: 400; color: var(--ink-2); }
+.run-table .sub th { padding-left: 24px; }
+.run-table tr td.best { font-weight: 700; color: var(--ink); }
+.run-table .sub td.nothing { color: var(--axis); }
 
 /* "Compare with…" (experiment tabs): a panel under the button, kept inside the window by app.js; a sheet on a phone.
    The summary's backdrop closes it on a click (or tap) outside. */

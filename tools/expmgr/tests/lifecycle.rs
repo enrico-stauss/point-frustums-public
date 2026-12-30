@@ -1210,7 +1210,7 @@ async fn manifest_is_exposed_and_reloaded() {
     let r = h.send(Method::POST, "/api/reload", json!({})).await;
     assert_eq!((r["reloaded"].as_bool(), r["restart_needed"].as_bool()), (Some(true), Some(false)));
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml"]));
-    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"]});
+    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"], "requires": null, "means": [], "better": []});
     assert_eq!(h.get("/api/system").await["project"]["charts"], json!([table]));
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("name = \"toy\"", "name = \"toy2\"\npython = \"other/python\"")).unwrap();
     assert_eq!(h.send(Method::POST, "/api/reload", json!({})).await["restart_needed"], true);

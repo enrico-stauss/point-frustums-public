@@ -1,5 +1,6 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
 import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, ownerTag, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
+import { classTables } from "./classtable.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -111,7 +112,7 @@ export async function overviewTab(el, e) {
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
   if (left()) return;
   const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
-  let ckpts = await checkpoints();
+  let [ckpts, tables] = await Promise.all([checkpoints(), classTables(e)]);
   if (left()) return;
   const draw = (e) => {
     const p = e.progress;
@@ -146,11 +147,13 @@ export async function overviewTab(el, e) {
           <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
           ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
         </div></div>
+      ${tables.html()}
       ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>
         <div class="card section" id="environment"><h3>Environment</h3>${environmentBlock(e.environment, e.meta.environment_changes)}</div>` : ""}
       ${ckptBlock(e, ckpts)}
       ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
       ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
+    tables.bind(el, () => draw(e));
     el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind], e.name)));
     el.querySelectorAll("[data-pull]").forEach((b) => (b.onclick = async () => {
       try {
@@ -198,7 +201,7 @@ export async function overviewTab(el, e) {
       if (!live()) return;
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
-      ckpts = await checkpoints();
+      [ckpts, tables] = await Promise.all([checkpoints(), classTables(fresh)]);
       if (left()) return;
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
       if (fresh.status !== e.status && !hasTypedInput(el)) route(); else { cur = fresh; draw(fresh); }

@@ -1405,7 +1405,14 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         }
         return {"optimizer": optimizer, "lr_scheduler": lr_scheduler_config}
 
+    def _define_metrics(self) -> None:
+        """Tell the loggers that take it (expmgr's) which direction of the detection metrics is better"""
+        for logger in self.trainer.loggers:
+            if hasattr(logger, "define_metrics"):
+                logger.define_metrics(self.nds_val.better() | self.nds_val_range.better())
+
     def on_train_start(self) -> None:
+        self._define_metrics()
         # On resumption, the optimizer and scheduler states restore the learning rate of the checkpoint; apply the
         #   configured one instead so that a resumed run can continue with a different (e.g. decayed) learning rate
         if self.lr_schedule != "constant":

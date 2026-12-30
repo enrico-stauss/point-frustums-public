@@ -89,7 +89,7 @@ class Run:
     The record of a run, written into `store`.
 
     A plain loop gets one from `expmgr.run` and uses `resume`, `resumed`, `should_stop`, `stop`, `log`, `evaluating`,
-    `datasets`, `log_artifact`, `log_config`, `scheduled` and, for images and events of its own, `store`. The other methods
+    `datasets`, `define_metrics`, `log_artifact`, `log_config`, `scheduled` and, for images and events of its own, `store`. The other methods
     are for what drives the training: `expmgr.run` or a framework's hooks.
     """
 
@@ -172,6 +172,10 @@ class Run:
             scalars.setdefault("epoch", epoch)
         self.store.add_scalars(scalars, self.step)
         self.beat(self.step, epoch)
+
+    def define_metrics(self, better: Mapping[str, str]) -> None:
+        """Which direction of a scalar is better, per tag "max" or "min": Compare marks the best value of the runs"""
+        self.store.define_metrics(better)
 
     def log_artifact(self, media_type: str, step: int, key: str, meta: dict | None = None, data: Any = b"") -> None:
         """
