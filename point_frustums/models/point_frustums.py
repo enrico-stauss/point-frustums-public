@@ -9,7 +9,8 @@ from torch.nn import functional as F
 from torchvision.ops import sigmoid_focal_loss
 
 from point_frustums.config_dataclasses.dataset import Annotations
-from point_frustums.logging import TargetAssignment3D, log_media
+from point_frustums.logging import Frustums, TargetAssignment3D, log_media
+from point_frustums.logging.frustums import MIN_RANGE, frustum_statistics
 from point_frustums.config_dataclasses.point_frustums import (
     Logging,
     Losses,
@@ -1167,7 +1168,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         ],
         ego_velocities: list[torch.Tensor],
     ) -> list[
-        dict[Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity", "level"], torch.Tensor]
+        dict[
+            Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity", "level", "feature"],
+            torch.Tensor,
+        ]
     ]:
         """
         Select confident outputs are detections and transform to the coordinate system of the training targets.
@@ -1245,6 +1249,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             sample_detections["orientation"] = orientation[sample_mask, ...]
             sample_detections["velocity"] = velocity[sample_mask, ...]
             sample_detections["level"] = level[sample_mask]
+            sample_detections["feature"] = indices[1][sample_mask]
 
             batch_detections.append(sample_detections)
 
@@ -1290,6 +1295,32 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             targets[i] if targets is not None else None,
             detections[i] if detections is not None else None,
         )
+
+    @torch.no_grad()
+    def frame_frustums(self, points: torch.Tensor, detections: dict | None) -> Frustums:
+        """
+        What the encoder bins of a frame and the featuremap cell that predicted each of its detections, for the frustum
+        view (point_frustums.logging.frustums). PointPillars has no frustums: it does not share this.
+        :param points: The de-normalized points on the CPU
+        :param detections: Of `get_detections`, on the CPU
+        """
+        d = self.discretization
+        stats, count = frustum_statistics(points, self.model.backbone.lidar)
+        cells = None
+        if detections is not None:
+            # A cell spans the stride of its level around its center (in frustums; the strides are polar, azimuthal)
+            strides = torch.tensor(list(self.strides.values()), dtype=torch.float32)[detections["level"]].flip(-1)
+            centers = self.feat_rfs_centers.float().cpu()[detections["feature"]]
+            delta = torch.tensor([d.delta_azi, d.delta_pol]).rad2deg()
+            cells = torch.cat(
+                (torch.tensor([d.fov_azi_deg[0], d.fov_pol_deg[0]]) + centers * delta, strides * delta), 1
+            )
+        grid = {
+            "azimuth_deg": list(d.fov_azi_deg),
+            "polar_deg": list(d.fov_pol_deg),
+            "splits": [d.n_splits_azi, d.n_splits_pol],
+        }
+        return Frustums(stats=stats, count=count, grid=grid, min_range=MIN_RANGE, cells=cells)
 
     TRAIN_STEP_OUTPUT = dict[Literal["loss", "losses", "network_output"], Any]
 

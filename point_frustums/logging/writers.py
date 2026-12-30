@@ -15,6 +15,7 @@ from pytorch_lightning.utilities import rank_zero_only
 
 from point_frustums.utils.plotting import COLORS, create_boxes_log, plot_pointcloud_bev
 
+from .frustums import log_frustums
 from .media import Frame, Layout, TargetAssignment3D, Watch
 
 
@@ -108,19 +109,27 @@ def _box_arrays(boxes: dict | None, scores: bool) -> dict | None:
     return arrays
 
 
+def box_groups(frame: Frame) -> dict[str, dict]:
+    """The boxes of a frame as arrays, the groups "gt" and "det" (each only if it has boxes): {"corners", "classes",
+    ("scores",) "velocities"}"""
+    groups = {"gt": _box_arrays(frame.targets, scores=False), "det": _box_arrays(frame.detections, scores=True)}
+    return {group: arrays for group, arrays in groups.items() if arrays is not None}
+
+
 class ExpmgrWriter(Writer):
     """
-    For expmgr's ExpmgrLogger (log_pointcloud, log_image): the frame as a point cloud for the 3D viewer and its
-    bird's-eye view as an image. Boxes go per group ("gt", "det") as {"corners", "classes", ("scores",) "velocities"}.
+    For expmgr's ExpmgrLogger (log_pointcloud, log_image): the frame as a point cloud for the 3D viewer, its bird's-eye
+    view as an image, and what the model's frustums hold as an artifact for the project's own view (frustums.py).
     """
 
     def write_frame(self, frame: Frame, step: int):
-        boxes = {"gt": _box_arrays(frame.targets, scores=False), "det": _box_arrays(frame.detections, scores=True)}
+        key = "train" if frame.source == "train" else f"val/{frame.index}"
+        boxes = box_groups(frame)
         self.logger.log_pointcloud(
-            "train" if frame.source == "train" else f"val/{frame.index}",
+            key,
             step,
             frame.points.numpy(),
-            {group: b for group, b in boxes.items() if b is not None},
+            boxes,
             source=frame.source,
             sample=frame.sample,
             epoch=frame.epoch,
@@ -139,6 +148,7 @@ class ExpmgrWriter(Writer):
                 self.logger.log_image(frame.tag, fig, step)
             finally:
                 pyplot.close(fig)
+        log_frustums(getattr(self.logger, "experiment", None), step, key, frame, boxes)
 
 
 WRITERS: dict[str, type[Writer]] = {

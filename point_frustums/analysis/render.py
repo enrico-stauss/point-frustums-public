@@ -1,7 +1,8 @@
 """
 Render point cloud frames from a checkpoint on demand (CPU by default, so that it does not compete with a training on
 the GPU): load the experiment's config and checkpoint, run the model on the given samples of a split and write the
-frames (points, targets, detections) into a metrics store.
+frames (points, targets, detections) into a metrics store, with what the model's frustums hold as an artifact for the
+project's own view (point_frustums.logging.frustums).
 
     python -m point_frustums.analysis.render --config experiment.yaml --ckpt CKPT --db metrics.db --indices 0,1000
         [--split val]
@@ -25,7 +26,9 @@ from expmgr.pointcloud import encode_boxes, encode_points
 from expmgr.store import MetricsStore
 
 from point_frustums.logging.frames import build_frame
-from point_frustums.logging.writers import _box_arrays
+from point_frustums.logging.frustums import log_frustums
+from point_frustums.logging.media import Frame
+from point_frustums.logging.writers import box_groups
 
 from .cameras import camera_views, coos_of
 from .loading import load
@@ -38,18 +41,14 @@ def class_names(pl_module) -> list[str]:
         return []
 
 
-def frame_record(pl_module, batch: dict, detections: list | None, *, split: str, index: int, coos: str,
-                 max_points: int) -> dict | None:  # fmt: skip
-    """
-    Sample 0 of a batch as a point cloud frame (point_frustums.logging.frames.build_frame: de-normalized points, the
-    targets, the top detections), encoded for expmgr: the keyword arguments of MetricsStore.add_pointcloud without
-    tag, step, epoch and source.
-    """
+def batch_frame(pl_module, batch: dict, detections: list | None, *, split: str, index: int, coos: str) -> Frame | None:
+    """Sample 0 of a batch as a frame (point_frustums.logging.frames.build_frame: de-normalized points, the targets, the
+    top detections)"""
     lidar = batch.get("lidar")
     if not lidar or "LIDAR_TOP" not in lidar:
         return None
     targets = batch.get("targets")
-    frame = build_frame(
+    return build_frame(
         lidar["LIDAR_TOP"][0],
         targets[0] if targets is not None else None,
         detections[0] if detections is not None else None,
@@ -58,20 +57,21 @@ def frame_record(pl_module, batch: dict, detections: list | None, *, split: str,
         class_names=class_names(pl_module),
         coos=coos,
         index=index,
+        frustums=getattr(pl_module, "frame_frustums", None),
     )
+
+
+def frame_record(frame: Frame, boxes: dict[str, dict], max_points: int) -> dict:
+    """A frame and its boxes (`box_groups`) encoded for expmgr: the keyword arguments of MetricsStore.add_pointcloud
+    without tag, step, epoch and source"""
     points = frame.points.numpy()
     blob, n_points = encode_points(points[:, :3], points[:, 3] if points.shape[1] > 3 else None, max_points)
-    boxes = {}
-    for group, arrays in (("gt", _box_arrays(frame.targets, scores=False)),
-                          ("det", _box_arrays(frame.detections, scores=True))):  # fmt: skip
-        boxes[group] = (
-            []
-            if arrays is None
-            else encode_boxes(arrays["corners"], arrays["classes"], arrays.get("scores"), arrays.get("velocities"))
-        )
+    encoded = {group: encode_boxes(b["corners"], b["classes"], b.get("scores"), b.get("velocities"))
+               for group, b in boxes.items()}  # fmt: skip
     meta = {"classes": frame.class_names, "corner_order": "pytorch3d", "quant": 100,
             "n_points_raw": frame.n_points_raw, "sample_token": frame.sample, "scene": frame.scene}  # fmt: skip
-    return {"sample": frame.sample, "n_points": n_points, "meta": meta, "points": blob, "boxes": boxes}
+    return {"sample": frame.sample, "n_points": n_points, "meta": meta, "points": blob,
+            "boxes": {"gt": [], "det": [], **encoded}}  # fmt: skip
 
 
 class Indices(list):
@@ -166,13 +166,15 @@ def main(argv: list[str] | None = None) -> int:
             output = model.model(lidar=batch.get("lidar"), camera=batch.get("camera"), radar=batch.get("radar"))
             ego = [sample["velocity"] for sample in batch["metadata"]]
             detections = model.get_detections(output=output, ego_velocities=ego)
-            frame = frame_record(model, batch, detections, split=args.split, index=index, coos=coos_of(dm),
-                                 max_points=args.max_points)  # fmt: skip
+            frame = batch_frame(model, batch, detections, split=args.split, index=index, coos=coos_of(dm))
             if frame is None:
                 continue
-            frame["meta"]["checkpoint"] = os.path.abspath(args.ckpt)
-            frame["meta"]["cameras"] = camera_views(token, os.environ.get("EXPMGR_REPO", os.getcwd()), coos_of(dm))
-            store.add_pointcloud(tag=f"{args.split}/{index}", step=step, epoch=epoch, source=source, **frame)
+            boxes, key = box_groups(frame), f"{args.split}/{index}"
+            record = frame_record(frame, boxes, args.max_points)
+            record["meta"]["checkpoint"] = os.path.abspath(args.ckpt)
+            record["meta"]["cameras"] = camera_views(token, os.environ.get("EXPMGR_REPO", os.getcwd()), coos_of(dm))
+            store.add_pointcloud(tag=key, step=step, epoch=epoch, source=source, **record)
+            log_frustums(store, step, key, frame, boxes)
             done.append(index)
             job.progress(n + 1, len(indices), unit="frames")
     store.close()

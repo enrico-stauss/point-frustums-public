@@ -2,6 +2,7 @@
 expmgr-like logger (the media API only)."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import pytorch_lightning as pl
@@ -94,6 +95,7 @@ def test_fit_without_logger(tmp_path):
 
 def test_fit_with_expmgr_like_logger(tmp_path):
     logger = FakeExpmgrLogger()
+    logger.experiment = Mock()
     fit(tmp_path, logger)
     tags = [(pc["tag"], pc["sample"], pc["step"]) for pc in logger.pointclouds]
     # on_train_batch_end comes after the optimizer step
@@ -106,3 +108,5 @@ def test_fit_with_expmgr_like_logger(tmp_path):
     # The dataset id from the dataset config (no local stream with an expmgr descriptor here)
     assert all(pc["meta"]["dataset"] == "nuscenes/v1.0-mini" for pc in logger.pointclouds)
     assert len(logger.images) == 4
+    # PointPillars has no frustums
+    logger.experiment.add_artifact.assert_not_called()

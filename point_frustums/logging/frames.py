@@ -5,11 +5,11 @@ parameters from the sample's metadata), all loggers then share the same frame.
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import torch
 
-from .media import Frame
+from .media import Frame, Frustums
 
 
 def denormalized_points(points: torch.Tensor, metadata: Mapping) -> torch.Tensor:
@@ -48,6 +48,14 @@ def lower_z_threshold(coos: str | None, metadata: Mapping) -> float:
     if coos == "LIDAR_TOP":
         return 0.1 - float(metadata["LIDAR_TOP"]["translation"][-1])
     return 0.0
+
+
+def front_deg(coos: str | None, metadata: Mapping) -> float | None:
+    """The azimuth of the car's front: +x in the EGO frame, +y in that of the lidar. None for another frame and for a
+    sample that an augmentation turned or mirrored"""
+    if {"RandomRotate", "RandomFlipHorizontal"} & set(metadata.get("augmentations", {})):
+        return None
+    return {"EGO": 0.0, "LIDAR_TOP": 90.0}.get(coos)
 
 
 def boxes_to_cpu(boxes: Mapping | None) -> dict[str, torch.Tensor] | None:
@@ -91,18 +99,21 @@ def build_frame(
     max_detections: int = 300,
     min_score: float = 0.05,
     dataset: str | None = None,
+    frustums: Callable[[torch.Tensor, dict | None], Frustums] | None = None,
 ) -> Frame:
     """
     :param points: the (normalized) points of the sample as the model received them
     :param metadata: the sample's metadata (sample token, scene, augmentations log, sensor calibration)
     :param coos: the frame of the annotations ("EGO", "LIDAR_TOP"), for the ground height
     :param dataset: the id of the dataset (`dataset_id`)
+    :param frustums: the model's `frame_frustums`, if it has one; it gets all points and the detections of the frame
     """
     points = denormalized_points(points, metadata)
+    detections = top_detections(detections, max_detections, min_score)
     return Frame(
         points=subsample(points, max_points),
         targets=boxes_to_cpu(targets),
-        detections=top_detections(detections, max_detections, min_score),
+        detections=detections,
         class_names=list(class_names),
         source=source,
         sample=metadata.get("sample_token"),
@@ -112,4 +123,6 @@ def build_frame(
         lower_z_threshold=lower_z_threshold(coos, metadata),
         n_points_raw=len(points),
         dataset=dataset,
+        front_deg=front_deg(coos, metadata),
+        frustums=None if frustums is None else frustums(points, detections),
     )
