@@ -148,7 +148,7 @@ class ExpmgrWriter(Writer):
                 self.logger.log_image(frame.tag, fig, step)
             finally:
                 pyplot.close(fig)
-        log_frustums(self.logger.experiment, step, key, frame, boxes)
+        log_frustums(getattr(self.logger, "experiment", None), step, key, frame, boxes)
 
 
 WRITERS: dict[str, type[Writer]] = {

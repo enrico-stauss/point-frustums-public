@@ -143,17 +143,19 @@ def test_a_logged_frame_has_the_cell_of_each_detection(module, tmp_path):
 
 def test_the_expmgr_writer_logs_frustums_only_where_there_are_any(module, tmp_path):
     """Ensure that the writer adds the artifact beside the point cloud, without boxes as well, and none for a model
-    without frustums or an expmgr package from before the artifacts."""
+    without frustums, an expmgr package from before the artifacts or a logger without a store."""
     logger, metadata = FakeExpmgrLogger(), {"sample_token": "t"}
-    logger.store = MetricsStore(str(tmp_path / "metrics.db"))
+    store = logger.experiment = MetricsStore(str(tmp_path / "metrics.db"))
     points = random_cloud(50)
     with_frustums = build_frame(points, None, None, metadata, source="train", frustums=module.frame_frustums)
     assert log_media([logger], with_frustums, step=2) == 1
     assert log_media([logger], build_frame(points, None, None, metadata, source="val", index=0), step=2) == 1
-    logger.store.close()
-    logger.store = SimpleNamespace()
+    store.close()
+    logger.experiment = SimpleNamespace()
     assert log_media([logger], with_frustums, step=3) == 1
-    assert [p["tag"] for p in logger.pointclouds] == ["train", "val/0", "train"]
+    del logger.experiment
+    assert log_media([logger], with_frustums, step=4) == 1
+    assert [p["tag"] for p in logger.pointclouds] == ["train", "val/0", "train", "train"]
     ((key, step, _, _, count, boxes),) = stored(tmp_path / "metrics.db")
     assert (key, step, boxes) == ("train", 2, {"gt": [], "det": []}) and count.any()
 

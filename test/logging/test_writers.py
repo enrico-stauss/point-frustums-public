@@ -62,13 +62,8 @@ class FakeExpmgrLogger(Logger):
     def __init__(self):
         super().__init__()
         self.pointclouds, self.images = [], []
-        self.store = Mock()
 
     name, version = "fake", 0
-
-    @property
-    def experiment(self):
-        return self.store
 
     def log_metrics(self, metrics, step=None):
         pass

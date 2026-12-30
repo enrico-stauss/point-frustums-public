@@ -138,7 +138,9 @@ const program = gl && (() => {
     uniform sampler2D colors;
     void main() {
       vec3 d = forward + at.x * zoom.x * right + at.y * zoom.y * up;
-      float column = mod(degrees(atan(d.y, d.x)) - grid.x, 360.0) / grid.y, row = (degrees(atan(length(d.xy), d.z)) - grid.z) / grid.w;
+      float turn = mod(degrees(atan(d.y, d.x)) - grid.x, 360.0);
+      if (turn >= 360.0) turn = 0.0; // what mod gives in float32 for an angle just below 0
+      float column = turn / grid.y, row = (degrees(atan(length(d.xy), d.z)) - grid.z) / grid.w;
       bool inside = column < 1.0 && row >= 0.0 && row < 1.0;
       gl_FragColor = vec4(inside ? texture2D(colors, vec2(column, row)).rgb : background, 1.0);
     }`);
@@ -202,23 +204,27 @@ function angles(x, y) {
 function pen(g, c) {
   const local = (p) => [dot(p, c.right), dot(p, c.up), dot(p, c.forward)];
   const place = (p) => [((p[0] / p[2] / c.zoom[0] + 1) * c.w) / 2, ((1 - p[1] / p[2] / c.zoom[1]) * c.h) / 2];
-  const NEAREST = 0.05; // in front of the eye: what is behind it has no place on the screen
+  const NEAREST = 0.05, behind = (p) => p[2] < NEAREST; // of the eye: what is there has no place on the screen
+  const cut = (p, q) => { const t = (NEAREST - p[2]) / (q[2] - p[2]); return p.map((v, i) => v + (q[i] - v) * t); };
   return {
     area([a, b, top, bottom]) {
       const n = Math.max(1, Math.ceil((b - a) / 2)), along = Array.from({ length: n + 1 }, (_, i) => a + ((b - a) * i) / n); // its rows are curves
       const corners = [...along.map((v) => [v, top]), ...along.reverse().map((v) => [v, bottom])].map((v) => local(direction(...v)));
+      const inFront = corners.flatMap((p, i) => {
+        const q = corners[(i + 1) % corners.length];
+        return [...(behind(p) ? [] : [p]), ...(behind(p) === behind(q) ? [] : [cut(p, q)])];
+      });
       g.beginPath();
-      if (corners.every((p) => p[2] > NEAREST)) for (const p of corners) g.lineTo(...place(p));
+      for (const p of inFront) g.lineTo(...place(p));
       g.closePath();
     },
     box({ k }) {
       const corners = Array.from({ length: 8 }, (_, i) => local([k[3 * i] / 100, k[3 * i + 1] / 100, k[3 * i + 2] / 100]));
-      const cut = (p, q) => { const t = (NEAREST - p[2]) / (q[2] - p[2]); return p.map((v, i) => v + (q[i] - v) * t); };
       g.beginPath();
       for (const [p, q] of EDGES.map((e) => e.map((i) => corners[i]))) {
-        if (p[2] < NEAREST && q[2] < NEAREST) continue;
-        g.moveTo(...place(p[2] < NEAREST ? cut(p, q) : p));
-        g.lineTo(...place(q[2] < NEAREST ? cut(q, p) : q));
+        if (behind(p) && behind(q)) continue;
+        g.moveTo(...place(behind(p) ? cut(p, q) : p));
+        g.lineTo(...place(behind(q) ? cut(q, p) : q));
       }
       g.stroke();
     },
@@ -279,17 +285,17 @@ function drawInk(c) {
 
 /* On the strip: the predicting cells and the part in view */
 function drawStrip(c) {
-  const { g, w, h } = sheet($("mapink"));
+  const { g, w, h } = sheet($("mapink")), turns = F.circle ? [-w, 0, w] : [0]; // what reaches over an end goes on at the other
   if ($("cells").checked) {
     Object.assign(g, { strokeStyle: CELL, lineWidth: 1 });
     for (const { area } of shown()) if (area) {
       const width = ((area[1] - area[0]) / (F.a1 - F.a0)) * w, y = (p) => ((p - F.p0) / (F.p1 - F.p0)) * h;
-      g.strokeRect(across((area[0] + area[1]) / 2) * w - width / 2, y(area[2]), width, y(area[3]) - y(area[2]));
+      for (const turn of turns) g.strokeRect(across((area[0] + area[1]) / 2) * w - width / 2 + turn, y(area[2]), width, y(area[3]) - y(area[2]));
     }
   }
   const width = ((2 * Math.atan(c.zoom[0] / Math.cos(look.elevation))) / RAD / (F.a1 - F.a0)) * w, x = across(look.azimuth / RAD) * w - width / 2;
   Object.assign(g, { strokeStyle: "#fff", lineWidth: 1.5 });
-  for (const turn of F.circle ? [-w, 0, w] : [0]) g.strokeRect(x + turn, 1, width, h - 2);
+  for (const turn of turns) g.strokeRect(x + turn, 1, width, h - 2);
 }
 
 function write() {
@@ -341,9 +347,7 @@ function under(x, y) {
     const inside = Math.abs(wrap(azimuth - (a + z) / 2)) <= (z - a) / 2 + slack && polar >= top - slack && polar <= bottom + slack;
     if (inside && size < least) [box, least] = [b, size];
   };
-  // A box that is not drawn does not take the place of a target that is
-  const outlines = $("boxes").checked || !$("targets").checked;
-  for (const b of shown()) { if ($("cells").checked) offer(b, b.area); if (outlines) offer(b, b.outline); }
+  for (const b of shown()) { if ($("cells").checked) offer(b, b.area); if ($("boxes").checked) offer(b, b.outline); }
   if ($("targets").checked) for (const b of F.gt) offer(b, b.outline);
   return { frustum: column < F.W && row >= 0 && row < F.H ? row * F.W + column : undefined, box };
 }

@@ -39,13 +39,15 @@ def _boxes(*boxes: tuple, **more) -> dict[str, torch.Tensor]:
 
 def _frame(intensity: float, grid: dict = GRID, column: int = COLUMN) -> Frame:
     """A frame whose only points are in one frustum. A prediction at the front, 1 m from its target, with a cell of 2 x 1
-    frustums; another target to the right (azimuth 0) with a prediction of another class only"""
+    frustums; another target to the right (azimuth 0) with a prediction of another class only; and an unlikely prediction
+    at the rear, with a cell of 5 x 4 frustums"""
     w, h = grid["splits"]
     stats, count = torch.zeros(5, h, w, dtype=torch.float16), torch.zeros(h, w, dtype=torch.long)
     stats[:, ROW, column] = torch.tensor([intensity, 5.0, 12.0, 0.5, 11.0])
     count[ROW, column] = 34
-    detections = _boxes((0, 0.0, 10.0), (1, 10.0, 0.0), score=torch.tensor([0.8, 0.4]), level=torch.tensor([1, 0]))
-    cells = torch.tensor([[90.0, 101.5, 14.4, 3.0], [0.0, 101.5, 7.2, 3.0]])
+    detections = _boxes((0, 0.0, 10.0), (1, 10.0, 0.0), (0, 0.0, -10.0), score=torch.tensor([0.8, 0.4, 0.2]),
+                        level=torch.tensor([1, 0, 2]))  # fmt: skip
+    cells = torch.tensor([[90.0, 101.5, 14.4, 3.0], [0.0, 101.5, 7.2, 3.0], [-90.0, 101.5, 36.0, 12.0]])
     return Frame(points=torch.zeros(0, 4), targets=_boxes((0, 0.0, 11.0), (0, 10.0, 0.0)), detections=detections,
                  class_names=["car", "<i>bus</i>"], source="val", sample="t", scene="scene-1", front_deg=90.0,
                  frustums=Frustums(stats=stats, count=count, grid=grid, min_range=2.0, cells=cells))  # fmt: skip
@@ -74,19 +76,55 @@ STRIP = f"""(() => {{ const m = document.querySelector('#map'), row = m.getConte
   return [m.width, m.height, Array.from({{ length: m.width }}, (_, x) => [x, [...row.slice(4 * x, 4 * x + 3)]]).filter(([, color]) => color.join() !== '13,15,18')]; }})()"""
 
 
+# Zoom out as far as it goes, and say how much is drawn on the right fifth of the view
+ZOOMED_OUT = """new Promise((ok) => { const view = document.querySelector('#main'), ink = document.querySelector('#ink');
+  view.setPointerCapture = () => {}; // there is no such pointer
+  for (const type of ['pointerdown', 'pointercancel']) view.dispatchEvent(new PointerEvent(type, { pointerId: 1, isPrimary: true }));
+  view.dispatchEvent(new WheelEvent('wheel', { deltaY: 5000, cancelable: true }));
+  requestAnimationFrame(() => { const w = Math.floor(ink.width / 5), data = ink.getContext('2d').getImageData(ink.width - w, 0, w, ink.height).data;
+    ok(data.filter((v, i) => i % 4 === 3 && v).length / (w * ink.height)); }); })"""
+# Whether something is drawn over the strip 2 % from its left and from its right end
+ENDS = """new Promise((ok) => requestAnimationFrame(() => { const c = document.querySelector('#mapink'), g = c.getContext('2d');
+  ok([0.02, 0.98].map((x) => g.getImageData(Math.floor(x * c.width), 0, 1, c.height).data.some((v) => v))); }))"""
+
+
+def _tick(name: str) -> dict:
+    return {"frame_eval": f"document.querySelector('#{name}').click()"}
+
+
+def _log(server, name: str, frames: list[tuple[int, str, Frame]]) -> None:  # noqa: F811
+    """Put frames into the store of a finished run, and the view into the project"""
+    shutil.copytree(VIEW, server["repo"] / ".expmgr" / "views" / "frustums", dirs_exist_ok=True)
+    store = MetricsStore(_api(server, f"/experiments/g/{name}")["metrics_db"])
+    for step, key, frame in frames:
+        assert log_frustums(store, step, key, frame, box_groups(frame))
+    store.close()
+
+
+def test_the_view_draws_what_is_in_sight_and_offers_only_that(server):  # noqa: F811
+    """Ensure that a cell that reaches behind the eye or over the ends of the strip is drawn as far as it is in sight, and
+    that a box that is not drawn cannot be pointed at."""
+    _log(server, "c", [(1, "val/0", _frame(100.0))])
+    seen = _browse(server, "exp/g/c/views", [
+        _in_frame("1", "document.querySelector('#at')?.textContent"), _set("score", 0.1, "input"), {"frame_eval": ENDS},
+        _tick("targets"), _tick("cells"), {"frame_eval": POINT}, _tick("boxes"), {"frame_eval": POINT}, _tick("boxes"),
+        # The cell at the rear (azimuth -108 to -72) from 57 to 93 degrees right of what is looked at
+        _click_strip(0.5 + 105 / 360), {"frame_eval": ZOOMED_OUT}, _tick("cells"), {"frame_eval": ZOOMED_OUT},
+    ])  # fmt: skip
+    assert seen[2] == [True, True]
+    (values,), (box, _) = seen[5][0], seen[7][0]
+    assert values.startswith("intensity 100") and box.startswith("car 0.80")
+    assert seen[10] == 0 and seen[12] > 0.02
+
+
 def test_the_view_shows_frustums_predictions_and_targets(server):  # noqa: F811
     """Ensure that the view shows a logged frame on the grid that the artifact names: the values of the frustum and the
     box pointed at, whether a prediction has a target and the reverse, and the step and the statistic that are chosen."""
-    shutil.copytree(VIEW, server["repo"] / ".expmgr" / "views" / "frustums")
-    store = MetricsStore(_api(server, "/experiments/g/c")["metrics_db"])
-    for step, frame in ((1, _frame(0.0)), (2000, _frame(100.0))):
-        assert log_frustums(store, step, "val/0", frame, box_groups(frame))
-    sector = _frame(100.0, SECTOR, column=5)
-    assert log_frustums(store, 2000, "val/10", sector, box_groups(sector))
-    store.close()
+    _log(server, "d", [(1, "val/0", _frame(0.0)), (2000, "val/0", _frame(100.0)),
+                       (2000, "val/10", _frame(100.0, SECTOR, column=5))])  # fmt: skip
 
     at, width = "document.querySelector('#at').textContent", "document.querySelector('#map').width"
-    seen = iter(_browse(server, "exp/g/c/views", [
+    seen = iter(_browse(server, "exp/g/d/views", [
         _in_frame(SAYS, "document.querySelector('#at')?.textContent.startsWith('2,000')"), {"frame_eval": POINT}, {"frame_eval": STRIP},
         _click_strip(0.75), {"frame_eval": POINT},  # to the right
         _set("score", 0.5, "input"), {"frame_eval": POINT},

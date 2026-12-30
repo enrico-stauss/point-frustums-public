@@ -89,8 +89,9 @@ def encode_frustums(frame: Frame, boxes: dict[str, dict]) -> tuple[dict, bytes]:
 
 def log_frustums(store, step: int, key: str, frame: Frame, boxes: dict[str, dict]) -> bool:
     """
-    Into expmgr's store (MetricsStore), as an artifact.
-    :return: False if the frame is of a model without frustums, or expmgr's package is from before the artifacts
+    Into expmgr's store (MetricsStore; None for a logger without one), as an artifact.
+    :return: False if the frame is of a model without frustums, or the store takes no artifacts (expmgr's package is
+        from before them)
     """
     if frame.frustums is None or not hasattr(store, "add_artifact"):
         return False
