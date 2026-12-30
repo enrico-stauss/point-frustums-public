@@ -25,6 +25,7 @@ from torchvision.ops import sigmoid_focal_loss
 from point_frustums.config_dataclasses.point_frustums import Logging, Predictions
 from point_frustums.geometry.rotation_matrix import rotation_matrix_to_yaw, rz_from_yaw
 from point_frustums.geometry.utils import get_corners_3d
+from point_frustums.metrics.detection.featuremap_level_assignments import FeaturemapLevelAssignments
 from point_frustums.metrics.detection.nds import NUSCENES_CLASS_RANGES, NuScenesDetectionScore
 from point_frustums.ops.nms import nms_3d
 from point_frustums.utils.custom_types import Targets
@@ -202,6 +203,19 @@ class AnchorHead(nn.Module):
         parts = [F.conv2d(level, weight) for level, weight in zip(x.chunk(n_levels, dim=1), weights, strict=True)]
         return torch.stack(parts).argmax(dim=0).permute(0, 2, 3, 1).flatten(1)
 
+    @torch.no_grad()
+    def dominant_level_at(
+        self, x: torch.Tensor, sample: torch.Tensor, anchor: torch.Tensor, n_levels: int
+    ) -> torch.Tensor:
+        """
+        `dominant_level` of a few anchors only, cheap enough for every training step.
+        :param sample: [P] The index in the batch
+        :param anchor: [P] The index of the anchor in the order of the outputs
+        """
+        features = x.flatten(2)[sample, :, anchor // self.n_anchors] - x.mean(dim=(2, 3))[sample]
+        parts = features * self.convs["class"].weight[anchor % self.n_anchors].flatten(1)
+        return parts.unflatten(1, (n_levels, -1)).sum(dim=-1).argmax(dim=-1)
+
 
 class PointPillarsModel(nn.Module):
     def __init__(
@@ -248,7 +262,10 @@ class PointPillarsModel(nn.Module):
     def forward(self, lidar: dict[str, list[torch.Tensor]], camera=None, radar=None) -> dict[str, torch.Tensor]:
         features = self.backbone(self.pillars(lidar[self.sensor]))
         output = self.head(features)
-        if not self.training:
+        if self.training:
+            # The levels of the positive anchors, which are known only after the assignment
+            output["features"] = features.detach()
+        else:
             output["level"] = self.head.dominant_level(features, n_levels=len(self.backbone.levels))
         return output
 
@@ -318,6 +335,7 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         self.nds_val_range: NuScenesDetectionScore | None = None
         self._annotations = None
         self._train_losses: dict[str, list[torch.Tensor]] = {}
+        self.level_assignment_count = FeaturemapLevelAssignments(num_levels=len(self.model.backbone.levels))
         self._assignment_stats: dict[str, list[torch.Tensor]] = {"positives": [], "missed": [], "in_grid": []}
 
     def _register_anchors(self, sizes: torch.Tensor, z: torch.Tensor) -> None:
@@ -485,6 +503,8 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         labels, valid = torch.stack(labels), torch.stack(valid)
         fg_anchor, fg_sample, fg_target = torch.cat(fg_anchor), torch.cat(fg_sample), torch.cat(fg_target)
         n = max(1, len(fg_anchor))
+        if self._trainer is not None and self._trainer.training:
+            self._count_levels(output["features"], fg_sample, fg_anchor)
 
         losses = {
             "class": sigmoid_focal_loss(
@@ -579,9 +599,18 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     # --- Steps ---
 
+    def _count_levels(self, features: torch.Tensor, sample: torch.Tensor, anchor: torch.Tensor) -> None:
+        """Count the positive anchors per backbone level: the one that adds most to the score of the anchor's class"""
+        n_levels = len(self.model.backbone.levels)
+        level = self.model.head.dominant_level_at(features, sample, anchor, n_levels)
+        self.level_assignment_count.update(F.one_hot(level, n_levels).sum(dim=0))
+
     def _log_assignments(self) -> None:
         if not self.trainer.training or not self._writes_logs():
             return
+        # Cumulative and summed over the ranks, as in PointFrustums
+        counts = self.level_assignment_count.compute()
+        self.log_dict({f"TargetAssignments/Level {k}": v for k, v in enumerate(counts)}, reduce_fx="sum")
         stats = {k: torch.cat(v) for k, v in self._assignment_stats.items() if v}
         if "positives" in stats and stats["positives"].numel() > 0:
             self.log("TargetAssignments/Positives per Target", stats["positives"].mean())

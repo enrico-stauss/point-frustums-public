@@ -1,4 +1,5 @@
 from math import pi
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -154,8 +155,36 @@ def test_detections_name_the_level_that_adds_most_to_their_score():
     assert len(anchors) > 0 and detections["level"].tolist() == output["level"][0, anchors].tolist()
     assert m.detection_levels["names"] == ["l0", "l1"]
 
+    sample, anchor = torch.zeros(300, dtype=torch.long), torch.randint(0, output["level"].shape[1], (300,))
+    at = head.dominant_level_at(x, sample, anchor, n_levels=2)
+    assert torch.equal(at[clear[0, anchor]], output["level"][0, anchor][clear[0, anchor]])
+
     output = m.train().model(lidar)
     assert "level" not in output and "level" not in m.get_detections(output, ego)[0]
+
+
+def test_positives_are_counted_per_level():
+    """Ensure that training steps add up their positive anchors per level, over frames with and without targets, and that
+    nothing is counted outside of a training."""
+    torch.manual_seed(0)
+    m, logged = module().train(), {}
+    m.log, m.log_dict = lambda *_, **__: None, lambda values, **_: logged.update(values)
+    m._writes_logs = lambda: True
+    lidar, ego = {"LIDAR_TOP": [torch.randn(200, 8) * 4 for _ in range(2)]}, [torch.zeros(3)] * 2
+    empty = {k: v[:0] for k, v in targets().items()}
+
+    def step(*batch) -> list[float]:
+        m.get_losses(m.model(lidar), list(batch), ego)
+        m._log_assignments()
+        return [float(logged[f"TargetAssignments/Level {i}"]) for i in range(2)]
+
+    m.get_losses(m.model(lidar), [targets(), targets()], ego)
+    m._trainer = SimpleNamespace(training=True)
+    assert step(empty, empty) == [0, 0]
+    n = int((m.assign(targets()) >= 0).sum())
+    first = step(empty, targets())
+    assert sum(first) == n > 0
+    assert sum(step(targets(), targets())) == 3 * n
 
 
 @pytest.mark.parametrize("optimizer", ["adamw", "muon"])
