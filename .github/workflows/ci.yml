@@ -96,7 +96,7 @@ jobs:
   expmgr:
     name: expmgr (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60  # macOS takes 37 to 40
     strategy:
       fail-fast: false
       matrix:
