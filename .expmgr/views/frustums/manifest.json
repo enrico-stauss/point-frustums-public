@@ -1,0 +1,5 @@
+{
+  "id": "frustums",
+  "title": "Frustums",
+  "media_types": ["point-frustums/frustums@v1"]
+}

@@ -10,6 +10,25 @@ import torch
 
 
 @dataclass
+class Frustums:
+    """
+    What the encoder bins of a frame (frustums.py), all on the CPU
+    :param stats: [5, H, W] the statistics of the points per frustum (frustums.STATS), 0 where there is none
+    :param count: [H, W] the number of points per frustum
+    :param grid: {"azimuth_deg": [from, to], "polar_deg": [from, to], "splits": [W, H]}
+    :param min_range: the range from which on points count (m)
+    :param cells: [M, 4] the featuremap cell that predicted each detection of the frame: azimuth and polar angle of its
+        center, width and height (deg); None without detections
+    """
+
+    stats: torch.Tensor
+    count: torch.Tensor
+    grid: dict[str, list]
+    min_range: float
+    cells: torch.Tensor | None = None
+
+
+@dataclass
 class Frame:
     """
     One sample of a batch as it is logged: the de-normalized points and the boxes on the CPU.
@@ -25,6 +44,8 @@ class Frame:
     :param channels: the names of the point columns after x, y, z that are logged (in this order, values in 0..255)
     :param region: the annotated region (None: everything), e.g. {"kind": "azimuth_range", "min_deg", "max_deg"}
     :param dataset: the id of the dataset the sample is from
+    :param front_deg: the azimuth of the car's front (None: unknown, e.g. of a rotated training sample)
+    :param frustums: what the encoder bins of all points; None for a model without frustums
     """
 
     points: torch.Tensor
@@ -41,6 +62,8 @@ class Frame:
     channels: tuple[str, ...] = ("intensity",)
     region: dict | None = None
     dataset: str | None = None
+    front_deg: float | None = None
+    frustums: Frustums | None = None
 
     kind = "frame"
 

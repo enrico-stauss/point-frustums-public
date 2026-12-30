@@ -4,7 +4,8 @@ import pytest
 import torch
 
 from expmgr.pointcloud import decode_points
-from point_frustums.analysis.render import frame_record, resolve_samples
+from point_frustums.analysis.render import batch_frame, frame_record, resolve_samples
+from point_frustums.logging.writers import box_groups
 
 
 def test_render_resolves_sample_tokens():
@@ -36,11 +37,12 @@ def test_frame_record_is_the_logged_frame_encoded():
     batch = {"lidar": {"LIDAR_TOP": [points]}, "metadata": [metadata], "targets": [box]}
     model = SimpleNamespace(annotations=SimpleNamespace(classes=SimpleNamespace(
         labels=[SimpleNamespace(name="car"), SimpleNamespace(name="bus")])))  # fmt: skip
-    record = frame_record(model, batch, detections, split="val", index=3, coos="EGO", max_points=10)
+    frame = batch_frame(model, batch, detections, split="val", index=3, coos="EGO")
+    record = frame_record(frame, box_groups(frame), max_points=10)
     assert decode_points(record["points"])[:, :2].tolist() == [[11.0, -4.0], [10.0, 0.0]]
     assert record["n_points"] == 2 and record["sample"] == "tok"
     assert record["meta"]["classes"] == ["car", "bus"] and record["meta"]["scene"] == "s-1"
     gt, det = record["boxes"]["gt"], record["boxes"]["det"]
     assert gt[0]["c"] == 1 and "s" not in gt[0] and gt[0]["v"] == [100, 50] and len(gt[0]["k"]) == 24
     assert det[0]["s"] == 0.8
-    assert frame_record(model, {"metadata": [metadata]}, None, split="val", index=0, coos="EGO", max_points=1) is None
+    assert batch_frame(model, {"metadata": [metadata]}, None, split="val", index=0, coos="EGO") is None

@@ -106,3 +106,5 @@ def test_fit_with_expmgr_like_logger(tmp_path):
     # The dataset id from the dataset config (no local stream with an expmgr descriptor here)
     assert all(pc["meta"]["dataset"] == "nuscenes/v1.0-mini" for pc in logger.pointclouds)
     assert len(logger.images) == 4
+    # PointPillars has no frustums
+    logger.store.add_artifact.assert_not_called()

@@ -2,5 +2,5 @@
 # Tooling
 
 - [expmgr](expmgr.md) - Experiment manager (Rust server, web UI, CLI, Python logger) in tools/expmgr - lifecycle, executor and adapter, jobs and locks, run stores (verified)
-- [Logging (frames, layout, writers)](logging.md) - point_frustums/logging - frames, chart layout and model watching as callbacks, one writer per logger type (TensorBoard, wandb, expmgr) (verified)
+- [Logging (frames, layout, writers)](logging.md) - point_frustums/logging - frames, their frustums, chart layout and model watching as callbacks, one writer per logger type (TensorBoard, wandb, expmgr) (verified)
 - [training_logs and worktrees](training-logs.md) - training_logs/ - gitignored run outputs and the git worktrees of branches and experiments (verified)

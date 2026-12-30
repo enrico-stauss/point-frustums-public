@@ -1,0 +1,434 @@
+<!doctype html>
+<title>Frustums</title>
+<!-- What the encoder bins of a frame, seen from the origin of its frustums, with the featuremap cell behind each
+     prediction. The data: point_frustums/logging/frustums.py -->
+<style>
+  body { margin: 10px 12px; font: 13px/1.5 system-ui, sans-serif; color: light-dark(#222, #dfe3ea); }
+  .row { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; }
+  .view { position: relative; background: #0d0f12; border-radius: 8px; overflow: hidden; }
+  .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  /* 2.3 times as wide as high, or lower so that the strip and the controls stay in sight */
+  #main { height: max(250px, min(43.5vw, 100vh - 12vw - 165px)); margin: 8px 0; touch-action: none; cursor: grab; }
+  #main:active { cursor: grabbing; }
+  #strip { cursor: pointer; touch-action: none; width: 100%; min-height: 48px; }
+  #map { image-rendering: pixelated; }
+  .overlay { position: absolute; left: 10px; padding: 3px 8px; border-radius: 6px; max-width: calc(100% - 36px); pointer-events: none;
+    background: rgba(13, 15, 18, .8); color: #dfe3ea; font: 12px/1.5 ui-monospace, monospace; }
+  #where { top: 8px; }
+  #info { bottom: 8px; }
+  #info:empty { display: none; }
+  #info div:first-child { color: #fff; }
+  label { display: inline-flex; gap: 6px; align-items: center; min-height: 28px; }
+  select { font: inherit; }
+  .swatch { width: 9px; height: 9px; border-radius: 2px; }
+  .number { font-variant-numeric: tabular-nums; }
+  #scale { flex: 1 1 260px; max-width: 460px; }
+  #bar { height: 10px; border-radius: 3px; }
+  #ticks { position: relative; height: 18px; font-size: 12px; }
+  #ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  #ticks span:first-child { transform: none; }
+  #ticks span:last-child { transform: translateX(-100%); }
+  .faint { color: light-dark(#666, #9aa1ab); margin: 4px 0 0; }
+</style>
+<div id="page" hidden>
+  <div class="row">
+    <label>Frame <select id="key"></select></label>
+    <label>Step <input id="step" type="range" min="0"> <span id="at" class="number"></span></label>
+  </div>
+  <div class="view" id="main"><canvas id="image"></canvas><canvas id="ink"></canvas>
+    <div class="overlay" id="where"></div><div class="overlay" id="info"></div></div>
+  <div class="view" id="strip" title="All directions; click to look there"><canvas id="map"></canvas><canvas id="mapink"></canvas></div>
+  <div class="row" style="margin-top: 8px">
+    <label>Color <select id="stat"></select></label>
+    <div id="scale"><div id="bar"></div><div id="ticks" class="number"></div></div>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="cells" checked><span class="swatch" style="background: #4debff"></span>Predicting cells</label>
+    <label><input type="checkbox" id="boxes"><span class="swatch" style="box-shadow: inset 0 0 0 1.5px #22b8cf"></span>Predicted boxes</label>
+    <label><input type="checkbox" id="targets" checked><span class="swatch" style="background: #2fd65a"></span>Targets</label>
+    <label>Score from <input type="range" id="score" min="0.05" max="1" step="0.01" value="0.3"> <span id="least" class="number"></span></label>
+  </div>
+  <p class="faint">Point at a frustum, a cell or a box (or tap it) for its values. Drag to look around, or click the strip. Click the view, then scroll to zoom, or pinch. <span id="note"></span></p>
+</div>
+<p id="none">Loading…</p>
+<script type="module">
+const $ = (id) => document.getElementById(id), RAD = Math.PI / 180, NEAR = 2; // m: a prediction this close to a target of its class fits it
+const BACKGROUND = [13, 15, 18], CELL = "#4debff", TARGET = "#2fd65a";
+const PLASMA = ["#0d0887", "#350498", "#5302a3", "#6f00a8", "#8b0aa5", "#a31e9a", "#b83289", "#cc4778", "#db5c68", "#e97158", "#f48849", "#fba238", "#febd2a", "#fada24", "#f0f921"];
+const EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7], [1, 6], [2, 5]]; // the last two: a cross on the front
+const DIRECTIONS = ["front", "front left", "left", "rear left", "rear", "rear right", "right", "front right"];
+
+/* The place of a value on the color scale: linear up to 0.1 and logarithmic beyond, or for a range so that near is bright */
+const symlog = (max) => (v) => (v <= 0.1 ? v / 0.1 : 1 + 0.9 * Math.log10(v / 0.1)) / (1 + 0.9 * Math.log10(max / 0.1));
+const near = (v) => 1 - Math.log(Math.max(v, 1.5) / 1.5) / Math.log(100 / 1.5);
+const STATS = {
+  intensity_mean: { label: "Intensity, mean", place: symlog(255), ticks: [0, 0.1, 1, 10, 100], unit: "" },
+  intensity_std: { label: "Intensity, std", place: symlog(255), ticks: [0, 0.1, 1, 10, 100], unit: "" },
+  range_mean: { label: "Range, mean", place: near, ticks: [100, 50, 20, 10, 5, 2], unit: " m" },
+  range_min: { label: "Range, nearest", place: near, ticks: [100, 50, 20, 10, 5, 2], unit: " m" },
+  range_std: { label: "Range, std", place: symlog(50), ticks: [0, 0.1, 1, 10, 50], unit: " m" },
+};
+const STOPS = PLASMA.map((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)));
+const plasma = (t) => {
+  const x = Math.max(0, Math.min(1, t)) * (STOPS.length - 1), i = Math.min(STOPS.length - 2, Math.floor(x));
+  return STOPS[i].map((v, k) => Math.round(v + (STOPS[i + 1][k] - v) * (x - i)));
+};
+
+let F = null; // the frame shown: see `decode`
+let hover = {}, kept = {}; // what the pointer is at, and what was clicked: {frustum: its index, box}
+const look = { azimuth: null, elevation: -11 * RAD, fov: 44 * RAD };
+
+/* --- data --- */
+const half = (h) => { // a float16 that is finite
+  const e = (h >> 10) & 31, m = h & 1023;
+  return (h >> 15 ? -1 : 1) * (e ? 2 ** (e - 15) * (1 + m / 1024) : 2 ** -14 * (m / 1024));
+};
+const wrap = (deg) => ((((deg + 180) % 360) + 360) % 360) - 180;
+
+async function decode({ meta }, buffer) {
+  const raw = await new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+  const [W, H] = meta.grid.splits, n = W * H, S = meta.stats.length, [a0, a1] = meta.grid.azimuth_deg, [p0, p1] = meta.grid.polar_deg;
+  const values = Float32Array.from(new Uint16Array(raw, 0, S * n), half);
+  const boxes = JSON.parse(new TextDecoder().decode(new Uint8Array(raw, 2 * (S + 1) * n)));
+  for (const b of [...boxes.gt, ...boxes.det]) {
+    const at = (i) => b.k.reduce((sum, v, j) => sum + (j % 3 === i ? v / 800 : 0), 0);
+    b.center = [at(0), at(1), at(2)];
+    b.outline = outline(b);
+  }
+  for (const b of boxes.det) if (b.cell) {
+    const [a, p, w, h] = b.cell;
+    b.area = [a - w / 2, a + w / 2, Math.max(p0, p - h / 2), Math.min(p1, p + h / 2)];
+  }
+  return {
+    meta, W, H, a0, a1, p0, p1, da: (a1 - a0) / W, dp: (p1 - p0) / H, circle: a1 - a0 > 360 - 1e-6, gt: boxes.gt, det: boxes.det,
+    count: new Uint16Array(raw, 2 * S * n, n), stat: Object.fromEntries(meta.stats.map((name, i) => [name, values.subarray(i * n, (i + 1) * n)])),
+  };
+}
+
+/* The angles a box covers seen from the origin [azimuth from, to, polar from, to]; null if it is around it */
+function outline(b) {
+  const o = [Infinity, -Infinity, Infinity, -Infinity], mid = Math.atan2(b.center[1], b.center[0]) / RAD;
+  for (let i = 0; i < 24; i += 3) {
+    const [x, y, z] = b.k.slice(i, i + 3), a = mid + wrap(Math.atan2(y, x) / RAD - mid), p = Math.atan2(Math.hypot(x, y), z) / RAD;
+    o[0] = Math.min(o[0], a); o[1] = Math.max(o[1], a); o[2] = Math.min(o[2], p); o[3] = Math.max(o[3], p);
+  }
+  return o[1] - o[0] < 120 ? o : null;
+}
+const shown = () => F.det.filter((b) => b.s >= +$("score").value);
+const fits = (a, b) => a.c === b.c && Math.hypot(a.center[0] - b.center[0], a.center[1] - b.center[1]) < NEAR;
+
+/* --- the image: every pixel is a direction from the origin, and shows the frustum that this direction falls into --- */
+const gl = $("image").getContext("webgl", { antialias: false });
+const program = gl && (() => {
+  const p = gl.createProgram();
+  const shader = (type, source) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  };
+  shader(gl.VERTEX_SHADER, "attribute vec2 corner; varying vec2 at; void main() { at = corner; gl_Position = vec4(corner, 0.0, 1.0); }");
+  shader(gl.FRAGMENT_SHADER, `
+    precision highp float;
+    varying vec2 at;
+    uniform vec3 forward, right, up, background;
+    uniform vec2 zoom;
+    uniform vec4 grid; // azimuth from, width, polar from, height (deg)
+    uniform sampler2D colors;
+    void main() {
+      vec3 d = forward + at.x * zoom.x * right + at.y * zoom.y * up;
+      float column = mod(degrees(atan(d.y, d.x)) - grid.x, 360.0) / grid.y, row = (degrees(atan(length(d.xy), d.z)) - grid.z) / grid.w;
+      bool inside = column < 1.0 && row >= 0.0 && row < 1.0;
+      gl_FragColor = vec4(inside ? texture2D(colors, vec2(column, row)).rgb : background, 1.0);
+    }`);
+  gl.linkProgram(p);
+  gl.useProgram(p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW); // one triangle over all
+  const corner = gl.getAttribLocation(p, "corner");
+  gl.enableVertexAttribArray(corner);
+  gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const k of ["MIN_FILTER", "MAG_FILTER"]) gl.texParameteri(gl.TEXTURE_2D, gl[`TEXTURE_${k}`], gl.NEAREST);
+  for (const k of ["WRAP_S", "WRAP_T"]) gl.texParameteri(gl.TEXTURE_2D, gl[`TEXTURE_${k}`], gl.CLAMP_TO_EDGE);
+  return p;
+})();
+
+/* The place of an azimuth on the strip (0 to 1): as seen from the origin, left is left, and the front in the middle */
+const middle = () => F.meta.front_deg ?? (F.a0 + F.a1) / 2;
+const across = (azimuth) => (F.circle ? 0.5 - wrap(azimuth - middle()) / 360 : (F.a1 - azimuth) / (F.a1 - F.a0));
+
+/* The frustums in the colors of the chosen statistic, for the view and the strip */
+function paint() {
+  const { W, H, count } = F, { place, ticks, unit } = STATS[$("stat").value], values = F.stat[$("stat").value];
+  const pixels = new Uint8Array(4 * W * H).fill(255), map = new ImageData(W, H);
+  const first = Math.round(across(F.a0 + F.da / 2) * W - 0.5); // of the strip's columns, which run against the azimuth
+  map.data.fill(255);
+  for (let i = 0; i < W * H; i++) {
+    const color = count[i] ? plasma(place(values[i])) : BACKGROUND;
+    const x = (first - (i % W) + W) % W;
+    pixels.set(color, 4 * i);
+    map.data.set(color, 4 * (Math.floor(i / W) * W + x));
+  }
+  if (gl) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  Object.assign($("map"), { width: W, height: H }).getContext("2d").putImageData(map, 0, 0);
+  $("strip").style.aspectRatio = `${W} / ${H}`;
+  $("bar").style.background = `linear-gradient(90deg, ${PLASMA.join(",")})`;
+  $("ticks").replaceChildren(...ticks.map((v) => {
+    const tick = document.createElement("span");
+    tick.textContent = v + unit;
+    tick.style.left = `${100 * Math.max(0, Math.min(1, place(v)))}%`;
+    return tick;
+  }));
+}
+
+/* --- the camera, at the origin --- */
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const direction = (azimuth, polar) => [Math.sin(polar * RAD) * Math.cos(azimuth * RAD), Math.sin(polar * RAD) * Math.sin(azimuth * RAD), Math.cos(polar * RAD)];
+function camera() {
+  const ce = Math.cos(look.elevation), se = Math.sin(look.elevation), ca = Math.cos(look.azimuth), sa = Math.sin(look.azimuth);
+  const { clientWidth: w, clientHeight: h } = $("main"), k = Math.tan(look.fov / 2);
+  return { forward: [ce * ca, ce * sa, se], right: [sa, -ca, 0], up: [-se * ca, -se * sa, ce], zoom: [(k * w) / h, k], w, h };
+}
+/* The azimuth and polar angle (deg) at a place of the view */
+function angles(x, y) {
+  const c = camera(), u = ((2 * x) / c.w - 1) * c.zoom[0], v = (1 - (2 * y) / c.h) * c.zoom[1];
+  const d = c.forward.map((f, i) => f + u * c.right[i] + v * c.up[i]);
+  return [Math.atan2(d[1], d[0]) / RAD, Math.atan2(Math.hypot(d[0], d[1]), d[2]) / RAD];
+}
+
+/* What draws lines and areas given in space into the 2D context `g` */
+function pen(g, c) {
+  const local = (p) => [dot(p, c.right), dot(p, c.up), dot(p, c.forward)];
+  const place = (p) => [((p[0] / p[2] / c.zoom[0] + 1) * c.w) / 2, ((1 - p[1] / p[2] / c.zoom[1]) * c.h) / 2];
+  const NEAREST = 0.05; // in front of the eye: what is behind it has no place on the screen
+  return {
+    area([a, b, top, bottom]) {
+      const n = Math.max(1, Math.ceil((b - a) / 2)), along = Array.from({ length: n + 1 }, (_, i) => a + ((b - a) * i) / n); // its rows are curves
+      const corners = [...along.map((v) => [v, top]), ...along.reverse().map((v) => [v, bottom])].map((v) => local(direction(...v)));
+      g.beginPath();
+      if (corners.every((p) => p[2] > NEAREST)) for (const p of corners) g.lineTo(...place(p));
+      g.closePath();
+    },
+    box({ k }) {
+      const corners = Array.from({ length: 8 }, (_, i) => local([k[3 * i] / 100, k[3 * i + 1] / 100, k[3 * i + 2] / 100]));
+      const cut = (p, q) => { const t = (NEAREST - p[2]) / (q[2] - p[2]); return p.map((v, i) => v + (q[i] - v) * t); };
+      g.beginPath();
+      for (const [p, q] of EDGES.map((e) => e.map((i) => corners[i]))) {
+        if (p[2] < NEAREST && q[2] < NEAREST) continue;
+        g.moveTo(...place(p[2] < NEAREST ? cut(p, q) : p));
+        g.lineTo(...place(q[2] < NEAREST ? cut(q, p) : q));
+      }
+      g.stroke();
+    },
+  };
+}
+
+/* --- drawing --- */
+/* A canvas in the size it is shown at, cleared, to draw on in CSS px */
+function sheet(canvas) {
+  const scale = Math.min(devicePixelRatio || 1, 2), w = canvas.clientWidth, h = canvas.clientHeight, g = canvas.getContext("2d");
+  canvas.width = Math.round(w * scale); // clears it
+  canvas.height = Math.round(h * scale);
+  g.scale(scale, scale);
+  g.lineJoin = "round";
+  return { g, w, h };
+}
+const at = () => ({ frustum: hover.frustum ?? kept.frustum, box: hover.box ?? kept.box });
+
+function drawImage(c) {
+  const canvas = $("image"), scale = Math.min(devicePixelRatio || 1, 2), size = [Math.round(c.w * scale), Math.round(c.h * scale)];
+  if (canvas.width !== size[0] || canvas.height !== size[1]) [canvas.width, canvas.height] = size;
+  gl.viewport(0, 0, ...size);
+  const uniform = (name) => gl.getUniformLocation(program, name);
+  for (const name of ["forward", "right", "up"]) gl.uniform3fv(uniform(name), c[name]);
+  gl.uniform2fv(uniform("zoom"), c.zoom);
+  gl.uniform4f(uniform("grid"), F.a0, F.a1 - F.a0, F.p0, F.p1 - F.p0);
+  gl.uniform3fv(uniform("background"), BACKGROUND.map((v) => v / 255));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function drawInk(c) {
+  const { g } = sheet($("ink")), draw = pen(g, c), { frustum, box } = at();
+  const cell = (b, fill, stroke, width) => {
+    draw.area(b.area);
+    Object.assign(g, { fillStyle: fill, strokeStyle: stroke, lineWidth: width });
+    g.fill();
+    g.stroke();
+  };
+  if ($("targets").checked) for (const b of F.gt) if (b !== box) { Object.assign(g, { strokeStyle: TARGET, lineWidth: 1.2 }); draw.box(b); }
+  for (const b of shown()) {
+    if (b === box) continue;
+    if ($("boxes").checked) { Object.assign(g, { strokeStyle: "rgba(77, 235, 255, .7)", lineWidth: 1 }); draw.box(b); }
+    if ($("cells").checked && b.area) cell(b, "rgba(77, 235, 255, .22)", CELL, 1.2);
+  }
+  if (box) {
+    Object.assign(g, { strokeStyle: "#fff", lineWidth: 1.6 });
+    draw.box(box);
+    if (box.area) cell(box, "rgba(77, 235, 255, .35)", "#fff", 2);
+  }
+  if (frustum !== undefined) {
+    const a = F.a0 + (frustum % F.W) * F.da, p = F.p0 + Math.floor(frustum / F.W) * F.dp;
+    draw.area([a, a + F.da, p, p + F.dp]);
+    Object.assign(g, { strokeStyle: "#fff", lineWidth: 1 });
+    g.setLineDash([2, 2]);
+    g.stroke();
+  }
+}
+
+/* On the strip: the predicting cells and the part in view */
+function drawStrip(c) {
+  const { g, w, h } = sheet($("mapink"));
+  if ($("cells").checked) {
+    Object.assign(g, { strokeStyle: CELL, lineWidth: 1 });
+    for (const { area } of shown()) if (area) {
+      const width = ((area[1] - area[0]) / (F.a1 - F.a0)) * w, y = (p) => ((p - F.p0) / (F.p1 - F.p0)) * h;
+      g.strokeRect(across((area[0] + area[1]) / 2) * w - width / 2, y(area[2]), width, y(area[3]) - y(area[2]));
+    }
+  }
+  const width = ((2 * Math.atan(c.zoom[0] / Math.cos(look.elevation))) / RAD / (F.a1 - F.a0)) * w, x = across(look.azimuth / RAD) * w - width / 2;
+  Object.assign(g, { strokeStyle: "#fff", lineWidth: 1.5 });
+  for (const turn of F.circle ? [-w, 0, w] : [0]) g.strokeRect(x + turn, 1, width, h - 2);
+}
+
+function write() {
+  const { frustum, box } = at(), lines = [], n = shown().length, name = (b) => F.meta.classes[b.c] ?? `class ${b.c}`;
+  if (box) {
+    const place = `${name(box)}${box.s === undefined ? "" : ` ${box.s.toFixed(2)}`} at ${Math.hypot(...box.center).toFixed(0)} m`;
+    if (box.s === undefined) {
+      const best = Math.max(...F.det.filter((b) => fits(b, box)).map((b) => b.s));
+      lines.push(`target: ${place}, ${best > 0 ? `predicted with ${best.toFixed(2)}` : `no prediction within ${NEAR} m`}`);
+    } else {
+      const size = box.cell ? ` from level ${box.l} (${Math.round(box.cell[2] / F.da)} × ${Math.round(box.cell[3] / F.dp)} frustums)` : "";
+      lines.push(`${place}${size}, ${F.gt.some((b) => fits(b, box)) ? "a" : "no"} target within ${NEAR} m`);
+    }
+  }
+  if (frustum !== undefined) {
+    const v = (stat) => { const x = F.stat[stat][frustum]; return x >= 10 ? x.toFixed(0) : x.toFixed(1); }, points = F.count[frustum];
+    lines.push(points ? `intensity ${v("intensity_mean")} ± ${v("intensity_std")}, range ${v("range_mean")} ± ${v("range_std")} m, nearest ${v("range_min")} m, ${points} point${points === 1 ? "" : "s"}` : "no point in this frustum");
+  }
+  $("info").replaceChildren(...lines.map((text) => Object.assign(document.createElement("div"), { textContent: text })));
+  const azimuth = look.azimuth / RAD, front = F.meta.front_deg, turned = front === null ? 0 : (wrap(azimuth - front) + 360) % 360;
+  $("where").textContent = `${n} prediction${n === 1 ? "" : "s"} · looking ${front === null ? `at azimuth ${wrap(azimuth).toFixed(0)}°` : DIRECTIONS[Math.round(turned / 45) % 8]}${gl ? "" : " · WebGL is not available"}`;
+  $("least").textContent = (+$("score").value).toFixed(2);
+}
+
+function render() {
+  const c = camera();
+  if (!F || !c.w) return;
+  if (gl) drawImage(c);
+  drawInk(c);
+  drawStrip(c);
+  write();
+}
+let asked = false;
+function draw() {
+  if (asked) return;
+  asked = true;
+  requestAnimationFrame(() => { asked = false; render(); });
+}
+
+/* --- pointing --- */
+/* The frustum and the smallest cell or box outline at a place of the view */
+function under(x, y) {
+  const [azimuth, polar] = angles(x, y), column = Math.floor((((azimuth - F.a0) % 360) + 360) % 360 / F.da), row = Math.floor((polar - F.p0) / F.dp);
+  const slack = look.fov / RAD / 120; // a cell of a few px stays easy to hit
+  let box, least = Infinity;
+  const offer = (b, area) => {
+    if (!area) return;
+    const [a, z, top, bottom] = area, size = (z - a) * (bottom - top);
+    const inside = Math.abs(wrap(azimuth - (a + z) / 2)) <= (z - a) / 2 + slack && polar >= top - slack && polar <= bottom + slack;
+    if (inside && size < least) [box, least] = [b, size];
+  };
+  // A box that is not drawn does not take the place of a target that is
+  const outlines = $("boxes").checked || !$("targets").checked;
+  for (const b of shown()) { if ($("cells").checked) offer(b, b.area); if (outlines) offer(b, b.outline); }
+  if ($("targets").checked) for (const b of F.gt) offer(b, b.outline);
+  return { frustum: column < F.W && row >= 0 && row < F.H ? row * F.W + column : undefined, box };
+}
+
+function bindView() {
+  const view = $("main"), fingers = new Map();
+  let down = null, pinch = null, clicked = false; // before a click on it, scrolling over the view scrolls the page
+  const zoom = (fov) => { look.fov = Math.max(5 * RAD, Math.min(100 * RAD, fov)); draw(); };
+  const spread = () => { const [a, b] = [...fingers.values()]; return Math.max(1, Math.hypot(a[0] - b[0], a[1] - b[1])); };
+  const here = (e) => { const r = view.getBoundingClientRect(); return under(e.clientX - r.left, e.clientY - r.top); };
+  view.addEventListener("pointerdown", (e) => {
+    if (e.isPrimary) { fingers.clear(); pinch = null; } // a finger whose end was never reported
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    view.setPointerCapture(e.pointerId);
+    clicked = true;
+    down = fingers.size === 1 ? [e.clientX, e.clientY] : null;
+    if (fingers.size === 2) pinch = { spread: spread(), fov: look.fov };
+  });
+  view.addEventListener("pointermove", (e) => {
+    const last = fingers.get(e.pointerId);
+    if (!last) { if (e.pointerType === "mouse") { hover = here(e); draw(); } return; }
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pinch) { if (fingers.size === 2) zoom((pinch.fov * pinch.spread) / spread()); return; }
+    const k = (2 * Math.tan(look.fov / 2)) / view.clientHeight; // the scene follows the pointer
+    look.azimuth += ((e.clientX - last[0]) * k) / Math.max(0.3, Math.cos(look.elevation));
+    look.elevation = Math.max(-1.2, Math.min(1.2, look.elevation + (e.clientY - last[1]) * k));
+    draw();
+  });
+  view.addEventListener("pointerup", (e) => {
+    if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 6) { kept = here(e); hover = {}; draw(); }
+    down = null;
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    view.addEventListener(type, (e) => { fingers.delete(e.pointerId); if (!fingers.size) pinch = null; });
+  }
+  view.addEventListener("pointerleave", () => { clicked = false; hover = {}; draw(); });
+  view.addEventListener("wheel", (e) => { if (clicked) { e.preventDefault(); zoom(look.fov * Math.exp(e.deltaY * 0.0012)); } }, { passive: false });
+}
+
+function bindStrip() {
+  const turn = (e) => {
+    const r = $("strip").getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+    look.azimuth = (F.circle ? middle() + (0.5 - x) * 360 : F.a1 - x * (F.a1 - F.a0)) * RAD;
+    draw();
+  };
+  $("strip").addEventListener("pointerdown", turn);
+  $("strip").addEventListener("pointermove", (e) => { if (e.buttons) turn(e); });
+}
+
+/* --- frames --- */
+const all = await expmgr.listArtifacts(); // the newest first
+const steps = () => all.filter((a, i, list) => a.key === $("key").value && list.findIndex((b) => b.key === a.key && b.step === a.step) === i).reverse();
+let last = 0;
+async function load() {
+  const mine = ++last, list = steps(), artifact = list[$("step").value], frame = await decode(artifact, await expmgr.fetchArtifact(artifact));
+  if (mine !== last) return; // another one was chosen meanwhile
+  F = frame;
+  hover = kept = {};
+  look.azimuth ??= middle() * RAD;
+  $("at").textContent = [artifact.step.toLocaleString("en-US"), F.meta.scene].filter(Boolean).join(" · ");
+  $("note").textContent = `Points nearer than ${F.meta.min_range} m are left out.`;
+  const names = Object.keys(STATS).filter((name) => F.stat[name]), stat = $("stat").value;
+  $("stat").replaceChildren(...names.map((name) => new Option(STATS[name].label, name, false, name === stat)));
+  paint();
+  render();
+}
+function choose() { // a key: its newest step
+  $("step").value = $("step").max = steps().length - 1;
+  return load();
+}
+
+if (all.length) {
+  const keys = [...new Set(all.map((a) => a.key))].sort((a, b) => b.startsWith("val") - a.startsWith("val") || a.localeCompare(b, "en", { numeric: true }));
+  $("key").append(...keys.map((key) => new Option(key)));
+  $("key").onchange = choose;
+  $("step").oninput = load;
+  $("stat").oninput = () => { paint(); draw(); };
+  for (const id of ["cells", "boxes", "targets", "score"]) $(id).oninput = draw;
+  bindView();
+  bindStrip();
+  $("page").hidden = false;
+  await choose();
+  new ResizeObserver(draw).observe($("main"));
+}
+$("none").hidden = all.length > 0;
+$("none").textContent = "No frame was logged with its frustums. Trainings and renders do it from the version on that has this view, for a PointFrustums model.";
+expmgr.ready();
+</script>
