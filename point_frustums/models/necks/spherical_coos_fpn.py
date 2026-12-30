@@ -177,6 +177,7 @@ class BottleneckRangeImage(Bottleneck):
         self.drop_path = DropPath(drop_path)
 
     def forward(self, x: Tensor) -> Tensor:
+        # Mirrors torchvision.models.resnet.Bottleneck.forward to insert drop_path before the residual addition
         identity = x if self.downsample is None else self.downsample(x)
         out = self.relu(self.bn1(self.conv1(x)))
         out = self.relu(self.bn2(self.conv2(out)))

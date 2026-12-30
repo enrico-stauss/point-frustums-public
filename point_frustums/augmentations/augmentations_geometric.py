@@ -233,5 +233,6 @@ class RandomTranslate(RandomAugmentation):
         return targets
 
     def metadata(self, metadata: MutableMapping):
+        # Ego velocity is invariant under a rigid spatial translation
         metadata["augmentations"][str(self)] = {"shift": self._shift.tolist()}
         return metadata
