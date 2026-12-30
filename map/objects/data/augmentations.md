@@ -19,7 +19,7 @@ Geometric augmentations must move points, boxes, velocities and camera extrinsic
 ## Shape
 
 - Base: `point_frustums/augmentations/augmentations.py::Augmentation`, `RandomAugmentation`.
-- Geometric: `RandomFlipHorizontal` (`point_frustums/augmentations/augmentations_geometric.py::RandomFlipHorizontal`), `RandomRotate` (`RandomRotate`).
+- Geometric: `RandomFlipHorizontal` (`point_frustums/augmentations/augmentations_geometric.py::RandomFlipHorizontal`), `RandomRotate` (`RandomRotate`), `RandomScale` (`RandomScale`; scales xyz, radial, centers, wlh, velocities; angles invariant), `RandomTranslate` (`RandomTranslate`; Gaussian xyz shift of points and centers, recomputes mapped spherical channels).
 - Other: `Normalize` (`point_frustums/augmentations/augmentations_other.py::Normalize`; mean/std from config), `SubsampleData` (`SubsampleData`), `KeepSweeps` (`KeepSweeps`), `AssignFrustumsToTargets` (`AssignFrustumsToTargets`, needed by `points_in_box`).
 - Synthetic object insertion is on branch `object-insertion`, not on `main`.
 

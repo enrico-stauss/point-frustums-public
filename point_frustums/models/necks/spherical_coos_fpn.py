@@ -4,6 +4,7 @@ from torch.nn import functional as F
 from torchvision.models.resnet import Bottleneck, conv1x1
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNExtraLayer, ConfigFPNLayer
+from point_frustums.models.drop_path import DropPath
 from point_frustums.ops.spherical_coos_convolutions import Conv2dSpherical, UpsampleSpherical
 
 
@@ -137,6 +138,7 @@ class BottleneckRangeImage(Bottleneck):
         base_width: int = 64,
         dilation: int = 1,
         expansion: int = 4,
+        drop_path: float = 0.0,
         **kwargs,
     ):
         """
@@ -148,6 +150,7 @@ class BottleneckRangeImage(Bottleneck):
         :param base_width:
         :param dilation:
         :param expansion: Channel expansion factor for the 1x1 output projection (conv3/bn3)
+        :param drop_path: Stochastic depth rate on the residual branch before addition
         :param kwargs:
         """
         # Must be set before super().__init__(), which sizes conv3/bn3 using self.expansion
@@ -171,6 +174,14 @@ class BottleneckRangeImage(Bottleneck):
             dilation=dilation,
             bias=False,
         )
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: Tensor) -> Tensor:
+        identity = x if self.downsample is None else self.downsample(x)
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.relu(self.bn2(self.conv2(out)))
+        out = self.bn3(self.conv3(out))
+        return self.relu(identity + self.drop_path(out))
 
 
 class FPN(nn.Module):
@@ -187,6 +198,7 @@ class FPN(nn.Module):
         layers: dict[str, ConfigFPNLayer],
         extra_layers: dict[str, ConfigFPNExtraLayer] | None = None,
         dropout: float = 0.0,
+        drop_path: float = 0.0,
         upsampling_mode: str = "bilinear",
         depth_aware: bool = False,
     ):
@@ -194,6 +206,8 @@ class FPN(nn.Module):
         self.n_channels_in = n_channels_in
         self.n_channels_out = n_channels_out
         self.dropout = dropout
+        self.drop_path = drop_path
+        self.post_drop_path = DropPath(drop_path)
         self.upsampling_mode = upsampling_mode
         self.depth_aware = depth_aware
         self.layers = dict(sorted(layers.items()))
@@ -247,6 +261,7 @@ class FPN(nn.Module):
             downsample=downsample,
             norm_layer=self.norm_layer,
             expansion=expansion,
+            drop_path=self.drop_path,
         )
         return block
 
@@ -288,7 +303,13 @@ class FPN(nn.Module):
                 up[name].append(nn.Dropout2d(self.dropout))
                 up[name].append(self.norm_layer(num_channels=n_channels_out))
                 up[name].append(
-                    self.block(n_channels_out, layer.n_channels, norm_layer=self.norm_layer, expansion=layer.expansion)
+                    self.block(
+                        n_channels_out,
+                        layer.n_channels,
+                        norm_layer=self.norm_layer,
+                        expansion=layer.expansion,
+                        drop_path=self.drop_path,
+                    )
                 )
 
             # Step 3: Build the lateral connection (Conv2D) and the top-down-path upsampling layer (interpolate)
@@ -375,7 +396,7 @@ class FPN(nn.Module):
         for layer, down, post in zip(self.names_layers_reversed[1:], self.down, self.post):
             results[layer] += down(input)
             input = results[layer]
-            results[layer] = post(results[layer]) + results[layer]
+            results[layer] = self.post_drop_path(post(results[layer])) + results[layer]
             if use_depth:
                 results[layer] = self.depth_post[layer](results[layer], radial_maps[layer])
 

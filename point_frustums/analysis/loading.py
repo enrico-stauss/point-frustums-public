@@ -120,6 +120,8 @@ def load(
     checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
     load_weights(model, checkpoint["state_dict"])
     model.on_load_checkpoint(checkpoint)
+    if hasattr(model, "use_ema_weights"):
+        model.use_ema_weights()
     model.eval()
     # The model's inference reads a few trainer attributes (e.g. the epoch a loss term starts at): a minimal stand-in
     model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access

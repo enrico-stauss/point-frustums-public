@@ -1,10 +1,11 @@
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from math import pi
-from random import random
+from random import gauss, random
 from typing import Optional
 
 import torch
 
+from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.geometry.quaternion import quaternion_from_rotation_matrix, quaternion_to_rotation_matrix
 from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
 from point_frustums.geometry.utils import angle_to_neg_pi_to_pi
@@ -120,4 +121,117 @@ class RandomRotate(RandomAugmentation):
         if "velocity" in metadata:
             metadata["velocity"] = torch.einsum("ij,...j->...i", self._matrix, metadata["velocity"])
         metadata["augmentations"][str(self)] = {"angle": self._angle.item(), "axis": self._z_axis.tolist()}
+        return metadata
+
+
+class RandomScale(RandomAugmentation):
+    """
+    Uniformly scale the point cloud and targets around the sensor origin.
+
+    Polar and azimuthal angles are invariant under positive uniform scaling, so only cartesian coordinates and radial
+    distance are scaled (along with box centers, sizes and velocities).
+    """
+
+    def __init__(
+        self,
+        dimension_mapping_lidar,
+        scale_range: Sequence[float] = (0.95, 1.05),
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        if len(scale_range) != 2 or scale_range[0] <= 0.0 or scale_range[0] > scale_range[1]:
+            raise ValueError(f"scale_range must be (low, high) with 0 < low <= high, got {scale_range}.")
+        self.dimension_mapping_lidar = dimension_mapping_lidar
+        self.scale_range = (float(scale_range[0]), float(scale_range[1]))
+        self._dims_cart = list(self.dimension_mapping_lidar[d] for d in ("x", "y", "z"))
+        self._radial_idx = self.dimension_mapping_lidar.get("radial")
+        self._scale: float = 1.0
+
+    def _refresh(self):
+        low, high = self.scale_range
+        self._scale = low + (high - low) * random()
+
+    def camera(self, data: torch.Tensor, metadata: Optional[MutableMapping]):
+        raise NotImplementedError()
+
+    def radar(self, data: torch.Tensor, metadata: Optional[MutableMapping]):
+        raise NotImplementedError()
+
+    def lidar(self, data: torch.Tensor, metadata: Optional[MutableMapping]) -> torch.Tensor:
+        if data.shape[0] == 0:
+            return data
+        data[..., self._dims_cart] = data[..., self._dims_cart] * self._scale
+        if self._radial_idx is not None:
+            data[..., self._radial_idx] = data[..., self._radial_idx] * self._scale
+        return data
+
+    def targets(self, targets: Targets):
+        targets["center"][...] *= self._scale
+        targets["wlh"][...] *= self._scale
+        if targets["velocity"] is not None:
+            targets["velocity"][...] *= self._scale
+        return targets
+
+    def metadata(self, metadata: MutableMapping):
+        if "velocity" in metadata and metadata["velocity"] is not None:
+            metadata["velocity"] = metadata["velocity"] * self._scale
+        metadata["augmentations"][str(self)] = {"scale": self._scale}
+        return metadata
+
+
+class RandomTranslate(RandomAugmentation):
+    """
+    Globally translate the point cloud and box centers by Gaussian noise along (x, y, z).
+
+    Recomputes any mapped spherical coordinates (radial, polar, azimuthal) from the shifted cartesian points. Box
+    sizes, orientations and velocities are invariant under rigid translation.
+    """
+
+    def __init__(
+        self,
+        dimension_mapping_lidar,
+        std: Sequence[float] = (0.2, 0.2, 0.2),
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        if len(std) != 3 or any(s < 0.0 for s in std):
+            raise ValueError(f"std must be three non-negative numbers (sx, sy, sz), got {std}.")
+        self.dimension_mapping_lidar = dimension_mapping_lidar
+        self.std = (float(std[0]), float(std[1]), float(std[2]))
+        self._dims_cart = list(self.dimension_mapping_lidar[d] for d in ("x", "y", "z"))
+        self._sph_indices = [
+            (sph_pos, self.dimension_mapping_lidar[name])
+            for sph_pos, name in enumerate(("radial", "polar", "azimuthal"))
+            if name in self.dimension_mapping_lidar
+        ]
+        self._shift = torch.zeros(3, dtype=torch.float32)
+
+    def _refresh(self):
+        self._shift = torch.tensor([gauss(0.0, s) if s > 0.0 else 0.0 for s in self.std], dtype=torch.float32)
+
+    def camera(self, data: torch.Tensor, metadata: Optional[MutableMapping]):
+        raise NotImplementedError()
+
+    def radar(self, data: torch.Tensor, metadata: Optional[MutableMapping]):
+        raise NotImplementedError()
+
+    def lidar(self, data: torch.Tensor, metadata: Optional[MutableMapping]) -> torch.Tensor:
+        if data.shape[0] == 0:
+            return data
+        shift = self._shift.to(device=data.device, dtype=data.dtype)
+        data[..., self._dims_cart] = data[..., self._dims_cart] + shift
+        if self._sph_indices:
+            sph = cart_to_sph_torch(data[..., self._dims_cart]).to(dtype=data.dtype)
+            for sph_pos, col_idx in self._sph_indices:
+                data[..., col_idx] = sph[..., sph_pos]
+        return data
+
+    def targets(self, targets: Targets):
+        center = targets["center"]
+        if center.shape[0] > 0:
+            center[...] = center + self._shift.to(device=center.device, dtype=center.dtype)
+        return targets
+
+    def metadata(self, metadata: MutableMapping):
+        metadata["augmentations"][str(self)] = {"shift": self._shift.tolist()}
         return metadata

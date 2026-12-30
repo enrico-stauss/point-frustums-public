@@ -47,6 +47,7 @@ from .base_runtime import Detection3DRuntime
 from .heads import PointFrustumsHead
 from .necks import PointFrustumsNeck
 from .necks.spherical_coos_fpn import downsample_radial_map, fill_radial_map
+from .training.ema import ModelEMA
 from .training.losses import vfl
 from .training.optimizers import MuonAdamW
 from .training.target_assignment import dynamic_k, limit_positives_to_k, match_target_projection_to_receptive_field
@@ -130,6 +131,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
         optimizer: Literal["adamw", "muon"] = "adamw",
+        weight_decay: float = 0.01,
+        ema_decay: float = 0.0,
         final_div_factor: float = 1e4,
         **kwargs,
     ):
@@ -142,13 +145,24 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (linear and
             convolution weights except the input layer of the frustum encoder and the output layers of the heads) and
             AdamW for the rest, with the same learning rate, weight decay and schedule (see MuonAdamW)
+        :param weight_decay: Decoupled weight decay passed to the optimizer
+        :param ema_decay: Exponential moving average decay for model parameters in (0, 1); 0 disables EMA. When active,
+            shadow weights are updated after each optimizer step, swapped in for validation/test/predict and analysis,
+            and saved in the checkpoint without altering state_dict keys
         :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
+        if weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0, got {weight_decay}.")
+        if not 0.0 <= ema_decay < 1.0:
+            raise ValueError(f"ema_decay must be in [0, 1), got {ema_decay}.")
         self.lr = lr
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps
         self.optimizer_name = optimizer
+        self.weight_decay = float(weight_decay)
+        self.ema_decay = float(ema_decay)
+        self._ema: ModelEMA | None = ModelEMA(self.model, decay=self.ema_decay) if self.ema_decay > 0.0 else None
         self.final_div_factor = final_div_factor
         self.discretization = deepcopy(self.model.backbone.lidar.discretize)
         self.strides = deepcopy(self.model.neck.fpn.strides)
@@ -214,9 +228,27 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         checkpoint["Annotations"] = self.annotations.serialize()
+        if self._ema is None:
+            return
+        # Always persist live weights in state_dict even if a callback saves during a validation swap
+        if self._ema.is_applied and self._ema.backup is not None:
+            state_dict = checkpoint.get("state_dict")
+            if state_dict is not None:
+                for name, tensor in self._ema.backup.items():
+                    key = f"model.{name}"
+                    if key in state_dict:
+                        state_dict[key] = tensor.detach().clone()
+        checkpoint["ema"] = self._ema.state_dict()
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         self._annotations = Annotations(**checkpoint["Annotations"])
+        if self._ema is None:
+            return
+        if "ema" in checkpoint:
+            self._ema.load_state_dict(checkpoint["ema"])
+        else:
+            # Older checkpoint without EMA state: start shadow weights from the loaded live weights
+            self._ema.reset(self.model)
 
     def _evaluate_receptive_fields(self) -> tuple[dict[str, float], dict[str, float]]:
         def get_rf(k: list, s: list) -> int:
@@ -1406,6 +1438,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         return [p for p in weights if id(p) not in excluded]
 
     def configure_optimizers(self, *args, **kwargs):
+        weight_decay = getattr(self, "weight_decay", 0.01)
         if self.optimizer_name == "muon":
             muon = self.muon_parameters()
             muon_ids = {id(p) for p in muon}
@@ -1413,9 +1446,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                 {"params": muon, "use_muon": True},
                 {"params": [p for p in self.parameters() if id(p) not in muon_ids], "use_muon": False},
             ]
-            optimizer = MuonAdamW(groups, lr=self.lr, weight_decay=0.01)
+            optimizer = MuonAdamW(groups, lr=self.lr, weight_decay=weight_decay)
         else:
-            optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=0.01, amsgrad=False)
+            optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=weight_decay, amsgrad=False)
         if self.lr_schedule == "one_cycle":
             # The optimizer steps of the whole fit: the batches per rank (the sampler is sharded under DDP) by
             #   accumulate_grad_batches (rounded up), limit_train_batches and max_steps
@@ -1455,3 +1488,36 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                 group["initial_lr"] = self.lr
                 # LambdaLR sets lr = base_lr * lr_lambda(last_epoch) on each step
                 group["lr"] = self.lr * self._warmup_factor(scheduler.last_epoch)
+
+    def use_ema_weights(self) -> None:
+        """Swap EMA shadow parameters into self.model when EMA is enabled."""
+        if self._ema is not None:
+            self._ema.apply(self.model)
+
+    def restore_live_weights(self) -> None:
+        """Restore live training parameters after use_ema_weights()."""
+        if self._ema is not None:
+            self._ema.restore(self.model)
+
+    def on_before_zero_grad(self, optimizer) -> None:
+        # Runs once per optimizer step (after step, before zero_grad), even under gradient accumulation
+        if self._ema is not None:
+            self._ema.update(self.model)
+
+    def on_validation_start(self) -> None:
+        self.use_ema_weights()
+
+    def on_validation_end(self) -> None:
+        self.restore_live_weights()
+
+    def on_test_start(self) -> None:
+        self.use_ema_weights()
+
+    def on_test_end(self) -> None:
+        self.restore_live_weights()
+
+    def on_predict_start(self) -> None:
+        self.use_ema_weights()
+
+    def on_predict_end(self) -> None:
+        self.restore_live_weights()

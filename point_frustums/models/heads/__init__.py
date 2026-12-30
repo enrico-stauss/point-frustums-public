@@ -3,12 +3,13 @@ from math import isclose
 
 from torch import nn, Tensor
 
+from point_frustums.models.drop_path import DropPath
 from point_frustums.ops.spherical_coos_convolutions import Conv2dSpherical
 from ..base_models import Head
 
 
 class ResidualBlock(nn.Module):
-    def __init__(self, n_channels: int, num_groups: int, dropout: float = 0.0):
+    def __init__(self, n_channels: int, num_groups: int, dropout: float = 0.0, drop_path: float = 0.0):
         super().__init__()
         self.conv = nn.Sequential(
             nn.Dropout2d(dropout),
@@ -16,10 +17,11 @@ class ResidualBlock(nn.Module):
             Conv2dSpherical(n_channels, n_channels, kernel_size=3, bias=False),
             nn.GroupNorm(num_groups, n_channels),
         )
+        self.drop_path = DropPath(drop_path)
         self.activation = nn.GELU()
 
     def forward(self, x):
-        return self.activation(x + self.conv(x))
+        return self.activation(x + self.drop_path(self.conv(x)))
 
 
 class PointFrustumsHead(Head):
@@ -34,6 +36,7 @@ class PointFrustumsHead(Head):
         share_weights: bool = True,
         norm_group_size: int = 32,
         dropout: float = 0.0,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         self.n_channels_in = n_channels_in
@@ -43,6 +46,7 @@ class PointFrustumsHead(Head):
         self.share_weights = share_weights
         self.norm_group_size = norm_group_size
         self.dropout = dropout
+        self.drop_path = drop_path
 
         self.spec_cls = {"class": n_classes, "attribute": n_attributes}
         self.spec_reg = {"center": 3, "wlh": 3, "orientation": 6, "velocity": 2, "vfl": n_classes}
@@ -70,7 +74,12 @@ class PointFrustumsHead(Head):
         layers = nn.Sequential()
         for _ in range(n_convolutions):
             layers.append(
-                ResidualBlock(n_channels=self.n_channels_in, num_groups=n_normalization_groups, dropout=self.dropout)
+                ResidualBlock(
+                    n_channels=self.n_channels_in,
+                    num_groups=n_normalization_groups,
+                    dropout=self.dropout,
+                    drop_path=self.drop_path,
+                )
             )
         layers.append(nn.Dropout(self.dropout))
         layers.append(nn.GroupNorm(n_normalization_groups, self.n_channels_in))

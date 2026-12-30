@@ -3,7 +3,7 @@ from copy import deepcopy as deepcp
 import pytest
 import torch
 
-from point_frustums.augmentations import RandomFlipHorizontal, RandomRotate
+from point_frustums.augmentations import RandomFlipHorizontal, RandomRotate, RandomScale, RandomTranslate
 from point_frustums.geometry.coordinate_system_conversion import cart_to_sph_torch
 from point_frustums.geometry.rotation_matrix import rotation_matrix_from_axis_angle
 
@@ -338,3 +338,79 @@ class TestRandomFlipHorizontal:
         assert torch.allclose(targets["orientation"], targets_transformed["orientation"], atol=1e-5)
         assert torch.allclose(targets["velocity"], targets_transformed["velocity"])
         assert torch.allclose(metadata["velocity"], torch.tensor([5, 0, 0], dtype=torch.float32))
+
+
+FULL_MAPPING = {"x": 0, "y": 1, "z": 2, "radial": 5, "polar": 6, "azimuthal": 7}
+
+
+def test_random_scale_preserves_boxes_and_angles():
+    """Ensure that RandomScale scales xyz, radial, box centers, sizes and velocities while leaving angles unchanged."""
+    lidar, targets, metadata = make_sample()
+    mask = points_in_boxes(lidar[:, :3], targets)
+    aug = RandomScale(
+        apply_to=["lidar", "targets"],
+        dimension_mapping_lidar=FULL_MAPPING,
+        scale_range=(1.1, 1.1),
+        probability=1.0,
+    )
+    lidar_aug, targets_aug, metadata_aug = apply(aug, lidar, targets, metadata)
+    assert torch.equal(points_in_boxes(lidar_aug[:, :3], targets_aug), mask)
+    torch.testing.assert_close(lidar_aug[:, :3], lidar[:, :3] * 1.1, atol=1e-5, rtol=0)
+    torch.testing.assert_close(lidar_aug[:, 5], lidar[:, 5] * 1.1, atol=1e-5, rtol=0)
+    # Polar and azimuthal angles are invariant under positive uniform scaling
+    torch.testing.assert_close(lidar_aug[:, 6:8], lidar[:, 6:8], atol=1e-5, rtol=0)
+    torch.testing.assert_close(lidar_aug[:, 5:], cart_to_sph_torch(lidar_aug[:, :3]), atol=1e-4, rtol=0)
+    torch.testing.assert_close(targets_aug["center"], targets["center"] * 1.1, atol=1e-5, rtol=0)
+    torch.testing.assert_close(targets_aug["wlh"], targets["wlh"] * 1.1, atol=1e-5, rtol=0)
+    torch.testing.assert_close(targets_aug["velocity"], targets["velocity"] * 1.1, atol=1e-5, rtol=0)
+    torch.testing.assert_close(metadata_aug["velocity"], metadata["velocity"] * 1.1, atol=1e-5, rtol=0)
+    torch.testing.assert_close(targets_aug["orientation"], targets["orientation"], atol=1e-5, rtol=0)
+
+
+def test_random_translate_preserves_boxes_and_recomputes_spherical():
+    """Ensure that RandomTranslate shifts xyz and box centers, recomputes spherical channels, and keeps velocities."""
+    lidar, targets, metadata = make_sample()
+    mask = points_in_boxes(lidar[:, :3], targets)
+    aug = RandomTranslate(
+        apply_to=["lidar", "targets"],
+        dimension_mapping_lidar=FULL_MAPPING,
+        std=(0.5, 0.5, 0.2),
+        probability=1.0,
+    )
+    for _ in range(5):
+        lidar_aug, targets_aug, metadata_aug = apply(aug, lidar, targets, metadata)
+        assert torch.equal(points_in_boxes(lidar_aug[:, :3], targets_aug), mask)
+        torch.testing.assert_close(lidar_aug[:, 5:], cart_to_sph_torch(lidar_aug[:, :3]), atol=1e-4, rtol=0)
+        torch.testing.assert_close(targets_aug["wlh"], targets["wlh"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(targets_aug["orientation"], targets["orientation"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(targets_aug["velocity"], targets["velocity"], atol=1e-5, rtol=0)
+        torch.testing.assert_close(metadata_aug["velocity"], metadata["velocity"], atol=1e-5, rtol=0)
+
+
+def test_random_scale_and_translate_handle_empty_and_invalid_inputs():
+    """Ensure that RandomScale and RandomTranslate handle empty point clouds/targets and refuse invalid parameters."""
+    empty_lidar = torch.zeros((0, 8), dtype=torch.float32)
+    empty_targets = {
+        "class": torch.zeros(0, dtype=torch.long),
+        "center": torch.zeros((0, 3), dtype=torch.float32),
+        "wlh": torch.zeros((0, 3), dtype=torch.float32),
+        "orientation": torch.zeros((0, 3, 3), dtype=torch.float32),
+        "attribute": torch.zeros(0, dtype=torch.long),
+        "velocity": torch.zeros((0, 3), dtype=torch.float32),
+    }
+    for aug in (
+        RandomScale(apply_to=["lidar", "targets"], dimension_mapping_lidar=FULL_MAPPING, probability=1.0),
+        RandomTranslate(apply_to=["lidar", "targets"], dimension_mapping_lidar=FULL_MAPPING, probability=1.0),
+    ):
+        lidar_out, targets_out, _ = apply(aug, empty_lidar, empty_targets, {})
+        assert lidar_out.shape == (0, 8)
+        assert targets_out["center"].shape == (0, 3)
+
+    with pytest.raises(ValueError, match="scale_range"):
+        RandomScale(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, scale_range=(0.0, 1.0), probability=1.0)
+    with pytest.raises(ValueError, match="scale_range"):
+        RandomScale(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, scale_range=(1.2, 0.9), probability=1.0)
+    with pytest.raises(ValueError, match="std"):
+        RandomTranslate(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, std=(-0.1, 0.2, 0.2), probability=1.0)
+    with pytest.raises(ValueError, match="std"):
+        RandomTranslate(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, std=(0.1, 0.2), probability=1.0)
