@@ -159,8 +159,9 @@ def test_weight_decay_config_reaches_optimizer(opt_name: str):
     opt = rt.configure_optimizers()["optimizer"]
     assert all(pytest.approx(0.04) == g["weight_decay"] for g in opt.param_groups)
 
-    with pytest.raises(ValueError, match="weight_decay"):
-        _make_runtime(optimizer=opt_name, weight_decay=-0.01)
+    for bad_wd in (-0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="weight_decay"):
+            _make_runtime(optimizer=opt_name, weight_decay=bad_wd)
 
 
 def test_model_ema_update_swap_restore_and_checkpoint_roundtrip():
@@ -390,3 +391,37 @@ def test_ema_trainer_validate_legacy_checkpoint_and_weight_decay_resume(tmp_path
     trainer2 = pl.Trainer(accelerator="cpu", max_epochs=2, logger=False, enable_checkpointing=False)
     trainer2.fit(resumed, loader, ckpt_path=ckpt_path)
     assert all(pytest.approx(0.05) == g["weight_decay"] for g in trainer2.optimizers[0].param_groups)
+
+
+def test_ema_trainer_model_checkpoint_save_and_resume(tmp_path):
+    """Ensure that Trainer + ModelCheckpoint saves live/EMA weights cleanly and resuming continues EMA without reset."""
+    ds = TensorDataset(torch.ones(2, 2), torch.zeros(2, 1))
+    loader = DataLoader(ds, batch_size=2)
+    ckpt_cb = pl.callbacks.ModelCheckpoint(dirpath=tmp_path, filename="ep", save_last=True)
+
+    mod = _TinyEMAModule(ema_decay=0.9, lr=0.2)
+    with torch.no_grad():
+        mod.model.weight.fill_(2.0)
+    mod._ema.reset(mod.model)  # pylint: disable=protected-access
+
+    trainer1 = pl.Trainer(accelerator="cpu", max_epochs=1, logger=False, callbacks=[ckpt_cb], num_sanity_val_steps=0)
+    trainer1.fit(mod, loader, loader)
+    live_ep1 = mod.model.weight.detach().clone()
+    ema_ep1 = mod._ema.shadow["weight"].detach().clone()  # pylint: disable=protected-access
+    assert mod._ema.num_updates == 1  # pylint: disable=protected-access
+    assert not torch.allclose(live_ep1, ema_ep1)
+
+    saved = torch.load(tmp_path / "last.ckpt", map_location="cpu", weights_only=False)
+    torch.testing.assert_close(saved["state_dict"]["model.weight"], live_ep1)
+    torch.testing.assert_close(saved["ema"]["shadow"]["weight"], ema_ep1)
+    assert saved["ema"]["num_updates"] == 1
+
+    # Resume for epoch 2: on_fit_start must NOT reset num_updates, and step 2 must advance num_updates to 2
+    resumed = _TinyEMAModule(ema_decay=0.9, lr=0.2)
+    trainer2 = pl.Trainer(
+        accelerator="cpu", max_epochs=2, logger=False, enable_checkpointing=False, num_sanity_val_steps=0
+    )
+    trainer2.fit(resumed, loader, loader, ckpt_path=tmp_path / "last.ckpt")
+    assert resumed._ema.num_updates == 2  # pylint: disable=protected-access
+    assert resumed._ema_last_step == 2  # pylint: disable=protected-access
+    assert not torch.allclose(resumed._ema.shadow["weight"], ema_ep1)  # pylint: disable=protected-access

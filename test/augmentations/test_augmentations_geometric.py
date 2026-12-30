@@ -410,7 +410,15 @@ def test_random_scale_and_translate_handle_empty_and_invalid_inputs():
         RandomScale(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, scale_range=(0.0, 1.0), probability=1.0)
     with pytest.raises(ValueError, match="scale_range"):
         RandomScale(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, scale_range=(1.2, 0.9), probability=1.0)
+    for bad_scale in ((float("nan"), 1.0), (0.9, float("inf"))):
+        with pytest.raises(ValueError, match="scale_range"):
+            RandomScale(
+                apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, scale_range=bad_scale, probability=1.0
+            )
     with pytest.raises(ValueError, match="std"):
         RandomTranslate(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, std=(-0.1, 0.2, 0.2), probability=1.0)
     with pytest.raises(ValueError, match="std"):
         RandomTranslate(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, std=(0.1, 0.2), probability=1.0)
+    for bad_std in ((float("nan"), 0.2, 0.2), (0.2, float("inf"), 0.2)):
+        with pytest.raises(ValueError, match="std"):
+            RandomTranslate(apply_to=["lidar"], dimension_mapping_lidar=FULL_MAPPING, std=bad_std, probability=1.0)

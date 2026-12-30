@@ -1,6 +1,6 @@
 # pylint: disable=too-many-lines
 from copy import deepcopy
-from math import exp, isclose, prod
+from math import exp, isclose, isfinite, prod
 from typing import Any, Literal
 
 import torch
@@ -152,8 +152,8 @@ class PointFrustums(EMAMixin, Detection3DRuntime):  # pylint: disable=too-many-a
         :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
-        if weight_decay < 0.0:
-            raise ValueError(f"weight_decay must be >= 0, got {weight_decay}.")
+        if not isfinite(weight_decay) or weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be finite and >= 0, got {weight_decay}.")
         self.lr = lr
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps

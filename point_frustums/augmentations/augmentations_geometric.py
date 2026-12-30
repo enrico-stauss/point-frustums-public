@@ -1,5 +1,5 @@
 from collections.abc import MutableMapping, Sequence
-from math import pi
+from math import isfinite, pi
 from random import gauss, random
 from typing import Optional
 
@@ -139,8 +139,13 @@ class RandomScale(RandomAugmentation):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        if len(scale_range) != 2 or scale_range[0] <= 0.0 or scale_range[0] > scale_range[1]:
-            raise ValueError(f"scale_range must be (low, high) with 0 < low <= high, got {scale_range}.")
+        if (
+            len(scale_range) != 2
+            or not all(isfinite(v) for v in scale_range)
+            or scale_range[0] <= 0.0
+            or scale_range[0] > scale_range[1]
+        ):
+            raise ValueError(f"scale_range must be finite (low, high) with 0 < low <= high, got {scale_range}.")
         self.dimension_mapping_lidar = dimension_mapping_lidar
         self.scale_range = (float(scale_range[0]), float(scale_range[1]))
         self._dims_cart = list(self.dimension_mapping_lidar[d] for d in ("x", "y", "z"))
@@ -194,8 +199,8 @@ class RandomTranslate(RandomAugmentation):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        if len(std) != 3 or any(s < 0.0 for s in std):
-            raise ValueError(f"std must be three non-negative numbers (sx, sy, sz), got {std}.")
+        if len(std) != 3 or not all(isfinite(s) for s in std) or any(s < 0.0 for s in std):
+            raise ValueError(f"std must be three finite non-negative numbers (sx, sy, sz), got {std}.")
         self.dimension_mapping_lidar = dimension_mapping_lidar
         self.std = (float(std[0]), float(std[1]), float(std[2]))
         self._dims_cart = list(self.dimension_mapping_lidar[d] for d in ("x", "y", "z"))

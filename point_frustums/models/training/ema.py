@@ -196,7 +196,8 @@ class EMAMixin:
                         raise KeyError(
                             f"Expected state_dict key '{key}' when restoring live weights for checkpoint save."
                         )
-                    state_dict[key] = tensor.detach().clone()
+                    dst = state_dict[key]
+                    state_dict[key] = tensor.detach().to(device=dst.device, dtype=dst.dtype).clone()
         checkpoint["ema"] = self._ema.state_dict()
 
     def _ema_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
