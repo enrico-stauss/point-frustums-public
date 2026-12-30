@@ -51,7 +51,8 @@ How it is built and where it is meant to grow: [docs/architecture.md](docs/archi
   movable) and re-imported every 5 min while their training runs; that discovery is specific to this repository, the
   event import itself is not.
 - **Charts** (Metrics tab, Compare, Duel) are canvas line charts. In one with several curves, a click on a legend entry
-  fades the others for 3 s and draws the clicked one on top; another entry takes over with its own 3 s.
+  fades the others for 5 s and draws the clicked one on top; another entry takes over with its own 5 s. On the Metrics tab
+  and Compare it does so in all charts at once that have the entry.
   The metric charts run over epochs (the default; over steps, with a note, once a selected run trains without epochs),
   steps or **time**: how long the run had trained, so that runs of
   different days lie on each other. It counts from the start of the first launch (the fit, after its imports); a resume
@@ -151,21 +152,37 @@ entries add a help text (the (i) of a chart) or draw several tags together:
 match = "Loss/box"
 help = "Error of the box centre (m)."
 
-[[charts]]                       # a table: the newest value of Metric/<column>/<row>
+[[charts]]                       # a table on the Overview of an experiment and of Compare: the newest value of Metric/<column>/<row>, and a chart per column
 match = "Metric/*/*"
 kind = "table"
 title = "Per class"
 columns = ["AP", "Recall"]
+means = ["Metric/mAP/val", "Metric/mRecall/val"]
 ```
 
 | Key | What |
 |---|---|
 | `match` | the name of a chart (the tag without `/train`, `/val`, `_step`, `_epoch`), with a `kind` the tags it draws; `*` stands for one or more characters except `/`. The first entry that fits counts, so a catch-all like `Loss/*` comes last |
 | `help` | what the chart shows; for a table a few words beside its title. Required without a `kind` |
-| `kind` | `table`: the first `*` is the column, the second the row, tags of other columns stay charts. `stack`: shares that add up to 1, stacked. `counters`: cumulative counters, drawn as the share of each in what was counted since the previous point. Both have one `*`, which names the curve |
+| `kind` | `table`: the first `*` is the column, the second the row, tags of other columns stay charts. Each column is a chart as well (`Metric/AP`): a curve per row, or with several runs a dot per run and row at the newest value, over a fading trail of the earlier ones. `stack`: shares that add up to 1, stacked. `counters`: cumulative counters, drawn as the share of each in what was counted since the previous point. Both have one `*`, which names the curve |
 | `title` | the name of the chart or table (required with a `kind`); a chart belongs to the group before its `/` |
 | `columns` | a table's columns, in their order (required) |
+| `requires` | the column of a table without which the others say nothing (an error of matched objects where nothing matched): where it is 0, their dots are hollow at the newest value and left out of the trail |
+| `means` | per column the tag of its value over all rows: the strong row above them on Compare's Overview |
+| `better` | per column `"max"` or `"min"`, for runs whose logger does not say it (`define_metrics`); without either no value is marked as the best |
 | `label` | the name of a curve of `stack` or `counters`, with `*` as in `match` (default `*`) |
+
+A project that logs its metrics twice, measured in two ways, names the two prefixes. They are one set of charts then, with
+a switch on the Metrics tab, on Compare and at the tables of the Overview (kept per experiment, not on Compare). A run that lacks the
+second set has no curve while it is on:
+
+```toml
+[metric_variant]
+of = "Metric"                    # Metric/NDS/val, shown at first
+group = "MetricRange"            # MetricRange/NDS/val
+labels = ["All objects", "Official range"]
+help = "How the two differ."     # optional
+```
 
 ### The framework adapter (`[adapter]`)
 
@@ -231,6 +248,8 @@ with expmgr.run(total_steps=n, steps_per_epoch=k) as run:
   text and numbers. It wins over the file in the run's record, its Config tree and `config-diff`; the file stays what the
   editor shows and a fork starts from. The last call counts, and each launch, so also a resume, logs its own. Compare uses
   the logged configs if every selected run has one, else the files. Everything logged is shown: leave secrets out.
+- **`run.define_metrics({"val/loss": "min", "val/acc": "max"})`** says which direction of a scalar is better (on a Lightning
+  logger: `ExpmgrLogger.define_metrics`); Compare's Overview marks the best value of the runs by it.
 - **Several processes**: only the global rank 0 records (`RANK`, `LOCAL_RANK`, `NODE_RANK`); a launcher that sets none of
   them needs e.g. `main=jax.process_index() == 0`. The stop signal reaches every process of the run, not all at the same
   step: a loop whose processes wait for each other agrees on `should_stop` itself, by an all-reduce per step, and keeps
@@ -657,7 +676,8 @@ The header shows the names of the running experiments; names that do not fit pas
 the pointer and with the keyboard focus; with reduced motion they are scrolled by hand). A click opens
 `#/compare?running`: the Compare page with every running experiment selected. Other experiments are added or removed in
 the list, up to 8; the address keeps the selection and the tab. **Overview** has a card per run (status, progress, ETA,
-host, key metrics; refreshed every 5 s), **Metrics** the table of the key metrics and the overlaid charts, **Config** the
+host, key metrics; refreshed every 5 s) and below them the project's table with a column per run (the best value of a
+row is bold), **Metrics** the table of the key metrics and the overlaid charts, **Config** the
 keys in which the configs differ, one column per run.
 
 ## Rendering from checkpoints
@@ -1073,7 +1093,7 @@ shared server for a team):
 | POST | `/experiments/{group}/{name}/rebase` | `{onto?}`: move a draft's or queued experiment's branch onto the newest base |
 | GET | `/experiments/{group}/{name}/diff` | the code diff against its base |
 | GET | `/experiments/{group}/{name}/log` | the tail of the training's log, or of the preparation's (`?file=build`), of `?bytes=`; `logs`: which there are, `current`: the latest attempt's |
-| GET | `/experiments/{group}/{name}/tags` | the logged scalar tags |
+| GET | `/experiments/{group}/{name}/tags` | the logged scalar tags with their newest value and the better direction, if the run logged it |
 | GET | `/experiments/{group}/{name}/scalars` | `?tags=a,b&max_points=` |
 | GET | `/experiments/{group}/{name}/events` | the run's events (launched, validations, exceptions, ...) |
 | GET | `/experiments/{group}/{name}/checkpoints` | its checkpoint entries (path, bytes, modified, step, complete, `where`: remote/local/both, `pulling`) |

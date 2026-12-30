@@ -369,6 +369,7 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
     _post_loss = PointFrustums._post_loss
     frame_inputs = PointFrustums.frame_inputs
     _warmup_factor = PointFrustums._warmup_factor
+    _define_metrics = PointFrustums._define_metrics
     configure_optimizers = PointFrustums.configure_optimizers
 
     def muon_parameters(self) -> list[nn.Parameter]:

@@ -128,7 +128,7 @@ CHART_TOUCH = """(async () => {
   return 'chart touch: ok';
 })()"""
 
-# Clicks legend entries of the first chart with several curves: the others fade for 3 s, a second click switches and starts
+# Clicks legend entries of the first chart with several curves: the others fade for 5 s in all charts that have the entry, a second click switches and starts
 # the time again, neither a refresh nor a zoom ends or freezes it, and a chart that is gone has no timer; throws otherwise
 LEGEND_FADE = """(async () => {
   const card = [...document.querySelectorAll('.chart-card')].find((c) => c.clientWidth && c.querySelectorAll('.legend .entry').length > 1);
@@ -149,7 +149,7 @@ LEGEND_FADE = """(async () => {
   entry(0).focus(); entry(0).click(); expect(first, 'after a click');
   const faded = picture();
   if (faded === plain) throw new Error('the other curves are not faded');
-  await until(start + 2500);
+  await until(start + 4500);
   const switched = performance.now();
   entry(1).click(); expect(second, 'after a click on another entry');
   if ([plain, faded].includes(picture())) throw new Error('the second entry does not take over');
@@ -157,17 +157,17 @@ LEGEND_FADE = """(async () => {
   const [x0, x1] = chart.fullX;
   chart.setView([x0, (x0 + x1) / 2]); expect(second, 'after a zoom');
   chart.reset();
-  await until(start + 3300); expect(second, '3 s after the first click');
-  await until(switched + 3300); expect(null, '3 s after the last click');
+  await until(start + 5300); expect(second, '5 s after the first click');
+  await until(switched + 5300); expect(null, '5 s after the last click');
   if (picture() !== plain) throw new Error('the chart does not look as before the click');
   if (document.activeElement !== entry(0)) throw new Error('a refresh took the focus from the legend entry');
   document.activeElement.blur();
   const box = document.body.appendChild(document.createElement('div')).appendChild(document.createElement('div'));
-  const gone = new Charts.LineChart(box, chart.opts);
+  const gone = new Charts.LineChart(box, { ...chart.opts, highlight: new Charts.Highlight() });
   let drawn = 0;
-  gone.focusOn(first); gone.destroy(); box.parentElement.remove();
+  gone.highlight.on(first); gone.destroy(); box.parentElement.remove();
   gone.draw = () => { drawn += 1; };
-  await until(performance.now() + 3300);
+  await until(performance.now() + 5300);
   if (drawn) throw new Error('a destroyed chart still draws');
   return 'legend fade: ok';
 })()"""

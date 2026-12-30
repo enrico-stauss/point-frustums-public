@@ -1,5 +1,5 @@
 /* Minimal canvas line charts: thin 2px lines, hairline grid, nice ticks, crosshair + tooltip on hover/touch,
-   legend for >= 2 series (a click on an entry fades the other curves for a moment). Colors come from CSS variables
+   legend for >= 2 series (a click on an entry fades the others for a moment). Colors come from CSS variables
    (light/dark). */
 (function () {
   "use strict";
@@ -49,8 +49,38 @@
     return Math.abs(points[lo][0] - x0) <= Math.abs(points[hi][0] - x0) ? lo : hi;
   }
 
-  const FOCUS_MS = 3000; // how long a clicked legend entry keeps the other curves faded
+  const FOCUS_MS = 5000; // how long a clicked legend entry keeps the others faded
   const FADED = 0.2; // the opacity of a faded curve: still there, but not in the way
+
+  /* The legend entry in front, for FOCUS_MS; another entry takes over with its full time. Charts that share one (those of
+     a tab) show it together. Kept apart from the drawn elements, so a refresh or a zoom meanwhile changes nothing.
+     A chart has `refocus()`, called when the entry changes */
+  class Highlight {
+    constructor() { this.charts = new Set(); this.label = null; }
+
+    on(label) {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.show(null), FOCUS_MS);
+      this.show(label);
+    }
+
+    show(label) {
+      this.label = label;
+      for (const c of this.charts) c.refocus();
+    }
+
+    /* The last chart takes the timer with it */
+    leave(chart) {
+      this.charts.delete(chart);
+      if (!this.charts.size) { clearTimeout(this.timer); this.label = null; }
+    }
+
+    /* Whether `label` is faded among the `labels` of a chart (none is where the entry in front does not occur) */
+    fades(label, labels) {
+      return this.label !== null && label !== this.label && labels.includes(this.label);
+    }
+  }
+  const FADE_HINT = `Fade the others for ${FOCUS_MS / 1000} seconds`;
 
   class LineChart {
     /* opts: {series: [{label, color, dash, width, alpha, points: [[x, y|null, note?], ...]}] (note: said with the point's
@@ -58,6 +88,7 @@
               yRange: [lo, hi] (fixed), yFormat: (v) => text,
               stacked: true (the series are stacked as areas, a band per x interval; all series share the same x values;
                        a series may list `members` [{label, points}] that the tooltip itemizes),
+              highlight: a Highlight shared with other charts (default: its own),
               onLog: (on) => … (the user switched the log scale, e.g. to keep the choice)} */
     constructor(el, opts) {
       this.el = el;
@@ -234,26 +265,25 @@
         // Join the group's current zoom (a chart created after the zoom, e.g. in a group opened later)
         if (group.view !== undefined) this.state.view = group.view;
       }
+      const highlight = this.opts.highlight ?? this.highlight ?? new Highlight();
+      if (highlight !== this.highlight) this.highlight?.leave(this);
+      this.highlight = highlight;
+      highlight.charts.add(this);
       this.renderLegend();
       this.draw();
     }
 
-    /* The curves of a legend entry alone in front for FOCUS_MS, the others faded; another entry takes over with its full
-       time. Kept by the chart and not by the drawn elements, so a refresh or a zoom meanwhile changes nothing */
-    focusOn(label) {
-      clearTimeout(this.focus?.timer);
-      this.focus = { label, timer: setTimeout(() => { this.focus = null; this.syncLegend(); this.draw(); }, FOCUS_MS) };
+    refocus() {
       this.syncLegend();
       this.draw();
     }
 
-    /* Whether series `s` is faded (never if a refresh took the clicked entry away: no curve would stand out) */
     faded(s) {
-      return !!this.focus && s.label !== this.focus.label && this.opts.series.some((x) => x.label === this.focus.label);
+      return this.highlight.fades(s.label, this.opts.series.map((x) => x.label));
     }
 
     syncLegend() {
-      for (const b of this.legend.querySelectorAll(".entry")) b.setAttribute("aria-pressed", b.dataset.label === this.focus?.label);
+      for (const b of this.legend.querySelectorAll(".entry")) b.setAttribute("aria-pressed", b.dataset.label === this.highlight.label);
     }
 
     renderLegend() {
@@ -286,8 +316,8 @@
         item.type = "button";
         item.className = "entry";
         item.dataset.label = x.label;
-        item.title = "Fade the other curves for 3 seconds";
-        item.onclick = () => this.focusOn(x.label);
+        item.title = FADE_HINT;
+        item.onclick = () => this.highlight.on(x.label);
         const sw = document.createElement("span");
         sw.className = "sw" + (x.dash ? " dash" : "");
         sw.style.borderTopColor = x.color;
@@ -299,7 +329,7 @@
     }
 
     destroy() {
-      clearTimeout(this.focus?.timer);
+      this.highlight.leave(this);
       this.ro.disconnect();
       this.legend.remove();
       this.el.innerHTML = "";
@@ -322,14 +352,7 @@
           ys.push(y);
         }
       }
-      // Ignore outliers (like TensorBoard): scale to the 2-98 % quantiles with a margin, so that e.g. the initial
-      // spike of a loss does not flatten the rest of the curve (lines leaving the plot are clipped)
-      if (this.opts.robust && ys.length > 50) {
-        ys.sort((a, b) => a - b);
-        const q0 = ys[Math.floor(ys.length * 0.02)], q1 = ys[Math.ceil(ys.length * 0.98) - 1];
-        const span = q1 - q0;
-        if (span > 0) { y0 = Math.max(y0, q0 - span * 0.15); y1 = Math.min(y1, q1 + span * 0.15); }
-      }
+      if (this.opts.robust && ys.length) [y0, y1] = robustRange(ys);
       if (!isFinite(x0)) return null;
       if (this.opts.stacked) {
         const xs = this.opts.series[0]?.points.map((p) => p[0]) || [];
@@ -585,6 +608,15 @@
     return xs[0] > 0 ? Math.max(0, start) : start;
   }
 
+  /* The range of the values, of many without the outliers (like TensorBoard): the 2-98 % quantiles with a margin, so that
+     e.g. the initial spike of a loss does not flatten the rest of the curve (what leaves the plot is clipped) */
+  function robustRange(values) {
+    const v = [...values].sort((a, b) => a - b), lo = v[0], hi = v[v.length - 1];
+    if (v.length <= 50) return [lo, hi];
+    const q0 = v[Math.floor(v.length * 0.02)], q1 = v[Math.ceil(v.length * 0.98) - 1], span = q1 - q0;
+    return span > 0 ? [Math.max(lo, q0 - span * 0.15), Math.min(hi, q1 + span * 0.15)] : [lo, hi];
+  }
+
   /* Exponential moving average for noisy training curves (0 = off) */
   function smooth(points, weight) {
     if (!weight) return points;
@@ -597,5 +629,5 @@
     });
   }
 
-  window.Charts = { LineChart, smooth, fmt, ticks };
+  window.Charts = { LineChart, smooth, fmt, ticks, robustRange, Highlight, FADE_HINT };
 })();
