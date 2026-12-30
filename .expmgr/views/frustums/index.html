@@ -241,7 +241,9 @@ function sheet(canvas) {
   g.lineJoin = "round";
   return { g, w, h };
 }
-const at = () => ({ frustum: hover.frustum ?? kept.frustum, box: hover.box ?? kept.box });
+/* Whether the controls leave something of a box on the screen: a target, or a prediction with its cell or its box */
+const visible = (b) => (b.s === undefined ? $("targets").checked : b.s >= +$("score").value && ($("boxes").checked || ($("cells").checked && !!b.area)));
+const at = () => ({ frustum: hover.frustum ?? kept.frustum, box: [hover.box, kept.box].find((b) => b && visible(b)) });
 
 function drawImage(c) {
   const canvas = $("image"), scale = Math.min(devicePixelRatio || 1, 2), size = [Math.round(c.w * scale), Math.round(c.h * scale)];
@@ -315,7 +317,7 @@ function write() {
     lines.push(points ? `intensity ${v("intensity_mean")} ± ${v("intensity_std")}, range ${v("range_mean")} ± ${v("range_std")} m, nearest ${v("range_min")} m, ${points} point${points === 1 ? "" : "s"}` : "no point in this frustum");
   }
   $("info").replaceChildren(...lines.map((text) => Object.assign(document.createElement("div"), { textContent: text })));
-  const azimuth = look.azimuth / RAD, front = F.meta.front_deg, turned = front === null ? 0 : (wrap(azimuth - front) + 360) % 360;
+  const azimuth = look.azimuth / RAD, front = F.meta.front_deg ?? null, turned = front === null ? 0 : (wrap(azimuth - front) + 360) % 360;
   $("where").textContent = `${n} prediction${n === 1 ? "" : "s"} · looking ${front === null ? `at azimuth ${wrap(azimuth).toFixed(0)}°` : DIRECTIONS[Math.round(turned / 45) % 8]}${gl ? "" : " · WebGL is not available"}`;
   $("least").textContent = (+$("score").value).toFixed(2);
 }

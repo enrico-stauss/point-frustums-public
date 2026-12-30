@@ -11,7 +11,7 @@ import torch
 
 from expmgr.store import MetricsStore
 from point_frustums.logging import Frame, Frustums
-from point_frustums.logging.frustums import log_frustums
+from point_frustums.logging.frustums import MEDIA_TYPE, encode_frustums, log_frustums
 from point_frustums.logging.writers import box_groups
 
 from .test_data_page import _api
@@ -88,6 +88,15 @@ ENDS = """new Promise((ok) => requestAnimationFrame(() => { const c = document.q
   ok([0.02, 0.98].map((x) => g.getImageData(Math.floor(x * c.width), 0, 1, c.height).data.some((v) => v))); }))"""
 
 
+# Click the middle of the view, let the mouse leave it, and read what the view says
+SELECT = """new Promise((ok) => { const view = document.querySelector('#main'), r = view.getBoundingClientRect();
+  view.setPointerCapture = () => {}; // there is no such pointer
+  for (const type of ['pointerdown', 'pointerup', 'pointerleave'])
+    view.dispatchEvent(new PointerEvent(type, { pointerId: 1, isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+  requestAnimationFrame(() => ok([...document.querySelectorAll('#info div')].map((d) => d.textContent))); })"""
+INFO = "new Promise((ok) => requestAnimationFrame(() => ok([...document.querySelectorAll('#info div')].map((d) => d.textContent))))"
+
+
 def _tick(name: str) -> dict:
     return {"frame_eval": f"document.querySelector('#{name}').click()"}
 
@@ -115,6 +124,39 @@ def test_the_view_draws_what_is_in_sight_and_offers_only_that(server):  # noqa: 
     (values,), (box, _) = seen[5][0], seen[7][0]
     assert values.startswith("intensity 100") and box.startswith("car 0.80")
     assert seen[10] == 0 and seen[12] > 0.02
+
+
+def test_a_selection_is_shown_only_while_it_is_drawn(server):  # noqa: F811
+    """Ensure that a box that was clicked is left out while the score or the layers hide it, and is back with them."""
+    _log(server, "e", [(1, "val/0", _frame(100.0))])
+    info = {"frame_eval": INFO}
+    seen = _browse(server, "exp/g/e/views", [
+        _in_frame("1", "document.querySelector('#at')?.textContent"), {"frame_eval": SELECT},
+        _set("score", 0.9, "input"), info, _set("score", 0.3, "input"), info,
+        _tick("cells"), info, _tick("boxes"), info,
+        _set("score", 0.5, "input"), _click_strip(0.75), {"frame_eval": SELECT}, _tick("targets"), info,
+    ])  # fmt: skip
+    prediction, target, empty = "car 0.80", "target: car", "no point in this frustum"
+    selected = seen[1]
+    assert selected[0].startswith(prediction) and len(selected) == 2
+    assert seen[3] == selected[1:] and seen[5] == selected
+    assert seen[7] == selected[1:] and seen[9] == selected  # its cell or its box is enough
+    assert seen[12][0].startswith(target) and seen[12][1] == empty and seen[14] == [empty]
+
+
+def test_the_front_may_be_missing(server):  # noqa: F811
+    """Ensure that the view names the azimuth if the meta of an artifact does not say where the front is."""
+    frame = _frame(100.0)
+    _log(server, "f", [])
+    meta, data = encode_frustums(frame, box_groups(frame))
+    del meta["front_deg"]
+    store = MetricsStore(_api(server, "/experiments/g/f")["metrics_db"])
+    store.add_artifact(MEDIA_TYPE, 1, "val/0", meta, data)
+    store.close()
+    where = "document.querySelector('#where')"
+    assert _browse(server, "exp/g/f/views", [_in_frame(f"{where}.textContent", f"{where}?.textContent")]) == [
+        "2 predictions · looking at azimuth 0°"
+    ]
 
 
 def test_the_view_shows_frustums_predictions_and_targets(server):  # noqa: F811
