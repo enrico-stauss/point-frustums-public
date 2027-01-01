@@ -240,7 +240,10 @@ def main(steps: list) -> int:
         [CHROME, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
          "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--hide-scrollbars",
          # Linux runners restrict the user namespaces Chrome's sandbox needs; the pages are our own
-         *(["--no-sandbox"] if sys.platform.startswith("linux") else []), "about:blank"],
+         *(["--no-sandbox"] if sys.platform.startswith("linux") else []),
+         # TEMPORARY: see map/temporary.md. On Windows Chrome asks for a random local port per connection, and Windows
+         # refuses one now and then: the request fails with ERR_NO_BUFFER_SPACE though nothing is used up
+         "--disable-features=TcpPortRandomizationWin", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     try:
