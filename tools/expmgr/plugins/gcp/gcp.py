@@ -85,6 +85,10 @@ def vm(fields):
     return [fields["instance"], f"--project={fields['project']}", f"--zone={fields['zone']}"]
 
 
+def yes(fields, name):
+    return fields.get(name, "").lower() in ("yes", "true", "1")
+
+
 def last(url):
     return url.rsplit("/", 1)[-1]
 
@@ -101,7 +105,7 @@ def status(fields):
     answer = {"state": state}
     if state == "running":
         network = said["networkInterfaces"][0]
-        if fields.get("internal_ip", "").lower() in ("yes", "true", "1"):
+        if yes(fields, "internal_ip"):
             answer["address"] = network["networkIP"]
         else:
             answer["address"] = next((a["natIP"] for a in network.get("accessConfigs", []) if a.get("natIP")), None)
@@ -132,6 +136,19 @@ def answer_for(machine):
         return machine["id"], {"error": {"code": e.code, "message": str(e)}}
 
 
+def switch(verb, fields):
+    """Start or stop; both wait for the operation, whose error tells of a zone without a free machine."""
+    # Without the flag gcloud refuses to stop a VM with a Local SSD, also when it stops for being idle
+    discard = ["--discard-local-ssd=true"] if verb == "stop" and yes(fields, "discard_local_ssd") else []
+    try:
+        gcloud("compute", "instances", {"start": "start", "stop": "stop"}[verb], *vm(fields), *discard, "--format=json")
+    except Failure as e:
+        if "discard-local-ssd" in str(e):
+            hint = "the VM has a Local SSD, which a stop wipes: allow it with `expmgr host set ALIAS --set discard_local_ssd=yes`"
+            raise Failure("config", hint) from e
+        raise
+
+
 def main():
     verb, request = sys.argv[1], json.load(sys.stdin)
     if verb == "status":
@@ -139,14 +156,7 @@ def main():
             print(json.dumps({"machines": dict(pool.map(answer_for, request["machines"]))}))
         return 0
     try:
-        # Both wait for the operation, whose error tells of a zone without a free machine
-        gcloud(
-            "compute",
-            "instances",
-            {"start": "start", "stop": "stop"}[verb],
-            *vm(request["machine"]["fields"]),
-            "--format=json",
-        )
+        switch(verb, request["machine"]["fields"])
     except Failure as e:
         print(json.dumps({"error": {"code": e.code, "message": str(e)}}))
         return 1

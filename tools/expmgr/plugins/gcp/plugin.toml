@@ -1,5 +1,5 @@
 name = "gcp"
-version = "1"
+version = "2"
 protocol = 1
 command = ["{python}", "{plugin}/gcp.py"]
 
@@ -13,3 +13,4 @@ project = { label = "Project", required = true, help = "the project's id, as in 
 zone = { label = "Zone", required = true, help = "e.g. europe-west4-a" }
 instance = { label = "VM", required = true, help = "its name, as in `gcloud compute instances list`" }
 internal_ip = { label = "Internal address", help = "yes: reach it by its internal address (a VPN); else by its external one" }
+discard_local_ssd = { label = "Discard the Local SSD", help = "yes: a stop wipes the VM's Local SSD; needed to stop a VM that has one" }
