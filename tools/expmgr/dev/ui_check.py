@@ -17,12 +17,19 @@ import urllib.parse
 import urllib.request
 
 
-# Fills the add-host dialog with Slots "abc" and submits; throws unless the dialog shows the field's error
+# Fills the add-host dialog with endless hours without a poll (JSON would make them null), then with Slots "abc", and
+# submits; throws unless the dialog shows each field's error
 BAD_SLOTS = """(async () => {
   const d = document.querySelector('dialog[open]');
   d.querySelector('#hf-alias').value = 'ui-check-host';
   d.querySelector('#hf-workdir').value = '/nonexistent';
   d.querySelector('#hf-more').open = true;
+  d.querySelector('#hf-poll-hours').value = '1e999';
+  d.querySelector('#hf').requestSubmit();
+  await new Promise((r) => setTimeout(r, 300));
+  const hours = d.querySelector('#hf-msg').innerText;
+  if (!hours.includes('hours without a poll')) throw new Error('no dialog error for 1e999 hours: ' + hours);
+  d.querySelector('#hf-poll-hours').value = '';
   d.querySelector('#hf-slots').value = 'abc';
   d.querySelector('#hf').requestSubmit();
   await new Promise((r) => setTimeout(r, 300));
@@ -54,14 +61,65 @@ COLAB_KIND = """(() => {
   if (key) {
     key.click();
     if (!entry().includes('IdentityFile ' + key.dataset.key)) throw new Error('the key was not put in: ' + entry());
+    if (d.querySelector('#hf-fill').innerText) throw new Error('something to fill in though the key is chosen');
     key.click();
   }
   return 'colab kind: ' + help;
 })()"""
 
-# Opens the edit dialog of the first colab host (the one with a runtime button)
+# Switches the add-host dialog to the first plugin that can be used; throws unless its fields show, required as the plugin
+# says, the default stream cache is the server's for its disk, one that cannot be read is no choice, and the fields are gone
+# with the kind ssh. And a Colab host that starts or stops is shown so, though the Colab CLI still says what was before
+PLUGIN_KIND = """(async () => {
+  const { machineBadge } = await import('/js/hostmachine.js');
+  for (const [state, session_running] of [['starting', false], ['stopping', true]]) {
+    const shown = machineBadge({ colab: { session_running }, machine: { state } });
+    if (!shown.includes(state)) throw new Error(`a colab host that is ${state} has the badge "${shown}"`);
+  }
+  const d = document.querySelector('dialog[open]'), kind = d.querySelector('#hf-kind');
+  const plugins = [...kind.options].filter((o) => o.value.startsWith('plugin:'));
+  const usable = plugins.find((o) => !o.disabled);
+  if (!usable) return 'plugin kind: none installed';
+  const choose = (value) => { kind.value = value; kind.dispatchEvent(new Event('change', { bubbles: true })); };
+  choose('ssh');
+  if (d.querySelector('[data-field]') || d.querySelector('#hf-poll').hidden) throw new Error('the kind ssh has the wrong fields');
+  const toFill = () => d.querySelector('#hf-fill').textContent;
+  if (!toFill().includes('<ADDRESS>') || !toFill().includes('<USERNAME_ON_THE_HOST>')) throw new Error('not said what to fill in: ' + toFill());
+  choose(usable.value);
+  if (toFill().includes('<ADDRESS>') || !toFill().includes('<USERNAME_ON_THE_VM>')) throw new Error('not said what to fill in for a plugin: ' + toFill());
+  const fields = [...d.querySelectorAll('[data-field]')];
+  for (const f of fields) if (!f.closest('label').nextElementSibling?.innerText) throw new Error('no help at the field ' + f.dataset.field);
+  if (!fields.some((f) => f.required)) throw new Error('no required field of the plugin');
+  if (!d.querySelector('#hf-colab').hidden) throw new Error('colab fields at a plugin');
+  if (d.querySelector('#hf-idle').value !== '20') throw new Error('a billed machine without an idle stop');
+  if (!d.querySelector('#hf-idle-help').innerText.includes('this server stops the machine')) throw new Error('the idle text is for another kind');
+  const about = (await (await fetch('/api/plugins')).json()).find((p) => 'plugin:' + p.name === usable.value);
+  const cache = d.querySelector('#hf-cache').placeholder;
+  if (cache.endsWith('/cache') !== (about.machine.disk === 'ephemeral')) throw new Error(`a disk that is ${about.machine.disk} with the default cache ${cache}`);
+  return 'plugin kind: ok, ' + fields.map((f) => f.dataset.field) + ', not usable: ' + plugins.filter((o) => o.disabled).length;
+})()"""
+
+# Opens the edit dialog of the first host of a plugin; throws unless its card and its fields show the machine's values
+EDIT_PLUGIN = """(async () => {
+  const hosts = await (await fetch('/api/hosts')).json();
+  const h = hosts.find((x) => x.kind === 'plugin');
+  if (!h) return 'plugin edit: no such host';
+  const card = [...document.querySelectorAll('.host-card')].find((c) => c.dataset.name === h.alias);
+  for (const value of Object.values(h.provider_fields)) if (!card.innerText.includes(value)) throw new Error('not on the card: ' + value);
+  if (h.machine.state === 'stopped' && !card.querySelector('[data-host-act=start]')) throw new Error('a machine that is off without Start');
+  card.querySelector('[data-host-act=edit]').click();
+  await new Promise((r) => setTimeout(r, 500));
+  const d = document.querySelector('dialog[open]');
+  for (const [name, value] of Object.entries(h.provider_fields)) {
+    const shown = d.querySelector(`[data-field="${name}"]`)?.value;
+    if (shown !== value) throw new Error(`${name} is ${shown}, not ${value}`);
+  }
+  return 'plugin edit: ok';
+})()"""
+
+# Opens the edit dialog of the first colab host (the one with its Colab lines)
 EDIT_COLAB = """(() => {
-  const card = [...document.querySelectorAll('.host-actions')].find((c) => c.querySelector('[data-host-act=start],[data-host-act=stop]'));
+  const card = [...document.querySelectorAll('.host-actions')].find((c) => c.innerText.includes(' runtime'));
   if (!card) return 'no colab host';
   card.querySelector('[data-host-act=edit]').click();
   const d = document.querySelector('dialog[open]');
@@ -446,7 +504,13 @@ def main() -> int:
                 # The kind colab: its session and GPU fields and the idle text of a runtime stopped from here
                 steps.append({"eval": COLAB_KIND, "settle": 0.3})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-add-colab.png")})
+                # The kind of a plugin, if one is installed: its fields
+                steps.append({"eval": PLUGIN_KIND, "settle": 0.3})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-add-plugin.png")})
                 steps.append({"eval": "document.querySelector('#hf-close').click(); 1", "settle": 0.3})
+                steps.append({"eval": EDIT_PLUGIN, "settle": 0.5})
+                steps.append({"shot": os.path.join(out, f"{device}-hosts-edit-plugin.png")})
+                steps.append({"eval": "document.querySelector('#hf-close')?.click(); 1", "settle": 0.3})
                 # The edit dialog of a colab host, if there is one
                 steps.append({"eval": EDIT_COLAB, "settle": 0.5})
                 steps.append({"shot": os.path.join(out, f"{device}-hosts-edit-colab.png")})

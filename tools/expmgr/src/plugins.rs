@@ -56,6 +56,7 @@ pub struct Field {
     pub label: String,
     #[serde(default)]
     pub required: bool,
+    /// What to enter, shown below the field. Required of every plugin (`parse`): whoever adds a host did not write it
     #[serde(default)]
     pub help: String,
 }
@@ -234,6 +235,7 @@ impl Plugin {
         for (name, value) in file.fields {
             ensure!(is_name(&name), "field {name:?}: use lower-case letters, digits, '-' and '_'");
             let field: Field = value.try_into().with_context(|| format!("fields.{name}"))?;
+            ensure!(!field.help.trim().is_empty(), "fields.{name} has no `help`: say what to enter there, the add dialog of the Hosts page shows it");
             fields.push(Field { name, ..field });
         }
         let plugin = Self { name: file.name, version: file.version, machine: file.machine, fields, dir: dir.into(), program, python: python.into() };
@@ -460,7 +462,7 @@ fn checked(status: Status) -> Result<Status> {
 mod tests {
     use super::*;
 
-    const GOOD: &str = "name = \"p\"\nprotocol = 1\ncommand = [\"{python}\", \"{plugin}/p.py\"]\n[fields]\nzone = { label = \"Zone\", required = true }\napp = { label = \"App\" }\n";
+    const GOOD: &str = "name = \"p\"\nprotocol = 1\ncommand = [\"{python}\", \"{plugin}/p.py\"]\n[fields]\nzone = { label = \"Zone\", required = true, help = \"as in the list\" }\napp = { label = \"App\", help = \"its name\" }\n";
 
     fn parse(text: &str) -> Result<Plugin> {
         Plugin::parse(text, Path::new("/p"), Path::new("/py"))
@@ -483,11 +485,14 @@ mod tests {
         assert!(why(parse(&GOOD.replace("{plugin}", "{plugni}"))).contains("plugni"));
         assert!(why(parse(&format!("typo = 1\n{GOOD}"))).contains("typo"));
         assert!(why(parse("name = \"p\"\nprotocol = 1\n")).contains("either"));
+        for without in [GOOD.replace(", help = \"its name\"", ""), GOOD.replace("its name", " ")] {
+            assert!(why(parse(&without)).contains("fields.app has no `help`"), "{without}");
+        }
     }
 
     #[test]
     fn own_commands_take_the_fields_as_single_arguments() {
-        let p = parse("name = \"p\"\nprotocol = 1\n[commands]\nstatus = [\"s\", \"{vm}\"]\nstart = [\"a\"]\nstop = [\"o\"]\n[fields]\nvm = { label = \"VM\" }\n").unwrap();
+        let p = parse("name = \"p\"\nprotocol = 1\n[commands]\nstatus = [\"s\", \"{vm}\"]\nstart = [\"a\"]\nstop = [\"o\"]\n[fields]\nvm = { label = \"VM\", help = \"its name\" }\n").unwrap();
         let fields = Fields::from([("vm".to_string(), "a b; rm".to_string())]);
         assert_eq!(p.argvs(&fields).unwrap()[0], ["s", "a b; rm"]);
     }
@@ -539,7 +544,7 @@ mod tests {
         assert!(why(install(true)).contains("plugin add"));
         install(false).unwrap();
         assert!(why(install(false)).contains("plugin update"));
-        std::fs::write(source.join("plugin.toml"), GOOD.replace("name", "version = \"2\"\nname")).unwrap();
+        std::fs::write(source.join("plugin.toml"), format!("version = \"2\"\n{GOOD}")).unwrap();
         let version = || Plugin::installed(&state, "p", Path::new("/py")).unwrap().version;
         assert_eq!(version(), "", "a change of the source has no effect yet");
         install(true).unwrap();
