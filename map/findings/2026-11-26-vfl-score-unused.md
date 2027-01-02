@@ -20,8 +20,8 @@ Code reading, 2026-11-26.
 
 ## Caveats
 
-None for the mechanism; the effect of a nonzero factor is untested.
+None for the mechanism; the effect of a nonzero factor was measured on 2026-12-24 ([sweep](2026-12-24-vfl-score-factor-sweep.md)).
 
 ## Implies
 
-Test nonzero factors on existing checkpoints (see the uncertainty).
+Tested since: 0.5 helps the best runs ([sweep](2026-12-24-vfl-score-factor-sweep.md)).

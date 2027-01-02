@@ -4,7 +4,7 @@ status: current
 basis: measured
 date: 2026-12-01
 description: Positives per FPN level are fixed by the receptive-field pre-mapping (~86/12/2/0.3%), not learned; coarse heads idle
-related: [../decisions/2026-11-29-fpn-levels-l0-l3.md, ../objects/model/fpn-neck-head.md, ../uncertainties/2026-12-01-head-sharing-and-coarse-levels.md]
+related: [2026-12-25-detections-per-level.md, ../decisions/2026-11-29-fpn-levels-l0-l3.md, ../objects/model/fpn-neck-head.md, ../uncertainties/2026-12-01-head-sharing-and-coarse-levels.md]
 superseded_by:
 ---
 
