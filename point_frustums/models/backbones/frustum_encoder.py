@@ -215,7 +215,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
         rope: Sequence[Mapping] | None = None,
         n_queries: int = 1,
-        neighbor_offsets: Sequence[tuple[int, int]] | None = None,
+        neighbor_offsets: Sequence[tuple[int, int]] | Sequence[Sequence[tuple[int, int]] | None] | None = None,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
@@ -261,12 +261,13 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
             channels. With more than one, each has a learnable depth preference (a bias on the logits, linear in the
             distance to the closest point of the frustum), so that they can keep surfaces at different depths apart.
         :param neighbor_offsets: The (row, column) offsets on the grid, which is closed in azimuth, of the frustums that
-            the points attend to in every encoder block: the own one (0, 0), and with each offset its opposite. None for
-            the own frustum only. The reduction always reads the own frustum only, so that its features stay local.
-            With neighbors, the positions of points of different frustums are compared, so the axes of rope must not
-            depend on the frustum. Two points that are a wavelength apart look the same: along each angle, one
-            wavelength must span at least 2 (k + 1) frustums to tell neighbors up to k frustums away apart; one frustum
-            only gives the position within.
+            the points attend to: the own one (0, 0), and with each offset its opposite. Accepts one stencil shared by
+            all encoder blocks, a per-block sequence of length n_encoders (with None or [(0, 0)] for the own frustum
+            only), or None for the own frustum everywhere. The reduction always reads the own frustum only, so that its
+            features stay local. With any neighbor block, the positions of points of different frustums are compared, so
+            the axes of rope must not depend on the frustum. Two points that are a wavelength apart look the same: along
+            each angle, one wavelength must span at least 2 (k + 1) frustums to tell neighbors up to k frustums away
+            apart; one frustum only gives the position within.
         """
         super().__init__()
 
@@ -294,9 +295,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
 
-        self.neighbor_offsets = neighbor_offsets
-        if neighbor_offsets is not None:
-            check_grid_offsets(neighbor_offsets, n_columns=self.n_splits_azi)
+        self.neighbor_offsets = self._normalize_neighbor_offsets(neighbor_offsets)
+        self.has_neighbors = any(offsets is not None for offsets in self.neighbor_offsets)
+        if self.has_neighbors:
             self._check_rope_across_frustums(rope or [])
 
         # Rotary position encoding: the frequency and the axis of each rotation pair
@@ -374,6 +375,45 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 nn.init.zeros_(layer.bias)
 
     @staticmethod
+    def _is_offset_pair(item: object) -> bool:
+        return (
+            isinstance(item, Sequence)
+            and not isinstance(item, (str, bytes))
+            and len(item) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in item)
+        )
+
+    def _normalize_stencil(self, offsets: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...] | None:
+        if not isinstance(offsets, Sequence) or isinstance(offsets, (str, bytes)):
+            raise ValueError(f"Each neighbor_offsets entry must be a sequence of (row, col) pairs, got {offsets!r}.")
+        for item in offsets:
+            if not self._is_offset_pair(item):
+                raise ValueError(
+                    f"Each neighbor offset must be a (row, col) pair of ints, got {item!r} in {offsets!r}."
+                )
+        check_grid_offsets(offsets, n_columns=self.n_splits_azi)
+        canonical = tuple(sorted((int(row), int(col)) for row, col in offsets))
+        return None if canonical == ((0, 0),) else canonical
+
+    def _normalize_neighbor_offsets(
+        self,
+        neighbor_offsets: Sequence[tuple[int, int]] | Sequence[Sequence[tuple[int, int]] | None] | None,
+    ) -> list[tuple[tuple[int, int], ...] | None]:
+        if neighbor_offsets is None:
+            return [None] * self.n_encoders
+        if len(neighbor_offsets) == 0:
+            self._normalize_stencil(neighbor_offsets)
+        if all(self._is_offset_pair(item) for item in neighbor_offsets):
+            stencil = self._normalize_stencil(neighbor_offsets)  # type: ignore[arg-type]
+            return [stencil] * self.n_encoders
+        if len(neighbor_offsets) != self.n_encoders:
+            raise ValueError(
+                f"Per-block neighbor_offsets must have one entry per encoder block ({self.n_encoders}), "
+                f"got {len(neighbor_offsets)}."
+            )
+        return [None if entry is None else self._normalize_stencil(entry) for entry in neighbor_offsets]  # type: ignore[arg-type]
+
+    @staticmethod
     def _check_rope_across_frustums(rope: Sequence[Mapping]) -> None:
         for axis in rope:
             assert axis["axis"] not in ("longitudinal", "lateral"), (
@@ -438,7 +478,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         assert positions is not None and positions.shape[1] == len(self.rope_axes), (
             f"The rotary encoding needs the positions along {self.rope_axes}."
         )
-        if self.neighbor_offsets is None:
+        if not self.has_neighbors:
             positions = positions - positions[cu_seqlens[:-1][segment_ids]]
         angle = positions[:, self.rope_axis].float() * self.rope_frequency
         return torch.cos(angle)[:, None, :], torch.sin(angle)[:, None, :]
@@ -544,12 +584,16 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         cu_seqlens = torch.nn.functional.pad(torch.cumsum(counts, dim=0), (1, 0))
         dropout_p = self.dropout if self.training else 0.0
         rotation = self._rotation(positions, cu_seqlens, segment_ids)
-        runs = None  # The points attend to their own frustum
-        if self.neighbor_offsets is not None:
-            runs = grid_neighbor_runs(i_unique, counts, self.n_splits_azi, self.n_splits_pol, self.neighbor_offsets)
+        runs_by_offsets: dict[tuple[tuple[int, int], ...], torch.Tensor] = {}
+        for offsets in self.neighbor_offsets:
+            if offsets is not None and offsets not in runs_by_offsets:
+                runs_by_offsets[offsets] = grid_neighbor_runs(
+                    i_unique, counts, self.n_splits_azi, self.n_splits_pol, offsets
+                )
 
         # SELF ATTENTION (THE POINTS ARE ENRICHED WITH THE CONTEXT OF THEIR FRUSTUM, AND OF ITS NEIGHBORS)
-        for i_encoder in range(self.n_encoders):
+        for i_encoder, offsets in enumerate(self.neighbor_offsets):
+            runs = None if offsets is None else runs_by_offsets[offsets]
             args = (x, cu_seqlens, segment_ids, i_encoder, dropout_p, rotation, runs)
             if self.checkpointing and self.training and torch.is_grad_enabled():
                 # The CPU RNG state is restored on recomputation, hence the same dropout seed is drawn
@@ -768,17 +812,17 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
 
         if self.tfe is not None:
-            if self.tfe.neighbor_offsets is not None:
-                assert math.isclose(self.discretize.range_azi, 2 * math.pi, rel_tol=1e-5), (
-                    f"neighbor_offsets needs a full circle in azimuth, the field of view has "
-                    f"{math.degrees(self.discretize.range_azi):.1f} deg."
-                )
             self.tfe = TransformerFrustumEncoder(
                 n_splits_azi=self.discretize.n_splits_azi,
                 n_splits_pol=self.discretize.n_splits_pol,
                 n_channels_in=self.n_channels["decorated"],
                 **asdict(self.tfe),
             )
+            if self.tfe.has_neighbors:
+                assert math.isclose(self.discretize.range_azi, 2 * math.pi, rel_tol=1e-5), (
+                    f"neighbor_offsets needs a full circle in azimuth, the field of view has "
+                    f"{math.degrees(self.discretize.range_azi):.1f} deg."
+                )
 
         self.decorator_keep_channels = self.get_decorator_keep_channels()
 
