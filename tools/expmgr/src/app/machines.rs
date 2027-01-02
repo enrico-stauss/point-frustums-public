@@ -140,6 +140,7 @@ impl App {
 
     fn machine(&self, alias: &str) -> Result<Machine> {
         let h = self.db().host(alias)?.with_context(|| format!("no host named {alias}"))?;
+        ensure!(h.kind != crate::hosts::Kind::Colab || h.colab_session.is_some(), "host {alias} names no colab session: give it one (`expmgr host set {alias} --session NAME`)");
         Machine::of(&h, &self.settings).with_context(|| format!("host {alias} is an ssh host: start and stop are for colab hosts"))
     }
 
