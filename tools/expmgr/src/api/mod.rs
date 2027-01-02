@@ -171,6 +171,7 @@ pub fn router(app: Arc<App>) -> Router {
         .nest("/api", api)
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(middleware::from_fn_with_state(app.clone(), read_only))
+        .layer(middleware::from_fn(whole_if_small))
         .layer(middleware::from_fn_with_state(app.clone(), network))
         .with_state(app)
 }

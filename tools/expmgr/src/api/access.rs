@@ -40,6 +40,23 @@ pub(super) async fn network(State(app): S, mut request: Request, next: Next) -> 
     next.run(request).await
 }
 
+/// A body up to this size is read before its request is answered
+const SMALL: usize = 64 << 10;
+
+/// Read a small body before the request is handled, also where nothing reads it. An answer given while the body is still
+/// on its way closes the connection, and the client may lose the answer with it (on Windows: error 10053)
+pub(super) async fn whole_if_small(request: Request, next: Next) -> Response {
+    let length = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    if !length.is_some_and(|n| (1..=SMALL).contains(&n)) {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    match axum::body::to_bytes(body, SMALL).await {
+        Ok(body) => next.run(Request::from_parts(parts, Body::from(body))).await,
+        Err(e) => ApiError(StatusCode::BAD_REQUEST, format!("the request's body did not arrive: {e}")).into_response(),
+    }
+}
+
 /// A read-only preview (`serve --read-only`) answers what reads and refuses what changes: every method but GET and
 /// HEAD, except logging in, pairing and ending a session (they touch only the preview's own state) and the config tree,
 /// a read whose text is too long for a query

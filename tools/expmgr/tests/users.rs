@@ -500,3 +500,26 @@ fn a_server_with_admins_by_its_commands() {
     }
     assert!(cli("bob", &["devices"]).unwrap().starts_with("you are bob\n"));
 }
+
+/// A client may send a request's body a moment after its head. A route that does not read it, or refuses before, once
+/// answered and closed the connection under the client's hands: the answer was lost (on Windows, as error 10053)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_body_does_not_end_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let repo = project();
+    let h = server(repo.path(), |_| ()).await;
+    draft(&of(&h, "alice"), "a").await;
+    let bob = of(&h, "bob");
+    let url = listen(&h).await;
+    let mut connection = tokio::net::TcpStream::connect(url.strip_prefix("http://").unwrap()).await.unwrap();
+    for _ in 0..2 {
+        let head = format!("POST /api/experiments/g/a/stop HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 2\r\n\r\n", bob.token);
+        connection.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        connection.write_all(b"{}").await.unwrap();
+        let mut said = [0; 4096];
+        let n = connection.read(&mut said).await.unwrap();
+        let said = String::from_utf8_lossy(&said[..n]).to_lowercase();
+        assert!(said.starts_with("http/1.1 4") && !said.contains("connection: close"), "{said:?}");
+    }
+}
