@@ -61,6 +61,7 @@ COLAB_KIND = """(() => {
   if (key) {
     key.click();
     if (!entry().includes('IdentityFile ' + key.dataset.key)) throw new Error('the key was not put in: ' + entry());
+    if (d.querySelector('#hf-fill').innerText) throw new Error('something to fill in though the key is chosen');
     key.click();
   }
   return 'colab kind: ' + help;
@@ -82,7 +83,10 @@ PLUGIN_KIND = """(async () => {
   const choose = (value) => { kind.value = value; kind.dispatchEvent(new Event('change', { bubbles: true })); };
   choose('ssh');
   if (d.querySelector('[data-field]') || d.querySelector('#hf-poll').hidden) throw new Error('the kind ssh has the wrong fields');
+  const toFill = () => d.querySelector('#hf-fill').textContent;
+  if (!toFill().includes('<ADDRESS>') || !toFill().includes('<USERNAME_ON_THE_HOST>')) throw new Error('not said what to fill in: ' + toFill());
   choose(usable.value);
+  if (toFill().includes('<ADDRESS>') || !toFill().includes('<USERNAME_ON_THE_VM>')) throw new Error('not said what to fill in for a plugin: ' + toFill());
   const fields = [...d.querySelectorAll('[data-field]')];
   if (!fields.some((f) => f.required)) throw new Error('no required field of the plugin');
   if (!d.querySelector('#hf-colab').hidden) throw new Error('colab fields at a plugin');

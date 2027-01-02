@@ -13,8 +13,9 @@ What plugins are: "Machines of a provider" in [expmgr's README](../../README.md)
 
    ```
    Host vm1
+       # address: from the plugin
        HostName 192.0.2.1
-       User me
+       User <USERNAME_ON_THE_VM>
        IdentityFile ~/.ssh/gcp
        IdentitiesOnly yes
        StrictHostKeyChecking accept-new

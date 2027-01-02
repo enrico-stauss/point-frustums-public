@@ -140,12 +140,13 @@ function pathHelp(kind, ephemeral, dir) {
 /** Stands in the entry until the user names their key */
 const NO_KEY = "<SSH_KEY_FILE>";
 
-/** The ~/.ssh/config entry of a host by its kind, with the names typed so far */
+/** The ~/.ssh/config entry of a host by its kind, with the names typed so far; `<...>` stands for what the user fills in */
 function sshEntry(kind, alias, session, key) {
   const a = alias || (kind === "colab" ? "colab1" : "gpu1");
+  const plugin = pluginOf(kind);
   if (kind !== "colab") return `Host ${a}
-    HostName 192.0.2.10
-    User me
+${plugin ? "    # address: from the plugin\n    HostName 192.0.2.1" : "    HostName <ADDRESS>"}
+    User <USERNAME_ON_THE_${plugin ? "VM" : "HOST"}>
     IdentityFile ${key}
     IdentitiesOnly yes
     StrictHostKeyChecking accept-new`;
@@ -158,11 +159,19 @@ function sshEntry(kind, alias, session, key) {
     UserKnownHostsFile /dev/null`;
 }
 
+/** What the user still has to put in for the `<...>` of an entry */
+function toFillIn(entry) {
+  const what = { ADDRESS: "the host's name or IP address", SSH_KEY_FILE: "your key file",
+    USERNAME_ON_THE_VM: "your login name on the machine, not your account at its provider", USERNAME_ON_THE_HOST: "your login name there" };
+  const open = [...new Set([...entry.matchAll(/<([A-Z_]+)>/g)].map((m) => m[1]))].filter((name) => what[name]);
+  return open.length ? `Still to fill in: ${open.map((name) => `<span class="mono">&lt;${name}&gt;</span> (${what[name]})`).join(", ")}.` : "";
+}
+
 /** What to do with that entry, and which key it can name: the ones this machine has (Colab takes only some), or a new one */
 function sshHelp(kind, keys) {
   const colab = kind === "colab", fit = keys.filter((k) => k.colab || !colab).map((k) => k.path);
-  const yours = colab ? "" : pluginOf(kind) ? " with your user (the address stays as it is: the plugin gives the current one)," : " with your address and user,";
-  return `Put it into <span class="mono">~/.ssh/config</span> of the machine expmgr runs on, which expmgr does not write,${yours} with your key file for <span class="mono">${esc(NO_KEY)}</span>.
+  return `Put it into <span class="mono">~/.ssh/config</span> of the machine expmgr runs on, which expmgr does not write.
+    <div id="hf-fill"></div>
     <details id="hf-key"><summary>Which key?</summary>
       <div>${colab ? "Colab takes Ed25519 and ECDSA keys, not RSA." : "The one whose public part the host knows (<span class=\"mono\">~/.ssh/authorized_keys</span> there, or your provider's list of keys)."} The <span class="mono">.pub</span> file lies beside the private one. A passphrase works only if your ssh-agent holds the key: expmgr cannot type it.</div>
       ${fit.length ? `<div>You have these; a click puts one into the entry:</div><div class="row">${fit.map((k) => `<button type="button" class="icon mono" data-key="${esc(k)}">${esc(k)}</button>`).join("")}</div>`
@@ -174,16 +183,16 @@ function sshHelp(kind, keys) {
 function hostForm(h, kind, entries, plugins) {
   const env = h ? Object.entries(h.build_env || {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
   return `<div class="dlg-head"><b>${h ? `Host ${esc(h.alias)}${kind === "ssh" ? "" : ` (${esc(pluginOf(kind) || kind)})`}` : "Add a host"}</b></div>
-    <form class="dlg-body" id="hf">
+    <form class="dlg-body" id="hf" autocapitalize="off" spellcheck="false">
       ${h || !entries.length ? "" : `<label class="field">From ~/.ssh/config <select id="hf-entry"><option value="">choose, or type a new one below</option>
         ${entries.map((e) => `<option value="${esc(e.alias)}">${esc(e.alias)}${e.colab_session ? ` (Colab session ${esc(e.colab_session)})` : ""}</option>`).join("")}</select></label>`}
       ${h ? "" : `<div class="row"><label class="field">Kind <select id="hf-kind">${kindOptions(plugins, kind, "ssh: a machine you reach over ssh", true)}</select></label>
-        <label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" required></label></div>
+        <label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" autocapitalize="off" autocorrect="off" required></label></div>
         <div class="small faint">The name of this host's entry in <span class="mono">~/.ssh/config</span> of the machine expmgr runs on.</div>
         <div class="small faint">${pluginHint(plugins)}</div>`}
       ${h && kind === "ssh" && plugins.length ? `<label class="field">Machine <select id="hf-kind">${kindOptions(plugins, kind, "you switch it on and off yourself", false)}</select></label>` : ""}
       <div id="hf-plugin"></div>
-      <div class="row" id="hf-colab"${kind === "colab" ? "" : " hidden"}><label class="field">Colab session <input id="hf-session" value="${esc(h?.colab_session ?? "")}" autocomplete="off"></label>
+      <div class="row" id="hf-colab"${kind === "colab" ? "" : " hidden"}><label class="field">Colab session <input id="hf-session" value="${esc(h?.colab_session ?? "")}" autocomplete="off" autocapitalize="off" autocorrect="off"></label>
         <label class="field">GPU <input id="hf-gpu" value="${esc(h?.colab_gpu ?? "")}" placeholder="none (CPU only)" list="hf-gpus-known" autocomplete="off"></label>
         <datalist id="hf-gpus-known"><option value="T4"><option value="L4"><option value="A100"></datalist></div>
       <div class="small faint" id="hf-colab-help"${kind === "colab" ? "" : " hidden"}>The session is a name of your choice for the runtime; the ssh entry names the same one. GPU: T4, L4 or A100, as your Colab plan allows.</div>
@@ -294,10 +303,12 @@ async function hostDialog(h, after) {
     $("#hf-poll", d).hidden = !hasWatchdog(k, plugin);
     $("#hf-cache", d).placeholder = ephemeral ? `${dir || (k === "colab" ? "/content/expmgr" : "/nvme/expmgr")}/cache` : "the config's own";
     if (h) return;
-    $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim(), key);
+    const entry = $("#hf-ssh-entry pre", d);
+    entry.textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim(), key);
     // Only when the kind changed, so that the keys stay open
     if (helped !== k) $("#hf-ssh-help", d).innerHTML = sshHelp(k, ssh.keys || []);
     helped = k;
+    $("#hf-fill", d).innerHTML = toFillIn(entry.textContent);
     d.querySelectorAll("[data-key]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.key === key));
     // An alias that has its entry needs none
     $("#hf-ssh", d).hidden = entries.some((e) => e.alias === $("#hf-alias", d).value.trim());

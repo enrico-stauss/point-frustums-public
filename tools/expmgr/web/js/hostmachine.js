@@ -41,10 +41,9 @@ export function machineLines(h) {
   if (!m) return "";
   const said = Object.values(m.details || {});
   const fields = Object.entries(h.provider_fields || {}).filter(([, v]) => !said.includes(v));
-  const line = (pairs) => pairs.map(([k, v]) => `${esc(k)} <b>${esc(v)}</b>`).join(" · ");
   const since = m.state === "running" && m.since ? ` for ${dur(now() - m.since)}` : "";
   const state = m.state === "stopped" ? "off" : m.state === "unknown" ? "state not known" : m.state;
-  const lines = [line(fields), line(Object.entries(m.details || {}))].filter(Boolean).map((l) => `<div class="small muted">${l}</div>`).join("");
+  const lines = [...fields, ...Object.entries(m.details || {})].map(([k, v]) => `<div class="small muted">${esc(k)} <b>${esc(v)}</b></div>`).join("");
   return `<dt>Machine</dt><dd>${esc(state)}${since} <span class="faint">by the plugin ${esc(h.provider)}</span>${lines}</dd>`;
 }
 
@@ -106,7 +105,7 @@ export function pluginHint(plugins) {
 /** The inputs for a plugin's fields, filled with the host's values */
 export function pluginFields(plugin, values) {
   return (plugin?.fields || []).map((f) => `<label class="field"><span>${esc(f.label)}${f.required ? "" : ` <span class="faint">(optional)</span>`}</span>
-      <input data-field="${esc(f.name)}" value="${esc(values[f.name] ?? "")}"${f.required ? " required" : ""} autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <input data-field="${esc(f.name)}" value="${esc(values[f.name] ?? "")}"${f.required ? " required" : ""} autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
       ${f.help ? `<div class="small faint">${esc(f.help).replace(/`([^`]+)`/g, '<span class="mono">$1</span>')}</div>` : ""}`).join("");
 }
 
