@@ -156,7 +156,7 @@ impl Machine {
     pub(super) async fn start_id(&self) -> Option<String> {
         match self {
             Self::Colab(_) => None,
-            Self::Plugin(p) => p.lately().await.ok().map(|s| format!("{:?} {:?}", s.since, s.address)),
+            Self::Plugin(p) => p.lately().await.ok().map(|s| format!("{} {:?} {:?}", p.times_off(), s.since, s.address)),
         }
     }
 

@@ -23,6 +23,9 @@ struct Memory {
     last: HashMap<Target, (Instant, Status)>,
     /// Raised by each start, stop and change of a host: an answer asked for before one is dropped, with its address
     changes: HashMap<Target, u64>,
+    /// Raised by each answer that a machine does not run: the same number twice is the same start, also where the plugin
+    /// gives no `since` and the address stays
+    off: HashMap<Target, u64>,
     /// One start or stop of a machine at a time
     changing: HashMap<Target, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -75,6 +78,11 @@ impl Provided {
             Some(status) => Ok(status),
             None => self.status().await,
         }
+    }
+
+    /// How often it was seen not to run: another number, another start
+    pub fn times_off(&self) -> u64 {
+        memory().off.get(&self.at).copied().unwrap_or_default()
     }
 
     /// Start it and wait until it runs; whether it was off. The start goes on if the caller gives up
@@ -184,6 +192,9 @@ async fn remember(at: &Target, asked: u64, status: &Status) {
     }
     // Under one lock with `forget`, so that no late answer brings the address of a removed host back
     let mut memory = memory();
+    if !runs {
+        *memory.off.entry(at.clone()).or_default() += 1;
+    }
     if memory.changes.get(at).copied().unwrap_or_default() == asked {
         if runs {
             at.set_address(address);
