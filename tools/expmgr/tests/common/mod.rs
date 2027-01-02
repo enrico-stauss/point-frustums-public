@@ -340,7 +340,7 @@ pub async fn cloudflare() -> (String, Mints) {
 }
 
 /// The host's `python3` (and the fakes' interpreter) is the test's Python, as in tests/ssh_host.rs
-#[allow(dead_code)]
+#[cfg(unix)]
 pub fn host_python() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {

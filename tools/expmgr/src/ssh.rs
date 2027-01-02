@@ -573,8 +573,6 @@ exit 255
         }
     }
 
-    /// A socket path stays under the limit in the directory this machine uses and in the fallback of any user
-    #[cfg(unix)]
     /// The address a provider gives reaches ssh, rsync and git, for its host only, until it gives another
     #[tokio::test]
     async fn a_providers_address_is_used_by_every_tool() {
@@ -593,6 +591,8 @@ exit 255
         assert!(given("moving-vm").iter().all(|line| !line.contains("HostName")));
     }
 
+    /// A socket path stays under the limit in the directory this machine uses and in the fallback of any user
+    #[cfg(unix)]
     #[test]
     fn control_socket_paths_fit() {
         for dir in [control_dir(), tmp_control_dir(u32::MAX)] {
