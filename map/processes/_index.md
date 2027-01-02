@@ -7,6 +7,4 @@
 - [setup-r2-mint](setup-r2-mint.md) - Set up the macOS Keychain item (expmgr-r2-mint) so expmgr mints scoped read-only R2 credentials for remote trainings and for local jobs on their data (verified)
 - [start-a-change](start-a-change.md) - Start a larger code change in its own worktree and branch, without asking - one topic per worktree (verified)
 - [test-and-build](test-and-build.md) - Build the extension and run the tests on CPU from a worktree, without touching the GPU; the same checks in GitHub Actions CI (verified)
-- [token-efficiency](token-efficiency.md) - Keep a long agent session cheap - fewer turns by batching calls, and small tool results (verified)
 - [training-step](training-step.md) - One training step - points to frustums to featuremap to FPN and head, assignment, losses (verified)
-- [use-github](use-github.md) - Use GitHub from an agent shell - where gh is, reading PRs, checks and CI logs, opening a PR, what stays with the user (verified)
