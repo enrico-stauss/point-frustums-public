@@ -160,6 +160,22 @@ def test_start_and_stop(gcloud):
         assert answer == {"ok": True} and calls[-1][2] == verb
 
 
+def test_a_stop_wipes_a_local_ssd_only_if_allowed(gcloud):
+    """Ensure that a stop discards a Local SSD only with the field set, and that the refusal without it says so."""
+    _, calls = gcloud("stop", {"vm1": {}}, {"discard_local_ssd": "yes"})
+    assert "--discard-local-ssd=true" in calls[-1]
+    _, calls = gcloud("start", {"vm1": {}}, {"discard_local_ssd": "yes"})
+    assert not any("discard" in arg for arg in calls[-1])
+    refusal = (
+        "ERROR: (gcloud.compute.instances.stop) HTTPError 400: VM has a Local SSD attached but an undefined value for "
+        "`discard-local-ssd`. If using gcloud, please add `--discard-local-ssd=false` or `--discard-local-ssd=true`"
+    )
+    answer, calls = gcloud("stop", {"vm1": {"stderr": refusal, "exit": 1}})
+    assert not any("discard" in arg for arg in calls[-1])
+    assert answer["error"]["code"] == "config" and "--set discard_local_ssd=yes" in answer["error"]["message"]
+    assert "stop vm1 --project=p --zone=europe-west4-a --discard-local-ssd=true" in answer["error"]["message"]
+
+
 def test_gcloud_of_the_current_directory_is_not_run(tmp_path):
     """Ensure that an empty PATH does not make a program named gcloud in the current directory the one that runs."""
     (tmp_path / "gcloud").write_text("#!/bin/sh\ntouch ran\n")
