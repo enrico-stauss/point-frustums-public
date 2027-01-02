@@ -1467,7 +1467,7 @@ class PointFrustums(EMAMixin, Detection3DRuntime):  # pylint: disable=too-many-a
         #   weight_decay (and lr for the constant schedule) so resumed runs honor config changes
         weight_decay = getattr(self, "weight_decay", None)
         if weight_decay is not None:
-            for optimizer in self.trainer.optimizers:
+            for optimizer in getattr(self.trainer, "optimizers", ()):
                 for group in optimizer.param_groups:
                     group["weight_decay"] = weight_decay
         if self.lr_schedule != "constant":

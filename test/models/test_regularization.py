@@ -425,3 +425,73 @@ def test_ema_trainer_model_checkpoint_save_and_resume(tmp_path):
     assert resumed._ema.num_updates == 2  # pylint: disable=protected-access
     assert resumed._ema_last_step == 2  # pylint: disable=protected-access
     assert not torch.allclose(resumed._ema.shadow["weight"], ema_ep1)  # pylint: disable=protected-access
+
+
+def test_point_pillars_weight_decay_and_ema_checkpoint_roundtrip():
+    """Ensure that PointPillars wires weight_decay to the optimizer and supports EMA swap and checkpoint round-trip."""
+    cfg_path = Path(__file__).parents[2] / "configs" / "datasets" / "nuscenes.yaml"
+    ann = Annotations(**yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["init_args"]["dataset"]["annotations"])
+
+    def _make_pp(weight_decay: float = 0.03, ema_decay: float = 0.9, optimizer: str = "muon") -> PointPillars:
+        m = PointPillarsModel(
+            n_cells=16,
+            extent=10.0,
+            n_channels_pillars=8,
+            channels=[8, 8],
+            n_convs=[1, 1],
+            strides=[1, 2],
+            n_up=8,
+            n_classes=10,
+            n_attributes=8,
+            n_rotations=2,
+        )
+        pp = PointPillars(
+            model=m,
+            predictions=Predictions(),
+            logging=Logging(),
+            lr=1e-3,
+            lr_schedule="constant",
+            optimizer=optimizer,
+            weight_decay=weight_decay,
+            ema_decay=ema_decay,
+        )
+        pp._annotations = ann  # pylint: disable=protected-access
+        return pp
+
+    for opt_name in ("muon", "adamw"):
+        pp = _make_pp(weight_decay=0.03, ema_decay=0.0, optimizer=opt_name)
+        cfg = pp.configure_optimizers()
+        opt = cfg["optimizer"]
+        assert all(pytest.approx(0.03) == g["weight_decay"] for g in opt.param_groups)
+
+    for bad_wd in (-0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="weight_decay"):
+            _make_pp(weight_decay=bad_wd)
+    with pytest.raises(ValueError, match="ema_decay"):
+        _make_pp(ema_decay=1.0)
+
+    pp = _make_pp(weight_decay=0.03, ema_decay=0.9)
+    with torch.no_grad():
+        pp.model.pillars.linear.weight.fill_(1.0)
+    pp._ema.reset(pp.model)  # pylint: disable=protected-access
+    with torch.no_grad():
+        pp.model.pillars.linear.weight.fill_(3.0)
+    pp._ema.update(pp.model)  # pylint: disable=protected-access
+
+    live_w = pp.model.pillars.linear.weight.detach().clone()
+    ema_w = pp._ema.shadow["pillars.linear.weight"].detach().clone()  # pylint: disable=protected-access
+    assert not torch.allclose(live_w, ema_w)
+
+    pp.on_validation_start()
+    torch.testing.assert_close(pp.model.pillars.linear.weight, ema_w)
+    # Saving during validation swap still persists live weights in state_dict and EMA in checkpoint["ema"]
+    ckpt = {"state_dict": {f"model.{k}": v.clone() for k, v in pp.model.state_dict().items()}}
+    pp.on_save_checkpoint(ckpt)
+    torch.testing.assert_close(ckpt["state_dict"]["model.pillars.linear.weight"], live_w)
+    torch.testing.assert_close(ckpt["ema"]["shadow"]["pillars.linear.weight"], ema_w)
+    pp.on_validation_end()
+    torch.testing.assert_close(pp.model.pillars.linear.weight, live_w)
+
+    restored = _make_pp(weight_decay=0.03, ema_decay=0.9)
+    restored.on_load_checkpoint(ckpt)
+    torch.testing.assert_close(restored._ema.shadow["pillars.linear.weight"], ema_w)  # pylint: disable=protected-access

@@ -14,7 +14,7 @@ PointPillars (Lang et al., 2019, http://arxiv.org/abs/1812.05784) as a reference
 The data pipeline, the NMS, the NDS metric and the logging are the same as for PointFrustums.
 """
 
-from math import pi
+from math import isfinite, pi
 from typing import Any, Literal
 
 import torch
@@ -32,6 +32,7 @@ from point_frustums.utils.custom_types import Targets
 
 from .base_runtime import Detection3DRuntime
 from .point_frustums import PointFrustums
+from .training.ema import EMAMixin
 
 # Per class (in the order of the annotations) the mean size (w, l, h) and the mean height of the center (LIDAR_TOP),
 #   evaluated on 300 random training frames
@@ -270,7 +271,7 @@ class PointPillarsModel(nn.Module):
         return output
 
 
-class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
+class PointPillars(EMAMixin, Detection3DRuntime):  # pylint: disable=too-many-ancestors
     LOSSES = ("class", "box", "direction", "velocity", "attribute")
 
     def __init__(
@@ -291,6 +292,8 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
         optimizer: Literal["adamw", "muon"] = "adamw",
+        weight_decay: float = 0.01,
+        ema_decay: float = 0.0,
         final_div_factor: float = 1e4,
         **kwargs,
     ):
@@ -309,14 +312,20 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param warmup_steps: The number of steps of the linear warmup of the constant schedule
         :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (see
             muon_parameters) and AdamW for the rest, as for PointFrustums
+        :param weight_decay: Decoupled weight decay passed to the optimizer
+        :param ema_decay: Exponential moving average decay for model parameters in (0, 1); 0 disables EMA
         :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
+        if not isfinite(weight_decay) or weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be finite and >= 0, got {weight_decay}.")
         self.predictions = predictions
         self.logging = logging
         self.lr, self.lr_schedule, self.warmup_steps = lr, lr_schedule, warmup_steps
         # Read by the shared configure_optimizers of PointFrustums
         self.optimizer_name, self.final_div_factor = optimizer, final_div_factor
+        self.weight_decay = float(weight_decay)
+        self._init_ema(ema_decay)
         self.direction_offset = direction_offset
         self.focal_alpha, self.focal_gamma, self.box_beta = focal_alpha, focal_gamma, box_beta
         self.loss_weights = {"class": 1.0, "box": 2.0, "direction": 0.2, "velocity": 0.4, "attribute": 0.2}
@@ -634,6 +643,7 @@ class PointPillars(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         return {"loss": losses["sum"], "losses": losses, "network_output": output}
 
     def on_train_batch_end(self, outputs, batch: Any, batch_idx: int):
+        self._ema_update_after_step()
         self._post_loss(step_output=outputs, batch=batch, mode="train")
         ego_velocities = [sample["velocity"] for sample in batch["metadata"]]
         detections = self.get_detections(output=outputs["network_output"], ego_velocities=ego_velocities)
