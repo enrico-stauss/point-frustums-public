@@ -16,7 +16,7 @@ use super::{Db, SCHEMA};
 /// does, a rule old code would break. An addition that old code can ignore (a table, a column with a default) needs no
 /// raise, so that a rollback across it stays possible. The migrations run at every open whatever the version.
 /// `schema_is_pinned_to_its_version` fails on any change until this was decided. The `sessions` of auth.rs count too
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// How many automatic backups stay
 const BACKUPS_KEPT: usize = 3;
@@ -188,7 +188,7 @@ mod tests {
         let schema = schema(&db.conn);
         assert_eq!(
             (SCHEMA_VERSION, crate::auth::hash(&schema).as_str()),
-            (1, "6dc90696b8eadf323e0fd7baa082f15a06927638ce8560baf1cbc60e6095a647"),
+            (2, "80811d82f1dc271e260228a33a470801c6be77e4ebebfda87382845447afe7f5"),
             "the schema changed: read the rule at SCHEMA_VERSION, raise it if an older binary would misread the new schema, \
              then pin the new version and hash here\n{schema}"
         );

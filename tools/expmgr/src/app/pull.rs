@@ -127,6 +127,11 @@ impl App {
                     x.fetch(&h, &rel, &e.run_path()?).await
                 };
                 let fetched = fetched.await;
+                if fetched.is_ok()
+                    && let Err(err) = app.made_progress(&name, &rel).await
+                {
+                    tracing::warn!("{name}: counting its recoveries anew: {err:#}");
+                }
                 if let Err(err) = app.pull_done(&name, &rel, fetched.as_ref().err()) {
                     tracing::error!("{name}: pull of {rel}: {err:#}");
                     break;

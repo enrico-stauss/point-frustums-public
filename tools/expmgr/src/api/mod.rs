@@ -137,6 +137,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/job-kinds", get(job_kinds))
         .route("/job-kinds/{kind}/check", post(job_check))
         .route("/hosts", get(hosts_list).post(host_add))
+        .route("/plugins", get(plugins_list))
         .route("/ssh-entries", get(ssh_entries))
         .route("/hosts/{alias}", axum::routing::patch(host_patch).delete(host_delete))
         .route("/hosts/{alias}/check", post(host_check))

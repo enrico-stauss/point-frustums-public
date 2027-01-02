@@ -56,6 +56,7 @@ What sits where:
 | Clients | display, input | hold state the server lacks (the UI is a client like the CLI) |
 | Control plane | experiments, queue, jobs, locks, the central DB, recovery | import project code, touch weights or gradients |
 | Executor | starting, polling (run and member states, `Pending` for a queue of its own), signalling and adopting processes; preparing a place to run, syncing a run's files into its local directory, listing and fetching checkpoints. Picked per run by the id stored with it; its handles are opaque to the core | decide what to run or when |
+| Provider | the state, start and stop of a machine behind a host: an external program (plugin) or the user's commands | decide when a machine starts or stops |
 | Adapter | the training's command line, config resolution, checkpoint entries, resume argument, stop signal | scheduling |
 | Data plane | training, writing its own `metrics.db` (one writer: global rank 0) | talk to the server (the server reads the file) |
 
@@ -172,6 +173,8 @@ Decided ahead, not built yet:
   by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
   training is the framework's job, supervised by expmgr.
+- **Providers are plugins**: a machine is switched on and off by an external program with a JSON protocol, installed without a
+  build; expmgr holds no cloud vendor code and decides every start and stop ([decision](../../../map/decisions/2027-01-02-machine-providers-are-plugins.md)).
 - **Cost is a record**: executor, GPU type and count, start and end per run; budgets later.
 - **Agents react without a session**: an event rule starts a headless agent job (section 5).
 - **Outbound only, no secrets**: the server connects to hosts, never the reverse; only names of credentials pass
@@ -194,6 +197,7 @@ map.
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
 | Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
+| Machines behind hosts and their plugins | `src/executor/ssh_host/machine.rs`, `src/plugins.rs`, `src/app/machines.rs` |
 | Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs/mod.rs` (specs, checks, submit), `src/jobs/runner.rs` (runner), `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
