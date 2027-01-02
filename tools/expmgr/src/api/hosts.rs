@@ -51,11 +51,13 @@ pub(super) struct HostBody {
     provider_fields: crate::plugins::Fields,
 }
 
-pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
+pub(super) async fn host_add(State(app): S, Json(mut b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
     Ok(Json(blocking(move || {
         if let Some(session) = &b.colab_session {
             crate::ssh_config::check_session(&app.settings.ssh_config, &b.alias, session)?;
         }
+        // As a change does: an empty value is one that is not given
+        b.provider_fields.retain(|_, v| !v.is_empty());
         if let Some(p) = &b.provider {
             app.check_provider(p, &b.provider_fields)?;
         }

@@ -385,6 +385,22 @@ async fn own_commands_and_a_disk_mounted_late() {
     assert_eq!(e["status"], "finished", "{e}");
     h.send(Method::POST, "/api/hosts/mine/stop", json!({})).await;
     assert!(!on.exists());
+
+    // The next start is waited for as well, though the plugin says nothing that tells it from the first
+    std::fs::remove_dir_all(&disk).unwrap();
+    h.send(Method::POST, "/api/hosts/mine/start", json!({})).await;
+    create(&h, "g/next", json!({"ckpt_pull": "none"})).await;
+    h.send(Method::POST, "/api/experiments/g/next/start?validate=0&on=mine", json!({})).await;
+    wait_until("waiting for ssh again", async || {
+        h.get("/api/experiments/g/next").await["error"].as_str().is_some_and(|e| e.contains("waiting until mine answers"))
+    })
+    .await;
+    std::fs::create_dir(&disk).unwrap();
+    assert_eq!(h.wait_status("g/next", &["finished", "failed", "interrupted"], 120).await["status"], "finished");
+
+    // A field left empty is one not given, or two hosts could be one machine
+    let empty = json!({"alias": "bare", "workdir": "/w", "provider": "own", "provider_fields": {"file": ""}});
+    assert_eq!(h.send(Method::POST, "/api/hosts", empty).await["provider_fields"], json!({}));
 }
 
 /// `expmgr plugin`: installed and looked at without the server, also next to one that runs; one in use stays
