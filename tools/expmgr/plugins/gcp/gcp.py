@@ -144,7 +144,12 @@ def switch(verb, fields):
         gcloud("compute", "instances", {"start": "start", "stop": "stop"}[verb], *vm(fields), *discard, "--format=json")
     except Failure as e:
         if "discard-local-ssd" in str(e):
-            hint = "the VM has a Local SSD, which a stop wipes: allow it with `expmgr host set ALIAS --set discard_local_ssd=yes`"
+            # The fields of a host do not change while its machine runs, so this one stop is the user's
+            hint = (
+                "the VM has a Local SSD, which a stop wipes. Stop it this once with `gcloud compute instances stop "
+                f"{' '.join(vm(fields))} --discard-local-ssd=true`, then allow it for the next stops with "
+                "`expmgr host set ALIAS --set discard_local_ssd=yes`"
+            )
             raise Failure("config", hint) from e
         raise
 

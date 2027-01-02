@@ -42,6 +42,6 @@ What plugins are: "Machines of a provider" in [expmgr's README](../../README.md)
 - **Quota**: `GPUS_ALL_REGIONS` is often 1 in a new project: then a second VM with a GPU does not start, whatever its region.
 - A suspended VM is an error, as it must be resumed and not started.
 - **Local SSD**: a stop wipes it, so Google refuses to stop the VM, also when it is idle, until you allow that with
-  `expmgr host set vm1 --set discard_local_ssd=yes`. It suits what can be had again: mount it at each boot before ssh
+  `expmgr host set vm1 --set discard_local_ssd=yes`, while the VM is stopped. It suits what can be had again: mount it at each boot before ssh
   starts, with the workdir's `experiments` and `cache` on it, and keep the rest of the workdir (environments, builds) on
   the boot disk. Checkpoints that were not pulled are lost with it: use `restart_policy=restart-from-checkpoint`.

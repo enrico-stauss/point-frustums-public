@@ -173,6 +173,7 @@ def test_a_stop_wipes_a_local_ssd_only_if_allowed(gcloud):
     answer, calls = gcloud("stop", {"vm1": {"stderr": refusal, "exit": 1}})
     assert not any("discard" in arg for arg in calls[-1])
     assert answer["error"]["code"] == "config" and "--set discard_local_ssd=yes" in answer["error"]["message"]
+    assert "stop vm1 --project=p --zone=europe-west4-a --discard-local-ssd=true" in answer["error"]["message"]
 
 
 def test_gcloud_of_the_current_directory_is_not_run(tmp_path):
