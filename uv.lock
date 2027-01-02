@@ -2294,6 +2294,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "expmgr" },
+    { name = "filelock" },
     { name = "litdata" },
     { name = "loguru" },
     { name = "numpy" },
@@ -2327,6 +2328,7 @@ ndk = [
 [package.metadata]
 requires-dist = [
     { name = "expmgr", editable = "tools/expmgr/python" },
+    { name = "filelock", specifier = ">=4.2.12" },
     { name = "litdata", specifier = ">=0.2.76" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "numpy", specifier = "==2.5.5" },

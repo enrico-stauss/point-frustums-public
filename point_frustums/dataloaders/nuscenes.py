@@ -36,6 +36,7 @@ from point_frustums.dataloaders.sampling import (
     streaming_bytes,
     weighted_sampler,
 )
+from point_frustums.dataloaders.stream_copy import copied, copy_chunks
 from point_frustums.dataloaders.stream_config import (
     BUILD_CONFIG_FILE,
     build_differences,
@@ -801,7 +802,8 @@ class NuScenesDataModule(LightningDataModule):
         **dataloader_kwargs,
     ):
         """
-        :param streaming_cache_size: The cache budget of each streamed split (litdata's max_cache_size)
+        :param streaming_cache_size: The cache budget of each streamed split (litdata's max_cache_size). With `sampling`,
+            a split of a bucket that fits into it is copied first (point_frustums.dataloaders.stream_copy)
         :param streaming_cache_dir: Where the chunks of a remote streaming_data_root and the views of a selection are
             cached; defaults to litdata's cache directory.
         :param selection: Per split, the chunks of the stream to read (default: all), by catalog
@@ -915,6 +917,8 @@ class NuScenesDataModule(LightningDataModule):
                             f"No optimized {split} split in {self.streaming_data_root}; build it with "
                             "point_frustums.dataloaders.build_streaming."
                         )
+                if chunks := {s: entries for s in ("train", "val") if (entries := self.chunks_to_copy(s))}:
+                    copy_chunks(self.streaming_data_root, self.cache_dir, chunks)
             else:
                 os.makedirs(self.streaming_data_root, exist_ok=True)
                 missing = [s for s in splits if not os.path.exists(os.path.join(self.streaming_data_root, s))]
@@ -939,6 +943,8 @@ class NuScenesDataModule(LightningDataModule):
         # Here and not in prepare_data, which runs on rank 0 only: every rank refuses the stream, none waits for another
         if self.streaming_data_root is not None:
             check_stream_config(self.streaming_data_root, self.dataset)
+        # prepare_data may have made the copy that the views read from
+        self._views.clear()
 
     def train_dataloader_standard(self) -> DataLoader:
         dataset = NuScenes(
@@ -1044,23 +1050,39 @@ class NuScenesDataModule(LightningDataModule):
         """
         if not storage.is_remote(input_dir):
             return
-        cache_dir = self.streaming_cache_dir or get_default_cache_dir()
-        cache_bytes = _resolve_max_cache_size(self.streaming_cache_size, cache_dir)
+        cache_bytes = _resolve_max_cache_size(self.streaming_cache_size, self.cache_dir)
         if cache_bytes < (split_bytes := streaming_bytes(input_dir)):
             logger.warning(
                 f"Weighted sampling from the remote {input_dir} ({_human_readable_bytes(split_bytes)}) with a cache of "
-                f"{_human_readable_bytes(cache_bytes)} in {cache_dir}: nearly every item downloads a chunk. Copy the "
+                f"{_human_readable_bytes(cache_bytes)} in {self.cache_dir}: nearly every item downloads a chunk. Copy the "
                 "stream to a local disk with point_frustums.utils.stream_sync, or set streaming_cache_size above the "
                 "size of the split and streaming_cache_dir to a disk that holds it."
             )
+
+    @property
+    def cache_dir(self) -> str:
+        return self.streaming_cache_dir or get_default_cache_dir()
+
+    def chunks_to_copy(self, split: str) -> Optional[dict[str, dict]]:
+        """The catalog entries of a split of a bucket that is read from a local copy: with weighted sampling, if the
+        cache may hold them. None: it is read as it is."""
+        if self.sampling is None or not storage.is_remote(self.streaming_data_root):
+            return None
+        entries = catalog.read_selection(self.streaming_data_root, split, self.selection.get(split))
+        budget = _resolve_max_cache_size(self.streaming_cache_size, self.cache_dir)
+        return entries if entries and sum(e["bytes"] for e in entries.values()) <= budget else None
 
     def split_view(self, split: str) -> SplitView:
         """What a streamed split is read from: the split, or the view of its selection (point_frustums.dataloaders.
         sampling.split_view, written once per data module)."""
         key = (self.streaming_data_root, split, repr(self.selection.get(split)))
         if key not in self._views:
-            cache_dir = self.streaming_cache_dir or get_default_cache_dir()
-            self._views[key] = split_view(self.streaming_data_root, split, self.selection.get(split), cache_dir)
+            stream, selection = self.streaming_data_root, self.selection.get(split)
+            entries = self.chunks_to_copy(split)
+            if entries and (copy := copied(stream, self.cache_dir, split, entries)):
+                # By name: the copy may hold chunks that other trainings selected
+                stream, selection = copy, {"chunks": list(entries)}
+            self._views[key] = split_view(stream, split, selection, self.cache_dir)
         return self._views[key]
 
     def selected_chunks(self) -> dict[str, dict[str, list[list[str]]]]:
