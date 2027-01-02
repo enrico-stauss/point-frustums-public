@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: Spherical FPN neck with circular azimuth padding, and the per-level detection head
-verified: 2026-12-25 @ tfe-multiquery
+verified: 2027-01-02 @ fpn-expansion
 entity: point_frustums/models/necks/spherical_coos_fpn.py
 ---
 

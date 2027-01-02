@@ -128,8 +128,6 @@ class BottleneckRangeImage(Bottleneck):
     Modifies the standard Bottleneck block to use range image padding with the 3x3 convolution
     """
 
-    expansion = 4
-
     def __init__(
         self,
         inplanes: int,
@@ -152,8 +150,6 @@ class BottleneckRangeImage(Bottleneck):
         :param expansion: Channel expansion factor for the 1x1 output projection (conv3/bn3)
         :param kwargs:
         """
-        if not isinstance(expansion, int) or isinstance(expansion, bool) or expansion < 1:
-            raise ValueError(f"expansion must be a positive integer, got {expansion}.")
         # Must be set before super().__init__(), which sizes conv3/bn3 using self.expansion
         self.expansion = expansion
         super().__init__(
@@ -231,12 +227,13 @@ class FPN(nn.Module):
             self.depth_up = None
             self.depth_post = None
 
-    def _get_first_block(self, n_channels_in, n_channels, n_channels_out, stride, expansion: int = 4):
+    def _get_first_block(self, n_channels_in, n_channels, stride, expansion: int):
         """
         The first block of each layer optionally performs downsampling.
         - If the layer is configured with a stride > 1
         - Or if the number of input channels is not equal to the number of output channels (expanded working planes)
         """
+        n_channels_out = n_channels * expansion
         downsample = None
         if stride != 1 or n_channels_in != n_channels_out:
             downsample = nn.Sequential(
@@ -285,9 +282,7 @@ class FPN(nn.Module):
             up[name] = nn.Sequential()
             up[name].append(nn.Dropout2d(self.dropout))
             up[name].append(self.norm_layer(num_channels=n_channels_in))
-            up[name].append(
-                self._get_first_block(n_channels_in, layer.n_channels, n_channels_out, layer.stride, layer.expansion)
-            )
+            up[name].append(self._get_first_block(n_channels_in, layer.n_channels, layer.stride, layer.expansion))
             # Step 2: Add the remaining blocks (no stride/downsampling)
             for _ in range(1, layer.n_blocks):
                 up[name].append(nn.Dropout2d(self.dropout))

@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from point_frustums.config_dataclasses.fpn import ConfigFPNExtraLayer, ConfigFPNLayer
-from point_frustums.models.necks.spherical_coos_fpn import FPN, BottleneckRangeImage, downsample_radial_map
+from point_frustums.models.necks.spherical_coos_fpn import FPN, downsample_radial_map
 
 
 def test_fpn_per_layer_expansion_sizes_and_gradients():
@@ -86,11 +86,9 @@ def test_fpn_expansion_changes_parameter_count_and_defaults_to_four():
 
 
 def test_fpn_expansion_rejects_invalid_values():
-    """Ensure that invalid expansion factors raise ValueError on both ConfigFPNLayer and BottleneckRangeImage."""
+    """Ensure that invalid expansion factors raise ValueError on ConfigFPNLayer."""
     for bad in (0, -2, True, 1.5):
         with pytest.raises(ValueError, match="expansion"):
             ConfigFPNLayer(
                 n_blocks=1, n_channels=8, downsampling_horizontal=False, downsampling_vertical=False, expansion=bad
             )
-        with pytest.raises(ValueError, match="expansion"):
-            BottleneckRangeImage(inplanes=8, planes=8, expansion=bad)
