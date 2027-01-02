@@ -130,6 +130,18 @@ enum Command {
         #[arg(long)]
         api: String,
     },
+    /// Plugins that start and stop hosts' machines at a provider: install, update, list, check, remove. Only on the
+    /// server's machine; a running server takes a change at once
+    Plugin {
+        /// The server's state directory (default: as for `serve`)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// The interpreter that `{python}` stands for; give it if the server was started with one
+        #[arg(long)]
+        python: Option<PathBuf>,
+        #[command(subcommand)]
+        command: cli::PluginCommand,
+    },
     /// Print how a project logs data of any kind and shows it with a custom view, as a skill for a coding agent:
     /// expmgr view-spec > .claude/skills/expmgr-view/SKILL.md
     ViewSpec,
@@ -227,6 +239,16 @@ async fn run() -> Result<()> {
             serve(settings, &bind, !no_import && !read_only).await
         }
         Command::Init { .. } | Command::R2Credentials { .. } | Command::ViewSpec => unreachable!("handled above"),
+        Command::Plugin { state, python, command } => {
+            let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
+            if let Some(p) = state {
+                settings.state = expmgr::files::canonicalize(&p).with_context(|| format!("no state directory {}", p.display()))?;
+            }
+            if let Some(p) = python {
+                settings.python = p;
+            }
+            command.run(&settings).await
+        }
         Command::Login { server, code } => cli::login::login(&server, code),
         Command::Logout { server } => cli::login::logout(&server),
         Command::Open => {

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::db::{Db, now};
+use crate::plugins::Fields;
 use crate::ssh::Transport;
 
 #[derive(Debug, Serialize)]
@@ -33,11 +34,14 @@ pub struct Host {
     pub slots: i64,
     /// Whether it takes new trainings (a hold of this host only; its running ones go on)
     pub enabled: bool,
-    /// `ssh`, or `colab`: a Colab runtime, started and stopped through the Colab CLI
+    /// `ssh`, `colab` (a Colab runtime, started and stopped through the Colab CLI) or `plugin`
     pub kind: Kind,
     /// A colab host's session (`colab new -s`) and GPU (`--gpu`)
     pub colab_session: Option<String>,
     pub colab_gpu: Option<String>,
+    /// The plugin that starts and stops a plugin host's machine, and its values for the plugin's fields
+    pub provider: Option<String>,
+    pub provider_fields: Fields,
     #[serde(flatten)]
     pub data: DataAccess,
 }
@@ -48,6 +52,18 @@ pub enum Kind {
     #[default]
     Ssh,
     Colab,
+    /// A machine that a plugin (`provider`) starts and stops
+    Plugin,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Colab => "colab",
+            Self::Plugin => "plugin",
+        }
+    }
 }
 
 /// How a host's trainings read their data: where the stream's chunks are cached
@@ -82,7 +98,7 @@ pub fn validate_colab(kind: Kind, session: Option<&str>, gpu: Option<&str>) -> R
             ensure!(is_name(session), "colab session {session:?}: use letters, digits, '.', '_', '-'");
             ensure!(gpu.is_none_or(is_name), "colab GPU {gpu:?}: give the Colab CLI's name, e.g. T4, L4, A100");
         }
-        Kind::Ssh => ensure!(session.is_none() && gpu.is_none(), "a session and a GPU are for colab hosts (`--kind colab`)"),
+        Kind::Ssh | Kind::Plugin => ensure!(session.is_none() && gpu.is_none(), "a session and a GPU are for colab hosts (`--kind colab`)"),
     }
     Ok(())
 }
@@ -105,6 +121,8 @@ impl Host {
             kind: Kind::Ssh,
             colab_session: None,
             colab_gpu: None,
+            provider: None,
+            provider_fields: Fields::new(),
             data: DataAccess::default(),
         }
     }
@@ -205,6 +223,11 @@ pub struct HostChange {
     /// ... and its GPU. Omitted: keep; null: clear (Colab's default runtime)
     #[serde(default, deserialize_with = "present")]
     pub colab_gpu: Option<Option<String>>,
+    /// Makes an ssh host one of this plugin
+    pub provider: Option<String>,
+    /// Merged into the host's values; null or "" removes one
+    #[serde(default)]
+    pub provider_fields: BTreeMap<String, Option<String>>,
     /// The cost keys (`Costs`) and data keys (`DataAccess`) it names
     #[serde(flatten)]
     pub costs: Map<String, Value>,
@@ -224,7 +247,8 @@ pub fn validate_slots(alias: &str, slots: Option<i64>) -> Result<()> {
 }
 
 const COLUMNS: &str = "alias, workdir, gpus, cuda_arch, last_seen, last_status, build_env, bwlimit_kbps, idle_shutdown_min, \
-                       idle_poll_hours, shutdown_cmd, slots, enabled, kind, colab_session, colab_gpu, stream_cache";
+                       idle_poll_hours, shutdown_cmd, slots, enabled, kind, colab_session, colab_gpu, stream_cache, provider, \
+                       provider_fields";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     let status: Option<String> = r.get(5)?;
@@ -244,10 +268,16 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         },
         slots: r.get(11)?,
         enabled: r.get(12)?,
-        kind: if r.get::<_, String>(13)? == "colab" { Kind::Colab } else { Kind::Ssh },
+        kind: match r.get::<_, String>(13)?.as_str() {
+            "colab" => Kind::Colab,
+            "plugin" => Kind::Plugin,
+            _ => Kind::Ssh,
+        },
         colab_session: r.get(14)?,
         colab_gpu: r.get(15)?,
         data: DataAccess { stream_cache: r.get(16)? },
+        provider: r.get(17)?,
+        provider_fields: r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -284,8 +314,20 @@ impl Db {
         if let Some(h) = taken {
             bail!("the colab session {} is host {}'s: a stop of one would end the other's trainings; give another name", session.unwrap_or_default(), h.alias);
         }
-        let kind = if kind == Kind::Colab { "colab" } else { "ssh" };
-        self.conn.execute("UPDATE hosts SET kind = ?2, colab_session = ?3, colab_gpu = ?4 WHERE alias = ?1", params![alias, kind, session, gpu])?;
+        self.conn.execute("UPDATE hosts SET kind = ?2, colab_session = ?3, colab_gpu = ?4 WHERE alias = ?1", params![alias, kind.as_str(), session, gpu])?;
+        Ok(())
+    }
+
+    /// Make a host one of a plugin, with its values for the plugin's fields (checked by the caller)
+    pub fn set_provider(&self, alias: &str, provider: &str, fields: &Fields) -> Result<()> {
+        let taken = self.hosts()?.into_iter().find(|h| h.alias != alias && h.provider.as_deref() == Some(provider) && &h.provider_fields == fields);
+        if let Some(h) = taken {
+            bail!("host {} is the same machine of {provider}: a stop of one would end the other's trainings", h.alias);
+        }
+        self.conn.execute(
+            "UPDATE hosts SET kind = ?2, provider = ?3, provider_fields = ?4 WHERE alias = ?1",
+            params![alias, Kind::Plugin.as_str(), provider, serde_json::to_string(fields)?],
+        )?;
         Ok(())
     }
 

@@ -32,7 +32,8 @@ impl App {
             None => None,
         };
         self.wait_until_ready(&e.name, x, recovering).await?;
-        let spec = self.launch_spec(x, e, worktree, &run_dir, commit, resume.as_deref(), build)?;
+        let mut spec = self.launch_spec(x, e, worktree, &run_dir, commit, resume.as_deref(), build)?;
+        spec.recovers = recovering;
         x.prepare(&spec, &build_log(&run_dir)).await?;
         Ok(spec)
     }

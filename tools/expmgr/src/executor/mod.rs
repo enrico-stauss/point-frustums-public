@@ -63,6 +63,8 @@ pub struct LaunchSpec {
     pub build: Option<BuildSpec>,
     /// The checkpoint a resume starts from, in the server's run directory: a host that lacks it gets this copy
     pub resume: Option<PathBuf>,
+    /// A recovery: the host gets this copy also in place of a file of its name, which the machine may have left half written
+    pub recovers: bool,
     /// The config keys of the data stream (the adapter's): its root, for credentials scoped to it, and its cache
     pub stream: Option<crate::adapter::StreamKeys>,
 }
@@ -86,6 +88,8 @@ pub struct Waiting {
     pub reason: String,
     /// Its machine is not running, and `start_runtime` would start it
     pub startable: bool,
+    /// It was waited for long enough: the training fails with the reason
+    pub failed: bool,
 }
 
 /// The project's compiled extension (`[build]` of the manifest) at the launch's commit

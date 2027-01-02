@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use common::{FAKE_SECURITY, Harness, cloudflare, harness_tuned, script, sh, wait_until};
+use common::{FAKE_SECURITY, Harness, cloudflare, harness_tuned, host_python, script, sh, wait_until};
 use serde_json::{Value, json};
 
 const FAKE: &str = include_str!("data/fake_training.py");
@@ -94,24 +94,6 @@ impl Setup {
     fn run_on_host(&self, name: &str) -> PathBuf {
         self.workdir.join(format!("experiments/{name}/run"))
     }
-}
-
-/// The host's `python3` (and the fakes' interpreter) is the test's Python, as in tests/ssh_host.rs
-fn host_python() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let python = std::env::var("EXPMGR_TEST_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| expmgr::settings::main_checkout(&manifest).unwrap().join(expmgr::manifest::VENV_PYTHON));
-        let bin = std::env::temp_dir().join(format!("expmgr-colab-tests-{}", std::process::id()));
-        std::fs::create_dir_all(&bin).unwrap();
-        let _ = std::fs::remove_file(bin.join("python3"));
-        std::os::unix::fs::symlink(&python, bin.join("python3")).unwrap();
-        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-        // SAFETY: before the test starts a process; std's own reads of the environment (Command) take its lock
-        unsafe { std::env::set_var("PATH", path) };
-    });
 }
 
 fn setup(steps: u32, every: u32) -> Setup {

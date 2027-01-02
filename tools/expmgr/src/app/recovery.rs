@@ -4,9 +4,12 @@
 
 use super::*;
 use crate::executor::Executor;
+use crate::plugins::{Code, code_of};
 
 /// How often a recovery tries to start its executor's machine before the run fails
 const START_ATTEMPTS: u32 = 3;
+/// The longest pause between two tries while the provider has no machine free
+const CAPACITY_PAUSE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Drop a pending resume from the options: the checkpoint to resume from and a pending recovery; `fresh` (a run from
 /// the beginning) also the recoveries used. True if one was pending
@@ -37,13 +40,14 @@ pub(super) enum Recovery {
 }
 
 /// The recovery a lost run gets under its restart policy `restart-from-checkpoint`, at most `MAX_RECOVERIES` times
+/// without progress in between (`made_progress`)
 pub(super) fn recovery_of(options: &Value) -> Recovery {
     if RestartPolicy::of(options).unwrap_or_default() != RestartPolicy::RestartFromCheckpoint {
         return Recovery::None;
     }
     let used = options.get("recoveries").and_then(Value::as_u64).unwrap_or(0);
     if used >= super::runs::MAX_RECOVERIES {
-        return Recovery::Exhausted(format!("interrupted again after {used} recoveries (restart_policy): resume it by hand"));
+        return Recovery::Exhausted(format!("interrupted again after {used} recoveries without a new checkpoint (restart_policy): resume it by hand"));
     }
     let mut options = options.clone();
     options["recover"] = json!(true);
@@ -61,6 +65,7 @@ impl App {
         let tick = self.settings.tick.max(std::time::Duration::from_secs(1)) * 5;
         let (mut said, mut attempts, mut next_start) = (None, 0, std::time::Instant::now());
         while let Some(w) = x.waiting().await {
+            ensure!(!w.failed, w.reason);
             let why = w.reason;
             {
                 let db = self.db();
@@ -76,7 +81,16 @@ impl App {
                 tracing::warn!("{name}: starting the machine of {} to recover (restart_policy restart-from-checkpoint)", x.id());
                 match x.start_runtime().await {
                     Ok(_) => continue,
-                    Err(err) if attempts >= START_ATTEMPTS => {
+                    // Nothing is billed while it waits, and a place may come free in hours: no limit
+                    Err(err) if code_of(&err) == Some(Code::Capacity) => {
+                        let pause = (tick * 2u32.pow((attempts - 1).min(8))).min(CAPACITY_PAUSE);
+                        let note = format!("no machine free for {} (again in {} s): {err:#}", x.id(), pause.as_secs());
+                        tracing::warn!("{name}: {note}");
+                        self.db().update(name, &[("error", s(note.clone()))])?;
+                        said = Some(note);
+                        next_start = std::time::Instant::now() + pause;
+                    }
+                    Err(err) if attempts >= START_ATTEMPTS || code_of(&err).is_some_and(Code::needs_the_user) => {
                         return Err(err.context(format!("starting the machine of {} to recover ({attempts} attempts)", x.id())));
                     }
                     Err(err) => {
@@ -103,6 +117,26 @@ impl App {
         self.forget_checkpoints(name);
         self.wake.notify_one();
         tracing::warn!("{name}: lost; recovering from its newest checkpoint (restart_policy, recovery {n})");
+    }
+
+    /// An entry of the run came here. A complete checkpoint written since it started is progress: the recoveries are
+    /// counted anew, so that a long run on machines that go away now and then is not given up. Event files are none
+    pub(super) async fn made_progress(&self, name: &str, rel: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.options.get("recoveries").is_none() {
+            return Ok(());
+        }
+        let here = self.local_entries(&e, &self.adapter_of(&e)?.checkpoints).await;
+        let written = here.iter().find(|c| c.rel == rel && c.complete).map(|c| c.mtime);
+        let db = self.db();
+        // Read again: it may have ended, or been started over, meanwhile
+        let Some(e) = db.get(name)?.filter(|e| e.options.get("recoveries").is_some()) else { return Ok(()) };
+        if !matches!((written, e.started), (Some(written), Some(started)) if written > started) {
+            return Ok(());
+        }
+        let mut options = e.options;
+        options.as_object_mut().context("options")?.remove("recoveries");
+        db.update(name, &[("options", options.to_string().into())])
     }
 
     /// The checkpoint a recovery resumes from: the newest complete one pulled into the run directory here (prepare
@@ -140,5 +174,41 @@ mod tests {
         assert_eq!((o["recover"].clone(), o["recoveries"].clone()), (json!(true), json!(1)));
         let used = json!({"restart_policy": "restart-from-checkpoint", "recoveries": super::super::runs::MAX_RECOVERIES});
         assert!(matches!(recovery_of(&used), Recovery::Exhausted(_)));
+    }
+
+    /// Only a complete checkpoint written since the start counts the recoveries anew: no event file, none from before. Of
+    /// a directory its files count, not the directory's own time
+    #[tokio::test]
+    async fn what_counts_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "[train]\nbase_config = \"c.yaml\"\n[adapter]\nkind = \"argv\"\ntrain = [\"true\"]\n\
+                    [adapter.checkpoints]\npattern = \"step=*\"\ndirectory = true\nstep_after = \"step=\"\nnewest = \"step\"\n";
+        std::fs::write(dir.path().join("expmgr.toml"), toml).unwrap();
+        let mut s = Settings::new(dir.path()).unwrap();
+        s.caffeinate = false;
+        let app = App::new(s).unwrap();
+        let run = dir.path().join("run");
+        let started = now() - 1000.0;
+        let options = json!({"restart_policy": "restart-from-checkpoint", "recoveries": 2});
+        app.db().insert_managed("g/a", "c.yaml", "", None, "main", "exp/g/a", "/w", &run.display().to_string(), &options).unwrap();
+        app.db().update("g/a", &[("started", started.into())]).unwrap();
+        let write = |rel: &str, at: f64| {
+            let path = run.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(at);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        };
+        let left = async |rel: &str| {
+            app.made_progress("g/a", rel).await.unwrap();
+            app.get("g/a").unwrap().options.get("recoveries").cloned()
+        };
+        write("events.out.tfevents.1", started + 500.0);
+        assert_eq!(left("events.out.tfevents.1").await, Some(json!(2)), "an event file");
+        // Its directory is made now, after the start
+        write("checkpoints/step=1/shard-0", started - 500.0);
+        assert_eq!(left("checkpoints/step=1").await, Some(json!(2)), "from before the start");
+        write("checkpoints/step=2/shard-0", started + 500.0);
+        assert_eq!(left("checkpoints/step=2").await, None);
     }
 }

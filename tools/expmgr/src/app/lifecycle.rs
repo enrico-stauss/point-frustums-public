@@ -293,6 +293,7 @@ impl App {
             uv_groups: self.manifest().train.uv_groups.clone(),
             build,
             resume: resume.map(Path::to_path_buf),
+            recovers: false,
             stream: adapter.stream,
         })
     }

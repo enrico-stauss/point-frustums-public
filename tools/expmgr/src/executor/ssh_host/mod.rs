@@ -33,10 +33,12 @@ use crate::hosts::Host;
 use crate::ssh::Transport;
 
 mod backoff;
+mod boot;
 pub mod colab;
 mod continuity;
 mod credentials;
 pub mod machine;
+pub mod provided;
 mod prepare;
 
 /// How long a call of the agent may take
@@ -115,6 +117,10 @@ struct Watch {
     minted: HashMap<String, String>,
     /// When the renewal of a scope (its key) failed last
     renew_failed: HashMap<String, f64>,
+    /// The start of its machine (`Machine::start_id`) after which ssh has answered
+    answered_start: Option<String>,
+    /// The start after which it has not yet, and since when that is waited for
+    silent: Option<(String, f64)>,
 }
 
 pub struct SshHost {
@@ -154,7 +160,7 @@ pub struct SshHost {
 pub fn transport_for(alias: &str, s: &crate::settings::Settings) -> Transport {
     match &s.hosts_local_root {
         Some(root) => Transport::Local { root: root.clone() },
-        None => Transport::Ssh { alias: alias.to_string() },
+        None => Transport::Ssh(crate::ssh::Target::new(&s.state, alias)),
     }
 }
 
@@ -468,8 +474,14 @@ impl Executor for SshHost {
     /// A host waits for its machine (one that is off is never connected to)
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async move {
-            let (reason, startable) = self.machine.as_ref()?.waiting(&self.alias).await?;
-            Some(Waiting { reason, startable })
+            let machine = self.machine.as_ref()?;
+            match machine.waiting(&self.alias).await {
+                Some((reason, startable)) => {
+                    self.watch().answered_start = None;
+                    Some(Waiting { reason, startable, failed: false })
+                }
+                None => self.waiting_for_ssh(machine).await,
+            }
         })
     }
 
