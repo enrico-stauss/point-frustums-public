@@ -542,8 +542,9 @@ fn a_submission_cut_short_by_a_restart_leaves_nothing_for_good() {
     let upload = rt.block_on(async {
         assert!(post_bundle(&h, "a", &head, bundle.clone()).await.0.is_success());
         wait_until("the ref is stored", async || gate.join("reached").exists()).await;
+        // Larger than what the server reads before it answers (`whole_if_small`): such an upload goes into its file as it comes
         let mut half = TcpStream::connect(listen(&h).await.strip_prefix("http://").unwrap()).await.unwrap();
-        let request = format!("POST /api/submissions?commit={head}&request={{}} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 9999\r\n\r\nhalf", h.token);
+        let request = format!("POST /api/submissions?commit={head}&request={{}} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 99999\r\n\r\nhalf", h.token);
         half.write_all(request.replace("{}", "%7B%22name%22:%22b%22%7D").as_bytes()).await.unwrap();
         wait_until("the upload has begun", async || std::fs::read_dir(&uploads).is_ok_and(|mut d| d.next().is_some())).await;
         half
