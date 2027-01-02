@@ -1,5 +1,6 @@
 """
-Exact attention within segments of a packed sequence (block-diagonal attention), e.g. the points within a frustum.
+Exact attention within segments of a packed sequence (block-diagonal attention), e.g. the points within a frustum, or
+from the points of each segment to a list of runs (ranges of points), e.g. a frustum and its neighbors on the grid.
 
 Equivalent to the xFormers memory_efficient_attention with a BlockDiagonalMask or flash attention "varlen", but
 available on CPU, CUDA and MPS from one shared implementation (csrc/segment_attention/segment_attention_utils.h). The
@@ -8,49 +9,54 @@ attention matrix is never stored, the memory is linear in the number of points r
 
 import itertools
 import math
+from collections.abc import Sequence
 
 import torch
 
 from point_frustums.ops import metal
 
+# The (row, column) offsets of a cell and the 8 around it
+NEIGHBORS_3X3 = tuple(itertools.product((-1, 0, 1), repeat=2))
 
-def _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed):
+
+def _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs):
     if any(t.device.type == "mps" for t in (q, k, v, segment_ids, cu_seqlens)):
-        return metal.segment_attention_forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed)
-    return torch.ops.point_frustums.segment_attention_forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed)
+        return metal.segment_attention_forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs)
+    return torch.ops.point_frustums.segment_attention_forward(
+        q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs
+    )
 
 
-def _backward(grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed):
+def _backward(grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed, runs):
     if any(t.device.type == "mps" for t in (grad_out, q, k, v, out, lse, segment_ids, cu_seqlens)):
         return metal.segment_attention_backward(
-            grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed
+            grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed, runs
         )
     return torch.ops.point_frustums.segment_attention_backward(
-        grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed
+        grad_out, q, k, v, out, lse, segment_ids, cu_seqlens, scale, dropout_p, seed, runs
     )
 
 
 class SegmentAttentionFunction(torch.autograd.Function):  # pylint: disable=abstract-method
     @staticmethod
-    def forward(ctx, q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed):  # pylint: disable=arguments-differ
-        out, lse = _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed)
-        ctx.save_for_backward(q, k, v, out, lse, segment_ids, cu_seqlens)
+    def forward(ctx, q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs=None):  # pylint: disable=arguments-differ
+        out, lse = _forward(q, k, v, segment_ids, cu_seqlens, scale, dropout_p, seed, runs)
+        ctx.save_for_backward(q, k, v, out, lse, segment_ids, cu_seqlens, runs)
         ctx.hyper = (scale, dropout_p, seed)
         return out
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):  # pylint: disable=arguments-differ
-        if not any(ctx.needs_input_grad[:3]):
-            return None, None, None, None, None, None, None, None
-        q, k, v, out, lse, segment_ids, cu_seqlens = ctx.saved_tensors
+        q, k, v, out, lse, segment_ids, cu_seqlens, runs = ctx.saved_tensors
         grad_q, grad_k, grad_v = _backward(
-            grad_out.contiguous(), q, k, v, out, lse, segment_ids, cu_seqlens, *ctx.hyper
+            grad_out.contiguous(), q, k, v, out, lse, segment_ids, cu_seqlens, *ctx.hyper, runs
         )
         return (
             grad_q if ctx.needs_input_grad[0] else None,
             grad_k if ctx.needs_input_grad[1] else None,
             grad_v if ctx.needs_input_grad[2] else None,
+            None,
             None,
             None,
             None,
@@ -64,6 +70,73 @@ def segment_ids_from_cu_seqlens(cu_seqlens: torch.Tensor, n_points: int | None =
     return torch.repeat_interleave(torch.arange(len(counts), device=cu_seqlens.device), counts, output_size=n_points)
 
 
+def check_grid_offsets(offsets: Sequence[tuple[int, int]], n_columns: int) -> None:
+    """
+    Refuse the (row, column) offsets of the neighbors on a grid that is closed along the columns if they would give an
+    invalid table of runs: the backward pass needs a symmetric relation that names every cell once.
+    """
+    offsets = [(row, column) for row, column in offsets]  # A config may give lists
+    if (0, 0) not in offsets:
+        raise ValueError(f"The offsets of the neighbors need the cell itself, (0, 0), got {offsets}.")
+    if missing := [(-row, -column) for row, column in offsets if (-row, -column) not in offsets]:
+        raise ValueError(f"The offsets of the neighbors must be symmetric: add {missing}.")
+    if len({*offsets}) < len(offsets):
+        raise ValueError(f"The offsets of the neighbors must differ, got {offsets}.")
+    for d_row in {row for row, _ in offsets}:
+        columns = [column for row, column in offsets if row == d_row]
+        span = max(columns) - min(columns) + 1
+        if span > n_columns:
+            raise ValueError(
+                f"The neighbors in a row span {span} columns, but the closed grid has only {n_columns}: a cell could "
+                f"appear twice."
+            )
+
+
+def grid_neighbor_runs(
+    i_unique: torch.Tensor,
+    counts: torch.Tensor,
+    n_columns: int,
+    n_rows: int,
+    offsets: Sequence[tuple[int, int]] = NEIGHBORS_3X3,
+) -> torch.Tensor:
+    """
+    The runs for the attention from each nonempty cell of a grid to the points of the cells around it. The grid is
+    closed along the columns (the last one neighbors the first one, as in azimuth), and ends at the first and last row.
+    The points are sorted by cell in row-major order, so adjacent cells of a row are one run, or two across the seam.
+    :param i_unique: The indices of the nonempty cells, column + row * n_columns, ascending [S]
+    :param counts: The number of points of each nonempty cell [S]
+    :param n_columns:
+    :param n_rows:
+    :param offsets: The (row, column) offsets of the cells to attend to, see check_grid_offsets
+    :return: The ranges [begin, end) of points, empty ones where there is no neighbor [S, R, 2]. R counts two per
+        interval of adjacent columns and one per single column: 6 for 3x3 cells, 2 for any window within the row
+    """
+    check_grid_offsets(offsets, n_columns)
+    cell_counts = counts.new_zeros(n_rows * n_columns).index_add(0, i_unique, counts)
+    # The start of each cell among the points; the end is the start of the next one
+    start = torch.nn.functional.pad(torch.cumsum(cell_counts, dim=0), (1, 0))
+    row, column = torch.div(i_unique, n_columns, rounding_mode="floor"), torch.remainder(i_unique, n_columns)
+    runs = []
+
+    def add_run(first_cell, last_cell, valid):
+        begin = start[first_cell]
+        runs.append(torch.stack((begin, torch.where(valid, start[last_cell + 1], begin)), dim=1))
+
+    for d_row, d_columns in itertools.groupby(sorted(offsets), key=lambda offset: offset[0]):
+        exists = (row + d_row >= 0) & (row + d_row < n_rows)
+        row_start = (row + d_row).clamp(0, n_rows - 1) * n_columns
+        # Adjacent columns have the same difference to their position in the sorted list
+        for _, interval in itertools.groupby(enumerate(d_columns), key=lambda item: item[1][1] - item[0]):
+            interval = [d_column for _, (_, d_column) in interval]
+            first = torch.remainder(column + interval[0], n_columns)
+            last = torch.remainder(column + interval[-1], n_columns)
+            across_seam = first > last
+            add_run(row_start + first, row_start + torch.where(across_seam, n_columns - 1, last), exists)
+            if len(interval) > 1:
+                add_run(row_start, row_start + last, exists & across_seam)
+    return torch.stack(runs, dim=1)
+
+
 def segment_attention(  # pylint: disable=too-many-arguments
     q: torch.Tensor,
     k: torch.Tensor,
@@ -73,9 +146,10 @@ def segment_attention(  # pylint: disable=too-many-arguments
     scale: float | None = None,
     dropout_p: float = 0.0,
     generator: torch.Generator | None = None,
+    runs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Every point attends to all points of its segment.
+    Every point attends to all points of its segment, or with runs to all points of the runs of its segment.
     :param q: [N, H, D], sorted by segment
     :param k: [N, H, D]
     :param v: [N, H, D]
@@ -84,6 +158,11 @@ def segment_attention(  # pylint: disable=too-many-arguments
     :param scale: Defaults to 1 / sqrt(D)
     :param dropout_p: Dropout on the attention probabilities
     :param generator: Used to draw the seed of the dropout mask
+    :param runs: The ranges [begin, end) of points that the points of each segment attend to [S, R, 2], e.g. from
+        grid_neighbor_runs. The runs of a segment must not overlap, and the relation must be symmetric (if a segment
+        attends to another one, then also the other way round), else the gradients are wrong. This is not checked here, as
+        it would cost time in every layer: test a new source of runs with assert_valid_runs of
+        test/ops/test_segment_attention.py.
     :return: [N, H, D]
     """
     if scale is None:
@@ -98,7 +177,9 @@ def segment_attention(  # pylint: disable=too-many-arguments
         seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator, device=gen_device).item())
     dtype = q.dtype
     q, k, v = (x.float().contiguous() for x in (q, k, v))
-    out = SegmentAttentionFunction.apply(q, k, v, segment_ids, cu_seqlens, float(scale), float(dropout_p), seed)
+    if runs is not None:
+        runs = runs.to(device=q.device, dtype=torch.int64).contiguous()
+    out = SegmentAttentionFunction.apply(q, k, v, segment_ids, cu_seqlens, float(scale), float(dropout_p), seed, runs)
     return out.to(dtype)
 
 

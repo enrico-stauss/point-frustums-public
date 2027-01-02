@@ -87,8 +87,14 @@ TORCH_LIBRARY(point_frustums, m) {
   m.def("iou_box3d", &IoUBox3D);
   m.def("iou_box3d_pairwise", &IoUBox3DPairwise);
   m.def("nms", &NMS);
-  m.def("segment_attention_forward", &SegmentAttentionForward);
-  m.def("segment_attention_backward", &SegmentAttentionBackward);
+  // With a schema, as an inferred one cannot give a default to runs
+  m.def("segment_attention_forward(Tensor q, Tensor k, Tensor v, Tensor segment_ids, Tensor cu_seqlens, float scale, "
+        "float dropout_p, int seed, Tensor? runs=None) -> (Tensor, Tensor)",
+        &SegmentAttentionForward);
+  m.def("segment_attention_backward(Tensor grad_out, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, "
+        "Tensor segment_ids, Tensor cu_seqlens, float scale, float dropout_p, int seed, Tensor? runs=None) "
+        "-> (Tensor, Tensor, Tensor)",
+        &SegmentAttentionBackward);
   m.def("sinkhorn_unbalanced_ti", &SinkhornUnbalancedTI);
 }
 } // namespace point_frustums

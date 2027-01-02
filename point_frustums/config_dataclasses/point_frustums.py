@@ -224,7 +224,15 @@ class ConfigTransformerFrustumEncoder:
     n_channels_embedding: int
     n_channels_projection: int
     n_heads: int = 1
-    n_encoders: int = 1
+    # One (rows, cols) attention window per encoder block on the polar x azimuthal grid, each entry odd positive
+    # integers centered on the frustum: [[1, 1], [1, 1], [1, 1]] for 3 own-frustum blocks, [[1, 1], [1, 3], [1, 5]] for
+    # expanding horizontal neighbor windows. All blocks share one rope: with any window larger than (1, 1), the axes of
+    # rope must mean the same in every frustum (input channels only: "azimuthal", "polar", "radial", "timestamp"), so
+    # (1, 1) blocks cannot mix frustum-relative "longitudinal"/"lateral" axes (earlier runs like
+    # gallium/tfe-neighbors-h3x2 used separate rope_neighbors and cannot be reproduced identically). Azimuthal
+    # wavelengths must divide the full circle (2 pi / n); for a window of width 2k + 1 along an angle, the longest
+    # wavelength must span at least 2 (k + 1) frustums
+    attention_windows: list[tuple[int, int]] = field(default_factory=lambda: [(1, 1)])
     # Optional upper bound of the points per frustum that enter the encoder (the attention is exact for all points
     # otherwise; its compute grows quadratically with the points per frustum, its memory only linearly)
     max_points_per_frustum: int | None = None
