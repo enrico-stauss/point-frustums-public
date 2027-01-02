@@ -244,10 +244,12 @@ class ConfigTransformerFrustumEncoder:
     # The frustums that the points attend to, as (row, column) offsets on the grid: the own one, (0, 0), and with each
     # offset its opposite, e.g. [[0, -1], [0, 0], [0, 1]] for the neighbors in azimuth. Either one stencil shared by all
     # encoder blocks, a per-block list of length n_encoders (with None or [[0, 0]] for the own frustum only), or None
-    # for the own frustum everywhere. With any neighbor block, the axes of rope must mean the same in every frustum,
-    # hence input channels only ("azimuthal", "polar", "radial", "timestamp"), and the azimuthal wavelengths must divide
-    # the full circle (2 pi / n). A wavelength of one frustum tells the position within a frustum, but not in which one:
-    # for neighbors up to k frustums away along an angle, its longest wavelength must span at least 2 (k + 1) frustums
+    # for the own frustum everywhere. All blocks share one rope: with any neighbor block, the axes of rope must mean the
+    # same in every frustum (input channels only: "azimuthal", "polar", "radial", "timestamp"), so own-frustum blocks
+    # cannot mix frustum-relative "longitudinal"/"lateral" axes (earlier runs like gallium/tfe-neighbors-h3x2 used
+    # separate rope_neighbors and cannot be reproduced identically). Azimuthal wavelengths must divide the full circle
+    # (2 pi / n); for neighbors up to k frustums away along an angle, the longest one must span at least 2 (k + 1)
+    # frustums
     neighbor_offsets: list[tuple[int, int]] | list[list[tuple[int, int]] | None] | None = None
     # Number of learnable readout queries per polar row in the cross-attention reduction (> 1 preserves multiple
     # depth surfaces per frustum; output dimension is n_queries * n_channels_projection)

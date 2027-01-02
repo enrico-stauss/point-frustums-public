@@ -78,12 +78,25 @@ def random_point_cloud(n_points=300, seed=0):
     return make_point_cloud(column, torch.randint(0, N_POL, (n_points,), generator=generator), seed)
 
 
+HORIZ_3 = [[0, -1], [0, 0], [0, 1]]
+HORIZ_5 = [[0, d] for d in range(-2, 3)]
+
+
 @pytest.mark.parametrize("neighbor", [(1, 2), (N_AZI - 1, 1), (N_AZI - 1, 3)])
 @pytest.mark.parametrize(
-    "offsets, reach", [(None, (0, 0)), (NEIGHBORS_3X3, (1, 1)), ([[0, d] for d in range(-2, 3)], (0, 2))]
+    "offsets, n_encoders, total_reach",
+    [
+        (None, 2, (0, 0)),
+        (NEIGHBORS_3X3, 2, (2, 2)),
+        (HORIZ_5, 2, (0, 4)),
+        ([None, HORIZ_3], 2, (0, 1)),
+        ([None, HORIZ_3, HORIZ_3], 3, (0, 2)),
+        ([None, HORIZ_3, HORIZ_5], 3, (0, 3)),
+        ([[[0, 0]], NEIGHBORS_3X3], 2, (1, 1)),
+    ],
 )
-def test_every_block_attends_to_the_neighbors(neighbor, offsets, reach):
-    """Ensure that a point changes the features of the frustums within the reach of all blocks, and of no others."""
+def test_every_block_attends_to_the_neighbors(neighbor, offsets, n_encoders, total_reach):
+    """Ensure that a point affects exactly the frustums within the cumulative reach of all blocks."""
     # Every frustum has two points, the last point of the cloud is the one that changes
     column, row = torch.meshgrid(torch.arange(N_AZI), torch.arange(N_POL), indexing="ij")
     cells = torch.stack((column.flatten(), row.flatten()), 1).repeat(2, 1)
@@ -92,19 +105,25 @@ def test_every_block_attends_to_the_neighbors(neighbor, offsets, reach):
     changed = pc.clone()
     changed[-1, 3] += 1.0  # The intensity, so that the point stays where it is
 
-    n_encoders = 2
     encoder = make_encoder(neighbor_offsets=offsets, n_encoders=n_encoders).double()
     difference = (encoder([pc.double()]) - encoder([changed.double()]))[0].abs().amax(0)  # [H, W]
     d_column = (torch.arange(N_AZI) - neighbor[0]).abs()
-    near_column = torch.minimum(d_column, N_AZI - d_column) <= n_encoders * reach[1]
-    near = near_column & ((torch.arange(N_POL) - neighbor[1]).abs() <= n_encoders * reach[0])[:, None]
+    near_column = torch.minimum(d_column, N_AZI - d_column) <= total_reach[1]
+    near = near_column & ((torch.arange(N_POL) - neighbor[1]).abs() <= total_reach[0])[:, None]
     assert (difference[near] > 0).all()
     assert (difference[~near] == 0).all()
 
 
-def test_rotating_the_point_cloud_rotates_the_features():
+@pytest.mark.parametrize(
+    "offsets, n_encoders",
+    [
+        (NEIGHBORS_3X3, 2),
+        ([None, HORIZ_3, HORIZ_5], 3),
+    ],
+)
+def test_rotating_the_point_cloud_rotates_the_features(offsets, n_encoders):
     """Ensure that a rotation by whole frustums only shifts the featuremap, so the seam is like any other place."""
-    encoder = make_encoder()
+    encoder = make_encoder(neighbor_offsets=offsets, n_encoders=n_encoders)
     pc = random_point_cloud()
     n_cells = 5
     rotated = pc.clone()
@@ -138,12 +157,25 @@ def test_axes_of_input_channels_need_no_x_and_y():
     assert torch.equal(encoder.rope_positions(without_xy, encoder.get_frustum_index(without_xy)), positions)
 
 
-def test_checkpointing_and_point_cap_give_the_same_gradients():
+@pytest.mark.parametrize(
+    "offsets, n_encoders",
+    [
+        (NEIGHBORS_3X3, 2),
+        ([None, HORIZ_3, HORIZ_5], 3),
+    ],
+)
+def test_checkpointing_and_point_cap_give_the_same_gradients(offsets, n_encoders):
     """Ensure that recomputing the blocks repeats them, with a point cap, dropout and an empty cloud."""
     batch = [random_point_cloud(600), random_point_cloud(0)]
     results = []
     for checkpointing in (False, True):
-        encoder = make_encoder(checkpointing=checkpointing, max_points_per_frustum=4, dropout=0.2).train()
+        encoder = make_encoder(
+            neighbor_offsets=offsets,
+            n_encoders=n_encoders,
+            checkpointing=checkpointing,
+            max_points_per_frustum=4,
+            dropout=0.2,
+        ).train()
         torch.manual_seed(1)
         features, anchors = encoder.forward_with_radial(batch)
         (features.square().sum() + anchors.sum()).backward()
@@ -153,13 +185,35 @@ def test_checkpointing_and_point_cap_give_the_same_gradients():
         assert torch.isfinite(stored).all()
 
 
+def test_each_block_gets_its_own_offsets():
+    """Ensure that each encoder block receives the runs table of its own configured stencil in order."""
+    encoder = make_encoder([None, HORIZ_3, NEIGHBORS_3X3], n_encoders=3)
+    block, seen = encoder.tfe._encoder_block, {}  # pylint: disable=protected-access
+
+    def record(*args):
+        seen[args[3]] = args[6]
+        return block(*args)
+
+    encoder.tfe._encoder_block = record  # pylint: disable=protected-access
+    encoder([random_point_cloud()])
+    assert [None if seen[i] is None else seen[i].shape[1] for i in range(3)] == [None, 2, 6]
+
+
 def test_neighbors_keep_the_parameters():
-    """Ensure that checkpoints load with and without neighbors, and that the offset (0, 0) alone is the own frustum."""
+    """Ensure that checkpoints load across stencil layouts, repeated stencils match uniform ones, and order matters."""
     pc = random_point_cloud()
     default, own, neighbors = make_encoder(None), make_encoder([[0, 0]]), make_encoder()
     neighbors.load_state_dict(default.state_dict())
     torch.testing.assert_close(own([pc]), default([pc]), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(make_encoder([None, None])([pc]), default([pc]))
+    torch.testing.assert_close(make_encoder([[[0, 0]], None])([pc]), default([pc]))
+    torch.testing.assert_close(make_encoder([HORIZ_3, HORIZ_3])([pc]), make_encoder(HORIZ_3)([pc]))
     assert not torch.allclose(default([pc]), neighbors([pc]), atol=1e-3)
+
+    local_then_nbr = make_encoder([None, HORIZ_3])
+    nbr_then_local = make_encoder([HORIZ_3, None])
+    nbr_then_local.load_state_dict(local_then_nbr.state_dict())
+    assert not torch.allclose(local_then_nbr([pc]), nbr_then_local([pc]), atol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -188,91 +242,6 @@ def test_configs_without_a_meaning_are_refused(kwargs, message):
     """Ensure that offsets or an encoding that cannot work are refused with what to change."""
     with pytest.raises((AssertionError, ValueError), match=message):
         make_encoder(**kwargs)
-
-
-@pytest.mark.parametrize("neighbor", [(1, 2), (N_AZI - 1, 1)])
-@pytest.mark.parametrize(
-    "per_block, total_reach",
-    [
-        ([None, [[0, -1], [0, 0], [0, 1]]], (0, 1)),
-        ([None, [[0, -1], [0, 0], [0, 1]], [[0, -1], [0, 0], [0, 1]]], (0, 2)),
-        ([None, [[0, -1], [0, 0], [0, 1]], [[0, d] for d in range(-2, 3)]], (0, 3)),
-        ([[[0, 0]], NEIGHBORS_3X3], (1, 1)),
-    ],
-)
-def test_per_block_neighbor_offsets_match_cumulative_reach(neighbor, per_block, total_reach):
-    """Ensure that per-block neighbor_offsets propagate changes across exactly the sum of block reaches."""
-    column, row = torch.meshgrid(torch.arange(N_AZI), torch.arange(N_POL), indexing="ij")
-    cells = torch.stack((column.flatten(), row.flatten()), 1).repeat(2, 1)
-    cells = torch.cat((cells, torch.tensor([neighbor])))
-    pc = make_point_cloud(cells[:, 0], cells[:, 1])
-    changed = pc.clone()
-    changed[-1, 3] += 1.0
-
-    encoder = make_encoder(neighbor_offsets=per_block, n_encoders=len(per_block)).double()
-    difference = (encoder([pc.double()]) - encoder([changed.double()]))[0].abs().amax(0)
-    d_column = (torch.arange(N_AZI) - neighbor[0]).abs()
-    near_column = torch.minimum(d_column, N_AZI - d_column) <= total_reach[1]
-    near = near_column & ((torch.arange(N_POL) - neighbor[1]).abs() <= total_reach[0])[:, None]
-    assert (difference[near] > 0).all()
-    assert (difference[~near] == 0).all()
-
-
-def test_per_block_order_equivalence_and_rotation():
-    """Ensure that per-block stencil order changes outputs, repeated stencils match uniform ones, and rotation is equivariant."""
-    horiz3 = [[0, -1], [0, 0], [0, 1]]
-    horiz5 = [[0, d] for d in range(-2, 3)]
-    pc = random_point_cloud()
-
-    # Equivalence with uniform configs and all-local configs
-    uniform_none = make_encoder(None, n_encoders=2)
-    per_block_none = make_encoder([None, None], n_encoders=2)
-    per_block_self = make_encoder([[[0, 0]], None], n_encoders=2)
-    torch.testing.assert_close(per_block_none([pc]), uniform_none([pc]))
-    torch.testing.assert_close(per_block_self([pc]), uniform_none([pc]))
-
-    uniform_h3 = make_encoder(horiz3, n_encoders=2)
-    per_block_h3 = make_encoder([horiz3, horiz3], n_encoders=2)
-    torch.testing.assert_close(per_block_h3([pc]), uniform_h3([pc]))
-
-    # Order matters for mixed stencils (same weights, different block order)
-    local_then_nbr = make_encoder([None, horiz3], n_encoders=2)
-    nbr_then_local = make_encoder([horiz3, None], n_encoders=2)
-    nbr_then_local.load_state_dict(local_then_nbr.state_dict())
-    assert not torch.allclose(local_then_nbr([pc]), nbr_then_local([pc]), atol=1e-4)
-
-    # Azimuthal rotation equivariance for expanding 1x1 -> 1x3 -> 1x5 across the seam
-    expanding = make_encoder([None, horiz3, horiz5], n_encoders=3)
-    n_cells = 5
-    rotated = pc.clone()
-    azimuthal = pc[:, 7] + n_cells * DELTA_AZI
-    rotated[:, 7] = torch.where(azimuthal >= math.pi, azimuthal - 2 * math.pi, azimuthal)
-    r_xy = torch.hypot(pc[:, 0], pc[:, 1])
-    rotated[:, 0], rotated[:, 1] = r_xy * torch.cos(rotated[:, 7]), r_xy * torch.sin(rotated[:, 7])
-    torch.testing.assert_close(expanding([rotated]), expanding([pc]).roll(n_cells, dims=-1), atol=1e-4, rtol=1e-4)
-
-
-def test_per_block_checkpointing_point_cap_and_empty_cloud():
-    """Ensure that per-block neighbor_offsets work with gradient checkpointing, point caps, dropout and empty clouds."""
-    horiz3 = [[0, -1], [0, 0], [0, 1]]
-    horiz5 = [[0, d] for d in range(-2, 3)]
-    batch = [random_point_cloud(600), random_point_cloud(0)]
-    results = []
-    for checkpointing in (False, True):
-        encoder = make_encoder(
-            neighbor_offsets=[None, horiz3, horiz5],
-            n_encoders=3,
-            checkpointing=checkpointing,
-            max_points_per_frustum=4,
-            dropout=0.2,
-        ).train()
-        torch.manual_seed(1)
-        features, anchors = encoder.forward_with_radial(batch)
-        (features.square().sum() + anchors.sum()).backward()
-        results.append([features, anchors, *(p.grad for p in encoder.parameters())])
-    for stored, recomputed in zip(*results, strict=True):
-        torch.testing.assert_close(stored, recomputed)
-        assert torch.isfinite(stored).all()
 
 
 def test_per_block_neighbor_offsets_cli_yaml_parsing():

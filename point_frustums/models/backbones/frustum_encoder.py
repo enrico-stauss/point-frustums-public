@@ -384,8 +384,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         )
 
     def _normalize_stencil(self, offsets: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...] | None:
-        if not isinstance(offsets, Sequence) or isinstance(offsets, (str, bytes)):
-            raise ValueError(f"Each neighbor_offsets entry must be a sequence of (row, col) pairs, got {offsets!r}.")
         for item in offsets:
             if not self._is_offset_pair(item):
                 raise ValueError(
@@ -401,8 +399,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
     ) -> list[tuple[tuple[int, int], ...] | None]:
         if neighbor_offsets is None:
             return [None] * self.n_encoders
-        if len(neighbor_offsets) == 0:
-            self._normalize_stencil(neighbor_offsets)
         if all(self._is_offset_pair(item) for item in neighbor_offsets):
             stencil = self._normalize_stencil(neighbor_offsets)  # type: ignore[arg-type]
             return [stencil] * self.n_encoders
@@ -411,7 +407,10 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 f"Per-block neighbor_offsets must have one entry per encoder block ({self.n_encoders}), "
                 f"got {len(neighbor_offsets)}."
             )
-        return [None if entry is None else self._normalize_stencil(entry) for entry in neighbor_offsets]  # type: ignore[arg-type]
+        return [
+            None if entry is None else self._normalize_stencil(entry)  # type: ignore[arg-type]
+            for entry in neighbor_offsets
+        ]
 
     @staticmethod
     def _check_rope_across_frustums(rope: Sequence[Mapping]) -> None:

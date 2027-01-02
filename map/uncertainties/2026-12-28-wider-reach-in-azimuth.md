@@ -27,9 +27,11 @@ It decides whether the attention to neighbors is worth keeping, or whether the c
 Three 1x3 blocks have 39.0M pairs, one 3x3 block and two of the own frustum 40.0M.
 - Whole encoder on an M1 Pro, all three blocks with neighbors: 1x3 takes 4 % longer than the own frustum, 1x5 7 %, 3x3 15 %.
 
+- `gallium/tfe-neighbors-h3x2` (1x3 in blocks 1 and 2, own frustum in block 0, trained on an earlier version with separate frustum-relative `rope` in block 0) finished slightly above the baseline at epoch 19: NDS **0.3318** vs. 0.3285, mAP **0.1734** vs. 0.1713 (one run each, so this may still be noise, and its block-0 `longitudinal`/`lateral` encoding cannot be reproduced identically under the single `rope`).
+
 ## How to resolve
 
-One training against `gallium/tfe-multiquery-colab-b4` with `neighbor_offsets` 1x5, in all blocks (`gallium/tfe-neighbors-h3x2`, two of three blocks with 1x3, runs with an earlier version of the code). With 16 channels per head there is room for 8 wavelengths: azimuthal 1 and 8 frustums, polar 1 frustum, radial 0.25, 1 and 4 m, timestamp 0.2 and 1 s.
+One training against `gallium/tfe-multiquery-colab-b4` under the single cross-frustum `rope` with wider azimuthal reach—either `neighbor_offsets` 1x5 in all blocks, or expanding per-block offsets such as `[null, 1x3, 1x5]`. With 16 channels per head there is room for 8 wavelengths: azimuthal 1 and 6 (or 8) frustums, polar 1 frustum, radial 0.25, 1 and 4 m, timestamp 0.2 and 1 s.
 
 - Better on mAP, and on the AOE of cars, trucks and buses: repeat with a second seed.
 - No difference: drop the attention to neighbors and leave the context to the neck.

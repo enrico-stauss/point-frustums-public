@@ -31,7 +31,7 @@ Validation at the end of the training (epoch 19). The only difference is the sec
 
 ## Caveats
 
-- Only one of the three blocks attended to the neighbors. Since 2026-12-29 the choice per block is gone: with `neighbor_offsets` all blocks do, so this config cannot be set any more.
+- Only one of the three blocks attended to the neighbors. Per-block `neighbor_offsets` (`[null, <3x3>, null]`) can express that stencil layout again, but all blocks now share one cross-frustum `rope`—the run's frustum-relative `longitudinal`/`lateral` encoding in blocks 0 and 2 cannot be mixed with neighbor blocks.
 - One run each, so differences of this size may be noise.
 - The encoding of the neighbor block was not that of the other blocks at a wider reach: its finest radial wavelength was 1 m instead of 0.25 m, and one of its two azimuthal wavelengths was a single frustum, which looks the same in every frustum. The channels per head (16) were used up. The result holds for the 3x3 frustums with this encoding.
 
