@@ -23,6 +23,7 @@ pub mod ledger;
 pub mod locks;
 pub mod manifest;
 pub mod metrics;
+pub mod plugins;
 pub mod procs;
 pub mod r2;
 pub mod settings;

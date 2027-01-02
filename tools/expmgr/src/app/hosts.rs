@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::hosts::Host;
+use crate::plugins::State;
 
 /// The placement that takes the first free host that is enabled and answers
 pub const ANY_REMOTE: &str = "any-remote";
@@ -43,9 +44,9 @@ impl App {
             h
         };
         let mut stopped = false;
-        if let Some(c) = crate::executor::ssh_host::colab_of(&host, &self.settings).filter(|_| !leave_runtime) {
+        if let Some(m) = crate::executor::ssh_host::machine::Machine::of(&host, &self.settings).filter(|_| !leave_runtime) {
             let fix = || format!("whether the runtime of {alias} still runs is not known, so it stays; `expmgr host rm {alias} --leave-runtime` removes only the host");
-            if c.running().await.with_context(fix)? {
+            if m.state().await.with_context(fix)? != State::Stopped {
                 stopped = self.host_stop(alias).await?["stopped"] == true;
             }
         }
@@ -53,6 +54,7 @@ impl App {
         // Queued for it while its runtime was stopped?
         self.ensure_unused(&db, alias)?;
         db.delete_host(alias)?;
+        self.forget_machine(alias);
         self.executors.remove(alias);
         self.host_states.lock().unwrap_or_else(|e| e.into_inner()).remove(alias);
         Ok(Some(stopped))
@@ -76,19 +78,18 @@ impl App {
     }
 
     /// Since when a host does not answer: its runs' polls fail, or its last check failed and nothing answered since. A
-    /// colab host whose session does not run is off, not unreachable (it is never connected to then); while that is not
-    /// known, its last check says nothing (it may be from before the runtime ended)
+    /// host whose machine does not run is off, not unreachable (it is never connected to then); while that is not
+    /// known, its last check says nothing (it may be from before the machine stopped)
     pub fn host_unreachable_since(&self, h: &Host) -> Option<f64> {
-        let colab = h.kind == crate::hosts::Kind::Colab;
-        let session = self.colab_view(h)["session_running"].as_bool();
-        if colab && session == Some(false) {
+        let machine = self.machine_runs(h);
+        if machine == Some(Some(false)) {
             return None;
         }
         let state = self.host_states.lock().unwrap_or_else(|e| e.into_inner()).get(&h.alias).cloned();
         if let Some(since) = state.as_ref().and_then(|s| s.unreachable_since()) {
             return Some(since);
         }
-        if colab && session.is_none() {
+        if machine == Some(None) {
             return None;
         }
         let failed_at = h.last_status.as_ref().filter(|s| s.get("error").is_some()).map(|s| s["at"].as_f64().unwrap_or(0.0))?;
@@ -126,6 +127,7 @@ impl App {
             if h.kind == crate::hosts::Kind::Colab {
                 v["colab"] = self.colab_view(&h);
             }
+            v["machine"] = self.machine_view(&h);
             out.push(v);
         }
         Ok(out)

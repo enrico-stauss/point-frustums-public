@@ -469,6 +469,18 @@ impl Db {
         Self::open_and_migrate(path, true)
     }
 
+    /// The hosts of the database at `path` for a command beside its server, which may be an older one: nothing is written,
+    /// and above all nothing migrated. None of a database from before plugins has one
+    pub fn hosts_beside_a_server(path: &Path) -> Result<Vec<crate::hosts::Host>> {
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("open {path:?}"))?;
+        conn.pragma_update(None, "busy_timeout", 10000)?;
+        let db = Self { conn };
+        if db.has_column("hosts", "provider")? { db.hosts() } else { Ok(vec![]) }
+    }
+
     /// `backup`: keep a copy of a database that is migrated to a higher version (see version.rs)
     fn open_and_migrate(path: &Path, backup: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -614,6 +626,14 @@ impl Db {
                  ALTER TABLE hosts ADD COLUMN colab_session TEXT;
                  ALTER TABLE hosts ADD COLUMN colab_gpu TEXT;
                  ALTER TABLE hosts ADD COLUMN stream_cache TEXT;",
+            )?;
+        }
+        // The kind `plugin`: the plugin that starts and stops the host's machine, and its fields (JSON). A server from
+        // before takes an unknown kind for a plain ssh host (SCHEMA_VERSION 2)
+        if !self.has_column("hosts", "provider")? {
+            self.conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN provider TEXT;
+                 ALTER TABLE hosts ADD COLUMN provider_fields TEXT;",
             )?;
         }
         self.migrate_groups()
@@ -1420,6 +1440,7 @@ mod tests {
             ALTER TABLE hosts ADD COLUMN colab_gpu TEXT; ALTER TABLE hosts ADD COLUMN stream_cache TEXT;";
         const ADAPTER: &str = "ALTER TABLE experiments ADD COLUMN adapter TEXT;";
         const OWNER: &str = "ALTER TABLE experiments ADD COLUMN owner TEXT;";
+        const VERSION_1: &str = "PRAGMA user_version = 1;";
         const EVENTS: &str = "CREATE TRIGGER IF NOT EXISTS event_experiment AFTER UPDATE OF status ON experiments
             WHEN NEW.status IS NOT OLD.status BEGIN
                 INSERT INTO events (at, kind, experiment, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
@@ -1438,6 +1459,7 @@ mod tests {
             ("before the stored adapter", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS]),
             ("before owners", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER]),
             ("before the owner in the events", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER, OWNER]),
+            ("before plugins", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER, OWNER, VERSION_1]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
@@ -1476,7 +1498,7 @@ mod tests {
             assert!(applied.contains(&HOSTS) == old.is_some() && old.is_none_or(|o| o == (1, true)), "{stage}: {hosts:?}");
             assert!(hosts.iter().all(|h| (h.1, h.2) == (1, true)), "{stage}: {hosts:?}");
             // ... and is an ssh host without data settings
-            assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default()), "{stage}");
+            assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default() && h.provider.is_none()), "{stage}");
             // A run of before gets the adapter of the upgrade, once; what has not started and what is imported gets none
             db.insert_managed("g/draft", "c.yaml", "", None, "main", "exp/g/draft", "/w", "/r", &serde_json::json!({})).unwrap();
             db.conn.execute("INSERT INTO experiments (name, kind, status, created, started) VALUES ('g/tb', 'imported', 'imported', 1, 1)", []).unwrap();

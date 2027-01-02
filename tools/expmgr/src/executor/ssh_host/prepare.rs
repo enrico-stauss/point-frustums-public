@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::SshHost;
+use super::machine::Machine;
 use crate::executor::{LaunchSpec, step_argv};
 
 /// The usual places of uv and nvcc, which a non-interactive ssh shell's PATH often lacks
@@ -142,10 +143,9 @@ impl BuildLog {
 }
 
 impl SshHost {
-    /// Where the trainings cache the stream: the host's setting, else a colab runtime's own disk (`<workdir>/cache`)
+    /// Where the trainings cache the stream: the host's setting, else what its machine suggests (a colab runtime: its own disk)
     fn stream_cache(&self) -> Option<String> {
-        let colab = || self.colab.as_ref().map(|_| format!("{}/cache", self.workdir));
-        self.data.stream_cache.clone().or_else(colab)
+        self.data.stream_cache.clone().or_else(|| self.machine.as_ref()?.default_cache(&self.workdir))
     }
 
     pub(super) async fn layout(&self, s: &LaunchSpec) -> Result<Layout> {
@@ -212,11 +212,11 @@ impl SshHost {
     }
 
     /// The idle watchdog as the host's row says (turned off without `idle_shutdown_min`), at every prepare. A colab
-    /// runtime cannot end its own billing: the server stops it with the Colab CLI (`App::ask_colab`)
+    /// runtime cannot end its own billing: the server stops it with the Colab CLI (`App::ask_machines`)
     async fn install_watchdog(&self, log: &mut BuildLog) -> Result<()> {
         let c = &self.costs;
         let mut args = vec!["watchdog-install".to_string(), "--workdir".into(), self.workdir.clone()];
-        if let Some(min) = c.idle_shutdown_min.filter(|_| self.colab.is_none()) {
+        if let Some(min) = c.idle_shutdown_min.filter(|_| self.machine.as_ref().is_none_or(Machine::ends_its_own_billing)) {
             args.extend(["--idle-min".into(), min.to_string(), "--poll-hours".into(), c.idle_poll_hours.unwrap_or(2.0).to_string()]);
             let command = c.shutdown_cmd.clone().unwrap_or_else(|| ["sudo", "shutdown", "-h", "now"].map(String::from).to_vec());
             args.extend(["--command-json".into(), serde_json::to_string(&command)?]);
@@ -322,7 +322,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
     }
 
     /// A resume on a host that lacks its checkpoint (a new runtime after a recovery): the one pulled to the server is
-    /// uploaded; and the run's store, so that the resumed run continues its records
+    /// uploaded; and the run's store, so that the resumed run continues its records. A recovery always uploads: a machine
+    /// that went away while it wrote may have left half a file of that name (rsync sends nothing if it is the same)
     async fn upload_resume(&self, log: &mut BuildLog, s: &LaunchSpec, run: &str) -> Result<()> {
         let Some(ckpt) = s.resume.as_ref() else { return Ok(()) };
         let rel = ckpt.strip_prefix(&s.run_dir).context("the checkpoint is not in the run directory")?;
@@ -333,7 +334,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             log.note("== upload the run's store (the host has none)");
             self.host().await?.push_file(&store, &format!("{run}/metrics.db")).await?;
         }
-        if has(format!("{run}/{rel}")).await? {
+        // By hand: the host's file is the one chosen, and may be newer than the copy here
+        if !s.recovers && has(format!("{run}/{rel}")).await? {
             return Ok(());
         }
         log.note(&format!("== upload the checkpoint {rel}"));
@@ -350,7 +352,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         }
         let part = format!("{run}/.expmgr-upload");
         host.push_dir(ckpt, &part, &[]).await?;
-        let script = r#"mkdir -p "$(dirname "$2")" && mv "$1" "$2""#;
+        let script = r#"mkdir -p "$(dirname "$2")" && rm -rf "$2" && mv "$1" "$2""#;
         let argv: Vec<String> = ["sh", "-c", script, "sh", &part, &target].map(String::from).to_vec();
         host.run(&argv, STEP_TIMEOUT).await?.check("moving the uploaded checkpoint into place")?;
         Ok(())

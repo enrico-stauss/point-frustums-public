@@ -831,7 +831,9 @@ which goes first. Experiments without an owner count as one user.
 None of them interrupts a training: a short one still waits for the one that runs.
 
 The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
-utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it.
+utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it. Its add
+dialog shows the `~/.ssh/config` entry a host needs, with the keys you have to choose from. For a host whose machine
+expmgr can switch (a colab runtime, a plugin's machine) it shows that machine's state and starts and stops it.
 
 ```sh
 expmgr host add gpu1 --workdir /nvme/expmgr --gpus 2 --build-env FORCE_CUDA=1   # Host gpu1 in ~/.ssh/config
@@ -839,7 +841,8 @@ expmgr host check gpu1                    # GPUs and their architecture (TORCH_C
 expmgr start g/run --on gpu1 --wait
 ```
 
-The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; this machine
+The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; to build an
+extension also its compilers (`g++`, for CUDA `nvcc`), and for the idle shutdown `sudo` without a password. This machine
 needs `rsync`. The workdir is an absolute path of letters, digits and `/._-+@=,` (rsync and git take it unquoted;
 `host add` refuses others). Below it the host holds:
 
@@ -903,6 +906,99 @@ shared/<name>                    what the links point to: put the host's .data-r
   is logged once when it stops answering and once when it answers again. `host check` ends the wait when it reaches
   the host; a failed check (or `host set`) keeps it.
 
+### Machines of a provider (plugins)
+
+A host can be a machine that expmgr starts and stops: a cloud VM, or a computer behind a smart plug. There are three
+levels, and each has every function of the one before:
+
+1. **An ssh host.** Its address in `~/.ssh/config` and its power are your business.
+2. **Your own commands.** A folder with a `plugin.toml` that names how to ask, start and stop.
+3. **A plugin for a provider.** The same folder with a program that somebody wrote; you fill in its fields.
+
+With level 2 or 3 expmgr starts and stops the machine (`expmgr host start|stop`), stops it when idle
+(`--idle-shutdown-min`), follows its address when that changes, and starts it again for a run with
+`restart_policy=restart-from-checkpoint`. Levels 2 and 3 need no new build or restart of the server:
+
+```sh
+expmgr plugin add ~/my-plug              # copies the folder into the server's state, prints what it runs
+expmgr host add vm1 --workdir /data/expmgr --provider my-plug --set vm=trainer-1
+expmgr plugin check my-plug              # asks for the state of its hosts' machines; starts nothing
+expmgr host start vm1
+expmgr plugin ls ; expmgr plugin update ~/my-plug ; expmgr plugin remove my-plug
+```
+
+`expmgr plugin` works only on the server's machine: a plugin runs with your rights and can cost money, so no request and
+no repository can install one. Read it first. Changes of the folder take effect with `plugin update`. Give
+`--state` and `--python` if the server was started with them. An installed plugin is a kind of its own in the add dialog
+of the Hosts page, with its fields; the Edit dialog can also give one to an ssh host you have. Secrets stay with the provider's own tool (its
+sign-in); expmgr stores the fields you set in its database and shows them, so put none there.
+
+**Let your coding agent write it.** `expmgr plugin-spec` prints all that it needs, with an example to copy, and
+`expmgr plugin test` checks the folder against a machine of yours before you install it. Neither needs a server, a
+repository or anything but the binary. As a skill, the agent finds it by itself:
+`mkdir -p .claude/skills/expmgr-plugin && expmgr plugin-spec > .claude/skills/expmgr-plugin/SKILL.md`; any other agent
+can run the command, or get its output as a file.
+
+```sh
+expmgr plugin test ~/my-plug --set vm=trainer-1               # asks for its state; starts nothing
+expmgr plugin test ~/my-plug --set vm=trainer-1 --start-stop  # starts and stops it for real (may cost money)
+```
+
+**Your own commands**, here for a VM behind a command `power`:
+
+```toml
+name = "my-plug"                    # lower-case letters, digits, - and _
+protocol = 1
+
+[commands]                          # exit code 0 = done; arguments, no shell
+status = ["{plugin}/status.sh", "{vm}"]     # prints: running|stopped|starting|stopping|unknown [address]
+start  = ["power", "on", "{vm}"]
+stop   = ["power", "off", "{vm}"]
+
+[fields]                            # what each host gives (--set vm=...)
+vm = { label = "VM name", required = true, help = "as `power list` prints it" }   # help: what to enter, required
+
+[machine]                           # the defaults
+disk = "persistent"                 # or "ephemeral": a stop wipes it
+guest_shutdown_ends_billing = false # true: the watchdog on the machine is installed too, for when the server is offline
+```
+
+`{plugin}` is the installed folder, `{python}` the server's interpreter.
+
+**A program** has `command = ["{python}", "{plugin}/provider.py"]` instead of `[commands]`. It is called with `status`,
+`start` or `stop` as its last argument, reads one JSON object on stdin and prints one on stdout (its stderr is shown in
+errors):
+
+```
+status  {"protocol": 1, "machines": [{"id": "vm1", "fields": {"vm": "trainer-1"}}, ...]}    all hosts of the plugin at once
+     -> {"machines": {"vm1": {"state": "running", "address": "203.0.113.7", "since": 1767312000, "details": {"type": "..."}}}}
+start   {"protocol": 1, "machine": {"id": "vm1", "fields": {...}}}        also stop
+     -> {"ok": true}
+any  -> {"error": {"code": "capacity", "message": "..."}}                 also per machine in `status`
+```
+
+`address`, `since` (unix seconds) and `details` (shown as they are) are optional. `start` and `stop` may return before the
+machine is there: expmgr asks `status` until it is. The codes decide what a recovery does: `capacity` is tried again
+without limit, at pauses up to 10 min; `auth`, `quota` and `config` need you and fail at once; `busy`, `other` and a code
+unknown here are tried 3 times.
+
+- **What is not understood is unknown, never stopped**: a timeout (60 s for `status`), no JSON, another word. The run is
+  not declared lost and the machine not forgotten; the error is on the host. A machine said to be `stopped` has lost its runs.
+- **No command reaches a machine that is off.** After each start expmgr waits until ssh answers and the workdir, or the
+  directory above it, exists (5 min at most; a disk may be mounted late). An empty mount point passes for the disk, so mount it
+  without `nofail`: ssh comes up after it then.
+- **The address** replaces `HostName` of the alias for ssh, rsync and git; user and key stay in `~/.ssh/config`. The host key is
+  known by the alias, so a new address asks nothing. A machine that gets new host keys at each start needs
+  `StrictHostKeyChecking no` and `UserKnownHostsFile /dev/null` in its entry.
+- **Starts** happen only by `host start` or for a recovery. `host stop` refuses while trainings run there.
+  `host rm` stops the machine first, and its provider and fields cannot change while it runs.
+- **Idle stop** is done by the server, after N minutes without a training or a queued one. Before, it asks `nvidia-smi`
+  for processes of others and waits while there are any. If the machine gives no answer, it is stopped. With the server
+  offline nothing stops it, unless `guest_shutdown_ends_billing`.
+- A stopped VM can still cost money, for its disks and a reserved address. expmgr does not delete machines.
+
+The plugin for Google Cloud is in [plugins/gcp](plugins/gcp/README.md); it is also an example of the protocol.
+
 ### Colab hosts (`--kind colab`)
 
 A Colab runtime as a host, started and stopped with the Colab CLI (`uv tool install google-colab-cli`, signed in):
@@ -926,8 +1022,8 @@ Host colab1
 ```
 
 The key is one Colab accepts: Ed25519 or ECDSA (its server refuses RSA), the `.pub` beside the private file, and without a
-passphrase unless your ssh-agent holds it, since expmgr cannot type one. The add dialog of the Hosts page lists those you
-have; `ssh-keygen -t ed25519 -f ~/.ssh/colab` makes one.
+passphrase unless your ssh-agent holds it, since expmgr cannot type one. The add dialog of the Hosts page lists those
+you have that Colab takes; `ssh-keygen -t ed25519 -f ~/.ssh/colab` makes one.
 
 The alias is this entry's name, and its `-s` names the session of the host: a session is any name you choose. It cannot
 change while its runtime runs, no two hosts share one, and removing a host stops its runtime first (it would go on,
@@ -948,8 +1044,8 @@ billed and unseen). An alias whose entry names another session than the host is 
 - **Recovery** (opt-in per experiment: `--option restart_policy=restart-from-checkpoint`, which needs `ckpt_pull`
   `new`): a lost run is queued first (with its end, in one transaction), and it resumes from the newest checkpoint
   pulled here (the rolling one included), uploaded to the new runtime. That checkpoint is chosen first: without one the run fails and no runtime
-  is started. Then a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries per
-  run); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
+  is started. Then a new runtime is started for it (the policy is your consent to that spend; at most 3 recoveries
+  without a new checkpoint in between); a failed `colab new` is tried again after a growing pause, 3 times at most, with its error on the experiment.
   **Pause**: `expmgr stop NAME`, then `expmgr host stop ALIAS`; later `expmgr host start ALIAS` and `expmgr resume NAME`,
   which uploads the newest checkpoint pulled here (a resume by hand starts no runtime, and is not one of the 3).
   Stop on a queued recovery leaves it interrupted; Stop while it waits for its runtime starts none, but a `colab new`
@@ -1020,6 +1116,8 @@ expmgr group-delete NAME [--with-run] [--yes CODE [--wait]]   # an empty group; 
 expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG ; expmgr artifacts-delete NAME --media-type TYPE
 expmgr view-spec                            # for a coding agent: how to log any data and show it with a custom view (needs no server)
+expmgr plugin-spec                          # for a coding agent: how to write a plugin for a provider's machines (needs no server)
+expmgr plugin test FOLDER --set FIELD=VALUE ... [--start-stop]   # check a plugin before it is installed (needs no server)
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
@@ -1030,9 +1128,11 @@ expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine 
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
-expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime or a plugin's machine first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr   # set takes --session and --gpu too; --gpu "" forgets the GPU
-expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime (start is billed)
+expmgr host add ALIAS --provider PLUGIN --set FIELD=VALUE ... --workdir /abs/path   # a machine that a plugin starts and stops; set takes both too
+expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime or a plugin's machine (start may be billed)
+expmgr plugin add|update FOLDER ; expmgr plugin ls ; expmgr plugin check|remove NAME   # on the server's machine only
 ```
 
 Hosts are reached with `ssh -o BatchMode=yes`; `ssh ALIAS true` must work without a prompt (key in ssh-agent). A dead
@@ -1043,7 +1143,7 @@ their sockets in `$XDG_RUNTIME_DIR/expmgr-ssh/` on Linux and else in `/tmp/expmg
 socket path must stay under 104 bytes); Windows' OpenSSH has no connection sharing, so there every command opens its
 own connection. The host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). The
 alias `local` is taken (the executor on this machine). Trainings run there with `start --on` (see "Trainings on a
-host"); the web UI has no hosts page or host picker yet.
+host").
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
@@ -1139,12 +1239,13 @@ shared server for a team):
 | GET | `/datasets` | the dataset descriptors (per copy and split: items, fingerprint, the whole split; `locks`: the jobs that write the copy; invalid ones with `error`) |
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
-| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}` / `{alias, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?}` (only those named change; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops a colab runtime first (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
-| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], colab_keys}` (`colab_keys`: the paths of the key pairs there that Colab accepts), nothing else of the file (not the entries of an `Include`) |
+| GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}`, for one of a plugin `provider`, `provider_fields`, `machine: {state, since, details, disk, offline_stop, note, error}` / `{alias, provider?, provider_fields?, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, provider?, provider_fields?}` (only those named change; the last two not while the machine runs; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops the host's machine first, a colab runtime or a plugin's (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
+| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], keys: [{path, colab}]}` (`keys`: the key pairs there and in its directories, `colab` if Colab accepts one), nothing else of the file (not the entries of an `Include`) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
-| POST | `/hosts/{alias}/start` | a colab host: start its runtime (`colab new`, billed); `{started, session}` |
-| POST | `/hosts/{alias}/stop` | a colab host: delete its secrets there (the R2 credentials), stop the runtime (`colab stop`); refused while trainings run on it |
+| POST | `/hosts/{alias}/start` | start the machine: a colab host's runtime (`colab new`, billed; `{started, session}`) or the one of a plugin (`{started}`, once it runs) |
+| POST | `/hosts/{alias}/stop` | delete the secrets there (the R2 credentials), stop the machine (a colab runtime, or by the plugin); refused while trainings run on it; `{stopped}` |
+| GET | `/plugins` | the installed plugins: `{name, version, dir, runs, machine, fields}`, or `{name, error}` of one that cannot be read; installing is the CLI's alone |
 | GET | `/system` | trainings outside of expmgr, versions, disk, the queue (`queue_owners`: `{ID: owner}` of those that have one; `queue_policy`: `time`, `turns` or `fifo`) |
 | GET | `/events` | the event feed: `?after=ID&kinds=a,b&experiment=&wait=S&limit=` → `{events, last}` (long polling: waits up to `wait` s, at most 120, for a matching event; `last` is the `after` of the next request) |
 | POST | `/reload` | read `expmgr.toml` again |
@@ -1167,6 +1268,7 @@ tools/expmgr/
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   view-spec/  SKILL.md (what `expmgr view-spec` prints), heatmap.py and heatmap/ (its example)
+  plugin-spec/  SKILL.md (what `expmgr plugin-spec` prints) and cloud/ (its example)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), plain.py (any config as JSON values), huggingface.py (`Trainer` callback), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),
