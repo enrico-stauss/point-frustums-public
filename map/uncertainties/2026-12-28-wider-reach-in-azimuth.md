@@ -31,7 +31,7 @@ Three 1x3 blocks have 39.0M pairs, one 3x3 block and two of the own frustum 40.0
 
 ## How to resolve
 
-One training against `gallium/tfe-multiquery-colab-b4` under the single cross-frustum `rope` with wider azimuthal reach—either `neighbor_windows: [[1, 5], [1, 5], [1, 5]]`, or expanding windows such as `[[1, 1], [1, 3], [1, 5]]`. With 16 channels per head there is room for 8 wavelengths: azimuthal 1 and 6 (or 8) frustums, polar 1 frustum, radial 0.25, 1 and 4 m, timestamp 0.2 and 1 s.
+One training against `gallium/tfe-multiquery-colab-b4` under the single cross-frustum `rope` with wider azimuthal reach—either `attention_windows: [[1, 5], [1, 5], [1, 5]]`, or expanding windows such as `[[1, 1], [1, 3], [1, 5]]`. With 16 channels per head there is room for 8 wavelengths: azimuthal 1 and 6 (or 8) frustums, polar 1 frustum, radial 0.25, 1 and 4 m, timestamp 0.2 and 1 s.
 
 - Better on mAP, and on the AOE of cars, trucks and buses: repeat with a second seed.
 - No difference: drop the attention to neighbors and leave the context to the neck.

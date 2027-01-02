@@ -1,4 +1,4 @@
-"""The TFE with attention to neighboring frustums (per-block neighbor_windows)."""
+"""The TFE with per-block attention_windows (own frustum and neighboring frustums)."""
 
 import math
 
@@ -26,11 +26,10 @@ ROPE = [
 ]
 
 
-def make_encoder(neighbor_windows=((3, 3), (3, 3)), rope=ROPE, fov_azi_deg=(-180, 180), **tfe):
+def make_encoder(attention_windows=((3, 3), (3, 3)), rope=ROPE, fov_azi_deg=(-180, 180), **tfe):
     """An encoder whose attention branches contribute from the start (no zero initialization)."""
     torch.manual_seed(0)
-    n_encoders = len(neighbor_windows) if neighbor_windows is not None and "n_encoders" not in tfe else 2
-    options = {"n_encoders": n_encoders, "zero_init_residual": False, "dropout": 0.0, "n_queries": 2} | tfe
+    options = {"zero_init_residual": False, "dropout": 0.0, "n_queries": 2} | tfe
     return FrustumEncoder(
         channels_in=["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"],
         discretize=ConfigDiscretize(
@@ -50,8 +49,8 @@ def make_encoder(neighbor_windows=((3, 3), (3, 3)), rope=ROPE, fov_azi_deg=(-180
             n_channels_embedding=16,
             n_channels_projection=8,
             n_heads=2,
+            attention_windows=list(attention_windows),
             rope=rope,
-            neighbor_windows=neighbor_windows,
             **options,
         ),
         dropout=0.0,
@@ -82,7 +81,7 @@ def random_point_cloud(n_points=300, seed=0):
 @pytest.mark.parametrize(
     "windows, total_reach",
     [
-        (None, (0, 0)),
+        ([(1, 1), (1, 1)], (0, 0)),
         ([(3, 3), (3, 3)], (2, 2)),
         ([(1, 5), (1, 5)], (0, 4)),
         ([(1, 1), (1, 3)], (0, 1)),
@@ -101,7 +100,7 @@ def test_every_block_attends_to_the_neighbors(neighbor, windows, total_reach):
     changed = pc.clone()
     changed[-1, 3] += 1.0  # The intensity, so that the point stays where it is
 
-    encoder = make_encoder(neighbor_windows=windows).double()
+    encoder = make_encoder(attention_windows=windows).double()
     difference = (encoder([pc.double()]) - encoder([changed.double()]))[0].abs().amax(0)  # [H, W]
     d_column = (torch.arange(N_AZI) - neighbor[0]).abs()
     near_column = torch.minimum(d_column, N_AZI - d_column) <= total_reach[1]
@@ -119,7 +118,7 @@ def test_every_block_attends_to_the_neighbors(neighbor, windows, total_reach):
 )
 def test_rotating_the_point_cloud_rotates_the_features(windows):
     """Ensure that a rotation by whole frustums only shifts the featuremap, so the seam is like any other place."""
-    encoder = make_encoder(neighbor_windows=windows)
+    encoder = make_encoder(attention_windows=windows)
     pc = random_point_cloud()
     n_cells = 5
     rotated = pc.clone()
@@ -166,7 +165,7 @@ def test_checkpointing_and_point_cap_give_the_same_gradients(windows):
     results = []
     for checkpointing in (False, True):
         encoder = make_encoder(
-            neighbor_windows=windows,
+            attention_windows=windows,
             checkpointing=checkpointing,
             max_points_per_frustum=4,
             dropout=0.2,
@@ -195,12 +194,11 @@ def test_each_block_gets_its_own_window():
 
 
 def test_neighbors_keep_the_parameters():
-    """Ensure that checkpoints load across window layouts, (1, 1) matches None, and block order matters."""
+    """Ensure that checkpoints load across window layouts and block order changes outputs."""
     pc = random_point_cloud()
-    default, own, neighbors = make_encoder(None), make_encoder([(1, 1), (1, 1)]), make_encoder()
-    neighbors.load_state_dict(default.state_dict())
-    torch.testing.assert_close(own([pc]), default([pc]))
-    assert not torch.allclose(default([pc]), neighbors([pc]), atol=1e-3)
+    own, neighbors = make_encoder([(1, 1), (1, 1)]), make_encoder([(3, 3), (3, 3)])
+    neighbors.load_state_dict(own.state_dict())
+    assert not torch.allclose(own([pc]), neighbors([pc]), atol=1e-3)
 
     local_then_nbr = make_encoder([(1, 1), (1, 3)])
     nbr_then_local = make_encoder([(1, 3), (1, 1)])
@@ -211,23 +209,22 @@ def test_neighbors_keep_the_parameters():
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        ({"neighbor_windows": [], "n_encoders": 2}, "one \\(rows, cols\\) window per encoder block"),
-        ({"neighbor_windows": [(1, 3)], "n_encoders": 2}, "one \\(rows, cols\\) window per encoder block"),
-        ({"neighbor_windows": [(1, 2), (1, 1)]}, "odd positive integers"),
-        ({"neighbor_windows": [(0, 1), (1, 1)]}, "odd positive integers"),
-        ({"neighbor_windows": [(1, -3), (1, 1)]}, "odd positive integers"),
-        ({"neighbor_windows": [(1, N_AZI + 1), (1, 1)]}, "span .* columns"),
+        ({"attention_windows": []}, "at least one \\(rows, cols\\) window"),
+        ({"attention_windows": [(1, 2), (1, 1)]}, "odd positive integers"),
+        ({"attention_windows": [(0, 1), (1, 1)]}, "odd positive integers"),
+        ({"attention_windows": [(1, -3), (1, 1)]}, "odd positive integers"),
+        ({"attention_windows": [(1, N_AZI + 1), (1, 1)]}, "span .* columns"),
         ({"rope": [ConfigRotaryAxis(axis="longitudinal", wavelengths=[1.0])]}, "cannot use longitudinal"),
         (
             {
-                "neighbor_windows": [(1, 1), (3, 3)],
+                "attention_windows": [(1, 1), (3, 3)],
                 "rope": [ConfigRotaryAxis(axis="longitudinal", wavelengths=[1.0])],
             },
             "cannot use longitudinal",
         ),
         ({"rope": [ConfigRotaryAxis(axis="azimuthal", wavelengths=[0.01309])]}, "use 0.0130899694"),
-        ({"fov_azi_deg": (-90, 90)}, "needs a full circle in azimuth"),
-        ({"neighbor_windows": [(1, 1), (3, 3)], "fov_azi_deg": (-90, 90)}, "needs a full circle in azimuth"),
+        ({"fov_azi_deg": (-90, 90)}, "full circle in azimuth"),
+        ({"attention_windows": [(1, 1), (3, 3)], "fov_azi_deg": (-90, 90)}, "full circle in azimuth"),
     ],
 )
 def test_configs_without_a_meaning_are_refused(kwargs, message):
@@ -236,10 +233,11 @@ def test_configs_without_a_meaning_are_refused(kwargs, message):
         make_encoder(**kwargs)
 
 
-def test_neighbor_windows_cli_yaml_parsing():
-    """Ensure that jsonargparse in omegaconf mode parses per-block neighbor_windows YAML configs."""
+def test_attention_windows_cli_yaml_parsing():
+    """Ensure that jsonargparse in omegaconf mode parses default and explicit attention_windows YAML configs."""
     parser = ArgumentParser(parser_mode="omegaconf")
     parser.add_class_arguments(ConfigTransformerFrustumEncoder, "tfe")
-    base = "tfe:\n  n_channels_embedding: 16\n  n_channels_projection: 8\n  n_encoders: 3\n"
-    parsed = parser.parse_string(base + "  neighbor_windows: [[1, 1], [1, 3], [1, 5]]\n")
-    assert parsed.tfe.neighbor_windows == [(1, 1), (1, 3), (1, 5)]
+    base = "tfe:\n  n_channels_embedding: 16\n  n_channels_projection: 8\n"
+    assert parser.parse_string(base).tfe.attention_windows == [(1, 1)]
+    parsed = parser.parse_string(base + "  attention_windows: [[1, 1], [1, 3], [1, 5]]\n")
+    assert parsed.tfe.attention_windows == [(1, 1), (1, 3), (1, 5)]

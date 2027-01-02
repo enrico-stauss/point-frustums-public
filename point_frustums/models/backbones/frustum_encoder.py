@@ -206,7 +206,7 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         n_channels_embedding: int,
         n_channels_projection: int,
         n_heads: int = 1,
-        n_encoders: int = 1,
+        attention_windows: Sequence[tuple[int, int]] = ((1, 1),),
         max_points_per_frustum: int | None = None,
         forward_expansion: int = 4,
         dropout: float = 0.1,
@@ -216,16 +216,15 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         pooling: Sequence[Literal["max", "mean", "std", "skew"]] | None = None,
         rope: Sequence[Mapping] | None = None,
         n_queries: int = 1,
-        neighbor_windows: Sequence[tuple[int, int]] | None = None,
     ):
         """
         Enrich points with information from the local context by applying a sequence of n encoder blocks. The
         semantically richer pointcloud is then projected to the output space and reduced to a pseudo-image by applying
         cross attention with a learnable query/decoder parameter.
 
-        Attention is restricted to the points within a frustum (block-diagonal attention), or with neighbor_windows to
-        those of the frustum and its rectangular neighborhood on the grid. It is evaluated exactly on the packed points,
-        padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for CPU, CUDA
+        Attention is restricted to the points within a frustum (block-diagonal attention) for (1, 1) windows, or to the
+        rectangular neighborhood given by each block's (rows, cols) entry in attention_windows. It is evaluated exactly
+        on the packed points, without padding and without storing the attention matrix (point_frustums.ops.segment_attention, a kernel for CPU, CUDA
         and MPS), so the memory is linear in the number of points regardless of how unevenly they are distributed over
         the frustums. The cross attention of the row queries reduces each frustum with a segment softmax.
         Optionally, at most max_points_per_frustum points per frustum enter the encoder: a random subset during
@@ -236,7 +235,13 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param n_channels_embedding:
         :param n_channels_projection:
         :param n_heads:
-        :param n_encoders:
+        :param attention_windows: One (rows, cols) attention window per encoder block on the polar x azimuthal grid
+            (closed in azimuth), each entry odd positive integers centered on the frustum, e.g. [(1, 1), (1, 3), (1, 5)]
+            (defaults to one (1, 1) own-frustum block). The number of encoder blocks is len(attention_windows). The
+            reduction always reads the own frustum only, so that its features stay local. With any window larger than
+            (1, 1), the positions of points of different frustums are compared, so the axes of rope must not depend on
+            the frustum. Two points that are a wavelength apart look the same: along each angle, for a window of size
+            2k + 1, one wavelength must span at least 2 (k + 1) frustums; one frustum only gives the position within.
         :param max_points_per_frustum:
         :param forward_expansion:
         :param dropout:
@@ -261,13 +266,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         :param n_queries: The learnable queries per row of the cross attention, each gives n_channels_projection
             channels. With more than one, each has a learnable depth preference (a bias on the logits, linear in the
             distance to the closest point of the frustum), so that they can keep surfaces at different depths apart.
-        :param neighbor_windows: Per-block (rows, cols) neighbor attention windows on the polar x azimuthal grid
-            (closed in azimuth), length n_encoders, each entry odd positive integers centered on the frustum, e.g.
-            [(1, 1), (1, 3), (1, 5)]. None for (1, 1) (own frustum only) everywhere. The reduction always reads the own
-            frustum only, so that its features stay local. With any window larger than (1, 1), the positions of points
-            of different frustums are compared, so the axes of rope must not depend on the frustum. Two points that are
-            a wavelength apart look the same: along each angle, for a window of size 2k + 1, one wavelength must span
-            at least 2 (k + 1) frustums; one frustum only gives the position within.
         """
         super().__init__()
 
@@ -281,7 +279,6 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.n_channels_projection = n_channels_projection
 
         self.n_heads = n_heads
-        self.n_encoders = n_encoders
         self.max_points_per_frustum = max_points_per_frustum
         self.forward_expansion = forward_expansion
         self.dropout = dropout
@@ -295,10 +292,9 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
         self.n_channels_per_head = self.n_channels_embedding // self.n_heads
         assert self.n_channels_per_head in (4, 8, 16, 32, 64), "The channels per head must be one of 4, 8, 16, 32, 64."
 
-        self._neighbor_offsets = self._normalize_neighbor_windows(neighbor_windows)
-        self.neighbor_windows = (
-            [(1, 1)] * self.n_encoders if neighbor_windows is None else [(int(r), int(c)) for r, c in neighbor_windows]
-        )
+        self._neighbor_offsets = self._normalize_attention_windows(attention_windows)
+        self.attention_windows = [(int(r), int(c)) for r, c in attention_windows]
+        self.n_encoders = len(self.attention_windows)
         self.has_neighbors = any(offsets is not None for offsets in self._neighbor_offsets)
         if self.has_neighbors:
             self._check_rope_across_frustums(rope or [])
@@ -377,25 +373,20 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
                 nn.init.zeros_(layer.weight)
                 nn.init.zeros_(layer.bias)
 
-    def _normalize_neighbor_windows(
+    def _normalize_attention_windows(
         self,
-        neighbor_windows: Sequence[tuple[int, int]] | None,
+        attention_windows: Sequence[tuple[int, int]],
     ) -> list[tuple[tuple[int, int], ...] | None]:
-        if neighbor_windows is None:
-            return [None] * self.n_encoders
-        if len(neighbor_windows) != self.n_encoders:
-            raise ValueError(
-                f"neighbor_windows must have one (rows, cols) window per encoder block ({self.n_encoders}), "
-                f"got {len(neighbor_windows)}."
-            )
+        if len(attention_windows) == 0:
+            raise ValueError("attention_windows must contain at least one (rows, cols) window, got [].")
         stencils: list[tuple[tuple[int, int], ...] | None] = []
-        for window in neighbor_windows:
+        for window in attention_windows:
             if len(window) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in window):
-                raise ValueError(f"Each neighbor window must be a (rows, cols) pair of ints, got {window!r}.")
+                raise ValueError(f"Each attention window must be a (rows, cols) pair of ints, got {window!r}.")
             rows, cols = window
             if rows < 1 or rows % 2 == 0 or cols < 1 or cols % 2 == 0:
                 raise ValueError(
-                    f"Each neighbor window (rows, cols) must be odd positive integers, got ({rows}, {cols})."
+                    f"Each attention window (rows, cols) must be odd positive integers, got ({rows}, {cols})."
                 )
             if (rows, cols) == (1, 1):
                 stencils.append(None)
@@ -409,15 +400,15 @@ class TransformerFrustumEncoder(nn.Module):  # pylint: disable=too-many-instance
     def _check_rope_across_frustums(rope: Sequence[Mapping]) -> None:
         for axis in rope:
             assert axis["axis"] not in ("longitudinal", "lateral"), (
-                f"With neighbor_windows, rope cannot use {axis['axis']}, which is relative to the frustum of a point: "
-                f"use an input channel (e.g. azimuthal, polar, radial)."
+                f"With neighbor attention_windows, rope cannot use {axis['axis']}, which is relative to the frustum "
+                f"of a point: use an input channel (e.g. azimuthal, polar, radial)."
             )
             for wavelength in axis["wavelengths"] if axis["axis"] == "azimuthal" else ():
                 # Else the encoding jumps at the seam; the tolerance is a phase of 0.001 rad there
                 n_waves = 2 * math.pi / wavelength
                 assert abs(n_waves - round(n_waves)) < 1.6e-4, (
-                    f"With neighbor_windows, the azimuthal wavelengths of rope must divide the full circle: use "
-                    f"{2 * math.pi / max(round(n_waves), 1):.10f} (2 pi / {max(round(n_waves), 1)}) instead of "
+                    f"With neighbor attention_windows, the azimuthal wavelengths of rope must divide the full circle: "
+                    f"use {2 * math.pi / max(round(n_waves), 1):.10f} (2 pi / {max(round(n_waves), 1)}) instead of "
                     f"{wavelength}."
                 )
 
@@ -812,7 +803,7 @@ class FrustumEncoder(nn.Module):  # pylint: disable=too-many-instance-attributes
             )
             if self.tfe.has_neighbors:
                 assert math.isclose(self.discretize.range_azi, 2 * math.pi, rel_tol=1e-5), (
-                    f"neighbor_windows needs a full circle in azimuth, the field of view has "
+                    f"Neighbor attention_windows need a full circle in azimuth, the field of view has "
                     f"{math.degrees(self.discretize.range_azi):.1f} deg."
                 )
 

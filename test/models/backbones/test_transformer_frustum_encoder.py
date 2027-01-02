@@ -24,7 +24,7 @@ def make_tfe(max_points=None, dropout: float = 0.0) -> TransformerFrustumEncoder
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         max_points_per_frustum=max_points,
         dropout=dropout,
     )
@@ -119,7 +119,11 @@ def test_frustum_encoder_with_tfe_backward():
         symmetrize=[],
         reduce=ConfigReduce(layers=[16]),
         transformer_frustum_encoder=ConfigTransformerFrustumEncoder(
-            n_channels_embedding=8, n_channels_projection=16, n_heads=2, n_encoders=1, max_points_per_frustum=None
+            n_channels_embedding=8,
+            n_channels_projection=16,
+            n_heads=2,
+            attention_windows=[(1, 1)],
+            max_points_per_frustum=None,
         ),
     )
     batch = []
@@ -174,7 +178,7 @@ def test_zero_init_residual_starts_the_blocks_as_identity(zero_init_residual: bo
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         dropout=0.2,
         zero_init_residual=zero_init_residual,
     ).train()
@@ -194,7 +198,7 @@ def test_qk_norm_makes_the_attention_invariant_to_the_query_and_key_scale(qk_nor
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=1,
+        attention_windows=[(1, 1)],
         dropout=0.0,
         zero_init_residual=False,
         qk_norm=qk_norm,
@@ -230,7 +234,7 @@ def test_symmetric_pooling_replaces_the_cross_attention(pooling):
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         dropout=0.0,
         pooling=pooling,
     ).eval()
@@ -282,7 +286,7 @@ def test_mean_pooling_equals_the_cross_attention_with_a_constant_query():
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         dropout=0.0,
         zero_init_residual=True,
     )
@@ -328,7 +332,7 @@ def test_empty_pointcloud_gives_the_features_of_empty_frustums(pooling):
         n_channels_embedding=8,
         n_channels_projection=12,
         n_heads=2,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         max_points_per_frustum=5,
         dropout=0.0,
         pooling=pooling,
@@ -357,7 +361,7 @@ def make_rope_tfe(max_points=None, n_heads=2, rope=None) -> TransformerFrustumEn
         n_channels_embedding=16,
         n_channels_projection=12,
         n_heads=n_heads,
-        n_encoders=2,
+        attention_windows=[(1, 1), (1, 1)],
         max_points_per_frustum=max_points,
         dropout=0.0,
         zero_init_residual=False,
@@ -433,7 +437,7 @@ def test_frustum_encoder_rope_positions_and_backward():
             n_channels_embedding=16,
             n_channels_projection=16,
             n_heads=2,
-            n_encoders=2,
+            attention_windows=[(1, 1), (1, 1)],
             rope=[
                 ConfigRotaryAxis(axis="longitudinal", wavelengths=[0.25, 1.0]),
                 ConfigRotaryAxis(axis="lateral", wavelengths=[0.1]),
