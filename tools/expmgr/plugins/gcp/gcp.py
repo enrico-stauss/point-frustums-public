@@ -17,12 +17,15 @@ PLACES = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin", "~/goo
 
 # https://docs.cloud.google.com/compute/docs/instances/instance-lifecycle
 STATES = {
+    # Flex-start: it waits for free capacity
+    "PENDING": "starting",
     "PROVISIONING": "starting",
     "STAGING": "starting",
     "RUNNING": "running",
     "PENDING_STOP": "stopping",
     "STOPPING": "stopping",
     "DEPROVISIONING": "stopping",
+    "STOPPED": "stopped",
     "TERMINATED": "stopped",
     # Google repairs its host: it comes back by itself
     "REPAIRING": "unknown",
@@ -61,7 +64,9 @@ def failure(stderr):
 
 
 def gcloud(*args):
-    path = os.pathsep.join([os.environ.get("PATH", ""), *map(os.path.expanduser, PLACES)])
+    # No empty entry: it would stand for the current directory
+    places = [*os.environ.get("PATH", "").split(os.pathsep), *map(os.path.expanduser, PLACES)]
+    path = os.pathsep.join(filter(None, places))
     program = shutil.which("gcloud", path=path)
     if program is None:
         raise Failure(
@@ -108,7 +113,8 @@ def status(fields):
         if said.get("lastStartTimestamp"):
             answer["since"] = datetime.fromisoformat(said["lastStartTimestamp"]).timestamp()
     gpus = [f"{g['acceleratorCount']} x {last(g['acceleratorType'])}" for g in said.get("guestAccelerators", [])]
-    kept = sum(int(d.get("diskSizeGb", 0)) for d in said.get("disks", []))
+    # A Local SSD (SCRATCH) is not billed while the VM is stopped
+    kept = sum(int(d.get("diskSizeGb", 0)) for d in said.get("disks", []) if d.get("type") != "SCRATCH")
     answer["details"] = {
         "type": last(said["machineType"]),
         "gpu": ", ".join(gpus) or "none",

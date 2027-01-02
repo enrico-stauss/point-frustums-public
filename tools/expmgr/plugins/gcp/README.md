@@ -16,6 +16,7 @@ What plugins are: "Machines of a provider" in [expmgr's README](../../README.md)
        HostName 192.0.2.1
        User me
        IdentityFile ~/.ssh/gcp
+       IdentitiesOnly yes
        StrictHostKeyChecking accept-new
    ```
 4. Install the plugin and add the host:

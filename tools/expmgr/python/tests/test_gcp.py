@@ -21,7 +21,7 @@ RUNNING = {
     "networkInterfaces": [{"networkIP": "10.0.0.2", "accessConfigs": [{"natIP": "203.0.113.7"}]}],
     "guestAccelerators": [{"acceleratorCount": 1, "acceleratorType": f"{API}/acceleratorTypes/nvidia-tesla-t4"}],
     "scheduling": {"provisioningModel": "SPOT"},
-    "disks": [{"diskSizeGb": "50"}, {"diskSizeGb": "300"}],
+    "disks": [{"diskSizeGb": "50"}, {"diskSizeGb": "300"}, {"diskSizeGb": "375", "type": "SCRATCH"}],
 }
 
 FAKE = """#!{python}
@@ -69,6 +69,7 @@ def gcloud(tmp_path):
 
 
 def test_a_running_vm_and_its_address(gcloud):
+    """Ensure that a running VM is reported with its external address, or the internal one if asked for."""
     answer, calls = gcloud("status", {"vm1": {"stdout": RUNNING}})
     vm = answer["machines"]["a"]
     assert (vm["state"], vm["address"], round(vm["since"])) == ("running", "203.0.113.7", 1798837018)
@@ -88,6 +89,8 @@ def test_a_running_vm_and_its_address(gcloud):
     ("google", "state"),
     [
         ("TERMINATED", "stopped"),
+        ("STOPPED", "stopped"),
+        ("PENDING", "starting"),
         ("STAGING", "starting"),
         ("STOPPING", "stopping"),
         ("PENDING_STOP", "stopping"),
@@ -96,11 +99,13 @@ def test_a_running_vm_and_its_address(gcloud):
     ],
 )
 def test_states(gcloud, google, state):
+    """Ensure that every state of Compute Engine, also one not known yet, gets the right state of the protocol."""
     answer, _ = gcloud("status", {"vm1": {"stdout": {**RUNNING, "status": google}}})
     assert answer["machines"]["a"]["state"] == state and "address" not in answer["machines"]["a"]
 
 
 def test_one_vm_that_fails_does_not_hide_the_others(gcloud):
+    """Ensure that a VM that cannot be told of has an error of its own, which says what to do."""
     gone = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource 'projects/p/zones/z/instances/gone' was not found\n"
     machines = [{"id": i, "fields": {**FIELDS, "instance": i}} for i in ("vm1", "gone", "asleep", "inside")]
     inside = {**RUNNING, "networkInterfaces": [{"networkIP": "10.0.0.2"}]}
@@ -137,6 +142,7 @@ def test_one_vm_that_fails_does_not_hide_the_others(gcloud):
     ],
 )
 def test_the_codes_of_errors(gcloud, code, stderr):
+    """Ensure that gcloud's errors get the code a recovery decides by, without hints before them or the account."""
     hint = "WARNING: Please use Python 3.11.\nTo reinstall gcloud, run: gcloud components reinstall\n\n"
     account = " This command is authenticated as somebody@example.com which is the active account\n"
     answer, calls = gcloud(
@@ -148,6 +154,25 @@ def test_the_codes_of_errors(gcloud, code, stderr):
 
 
 def test_start_and_stop(gcloud):
+    """Ensure that start and stop call gcloud for the VM and report success."""
     for verb in ("start", "stop"):
         answer, calls = gcloud(verb, {"vm1": {}})
         assert answer == {"ok": True} and calls[-1][2] == verb
+
+
+def test_gcloud_of_the_current_directory_is_not_run(tmp_path):
+    """Ensure that an empty PATH does not make a program named gcloud in the current directory the one that runs."""
+    (tmp_path / "gcloud").write_text("#!/bin/sh\ntouch ran\n")
+    (tmp_path / "gcloud").chmod(0o755)
+    request = json.dumps({"protocol": 1, "machines": [{"id": "a", "fields": FIELDS}]})
+    code = "import runpy, sys; m = runpy.run_path(sys.argv[1]); m['PLACES'][:] = ['/nowhere']; sys.argv = ['gcp.py', 'status']; m['main']()"
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(PLUGIN)],
+        input=request,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={"PATH": ""},
+        check=False,
+    )
+    assert "not installed" in done.stdout and not (tmp_path / "ran").exists(), done.stderr
