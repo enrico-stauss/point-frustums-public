@@ -2380,7 +2380,7 @@ async fn web_pages_have_no_errors() {
     std::fs::write(plug.join("home"), plug.display().to_string()).unwrap();
     std::fs::write(plug.join("fake_provider.py"), include_str!("data/fake_provider.py")).unwrap();
     std::fs::write(plug.join("plugin.toml"), "name = \"fake\"\nprotocol = 1\ncommand = [\"{python}\", \"{plugin}/fake_provider.py\"]\n\
-        [fields]\nvm = { label = \"VM\", required = true, help = \"its name\" }\nzone = { label = \"Zone\" }\n").unwrap();
+        [machine]\ndisk = \"ephemeral\"\n[fields]\nvm = { label = \"VM\", required = true, help = \"its name\" }\nzone = { label = \"Zone\" }\n").unwrap();
     expmgr::plugins::Plugin::install(&h.app.settings.state, &plug, false, &h.app.settings.python).unwrap();
     std::fs::create_dir_all(h.app.settings.state.join("plugins/broken")).unwrap();
     std::fs::write(h.app.settings.state.join("plugins/broken/plugin.toml"), "name = ").unwrap();

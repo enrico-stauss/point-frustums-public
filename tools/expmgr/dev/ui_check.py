@@ -17,12 +17,19 @@ import urllib.parse
 import urllib.request
 
 
-# Fills the add-host dialog with Slots "abc" and submits; throws unless the dialog shows the field's error
+# Fills the add-host dialog with endless hours without a poll (JSON would make them null), then with Slots "abc", and
+# submits; throws unless the dialog shows each field's error
 BAD_SLOTS = """(async () => {
   const d = document.querySelector('dialog[open]');
   d.querySelector('#hf-alias').value = 'ui-check-host';
   d.querySelector('#hf-workdir').value = '/nonexistent';
   d.querySelector('#hf-more').open = true;
+  d.querySelector('#hf-poll-hours').value = '1e999';
+  d.querySelector('#hf').requestSubmit();
+  await new Promise((r) => setTimeout(r, 300));
+  const hours = d.querySelector('#hf-msg').innerText;
+  if (!hours.includes('hours without a poll')) throw new Error('no dialog error for 1e999 hours: ' + hours);
+  d.querySelector('#hf-poll-hours').value = '';
   d.querySelector('#hf-slots').value = 'abc';
   d.querySelector('#hf').requestSubmit();
   await new Promise((r) => setTimeout(r, 300));
@@ -60,8 +67,14 @@ COLAB_KIND = """(() => {
 })()"""
 
 # Switches the add-host dialog to the first plugin that can be used; throws unless its fields show, required as the plugin
-# says, one that cannot be read is no choice, and the fields are gone with the kind ssh
-PLUGIN_KIND = """(() => {
+# says, the default stream cache is the server's for its disk, one that cannot be read is no choice, and the fields are gone
+# with the kind ssh. And a Colab host that starts or stops is shown so, though the Colab CLI still says what was before
+PLUGIN_KIND = """(async () => {
+  const { machineBadge } = await import('/js/hostmachine.js');
+  for (const [state, session_running] of [['starting', false], ['stopping', true]]) {
+    const shown = machineBadge({ colab: { session_running }, machine: { state } });
+    if (!shown.includes(state)) throw new Error(`a colab host that is ${state} has the badge "${shown}"`);
+  }
   const d = document.querySelector('dialog[open]'), kind = d.querySelector('#hf-kind');
   const plugins = [...kind.options].filter((o) => o.value.startsWith('plugin:'));
   const usable = plugins.find((o) => !o.disabled);
@@ -75,6 +88,9 @@ PLUGIN_KIND = """(() => {
   if (!d.querySelector('#hf-colab').hidden) throw new Error('colab fields at a plugin');
   if (d.querySelector('#hf-idle').value !== '20') throw new Error('a billed machine without an idle stop');
   if (!d.querySelector('#hf-idle-help').innerText.includes('this server stops the machine')) throw new Error('the idle text is for another kind');
+  const about = (await (await fetch('/api/plugins')).json()).find((p) => 'plugin:' + p.name === usable.value);
+  const cache = d.querySelector('#hf-cache').placeholder;
+  if (cache.endsWith('/cache') !== (about.machine.disk === 'ephemeral')) throw new Error(`a disk that is ${about.machine.disk} with the default cache ${cache}`);
   return 'plugin kind: ok, ' + fields.map((f) => f.dataset.field) + ', not usable: ' + plugins.filter((o) => o.disabled).length;
 })()"""
 

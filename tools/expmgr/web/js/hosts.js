@@ -3,7 +3,7 @@
    and what other pages show of hosts: the host badge, the unreachable state and the placement picker */
 import { $, ago, api, badge, clock, dur, esc, every, leftPage, morph, now, toast } from "./core.js";
 import { copyBlock, showError } from "./experiments.js";
-import { hasWatchdog, idleHelp, idleStopLine, kindOfHost, kindOptions, machineBadge, machineButtons, machineLines, machineNotes, pluginHint, pluginOf, pluginValues, showPluginFields, switchMachine } from "./hostmachine.js";
+import { hasWatchdog, idleHelp, idleStopLine, isEphemeral, kindOfHost, kindOptions, machineBadge, machineButtons, machineLines, machineNotes, pluginHint, pluginOf, pluginValues, showPluginFields, switchMachine } from "./hostmachine.js";
 
 // --- shared: badge, unreachable state, placement picker --------------------------------------------------------------
 const STARTED = ["preparing", "running", "stopping", "finished", "failed", "stopped", "interrupted"];
@@ -128,13 +128,13 @@ function count(text, label) {
   return n;
 }
 
-/** What the workdir and the stream cache are, by the host's kind */
-function pathHelp(kind, dir) {
+/** What the workdir and the stream cache are, by the host's kind and whether a stop wipes its disk */
+function pathHelp(kind, ephemeral, dir) {
+  const cache = ephemeral ? `Leave it empty: the streamed data is kept under the workdir and downloaded again for each ${kind === "colab" ? "new runtime" : "start of the machine"}.`
+    : `Leave it empty to use the directory the config names. For a training that streams from <span class="mono">s3://</span> give <span class="mono">${esc(dir || "/nvme/expmgr")}/cache</span>: it keeps every chunk, so each is downloaded once.`;
   return kind === "colab"
-    ? { workdir: `Where expmgr keeps the code, environment, runs and cache. <span class="mono">/content</span> is the runtime's own disk: it is empty at every start and gone after a stop.`,
-      cache: "Leave it empty: the streamed data is kept under the workdir and downloaded again for each new runtime." }
-    : { workdir: "A directory for expmgr alone, on the host's largest fast disk: the code, environments, runs and checkpoints go there. An absolute path; the check says how much is free.",
-      cache: `Leave it empty to use the directory the config names. For a training that streams from <span class="mono">s3://</span> give <span class="mono">${esc(dir || "/nvme/expmgr")}/cache</span>: it keeps every chunk, so each is downloaded once.` };
+    ? { workdir: `Where expmgr keeps the code, environment, runs and cache. <span class="mono">/content</span> is the runtime's own disk: it is empty at every start and gone after a stop.`, cache }
+    : { workdir: `A directory for expmgr alone, on the host's largest fast disk: the code, environments, runs and checkpoints go there. An absolute path; the check says how much is free.${ephemeral ? " It is gone after a stop of the machine." : ""}`, cache };
 }
 
 /** Stands in the entry until the user names their key */
@@ -253,7 +253,7 @@ function hostValues(d, kind, h) {
   }
   if (!$("#hf-poll", d).hidden) {
     const hours = val("#hf-poll-hours") === "" ? null : Number(val("#hf-poll-hours"));
-    if (hours !== null && !(hours > 0)) throw new Error(`The hours without a poll must be a number above 0, not "${val("#hf-poll-hours")}"`);
+    if (hours !== null && !(Number.isFinite(hours) && hours > 0)) throw new Error(`The hours without a poll must be a number above 0, not "${val("#hf-poll-hours")}"`);
     body.idle_poll_hours = hours;
   }
   if (pluginOf(kind)) {
@@ -282,8 +282,9 @@ async function hostDialog(h, after) {
   let helped = null;
   // What depends on the kind and on the names typed so far: hints, the ssh entry, the default cache
   const hints = () => {
-    const k = kindOf(), dir = $("#hf-workdir", d).value.trim().replace(/\/+$/, ""), help = pathHelp(k, dir);
+    const k = kindOf(), dir = $("#hf-workdir", d).value.trim().replace(/\/+$/, "");
     const plugin = plugins.find((p) => p.name === pluginOf(k) && !p.error);
+    const ephemeral = isEphemeral(k, plugin), help = pathHelp(k, ephemeral, dir);
     showPluginFields(d, plugin, h?.provider_fields || {});
     $("#hf-colab", d).hidden = $("#hf-colab-help", d).hidden = k !== "colab";
     $("#hf-session", d).required = k === "colab";
@@ -291,7 +292,7 @@ async function hostDialog(h, after) {
     $("#hf-cache-help", d).innerHTML = help.cache;
     $("#hf-idle-help", d).innerHTML = idleHelp(k, plugin);
     $("#hf-poll", d).hidden = !hasWatchdog(k, plugin);
-    $("#hf-cache", d).placeholder = k === "colab" ? `${dir || "/content/expmgr"}/cache` : "the config's own";
+    $("#hf-cache", d).placeholder = ephemeral ? `${dir || (k === "colab" ? "/content/expmgr" : "/nvme/expmgr")}/cache` : "the config's own";
     if (h) return;
     $("#hf-ssh-entry pre", d).textContent = sshEntry(k, $("#hf-alias", d).value.trim(), $("#hf-session", d).value.trim(), key);
     // Only when the kind changed, so that the keys stay open

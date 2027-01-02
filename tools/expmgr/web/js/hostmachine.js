@@ -9,22 +9,24 @@ export const kindOfHost = (h) => (h?.kind === "plugin" ? `plugin:${h.provider}` 
 
 /** The badge of a machine that does not simply run ("": it does, or expmgr does not switch it) */
 export function machineBadge(h) {
+  const state = h.machine?.state;
+  // Before the Colab CLI's answer, which is the one from before the start or stop
+  if (state === "starting" || state === "stopping") return badge(state);
   if (h.colab) {
     if (h.colab.session_running === false) return `<span class="badge draft" title="Its Colab session is not running: start it to train there">runtime off</span>`;
     if (!h.unreachable_since && typeof h.colab.session_running !== "boolean") return `<span class="badge draft" title="The Colab CLI has not said yet whether the session runs (a read-only preview never asks)">runtime not known</span>`;
     return "";
   }
-  const state = h.machine?.state;
   if (!state || state === "running") return "";
   if (state === "stopped") return `<span class="badge draft" title="The machine is off: start it to train there">off</span>`;
-  if (state !== "unknown") return badge(state);
   return h.unreachable_since ? "" : `<span class="badge draft" title="The plugin could not say whether the machine runs">state not known</span>`;
 }
 
 /* A colab host: its session and the account's compute units, as the Colab CLI said last */
 function colabLines(h) {
-  const c = h.colab;
-  const session = c.session_running === null || c.session_running === undefined ? `<span class="faint">not asked yet</span>`
+  const c = h.colab, state = h.machine?.state;
+  const session = state === "starting" || state === "stopping" ? state
+    : c.session_running === null || c.session_running === undefined ? `<span class="faint">not asked yet</span>`
     : c.session_running ? `running${c.running_since ? ` for ${dur(now() - c.running_since)}` : ""}${h.colab_gpu ? ` · ${esc(h.colab_gpu)}` : ""}` : `<span class="faint">not running</span>`;
   const u = c.usage || {};
   const units = Number.isFinite(u.balance) ? `${esc(u.balance)} units left${Number.isFinite(u.rate_per_hour) ? ` · <b>${esc(u.rate_per_hour)}/h</b> now` : ""}` : `<span class="faint">${c.error ? esc(c.error.slice(0, 200)) : "not asked yet"}</span>`;
@@ -125,6 +127,9 @@ export function idleHelp(kind, plugin) {
     : "While this server is offline nothing stops the machine.";
   return `Idle shutdown: this server stops the machine after this many minutes without a training of expmgr on it or queued for it. It waits while another program uses the GPU. ${offline}`;
 }
+
+/** Whether a stop wipes the machine's disk; the stream cache is then `<workdir>/cache` unless the host names another */
+export const isEphemeral = (kind, plugin) => kind === "colab" || plugin?.machine.disk === "ephemeral";
 
 /** Whether the hours without a poll count: where a watchdog on the host shuts it down */
 export const hasWatchdog = (kind, plugin) => kind === "ssh" || Boolean(plugin?.machine.guest_shutdown_ends_billing);
