@@ -153,6 +153,21 @@ async fn a_machine_is_started_used_and_stopped() {
     assert_eq!(h.send(Method::POST, "/api/hosts/vm/stop", json!({})).await["stopped"], false, "a second stop does nothing");
 }
 
+/// A start takes minutes: meanwhile the host is shown as starting, not as off
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_under_way_is_shown() {
+    let s = setup(30, 10);
+    let h = server(&s).await;
+    wait_until("the machine seen", async || machine(&h).await["state"] == "stopped").await;
+    std::fs::write(s.home.join("slow"), "").unwrap();
+    let app = h.app.clone();
+    let started = tokio::spawn(async move { app.host_start("vm").await });
+    wait_until("starting", async || machine(&h).await["state"] == "starting").await;
+    std::fs::remove_file(s.home.join("slow")).unwrap();
+    assert_eq!(started.await.unwrap().unwrap()["started"], true);
+    assert_eq!(machine(&h).await["state"], "running");
+}
+
 /// A machine taken away is started again under the policy, later if the provider has none free. The run goes on from the
 /// checkpoint here, also where the disk has half a file of its name, and a new checkpoint afterwards ends the count of
 /// recoveries

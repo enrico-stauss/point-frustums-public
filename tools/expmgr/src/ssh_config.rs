@@ -1,5 +1,5 @@
 //! The host entries of the user's `~/.ssh/config`, for the choice when a host is added: their names, and the Colab
-//! session an entry's ProxyCommand is for; and the paths of the keys an entry for a new Colab host can name. Nothing else
+//! session an entry's ProxyCommand is for; and the paths of the keys an entry for a new host can name. Nothing else
 //! of the file is answered (addresses and users stay ssh's), and no private key is read. Entries of an `Include` are not
 //! listed; their names can be typed.
 
@@ -56,20 +56,34 @@ fn parse(text: &str) -> Vec<Entry> {
     found
 }
 
-/// The key pairs beside the configuration that Colab accepts (Ed25519 and ECDSA; its server refuses RSA), as
-/// `~/.ssh/NAME` by name: a `NAME.pub` of such a type with its private file. Only the type in the public file is read
-pub fn colab_keys(path: &Path) -> Vec<String> {
-    let Some(files) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return vec![] };
-    let accepted = |public: &Path| {
-        std::fs::read_to_string(public).is_ok_and(|t| t.starts_with("ssh-ed25519 ") || t.starts_with("ecdsa-sha2-nistp"))
-    };
-    let mut keys: Vec<String> = files
-        .flatten()
-        .map(|f| f.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "pub") && p.with_extension("").is_file() && accepted(p))
-        .filter_map(|p| p.file_stem()?.to_str().filter(|name| crate::ssh::is_plain_path(name)).map(|name| format!("~/.ssh/{name}")))
+/// A key pair an ssh entry can name
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Key {
+    /// `~/.ssh/NAME`, the private file
+    pub path: String,
+    /// Colab accepts it (Ed25519 and ECDSA; its server refuses RSA)
+    pub colab: bool,
+}
+
+/// The key pairs beside the configuration and in the directories there, by name: a `NAME.pub` with its private file. Only
+/// the type in the public file is read
+pub fn keys(path: &Path) -> Vec<Key> {
+    let Some(home) = path.parent() else { return vec![] };
+    let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
+    let mut files = list(home);
+    files.extend(files.clone().iter().filter(|p| p.is_dir()).flat_map(|d| list(d)));
+    let mut keys: Vec<Key> = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "pub") && p.with_extension("").is_file())
+        .filter_map(|p| {
+            let public = std::fs::read_to_string(p).ok()?;
+            let colab = public.starts_with("ssh-ed25519 ") || public.starts_with("ecdsa-sha2-nistp");
+            let name = crate::files::rel_slash(&p.with_extension(""), home);
+            let known = colab || ["ssh-", "sk-"].iter().any(|kind| public.starts_with(kind));
+            (known && crate::ssh::is_plain_path(&name)).then(|| Key { path: format!("~/.ssh/{name}"), colab })
+        })
         .collect();
-    keys.sort();
+    keys.sort_by(|a, b| a.path.cmp(&b.path));
     keys
 }
 
@@ -113,17 +127,19 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_listed_are_pairs_colab_accepts() {
+    fn the_keys_listed_are_pairs_and_say_what_colab_accepts() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("gcp")).unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-        for (name, kind) in [("work", "ssh-ed25519"), ("curve", "ecdsa-sha2-nistp256"), ("id_rsa", "ssh-rsa")] {
+        for (name, kind) in [("work", "ssh-ed25519"), ("gcp/vm", "ecdsa-sha2-nistp256"), ("id_rsa", "ssh-rsa"), ("other", "certificate")] {
             write(name, "");
             write(&format!("{name}.pub"), &format!("{kind} AAAA me@mac"));
         }
         write("public-only.pub", "ssh-ed25519 AAAA me@mac");
         write("private-only", "");
-        assert_eq!(colab_keys(&dir.path().join("config")), ["~/.ssh/curve", "~/.ssh/work"]);
-        assert!(colab_keys(&dir.path().join("none/config")).is_empty());
+        let key = |path: &str, colab| Key { path: path.into(), colab };
+        assert_eq!(keys(&dir.path().join("config")), [key("~/.ssh/gcp/vm", true), key("~/.ssh/id_rsa", false), key("~/.ssh/work", true)]);
+        assert!(keys(&dir.path().join("none/config")).is_empty());
     }
 
     #[test]

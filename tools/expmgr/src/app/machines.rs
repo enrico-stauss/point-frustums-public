@@ -24,14 +24,16 @@ pub(super) struct Machines {
     changes: std::sync::atomic::AtomicU64,
     /// The hosts whose machine is being stopped: no training is placed there meanwhile
     stopping: Mutex<HashSet<String>>,
+    /// The hosts whose machine `host start` starts now: shown as such until it runs
+    starting: Mutex<HashSet<String>>,
 }
 
-/// Marks a host as stopping while it lives
-struct Stopping<'a>(&'a Machines, String);
+/// Marks a host in `Machines::stopping` or `starting` while it lives
+struct UnderWay<'a>(&'a Mutex<HashSet<String>>, String);
 
-impl Drop for Stopping<'_> {
+impl Drop for UnderWay<'_> {
     fn drop(&mut self) {
-        self.0.stopping.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
     }
 }
 
@@ -65,8 +67,11 @@ impl App {
         if let Some(c) = m.colab() {
             self.check_entry(alias, &c.session).await?;
         }
+        // A second start waits for the first one and finds it done; the mark is the first one's
+        let marked = self.machines.starting.lock().unwrap().insert(alias.to_string()).then(|| UnderWay(&self.machines.starting, alias.to_string()));
         let started = m.start().await?;
         self.machine_changed(alias, true);
+        drop(marked);
         self.refresh_host(alias, true)?;
         tracing::info!("host {alias}: {} {}", m.name(), if started { "started" } else { "already runs" });
         self.wake.notify_one();
@@ -85,7 +90,7 @@ impl App {
                 bail!("host {alias} runs {}; stop them first (`expmgr stop {first}`), then the host", busy.join(", "));
             }
             ensure!(self.machines.stopping.lock().unwrap().insert(alias.to_string()), "host {alias} is being stopped already");
-            Stopping(&self.machines, alias.to_string())
+            UnderWay(&self.machines.stopping, alias.to_string())
         };
         if m.state().await? == State::Running {
             if let Err(e) = self.executors.get(alias)?.release().await {
@@ -317,6 +322,8 @@ impl App {
         let Some(machine) = Machine::of(h, &self.settings) else { return Value::Null };
         let m = self.machine_seen(&h.alias);
         let state = match (&m.status, m.running) {
+            _ if self.machine_stopping(&h.alias) => "stopping",
+            _ if self.machines.starting.lock().unwrap().contains(&h.alias) => "starting",
             (Some(s), _) => s.state.as_str(),
             (None, Some(true)) => "running",
             (None, Some(false)) => "stopped",
