@@ -89,6 +89,9 @@ inline comments where a finding has a line. The chat gets one or two lines: how 
 and the link. The findings are not repeated in the chat. The PR then holds the review next to the code it concerns,
 and the author (agent or user) works through it there. Missing screenshots of a UI it touches are a finding ([decision](../decisions/2026-12-21-feedback-goes-on-the-pr.md)).
 
+`gh pr view <n> --comments` leaves out the inline comments: read them with `gh api "repos/{owner}/{repo}/pulls/<n>/comments"`.
+`gh pr checks <n>` exits with 8 while checks are pending; `gh run view <run-id> --log-failed` shows why a job failed.
+
 ## If you change this
 
 - **Hits:** every PR's checklist, and the code review instructions that cite these rules.

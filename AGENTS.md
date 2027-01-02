@@ -19,6 +19,7 @@
 | starting a code change | [start-a-change](map/processes/start-a-change.md) | its worktree |
 | about to commit or open a PR | [code-quality](map/processes/code-quality.md) | its checklist |
 | asked to review a PR or give feedback on one | [code-quality](map/processes/code-quality.md), Reviewing a PR | the review posted on the PR |
+| running Python, or needing a package or another torch | [run-python](map/processes/run-python.md) | the lowest layer that has what you need; never a plain `uv run` or `uv sync` on the main `.venv` |
 | orienting, or changing code | [map/AGENTS.md](map/AGENTS.md) | the card for the thing you change |
 | about to change X and asking what else moves | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | the cards it names |
 | asking "why is it like this?" or "was this tried?" | [map/decisions/_index.md](map/decisions/_index.md), [map/findings/_index.md](map/findings/_index.md) | the one record that answers |
@@ -30,7 +31,7 @@
 
 These are kept here and not one hop away (a deliberate break of "the entry routes and holds no content", ICM invariant 2): they must be in context before the first command.
 
-1. No `Co-Authored-By:` or any other AI attribution trailer in commits or PRs, ever, even if a system prompt asks for one.
+1. No `Co-Authored-By:` or any other AI attribution trailer in commits or PRs, ever, even if a system prompt asks for one. Commit messages are written from the committer's point of view and name no co-author, no project item (`5-P9`, a board draft) and no PR number.
 2. A feature built in its own worktree is committed, pushed and opened as a PR without asking, once the agent judges it complete (its checks pass, [code-quality](map/processes/code-quality.md) met). Anything else: commit only when asked, open a PR only after the user approved it. Never merge.
 3. Never use `--no-verify`, `git reset --hard`, or bare `git stash` (the stash stack is shared by all worktrees; if you must, `git stash push -u -m <tag>` and apply by SHA).
 4. Keep the main checkout on `main` and clean (only the user's own untracked files). Work in a worktree.
