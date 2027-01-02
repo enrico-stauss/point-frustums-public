@@ -982,6 +982,8 @@ unknown here are tried 3 times.
   offline nothing stops it, unless `guest_shutdown_ends_billing`.
 - A stopped VM can still cost money, for its disks and a reserved address. expmgr does not delete machines.
 
+The plugin for Google Cloud is in [plugins/gcp](plugins/gcp/README.md); it is also an example of the protocol.
+
 ### Colab hosts (`--kind colab`)
 
 A Colab runtime as a host, started and stopped with the Colab CLI (`uv tool install google-colab-cli`, signed in):
