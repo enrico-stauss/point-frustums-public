@@ -13,7 +13,7 @@ pub(super) async fn index() -> Response {
 }
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 21] = [
+const JS_MODULES: [(&str, &str); 22] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
@@ -35,6 +35,7 @@ const JS_MODULES: [(&str, &str); 21] = [
     ("system.js", include_str!("../../web/js/system.js")),
     ("groupdelete.js", include_str!("../../web/js/groupdelete.js")),
     ("hosts.js", include_str!("../../web/js/hosts.js")),
+    ("hostmachine.js", include_str!("../../web/js/hostmachine.js")),
 ];
 
 pub(super) async fn js_module(UrlPath(file): UrlPath<String>) -> Response {

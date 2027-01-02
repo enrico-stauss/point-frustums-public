@@ -39,7 +39,7 @@ name = "fake"
 protocol = 1
 command = ["{python}", "{plugin}/fake_provider.py"]
 [fields]
-vm = { label = "VM", required = true }
+vm = { label = "VM", required = true, help = "its name" }
 "#;
 
 struct Setup {
@@ -151,6 +151,21 @@ async fn a_machine_is_started_used_and_stopped() {
     assert_eq!((s.state_of("v1").as_str(), machine(&h).await["state"].as_str()), ("stopped", Some("stopped")));
     assert!(h.get("/api/hosts").await[0]["unreachable_since"].is_null());
     assert_eq!(h.send(Method::POST, "/api/hosts/vm/stop", json!({})).await["stopped"], false, "a second stop does nothing");
+}
+
+/// A start takes minutes: meanwhile the host is shown as starting, not as off
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_under_way_is_shown() {
+    let s = setup(30, 10);
+    let h = server(&s).await;
+    wait_until("the machine seen", async || machine(&h).await["state"] == "stopped").await;
+    std::fs::write(s.home.join("slow"), "").unwrap();
+    let app = h.app.clone();
+    let started = tokio::spawn(async move { app.host_start("vm").await });
+    wait_until("starting", async || machine(&h).await["state"] == "starting").await;
+    std::fs::remove_file(s.home.join("slow")).unwrap();
+    assert_eq!(started.await.unwrap().unwrap()["started"], true);
+    assert_eq!(machine(&h).await["state"], "running");
 }
 
 /// A machine taken away is started again under the policy, later if the provider has none free. The run goes on from the
@@ -346,7 +361,7 @@ async fn own_commands_and_a_disk_mounted_late() {
         };
         format!("{v} = [\"{{plugin}}/power\", \"{arg}\", \"{{file}}\"]\n")
     });
-    let toml = format!("name = \"own\"\nprotocol = 1\n[commands]\n{}[fields]\nfile = {{ label = \"File\" }}\n", toml.concat());
+    let toml = format!("name = \"own\"\nprotocol = 1\n[commands]\n{}[fields]\nfile = {{ label = \"File\", help = \"its path\" }}\n", toml.concat());
     // First with a mistake, put right while a training waits
     std::fs::write(own.join("plugin.toml"), toml.replace("/power", "/powr")).unwrap();
     Plugin::install(&h.app.settings.state, &own, false, &h.app.settings.python).unwrap();

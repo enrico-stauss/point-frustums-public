@@ -831,7 +831,9 @@ which goes first. Experiments without an owner count as one user.
 None of them interrupts a training: a short one still waits for the one that runs.
 
 The Hosts page shows each host's state (idle for how long, busy, unreachable, disabled), the GPU
-utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it.
+utilization of its last answer (the polls of its runs, or the last check) and the last check, and changes it. Its add
+dialog shows the `~/.ssh/config` entry a host needs, with the keys you have to choose from. For a host whose machine
+expmgr can switch (a colab runtime, a plugin's machine) it shows that machine's state and starts and stops it.
 
 ```sh
 expmgr host add gpu1 --workdir /nvme/expmgr --gpus 2 --build-env FORCE_CUDA=1   # Host gpu1 in ~/.ssh/config
@@ -839,7 +841,8 @@ expmgr host check gpu1                    # GPUs and their architecture (TORCH_C
 expmgr start g/run --on gpu1 --wait
 ```
 
-The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; this machine
+The host needs `git`, `python3`, `rsync` and `uv`, a POSIX login shell, and outbound access for `uv sync`; to build an
+extension also its compilers (`g++`, for CUDA `nvcc`), and for the idle shutdown `sudo` without a password. This machine
 needs `rsync`. The workdir is an absolute path of letters, digits and `/._-+@=,` (rsync and git take it unquoted;
 `host add` refuses others). Below it the host holds:
 
@@ -926,7 +929,8 @@ expmgr plugin ls ; expmgr plugin update ~/my-plug ; expmgr plugin remove my-plug
 
 `expmgr plugin` works only on the server's machine: a plugin runs with your rights and can cost money, so no request and
 no repository can install one. Read it first. Changes of the folder take effect with `plugin update`. Give
-`--state` and `--python` if the server was started with them. Secrets stay with the provider's own tool (its
+`--state` and `--python` if the server was started with them. An installed plugin is a kind of its own in the add dialog
+of the Hosts page, with its fields; the Edit dialog can also give one to an ssh host you have. Secrets stay with the provider's own tool (its
 sign-in); expmgr stores the fields you set in its database and shows them, so put none there.
 
 **Your own commands**, here for a VM behind a command `power`:
@@ -941,7 +945,7 @@ start  = ["power", "on", "{vm}"]
 stop   = ["power", "off", "{vm}"]
 
 [fields]                            # what each host gives (--set vm=...)
-vm = { label = "VM name", required = true, help = "as `power list` prints it" }
+vm = { label = "VM name", required = true, help = "as `power list` prints it" }   # help: what to enter, required
 
 [machine]                           # the defaults
 disk = "persistent"                 # or "ephemeral": a stop wipes it
@@ -1007,8 +1011,8 @@ Host colab1
 ```
 
 The key is one Colab accepts: Ed25519 or ECDSA (its server refuses RSA), the `.pub` beside the private file, and without a
-passphrase unless your ssh-agent holds it, since expmgr cannot type one. The add dialog of the Hosts page lists those you
-have; `ssh-keygen -t ed25519 -f ~/.ssh/colab` makes one.
+passphrase unless your ssh-agent holds it, since expmgr cannot type one. The add dialog of the Hosts page lists those
+you have that Colab takes; `ssh-keygen -t ed25519 -f ~/.ssh/colab` makes one.
 
 The alias is this entry's name, and its `-s` names the session of the host: a session is any name you choose. It cannot
 change while its runtime runs, no two hosts share one, and removing a host stops its runtime first (it would go on,
@@ -1126,7 +1130,7 @@ their sockets in `$XDG_RUNTIME_DIR/expmgr-ssh/` on Linux and else in `/tmp/expmg
 socket path must stay under 104 bytes); Windows' OpenSSH has no connection sharing, so there every command opens its
 own connection. The host's login shell gets one quoted command line, so it must be a POSIX shell (sh, bash, zsh). The
 alias `local` is taken (the executor on this machine). Trainings run there with `start --on` (see "Trainings on a
-host"); the web UI has no hosts page or host picker yet.
+host").
 
 Options (`--option`, Overview → Options): `EXPMGR_VAL_SAMPLES`, `EXPMGR_TRAIN_PC_EVERY` and `EXPMGR_MAX_POINTS` are
 deprecated and ignored (the launcher prints a note): frames are configured in the experiment's config, point-frustums:
@@ -1224,7 +1228,7 @@ shared server for a team):
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
 | GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}`, for one of a plugin `provider`, `provider_fields`, `machine: {state, since, details, disk, offline_stop, note, error}` / `{alias, provider?, provider_fields?, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
 | PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, provider?, provider_fields?}` (only those named change; the last two not while the machine runs; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops the host's machine first, a colab runtime or a plugin's (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
-| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], colab_keys}` (`colab_keys`: the paths of the key pairs there that Colab accepts), nothing else of the file (not the entries of an `Include`) |
+| GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], keys: [{path, colab}]}` (`keys`: the key pairs there and in its directories, `colab` if Colab accepts one), nothing else of the file (not the entries of an `Include`) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | POST | `/hosts/{alias}/start` | start the machine: a colab host's runtime (`colab new`, billed; `{started, session}`) or the one of a plugin (`{started}`, once it runs) |
 | POST | `/hosts/{alias}/stop` | delete the secrets there (the R2 credentials), stop the machine (a colab runtime, or by the plugin); refused while trainings run on it; `{stopped}` |

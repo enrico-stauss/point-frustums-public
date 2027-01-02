@@ -376,6 +376,11 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 dialog .dlg-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; }
 dialog .dlg-body { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; overflow: auto; max-height: calc(90vh - 120px); }
 dialog details > :not(summary) { margin-top: 10px; }
+/* The fields of a plugin stand in the form like its own; a hint without text takes no room */
+#hf-plugin { display: contents; }
+dialog .dlg-body > :empty { display: none; }
+dialog .field { max-width: 100%; }
+dialog .field select { max-width: 100%; }
 dialog details pre.log { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
