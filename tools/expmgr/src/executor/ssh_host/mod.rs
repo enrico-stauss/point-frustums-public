@@ -14,8 +14,8 @@
 //! shared/<name>                    what the manifest's `worktree.link` entries point to (data roots)
 //! ```
 //!
-//! Every command and transfer goes through `host`, where a colab host's session is checked before a new connection
-//! (`colab.rs`); the workdir is the host's own.
+//! Every command and transfer goes through `host`, where a host's machine is asked for before a new connection
+//! (`machine.rs`); the workdir is the host's own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::machine::{Machine, machine_off};
 use super::{BoxFuture, Ckpt, Executor, Handle, LaunchSpec, Poll, ProcSpec, RunState, Signal, Waiting};
 use crate::db::{Experiment, now};
 use crate::hosts::Host;
@@ -35,6 +36,7 @@ mod backoff;
 pub mod colab;
 mod continuity;
 mod credentials;
+pub mod machine;
 mod prepare;
 
 /// How long a call of the agent may take
@@ -138,8 +140,8 @@ pub struct SshHost {
     clock: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>,
     /// major.minor of the server's interpreter (the host's environment gets the same), None if it could not be read
     python_version: tokio::sync::OnceCell<Option<String>>,
-    /// A colab host's session (None: an ssh host)
-    colab: Option<colab::Colab>,
+    /// The machine, where expmgr can start and stop it (None: a plain ssh host)
+    machine: Option<Machine>,
     /// Where the host's trainings read data: the stream cache
     data: crate::hosts::DataAccess,
     /// Mints the R2 credentials of a training's stream
@@ -161,15 +163,9 @@ pub fn for_host(h: &Host, s: &crate::settings::Settings, state: std::sync::Arc<H
     let transport = transport_for(&h.alias, s);
     let local = LocalPaths { repo: s.repo.clone(), python: s.python.clone(), pylib: s.pylib.clone(), experiments: s.experiments.clone() };
     let mut x = SshHost::new(h, transport, local, state);
-    x.colab = colab_of(h, s);
+    x.machine = Machine::of(h, s);
     x.minter = s.r2_minter.clone();
     std::sync::Arc::new(x)
-}
-
-/// A colab host's session, as the Colab CLI of the settings reaches it
-pub fn colab_of(h: &Host, s: &crate::settings::Settings) -> Option<colab::Colab> {
-    let session = h.colab_session.as_deref().filter(|_| h.kind == crate::hosts::Kind::Colab)?;
-    Some(colab::Colab::new(s, session, h.colab_gpu.as_deref()))
 }
 
 /// A training's variables on the host: what `[env].pass` lets through from here, then the launch's own and the run
@@ -228,7 +224,7 @@ impl SshHost {
             agent_ready: tokio::sync::Mutex::new(false),
             python_version: tokio::sync::OnceCell::new(),
             clock: std::sync::Arc::new(now),
-            colab: None,
+            machine: None,
             data: h.data.clone(),
             minter: crate::r2::Minter::default(),
             renewing: tokio::sync::Mutex::new(()),
@@ -236,14 +232,14 @@ impl SshHost {
     }
 
     /// The way to the host: every command and transfer of this executor goes through here. An unreachable host is
-    /// asked again only when its backoff allows (by the status of a poll, which records it). A colab host's session is
-    /// checked with the Colab CLI before a new connection, whose ProxyCommand would create a missing one (billed); an
-    /// open shared connection needs no check, so polls of a running session do not call the CLI
+    /// asked again only when its backoff allows (by the status of a poll, which records it). A host's machine is asked for
+    /// before a new connection (`Machine::guard`: Colab's ProxyCommand would create a missing runtime, billed); an open
+    /// shared connection needs no check, so polls of a running machine do not ask its provider
     async fn host(&self) -> Result<&Transport> {
-        // A session that is gone is known also while the backoff waits: its runs are lost, not unreachable
-        if let Some(colab) = &self.colab {
+        // A machine that is off is known also while the backoff waits: its runs are lost, not unreachable
+        if let Some(machine) = &self.machine {
             if !self.transport.connected().await {
-                colab.guard().await?;
+                machine.guard().await?;
             }
         }
         self.due(self.now())?;
@@ -345,7 +341,7 @@ impl SshHost {
         let mut args = vec!["status".to_string(), "--disk".into(), self.workdir.clone(), "--polled".into(), polled, "--scopes".into(), self.secrets_dir()];
         args.extend(dirs.into_iter().flat_map(|d| ["--dir".to_string(), d]));
         let asked = self.now();
-        // The backoff's wait, and a colab session that is gone (no attempt: nothing is unreachable)
+        // The backoff's wait, and a machine that is off (no attempt: nothing is unreachable)
         self.host().await?;
         self.watch().attempts += 1;
         let answer = self.agent(&args).await;
@@ -357,8 +353,8 @@ impl SshHost {
                     tracing::info!("host {} answers again (after {:.0} s)", self.alias, asked - since);
                 }
             }
-            // The session went away between the check above and the command: lost, not unreachable
-            Err(err) if colab::session_missing(err) => {}
+            // The machine went off between the check above and the command: lost, not unreachable
+            Err(err) if machine_off(err) => {}
             Err(err) => {
                 if w.backoff.failed(asked) {
                     tracing::warn!("host {} does not answer: {err:#} (asked again in {:.0} s, then less often)", self.alias, w.backoff.wait(asked));
@@ -469,24 +465,18 @@ impl Executor for SshHost {
         Some(crate::adapter::Placement { accelerator: "gpu".into(), devices, nodes: 1 })
     }
 
-    /// A colab host waits for its runtime (a session that does not run is never connected to)
+    /// A host waits for its machine (one that is off is never connected to)
     fn waiting(&self) -> BoxFuture<'_, Option<Waiting>> {
         Box::pin(async move {
-            let colab = self.colab.as_ref()?;
-            let (alias, session) = (&self.alias, &colab.session);
-            let reason = match colab.listed().await {
-                Ok(true) => return None,
-                Ok(false) => format!("waiting for the colab session {session} of {alias}: start it with `expmgr host start {alias}`"),
-                Err(e) => return Some(Waiting { reason: format!("waiting for the Colab CLI: {e:#}"), startable: false }),
-            };
-            Some(Waiting { reason, startable: true })
+            let (reason, startable) = self.machine.as_ref()?.waiting(&self.alias).await?;
+            Some(Waiting { reason, startable })
         })
     }
 
     fn start_runtime(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
-            match &self.colab {
-                Some(colab) => colab.start().await,
+            match &self.machine {
+                Some(machine) => machine.start().await,
                 None => Ok(false),
             }
         })
@@ -494,7 +484,7 @@ impl Executor for SshHost {
 
     fn release(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            match &self.colab {
+            match &self.machine {
                 Some(_) => self.forget_secrets().await,
                 None => Ok(()),
             }
@@ -566,8 +556,8 @@ impl Executor for SshHost {
                 // Every watched directory is in the status; one that is not is never taken for a lost run
                 Ok(status) if status["dirs"].get(&id.run_dir).is_some() => Self::state_of(&id, &status),
                 Ok(_) => RunState::Unreachable { since: asked },
-                // The colab session is gone, and with its runtime the training
-                Err(e) if colab::session_missing(&e) => RunState::Gone { exit: None },
+                // The machine is off, and with it the training is gone
+                Err(e) if machine_off(&e) => RunState::Gone { exit: None },
                 Err(_) => RunState::Unreachable { since: self.watch().backoff.since().unwrap_or(asked) },
             })
         })
@@ -585,7 +575,7 @@ impl Executor for SshHost {
         Box::pin(async move {
             match self.sync_run(h, local_dir).await {
                 // The runtime is gone with its files: what came last is all there is
-                Err(e) if colab::session_missing(&e) => Ok(()),
+                Err(e) if machine_off(&e) => Ok(()),
                 other => other,
             }
         })
@@ -594,7 +584,7 @@ impl Executor for SshHost {
     fn checkpoints<'a>(&'a self, h: &'a Handle, rule: &'a crate::adapter::Checkpoints) -> BoxFuture<'a, Result<Vec<Ckpt>>> {
         Box::pin(async move {
             match self.list_checkpoints(h, rule).await {
-                Err(e) if colab::session_missing(&e) => Ok(vec![]),
+                Err(e) if machine_off(&e) => Ok(vec![]),
                 other => other,
             }
         })

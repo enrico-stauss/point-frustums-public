@@ -97,7 +97,7 @@ impl App {
                 _ => {}
             }
         }
-        self.colab_tick();
+        self.machines_tick();
         // The queue hold stops every placement; else each starts what its free slots allow
         let held = self.db().state(QUEUE_HOLD)?.is_some();
         let waiting = if held { None } else { self.start_queued()? };
@@ -140,7 +140,7 @@ impl App {
     }
 
     /// One slot per executor; a host has its `slots` while it is enabled, answers and is not being stopped, else none.
-    /// A colab host is a choice of `any-remote` only while its session runs (an explicit placement waits for it). The
+    /// A host with a machine is a choice of `any-remote` only while that runs (an explicit placement waits for it). The
     /// active trainings take theirs
     fn slots(&self, active: &[Experiment]) -> Result<Slots> {
         let mut free: HashMap<String, i64> = self.executors.all().iter().map(|x| (x.id().to_string(), 1)).collect();
@@ -148,9 +148,9 @@ impl App {
         let hosts = self.db().hosts()?;
         for h in hosts {
             let Some(n) = free.get_mut(&h.alias) else { continue };
-            let takes = h.enabled && self.host_unreachable_since(&h).is_none() && !self.colab_stopping(&h.alias);
+            let takes = h.enabled && self.host_unreachable_since(&h).is_none() && !self.machine_stopping(&h.alias);
             *n = if takes { h.slots } else { 0 };
-            let off = h.kind == crate::hosts::Kind::Colab && self.colab_view(&h)["session_running"] != true;
+            let off = self.machine_runs(&h).is_some_and(|runs| runs != Some(true));
             if takes && !off {
                 remote.push(h.alias);
             }
@@ -168,7 +168,7 @@ impl App {
         {
             let db = self.db();
             let Some(e) = db.get(name)?.filter(|e| e.status == Status::Queued) else { return Ok(false) };
-            if self.colab_stopping(target) {
+            if self.machine_stopping(target) {
                 return Ok(false);
             }
             self.forget_build_log(&e);

@@ -17,23 +17,6 @@ use serde_json::{Value, json};
 /// How long a call of the CLI may take (`colab new` waits for a runtime)
 const CLI_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The session of a colab host is not running (the CLI said so): its runtime and every process on it are gone
-#[derive(Debug)]
-pub struct SessionMissing(pub String);
-
-impl std::fmt::Display for SessionMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the colab session {} is not running (no connection opened, which would create a billed runtime)", self.0)
-    }
-}
-
-impl std::error::Error for SessionMissing {}
-
-/// Whether an error says that the host's session is gone (rather than that the host did not answer)
-pub fn session_missing(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.is::<SessionMissing>())
-}
-
 #[derive(Clone, Debug)]
 pub struct Colab {
     cli: PathBuf,
@@ -64,14 +47,6 @@ impl Colab {
     /// connection
     pub async fn listed(&self) -> Result<bool> {
         Ok(sessions(&self.cli).await?.contains(&self.session))
-    }
-
-    /// Before a new connection: an error (`SessionMissing`) unless the session runs, by a fresh answer of the CLI
-    pub async fn guard(&self) -> Result<()> {
-        if !self.running().await? {
-            return Err(SessionMissing(self.session.clone()).into());
-        }
-        Ok(())
     }
 
     /// Start the session's runtime (`colab new -s NAME --gpu GPU`); nothing if it runs. Whether it started one. Given up

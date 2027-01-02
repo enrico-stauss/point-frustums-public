@@ -56,7 +56,7 @@ pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResul
         tx.commit()?;
         drop(db);
         app.refresh_host(&b.alias, false)?;
-        app.ask_colab_soon();
+        app.forget_machine(&b.alias);
         app.db().host(&b.alias)
     })
     .await?))
@@ -83,7 +83,10 @@ pub(super) async fn host_patch(
         tx.commit()?;
         drop(db);
         app.refresh_host(&a, false)?;
-        app.ask_colab_soon();
+        if b.colab_session.is_some() {
+            app.forget_machine(&a);
+        }
+        app.ask_machines_soon();
         app.db().host(&a)
     })
     .await?;
@@ -120,10 +123,10 @@ pub(super) async fn host_check(State(app): S, UrlPath(alias): UrlPath<String>) -
     let (app2, a) = (app.clone(), alias.clone());
     let host = blocking(move || app2.db().host(&a)).await?.ok_or_else(|| no_host(&alias))?;
     let transport = crate::executor::ssh_host::transport_for(&alias, &app.settings);
-    // A colab host is probed only while its session runs: a new connection to a missing one would create a runtime
-    let session = crate::executor::ssh_host::colab_of(&host, &app.settings);
-    let result = match session {
-        Some(c) if !transport.connected().await => match c.guard().await {
+    // A host is probed only while its machine runs: a new connection to a missing colab session would create a runtime
+    let machine = crate::executor::ssh_host::machine::Machine::of(&host, &app.settings);
+    let result = match machine {
+        Some(m) if !transport.connected().await => match m.guard().await {
             Ok(()) => hosts::probe(&transport, &host.workdir).await,
             Err(e) => Err(e),
         },
