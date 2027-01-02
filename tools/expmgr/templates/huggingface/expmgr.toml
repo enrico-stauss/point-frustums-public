@@ -1,0 +1,27 @@
+# What expmgr knows about this project. Every key: tools/expmgr/README.md, The project manifest and The framework adapter
+[project]
+# The interpreter of the trainings. Default: .venv/bin/python, on Windows .venv/Scripts/python.exe
+# python = "/path/to/python"
+
+[train]
+base_config = "config.yaml"
+
+# The key metrics in the list of experiments
+[[summary]]
+key = "loss"
+tag = "eval_loss"
+better = "min"
+
+[adapter]
+kind = "argv"
+# Run in the experiment's own copy of the code
+train = ["{python}", "-P", "train.py", "--config", "{config}"]
+resume_env = { EXPMGR_RESUME = "{ckpt}" }
+
+[adapter.checkpoints]
+# The Trainer writes trainer_state.json last: a directory without it is a checkpoint that a kill cut short
+pattern = "checkpoint-*"
+directory = true
+complete = "trainer_state.json"
+step_after = "checkpoint-"
+newest = "step"

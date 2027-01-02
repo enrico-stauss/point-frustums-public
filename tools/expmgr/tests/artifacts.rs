@@ -184,3 +184,14 @@ argv = ["{python}", "-P", "table.py", "{metrics_db}"]
     assert!(code["worktree"].as_str().unwrap().ends_with("code") && code["version"].is_string(), "{code}");
     assert_eq!(response(&h, &format!("/api/experiments/g/a/artifacts/{}", found["id"])).await.2, "[1, 2]");
 }
+
+/// An agent asks for the spec wherever it works: without a repository, a server or a login
+#[test]
+fn the_spec_is_printed_anywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_expmgr"));
+    cmd.arg("view-spec").current_dir(dir.path()).env("EXPMGR_URL", "http://127.0.0.1:1").env("EXPMGR_CONFIG_DIR", dir.path());
+    let out = cmd.env_remove("EXPMGR_REPO").env_remove("EXPMGR_TOKEN").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expmgr::views::SPEC);
+}

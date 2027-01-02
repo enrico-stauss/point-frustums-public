@@ -14,7 +14,12 @@ pub(super) fn store(app: &App, name: &str) -> anyhow::Result<rusqlite::Connectio
 }
 
 pub(super) async fn tags(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>) -> ApiResult<Json<Value>> {
-    Ok(Json(blocking(move || Ok(serde_json::to_value(metrics::tags(&store(&app, &format!("{g}/{n}"))?)?)?)).await?))
+    let tags = move || {
+        // A training that has just started has logged none yet: Compare asks for those as well
+        let conn = store_if_any(&app, &format!("{g}/{n}"))?;
+        Ok(serde_json::to_value(conn.map(|c| metrics::tags(&c)).transpose()?.unwrap_or_default())?)
+    };
+    Ok(Json(blocking(tags).await?))
 }
 
 #[derive(Deserialize)]
@@ -23,6 +28,9 @@ pub(super) struct ScalarsQuery {
     max_points: Option<usize>,
 }
 
+/// More tags than any page draws at once
+const MAX_TAGS: usize = 512;
+
 /// The points of each tag, at most `max_points`, as `shape` makes them
 fn series_json<T: serde::Serialize>(
     conn: &rusqlite::Connection,
@@ -30,8 +38,11 @@ fn series_json<T: serde::Serialize>(
     max_points: usize,
     shape: impl Fn(metrics::Series) -> T,
 ) -> anyhow::Result<Value> {
+    let tags: Vec<&str> = tags.split(',').filter(|t| !t.is_empty()).collect();
+    // Refused, not cut: a missing series reads as a metric the run never logged
+    anyhow::ensure!(tags.len() <= MAX_TAGS, "{} tags in one request, at most {MAX_TAGS}: ask for them in parts", tags.len());
     let mut out = serde_json::Map::new();
-    for tag in tags.split(',').filter(|t| !t.is_empty()).take(64) {
+    for tag in tags {
         let s = metrics::downsample(&metrics::scalars(conn, tag)?, max_points);
         out.insert(tag.to_string(), json!(shape(s)));
     }
@@ -157,12 +168,14 @@ pub(super) struct PointcloudsDelete {
     tag: String,
 }
 
-pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>) -> ApiResult<Json<Value>> {
+pub(super) async fn pointcloud_delete(State(app): S, UrlPath((g, n, id)): UrlPath<(String, String, i64)>, by: Actor) -> ApiResult<Json<Value>> {
+    by.may("delete its point cloud", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, Some(id), None)).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
 
-pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
+pub(super) async fn pointclouds_delete(State(app): S, UrlPath((g, n)): UrlPath<(String, String)>, by: Actor, Query(q): Query<PointcloudsDelete>) -> ApiResult<Json<Value>> {
+    by.may("delete its point clouds", [&app.get(&format!("{g}/{n}"))?])?;
     let deleted = blocking(move || metrics::delete_pointclouds(&store(&app, &format!("{g}/{n}"))?, None, Some(&q.tag))).await?;
     Ok(Json(json!({"deleted": deleted})))
 }
@@ -197,4 +210,21 @@ pub(super) async fn pull(State(app): S, UrlPath((g, n)): UrlPath<(String, String
     let name = format!("{g}/{n}");
     let queued = app.pull(&name, b.ckpt.as_deref(), b.tb).await?;
     Ok(Json(json!({"queued": queued, "pull": app.pull_state(&name)})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tag_of_a_request_is_answered_or_it_is_refused() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE tags (id INTEGER, name TEXT); CREATE TABLE scalars (tag_id INTEGER, step INTEGER, wall_time REAL, value REAL)").unwrap();
+        let ask = |n: usize| {
+            let tags: Vec<String> = (0..n).map(|i| format!("M/{i}")).collect();
+            series_json(&conn, &tags.join(","), 0, |s| s)
+        };
+        assert_eq!(ask(130).unwrap().as_object().unwrap().len(), 130, "two sets of 6 metrics for 10 classes, and more");
+        assert!(ask(MAX_TAGS + 1).unwrap_err().to_string().contains("in parts"));
+    }
 }

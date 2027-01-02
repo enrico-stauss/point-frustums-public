@@ -24,7 +24,7 @@ pub(super) struct SubmitQuery {
 }
 
 /// The body: a git bundle, or nothing if the server has the commit
-pub(super) async fn submit(State(app): S, Query(q): Query<SubmitQuery>, body: Body) -> ApiResult<Json<Value>> {
+pub(super) async fn submit(State(app): S, by: Actor, Query(q): Query<SubmitQuery>, body: Body) -> ApiResult<Json<Value>> {
     let mut req: CreateRequest = serde_json::from_str(&q.request).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("request: {e}")))?;
     let dir = app.upload_dir()?;
     let received: ApiResult<()> = async {
@@ -40,7 +40,7 @@ pub(super) async fn submit(State(app): S, Query(q): Query<SubmitQuery>, body: Bo
     })
     .await?;
     received?;
-    start_creation(&app, req)
+    start_creation(&app, req, by)
 }
 
 /// Stream a request's body into a file, `max` bytes at most

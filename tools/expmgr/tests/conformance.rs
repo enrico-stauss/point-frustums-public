@@ -33,7 +33,7 @@ async fn conforms(t: Training) {
             assert!(config.contains(from), "{from} is not in\n{config}");
             config = config.replace(from, to);
         }
-        h.app.write_config(&format!("n/{name}"), &config).unwrap();
+        h.app.write_config(&format!("n/{name}"), &config, &expmgr::users::Actor::SERVER).unwrap();
         config
     };
     let start = async |name: &str| {
@@ -43,13 +43,13 @@ async fn conforms(t: Training) {
 
     // An invalid config is not queued
     let valid = create("a", t.long).await;
-    h.app.write_config("n/a", &valid.replace(t.invalid.0, t.invalid.1)).unwrap();
+    h.app.write_config("n/a", &valid.replace(t.invalid.0, t.invalid.1), &expmgr::users::Actor::SERVER).unwrap();
     let job = start("a").await;
     assert_eq!((job["status"].as_str(), &job["result"]["valid"]), (Some("failed"), &json!(false)), "{job}");
     assert_eq!(h.get("/api/experiments/n/a").await["status"], "draft");
 
     // It trains: how far it is, and when it ends
-    h.app.write_config("n/a", &valid).unwrap();
+    h.app.write_config("n/a", &valid, &expmgr::users::Actor::SERVER).unwrap();
     let job = start("a").await;
     assert_eq!(job["status"], "done", "{job}");
     // On a slow machine the imports alone take half a minute

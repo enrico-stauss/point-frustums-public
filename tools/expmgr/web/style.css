@@ -115,6 +115,9 @@ input[type=checkbox], input[type=radio] { min-height: 0; margin: 0; width: 16px;
 .badge.draft, .badge.stopped, .badge.imported, .badge.unknown { color: var(--ink-2); }
 .tag { display: inline-block; font-size: 11.5px; padding: 1px 6px; border-radius: 4px; background: var(--surface-2); color: var(--ink-2); }
 
+.tag.owner { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+td .tag.owner { margin-left: 6px; }
+
 /* progress */
 .progress { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .progress > div { height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
@@ -132,6 +135,7 @@ input[type=checkbox], input[type=radio] { min-height: 0; margin: 0; width: 16px;
 .exp-card { display: flex; flex-direction: column; gap: 8px; }
 .exp-card .title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .exp-card .title a { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exp-card .wrap { overflow-wrap: anywhere; }
 .exp-card .desc { color: var(--ink-2); font-size: 12.5px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .queue { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .queue li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); touch-action: pan-y; }
@@ -193,15 +197,23 @@ pre.diff .file { color: var(--ink); font-weight: 700; }
 .gal-cap { margin: 2px 0 8px; font-variant-numeric: tabular-nums; min-height: 2.6em; }
 .gallery img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: var(--radius); background: var(--surface); }
 .chart-card .chart-title { font-weight: 650; font-size: 13px; margin-bottom: 2px; display: flex; gap: 8px; align-items: baseline; }
-.chart-card .chart-title .sub { color: var(--ink-3); font-weight: 500; font-size: 12px; }
+.chart-card .chart-title .sub, .chart-card .chart-title .set { color: var(--ink-3); font-weight: 500; font-size: 12px; }
 .chart { position: relative; height: 220px; touch-action: pan-y; }
 .chart canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
 .legend .entry { display: block; font: inherit; color: inherit; text-align: left; white-space: normal; border: 0; padding: 0; min-height: 0; background: none; }
 /* A finger needs more than the text's height: the rows' gap becomes part of the entries */
-@media (pointer: coarse) { .chart + .legend { row-gap: 0; align-items: center; } .legend .entry { padding: 7px 6px; margin: 0 -6px; } }
+@media (pointer: coarse) { .chart + .legend, .dots + .legend { row-gap: 0; align-items: center; } .legend .entry { padding: 7px 6px; margin: 0 -6px; } }
 .legend .sw { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
 .legend .sw.dash { border-top-style: dashed; }
+/* A dot per run and class (rows.js) */
+.dots { position: relative; touch-action: pan-y; }
+.dots svg { display: block; width: 100%; }
+.dots text { font-size: 11px; fill: var(--ink-2); }
+.dots text.row { fill: var(--ink); }
+.dots line.grid { stroke: var(--grid); }
+.dots circle { stroke-width: 1.5; }
+.legend .dot, .tooltip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
 .chart-tools { margin-left: auto; display: flex; gap: 4px; }
 .chart-tools button { font-size: 11px; padding: 1px 7px; min-height: 0; line-height: 18px; border-radius: 5px; }
 .chart-tools button.on { background: var(--ink); color: var(--surface); border-color: var(--ink); }
@@ -364,6 +376,11 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 dialog .dlg-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; }
 dialog .dlg-body { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; overflow: auto; max-height: calc(90vh - 120px); }
 dialog details > :not(summary) { margin-top: 10px; }
+/* The fields of a plugin stand in the form like its own; a hint without text takes no room */
+#hf-plugin { display: contents; }
+dialog .dlg-body > :empty { display: none; }
+dialog .field { max-width: 100%; }
+dialog .field select { max-width: 100%; }
 dialog details pre.log { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
@@ -393,6 +410,10 @@ dialog .seg button { white-space: normal; }
   .hide-phone { display: none; }
   .queue li .name { flex: 1 1 auto; max-width: none; }
   .queue li .qdesc { display: none; }
+  /* The owner on a second line: the name needs the first */
+  .queue li:has(.owner) { flex-wrap: wrap; row-gap: 2px; }
+  .queue li:has(.owner) .name { flex-basis: 0; }
+  .queue li .owner { order: 8; flex: 0 0 100%; max-width: none; padding: 0 0 0 66px; background: none; }
   .gal-panels.two, .gal-panels.many { grid-template-columns: minmax(0, 1fr); }
   .chart { height: 200px; }
   input, select, textarea { font-size: 16px; } /* no zoom on focus in iOS Safari */
@@ -424,8 +445,7 @@ tr.baseline td { background: color-mix(in srgb, var(--accent) 6%, transparent); 
 .ctree .cv { color: var(--ink-2); overflow-wrap: anywhere; }
 .ctree .cv.new { color: var(--ink); font-weight: 650; }
 .ctree .cv.old { text-decoration: line-through; color: var(--ink-3); }
-.ctree .cm { width: 12px; text-align: center; font-weight: 700; margin-left: -16px; }
-.ctree .leaf .cm { margin-left: -16px; }
+.ctree .cm { flex: none; width: 12px; text-align: center; font-weight: 700; }
 .ctree .s-changed > .cm, .ctree .s-changed > summary > .cm { color: var(--serious); }
 .ctree .s-added > .cm, .ctree .s-added > summary > .cm, .ctree .s-added .ck { color: var(--good-ink); }
 .ctree .s-removed > .cm, .ctree .s-removed > summary > .cm, .ctree .s-removed .ck { color: var(--critical); }
@@ -603,6 +623,18 @@ svg.battle .dir { font-size: 11px; fill: var(--ink-2); font-weight: 600; pointer
 .cfg-table td { font-family: var(--mono); font-size: 12px; }
 .cfg-table th:first-child { position: sticky; left: 0; z-index: 1; min-width: 150px; background: var(--surface); box-shadow: inset -1px 0 var(--border); }
 .cfg-table tbody th { color: var(--ink); font: 500 12px/1.45 var(--mono); }
+
+/* The per-class metrics on Compare: a strong row per metric, the classes in smaller rows below it */
+.run-table { border-radius: var(--radius); }
+.run-table table { border-collapse: separate; border-spacing: 0; } /* collapsed lines vanish at the sticky column */
+.run-table th { white-space: normal; min-width: 92px; }
+.run-table th:first-child { position: sticky; left: 0; z-index: 1; width: 1%; min-width: 150px; white-space: nowrap; background: var(--surface); box-shadow: inset -1px 0 var(--border); }
+.run-table .strong th:first-child, .run-table .strong td { background: var(--surface-2); color: var(--ink); font-size: 14px; line-height: 20px; }
+.run-table .strong th { font-weight: 700; }
+.run-table .sub th, .run-table .sub td { padding-top: 3px; padding-bottom: 3px; font-size: 12px; line-height: 18px; font-weight: 400; color: var(--ink-2); }
+.run-table .sub th { padding-left: 24px; }
+.run-table tr td.best { font-weight: 700; color: var(--ink); }
+.run-table .sub td.nothing { color: var(--axis); }
 
 /* "Compare with…" (experiment tabs): a panel under the button, kept inside the window by app.js; a sheet on a phone.
    The summary's backdrop closes it on a click (or tap) outside. */

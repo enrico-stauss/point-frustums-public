@@ -13,13 +13,16 @@ pub(super) async fn index() -> Response {
 }
 
 /// The UI's ES modules (web/js, entry main.js), served at /js/<file>
-const JS_MODULES: [(&str, &str); 18] = [
+const JS_MODULES: [(&str, &str); 22] = [
     ("main.js", include_str!("../../web/js/main.js")),
     ("core.js", include_str!("../../web/js/core.js")),
     ("experiments.js", include_str!("../../web/js/experiments.js")),
     ("newexp.js", include_str!("../../web/js/newexp.js")),
     ("experiment.js", include_str!("../../web/js/experiment.js")),
     ("metrics.js", include_str!("../../web/js/metrics.js")),
+    ("classtable.js", include_str!("../../web/js/classtable.js")),
+    ("variant.js", include_str!("../../web/js/variant.js")),
+    ("rows.js", include_str!("../../web/js/rows.js")),
     ("xaxis.js", include_str!("../../web/js/xaxis.js")),
     ("media.js", include_str!("../../web/js/media.js")),
     ("views.js", include_str!("../../web/js/views.js")),
@@ -32,6 +35,7 @@ const JS_MODULES: [(&str, &str); 18] = [
     ("system.js", include_str!("../../web/js/system.js")),
     ("groupdelete.js", include_str!("../../web/js/groupdelete.js")),
     ("hosts.js", include_str!("../../web/js/hosts.js")),
+    ("hostmachine.js", include_str!("../../web/js/hostmachine.js")),
 ];
 
 pub(super) async fn js_module(UrlPath(file): UrlPath<String>) -> Response {

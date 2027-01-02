@@ -1,6 +1,8 @@
 /* expmgr web UI: Metrics: chart groups, the per-experiment view settings, Compare-with controls, the Metrics tab */
 import { $, api, chartDefs, color, enc, ep, esc, every, leftPage, num, onCleanup, shortOf, summaryDefs, summaryLabel, toast } from "./core.js";
 import { panel } from "./data.js";
+import { DotChart, rowCharts, rowDots, rowLines } from "./rows.js";
+import { bindVariant, markVariant, splitVariant, variantHtml, variantTag } from "./variant.js";
 import { drawnAxis, noteAxis, xAxis, xAxisHtml, xOptions, xPoint } from "./xaxis.js";
 
 /* Whether a pattern of the project's [[charts]] fits a name: `*` stands for one part of it, returned as a group */
@@ -22,7 +24,7 @@ function drawnBy(tag) {
 }
 
 /* The charts of a set of tags: the key metrics' first, the others per group (the prefix before `/`), and the project's
-   tables ({title, help, columns, rows: class -> column -> tag}) */
+   tables ({title, help, columns, rows: class -> column -> tag}), which also get a chart per column */
 export function groupTags(tags) {
   const names = tags.map((t) => t.name);
   const set = new Set(names);
@@ -55,6 +57,10 @@ export function groupTags(tags) {
     } else {
       add(n, n, "line", n, null);
     }
+  }
+  for (const c of [...tables.values()].flatMap(rowCharts)) {
+    // A chart of the same name: the values over all classes
+    charts.set(c.key, [...charts.values()].some((x) => x.title === c.title) ? { ...c, title: `${c.title} per class` } : c);
   }
   for (const c of charts.values()) if (c.kind === "counters") c.tags.sort((a, b) => a.split.localeCompare(b.split, undefined, { numeric: true }));
   const key = [];
@@ -126,14 +132,19 @@ export function stackSeries(c, d, point) {
 export const PAIR_SPLITS = ["train", "val", "step", "epoch", null];
 
 /* Draw the charts (from groupTags) of the runs `names` into container, the first run is the primary one; charts are
-   added to `instances` (destroyed by the caller). st: {x: epoch|step|time, smooth, robust, log?: {chart key: true},
-   setLog?: (chart key, on) => … (keeps the log scale of a chart for other run sets and x axes)} */
+   added to `instances` (destroyed by the caller). st: {x: epoch|step|time, smooth, robust, highlight: the legend entry in front in
+   all charts, variant: show the second set of the metrics (variant.js), log?: {chart key: true}, setLog?: (chart key, on) => … (keeps the log scale of a chart for other
+   run sets and x axes)} */
 /* The charts in `container`, new ones added to `instances` for the page to destroy. `left` is the page's leftPage: no
    chart is made once its cleanup ran, nor in a container that was replaced meanwhile */
 export async function fillCharts(container, charts, names, st, instances, left) {
-  const tagList = [...new Set(charts.flatMap((c) => c.tags.map((t) => t.tag)))];
-  const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map(enc).join(",")}${st.x === "time" ? "&time=true" : ""}`);
-  if (left() || !container.isConnected) return [];
+  const tagList = [...new Set(charts.flatMap((c) => c.tags.flatMap((t) => (t.requires ? [t.tag, t.requires] : [t.tag]))))];
+  const { variant } = st;
+  const data = await api(`/compare?names=${names.map(enc).join(",")}&tags=${tagList.map((t) => enc(variantTag(t, variant))).join(",")}${st.x === "time" ? "&time=true" : ""}`);
+  // Switched to the other set of metrics meanwhile: that call draws the charts
+  if (left() || !container.isConnected || variant !== st.variant) return [];
+  // The second set of the metrics is drawn under the names of the first one
+  if (variant) for (const d of Object.values(data)) for (const t of tagList) d.series[t] = d.series[variantTag(t, true)];
   noteAxis(st.x, data);
   const axis = drawnAxis(st.x, data);
   // A refresh updates the existing charts in place (same title): no flashing, the page keeps its height and scroll
@@ -150,9 +161,15 @@ export async function fillCharts(container, charts, names, st, instances, left) 
     if (at !== card) container.insertBefore(card, at);
     return card;
   };
-  const newCard = (title) => {
+  const newCard = (title, Chart) => {
+    const card = cardOf(title, Chart);
+    markVariant(card, title, variant);
+    return card;
+  };
+  const cardOf = (title, Chart = Charts.LineChart) => {
     const old = oldCards.get(title);
-    if (old) {
+    // A chart of another kind (another number of runs) gets a new card, the old one is removed at the end
+    if (old && (!old._chart || old._chart instanceof Chart)) {
       oldCards.delete(title);
       return place(old);
     }
@@ -164,10 +181,11 @@ export async function fillCharts(container, charts, names, st, instances, left) 
     return place(card);
   };
   const logOf = (k) => (st.log ? { logY: !!st.log[k], onLog: (on) => st.setLog(k, on) } : {});
-  const chartIn = (card, opts) => {
+  const chartIn = (card, chartOpts, Chart = Charts.LineChart) => {
+    const opts = { ...chartOpts, highlight: st.highlight };
     if (card._chart) card._chart.set(opts);
     else {
-      card._chart = new Charts.LineChart(card.querySelector(".chart-title").nextElementSibling, opts);
+      card._chart = new Chart(card.querySelector(".chart-title").nextElementSibling, opts);
       instances.push(card._chart);
     }
     made.push(card._chart);
@@ -185,6 +203,17 @@ export async function fillCharts(container, charts, names, st, instances, left) 
         const card = newCard(names.length > 1 ? `${c.title} · ${n}` : c.title);
         chartIn(card, { series, stacked: true, yRange: [0, 1], yFormat: pct, ...xOptions(axis), stateKey: key(`${c.key}|${n}`), sync: key(`zoom|${axis}`) });
       });
+      continue;
+    }
+    if (c.kind === "rows" && names.length > 1) {
+      const card = newCard(c.title, DotChart);
+      card.querySelector(".chart-title .sub") ?? card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">newest value · fainter: earlier</span>`);
+      chartIn(card, { ...rowDots(c, data, names), robust: st.robust }, DotChart);
+      continue;
+    }
+    if (c.kind === "rows") {
+      const series = data[names[0]] ? rowLines(c, data[names[0]], xPoint(data[names[0]], axis)) : [];
+      chartIn(newCard(c.title), { series, ...xOptions(axis), robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${axis}`) });
       continue;
     }
     if (c.kind === "counters") {
@@ -237,7 +266,8 @@ export async function fillCharts(container, charts, names, st, instances, left) 
         });
       }
     });
-    const pair = names.length < 2 ? "" : c.tags.some((t) => t.split === "step") ? "epoch solid · step dashed" : c.tags.some((t) => t.split === "train") ? "val solid · train dashed" : "";
+    const thin = series.some((s) => s.dash) && c.tags.find((t) => t.split === "train" || t.split === "step")?.split;
+    const pair = { train: "val solid · train dashed", step: "epoch solid · step dashed" }[thin];
     card.querySelector(".chart-title .sub")?.remove();
     if (pair) card.querySelector(".chart-title").insertAdjacentHTML("beforeend", `<span class="sub">${pair}</span>`);
     chartIn(card, { series, ...xOptions(axis), robust: st.robust, ...logOf(c.key), stateKey: key(c.key), sync: key(`zoom|${axis}`) });
@@ -258,11 +288,14 @@ export async function fillCharts(container, charts, names, st, instances, left) 
    runs are kept for the browser session, as before. */
 export const views = new Map(); // name -> settings object
 export const viewSaves = new Map(); // name -> timer of a change not sent yet
+const viewEdits = new Map(); // name -> number of changes on this page
 export async function loadView(name) {
   // A change not sent yet is newer than what the server has
   if (viewSaves.has(name) && views.has(name)) return views.get(name);
+  const edits = viewEdits.get(name);
   let v = null;
   try { v = await api(`/experiments/${ep(name)}/view`); } catch (err) { /* the server's view is unavailable */ }
+  if (viewEdits.get(name) !== edits) return views.get(name); // changed while the answer was on its way
   if (!v || typeof v !== "object" || Array.isArray(v)) v = views.get(name) || {};
   if (!Array.isArray(v.compare)) {
     try { const c = JSON.parse(sessionStorage.getItem(`expmgr-compare:${name}`) || "null"); if (Array.isArray(c)) v.compare = c; } catch (err) { /* no storage */ }
@@ -280,6 +313,7 @@ export function sendView(name) {
 /* Change settings of `name` (an object of keys, merged) and send them after a pause */
 export function setView(name, changes) {
   const v = Object.assign(viewOf(name), changes);
+  viewEdits.set(name, (viewEdits.get(name) || 0) + 1);
   if (changes.compare) {
     try { sessionStorage.setItem(`expmgr-compare:${name}`, JSON.stringify(v.compare)); } catch (err) { /* no storage */ }
   }
@@ -381,19 +415,12 @@ export function bindCompareControls(root, name, baseline, onChange) {
   counts();
 }
 
-/* A table of the project's [[charts]] (from groupTags): the last value of the run per class and column */
-async function classTable(name, { columns, rows }) {
-  const tags = Object.values(rows).flatMap(Object.values);
-  const data = await api(`/experiments/${ep(name)}/scalars?tags=${tags.map(enc).join(",")}&max_points=0`);
-  return `<div class="table-wrap"><table><thead><tr><th>Class</th>${columns.map((c) => `<th class="n">${esc(c)}</th>`).join("")}</tr></thead><tbody>
-      ${Object.keys(rows).sort().map((r) => `<tr><td>${esc(r)}</td>${columns.map((c) => `<td class="n">${num(data[rows[r][c]]?.at(-1)?.[2], 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-}
-
 export async function metricsTab(el, e) {
   const left = leftPage();
-  let tags;
-  try { tags = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
+  let logged;
+  try { logged = await api(`/experiments/${ep(e.name)}/tags`); } catch (err) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
   if (left()) return;
+  const { base: tags, has: hasVariant } = splitVariant(logged);
   if (!tags.length) { el.innerHTML = `<div class="empty">No metrics yet.</div>`; return; }
   // The train / val sibling of each tag: a run without a validation yet still shows the validation of the runs it
   //   is compared with (their series are fetched by tag; a run without the tag has no points)
@@ -408,20 +435,21 @@ export async function metricsTab(el, e) {
   const log = vs.log && typeof vs.log === "object" ? { ...vs.log } : {};
   const st = {
     x: xAxis(vs.x), smooth, compare: comparedWith(e.name).filter((n) => all.some((x) => x.name === n)), robust: vs.robust !== false,
+    variant: hasVariant && !!vs.variant,
+    highlight: new Charts.Highlight(),
     // The log scale of a chart (by its key), for every run set and x axis
     log, setLog: (k, on) => { on ? (log[k] = true) : delete log[k]; setView(e.name, { log: { ...log } }); },
   };
   const open = new Set(Array.isArray(vs.open) ? vs.open : []);
   el.innerHTML = `
     <div class="row section">
-      ${xAxisHtml(st.x)}
+      ${xAxisHtml(st.x)}${hasVariant ? variantHtml(st.variant) : ""}
       <label class="check small">Smoothing (train) <input type="range" id="smooth" min="0" max="0.95" step="0.05" value="${st.smooth}" style="width:110px"></label>
       <label class="check small"><input type="checkbox" id="robust" ${st.robust ? "checked" : ""}> Ignore outliers</label>
       <span class="grow"></span>
       ${compareControlsHtml(all, baseline !== e.name ? baseline : null, st.compare, e.group)}
     </div>
     <div class="charts" id="key"></div>
-    ${g.tables.map((t, i) => `<details class="group" data-table="${i}" ${open.has(t.title) ? "open" : ""}><summary>${esc(t.title)}${t.help ? ` <span class="faint">(${esc(t.help)})</span>` : ""}</summary><div class="card" style="padding:0"></div></details>`).join("")}
     ${[...g.groups.entries()].map(([name, charts]) => `<details class="group" data-group="${esc(name)}" ${open.has(name) ? "open" : ""}><summary>${esc(name)} <span class="faint">(${charts.length})</span></summary><div class="charts"></div></details>`).join("")}`;
   const instances = [];
   onCleanup(() => instances.forEach((c) => c.destroy()));
@@ -448,16 +476,6 @@ export async function metricsTab(el, e) {
     det.addEventListener("toggle", () => { keepOpen(det.dataset.group, det.open); fillGroup(det); });
     fillGroup(det);
   });
-  el.querySelectorAll("details.group[data-table]").forEach((det) => {
-    const table = g.tables[+det.dataset.table];
-    const fillTable = async () => {
-      const html = await classTable(e.name, table);
-      if (!left()) det.lastElementChild.innerHTML = html;
-    };
-    det.addEventListener("toggle", () => { keepOpen(table.title, det.open); if (det.open) fillTable(); });
-    if (det.open) fillTable();
-  });
-
   const refill = async () => {
     const containers = [...loaded.keys()];
     loaded.clear();
@@ -471,6 +489,7 @@ export async function metricsTab(el, e) {
     st.x = b.dataset.x; el.querySelectorAll("#xaxis button").forEach((x) => x.classList.toggle("on", x === b));
     setView(e.name, { x: st.x }); refill();
   }));
+  bindVariant(el, (on) => { st.variant = on; setView(e.name, { variant: on }); refill(); });
   let t = null;
   $("#smooth").oninput = (ev) => { st.smooth = +ev.target.value; setView(e.name, { smooth: st.smooth }); clearTimeout(t); t = setTimeout(refill, 150); };
   $("#robust").onchange = (ev) => { st.robust = ev.target.checked; setView(e.name, { robust: st.robust }); refill(); };

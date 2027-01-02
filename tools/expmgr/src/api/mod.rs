@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
 use axum::Extension;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, CreateRequest};
 use crate::db::{Experiment, Status};
+use crate::users::{Actor, Owned};
 use crate::{environment, git, metrics, procs};
 
 mod assets;
@@ -59,7 +60,13 @@ impl IntoResponse for ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let msg = format!("{e:#}");
-        let code = if msg.starts_with("no experiment named") { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+        let code = match e.downcast_ref::<Owned>() {
+            // The guard, and nothing else: the web UI asks whether to force it, then sends the request again
+            Some(owned) if owned.forcible => StatusCode::LOCKED,
+            Some(_) => StatusCode::FORBIDDEN,
+            None if msg.starts_with("no experiment named") => StatusCode::NOT_FOUND,
+            None => StatusCode::BAD_REQUEST,
+        };
         ApiError(code, msg)
     }
 }
@@ -130,6 +137,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/job-kinds", get(job_kinds))
         .route("/job-kinds/{kind}/check", post(job_check))
         .route("/hosts", get(hosts_list).post(host_add))
+        .route("/plugins", get(plugins_list))
         .route("/ssh-entries", get(ssh_entries))
         .route("/hosts/{alias}", axum::routing::patch(host_patch).delete(host_delete))
         .route("/hosts/{alias}/check", post(host_check))
@@ -164,6 +172,7 @@ pub fn router(app: Arc<App>) -> Router {
         .nest("/api", api)
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(middleware::from_fn_with_state(app.clone(), read_only))
+        .layer(middleware::from_fn(whole_if_small))
         .layer(middleware::from_fn_with_state(app.clone(), network))
         .with_state(app)
 }

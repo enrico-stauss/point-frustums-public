@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use common::{Harness, harness_of, sh, wait_until};
+use expmgr::app::QueuePolicy;
 use expmgr::executor::{BoxFuture, Ckpt, Executor, Handle, Poll, ProcSpec, RunState, Signal};
+use expmgr::settings::Settings;
 use serde_json::{Value, json};
 
 const MANIFEST: &str = r#"
@@ -129,11 +131,15 @@ fn project(hosts: &[(&str, i64)]) -> tempfile::TempDir {
 /// A server with these executors; a host it reaches itself (one changed through the API) is a directory that does
 /// not exist, never ssh
 async fn server(repo: &Path, fakes: &[Arc<FakeHost>], block_on_external: bool) -> Harness {
+    server_with(repo, fakes, |s| s.block_on_external = block_on_external).await
+}
+
+async fn server_with(repo: &Path, fakes: &[Arc<FakeHost>], tune: impl FnOnce(&mut Settings)) -> Harness {
     let executors = fakes.iter().map(|f| f.clone() as Arc<dyn Executor>).collect();
     let nowhere = repo.join("no-such-host-root");
     harness_of(repo, executors, move |s| {
         s.hosts_local_root = Some(nowhere);
-        s.block_on_external = block_on_external;
+        tune(s);
     })
     .await
 }
@@ -209,6 +215,112 @@ fn each_host_runs_its_own_queue_in_order() {
     });
     drop(h);
     rt2.shutdown_background();
+}
+
+/// The default: whoever trained least lately. Bob trained for ten hours, alice for a moment after that, so both of hers
+/// start before his next one, although it is first in the queue. The deletion of what bob trained and a restart of the
+/// server do not change it
+#[test]
+fn the_user_who_trained_least_is_next() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let add = async |h: &Harness, name: &str, owner: &str| {
+        queue(h, name, "a").await;
+        h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+    };
+    let run = async |h: &Harness, name: &str| {
+        wait_until(name, async || status(h, name).await == "running").await;
+        a.end(name);
+        wait_until(name, async || status(h, name).await == "finished").await;
+    };
+    let rt1 = runtime();
+    let h = rt1.block_on(server(repo.path(), &[a.clone()], false));
+    rt1.block_on(async {
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        add(&h, "g/b0", "bob").await;
+        add(&h, "g/a0", "alice").await;
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        run(&h, "g/b0").await;
+        run(&h, "g/a0").await;
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        h.send(Method::DELETE, "/api/experiments/g/b0?force=1", json!({})).await;
+    });
+    drop(h);
+    rt1.shutdown_background();
+    let db = expmgr::db::Db::open(&Settings::new(repo.path()).unwrap().db_path()).unwrap();
+    let earlier = "UPDATE events SET at = at - 36000 WHERE experiment = 'g/b0' AND kind = 'experiment.preparing'";
+    assert_eq!(db.conn.execute(earlier, []).unwrap(), 1);
+    drop(db);
+
+    let rt2 = runtime();
+    let h = rt2.block_on(server(repo.path(), &[a.clone()], false));
+    rt2.block_on(async {
+        assert_eq!(h.get("/api/system").await["queue_policy"], "time");
+        for (name, owner) in [("g/b1", "bob"), ("g/a1", "alice"), ("g/a2", "alice")] {
+            add(&h, name, owner).await;
+        }
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        for name in ["g/a1", "g/a2", "g/b1"] {
+            run(&h, name).await;
+        }
+    });
+    assert_eq!(a.started(), ["g/b0", "g/a0", "g/a1", "g/a2", "g/b1"]);
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// `--queue-policy turns`, one slot and two users: alice's sweep was queued first, yet bob's only experiment starts after
+/// the first of it; a restart in between changes nothing, and alice's own keep their order
+#[test]
+fn users_take_turns() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let turns = |s: &mut Settings| s.queue_policy = QueuePolicy::Turns;
+    let rt1 = runtime();
+    let h = rt1.block_on(server_with(repo.path(), &[a.clone()], turns));
+    rt1.block_on(async {
+        h.send(Method::POST, "/api/queue/hold", json!({})).await;
+        for (name, owner) in [("g/a1", "alice"), ("g/a2", "alice"), ("g/a3", "alice"), ("g/b1", "bob"), ("g/n1", "")] {
+            queue(&h, name, "a").await;
+            h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+        }
+        h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+        wait_until("a1 runs", async || status(&h, "g/a1").await == "running").await;
+    });
+    drop(h);
+    rt1.shutdown_background();
+
+    let rt2 = runtime();
+    let h = rt2.block_on(server_with(repo.path(), &[a.clone()], turns));
+    rt2.block_on(async {
+        for (ended, next) in [("g/a1", "g/b1"), ("g/b1", "g/n1"), ("g/n1", "g/a2"), ("g/a2", "g/a3")] {
+            a.end(ended);
+            wait_until(next, async || status(&h, next).await == "running").await;
+        }
+    });
+    assert_eq!(a.started(), ["g/a1", "g/b1", "g/n1", "g/a2", "g/a3"]);
+    drop(h);
+    rt2.shutdown_background();
+}
+
+/// `--queue-policy fifo`: the queue order, whoever they belong to
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_in_first_out_knows_no_users() {
+    let repo = project(&[("a", 1)]);
+    let a = FakeHost::new("a");
+    let h = server_with(repo.path(), &[a.clone()], |s| s.queue_policy = QueuePolicy::Fifo).await;
+    assert_eq!(h.get("/api/system").await["queue_policy"], "fifo");
+    h.send(Method::POST, "/api/queue/hold", json!({})).await;
+    for (name, owner) in [("g/a1", "alice"), ("g/a2", "alice"), ("g/b1", "bob")] {
+        queue(&h, name, "a").await;
+        h.send(Method::PATCH, &format!("/api/experiments/{name}"), json!({"owner": owner})).await;
+    }
+    h.send(Method::DELETE, "/api/queue/hold", json!({})).await;
+    for name in ["g/a1", "g/a2", "g/b1"] {
+        wait_until(name, async || status(&h, name).await == "running").await;
+        a.end(name);
+    }
+    assert_eq!(a.started(), ["g/a1", "g/a2", "g/b1"]);
 }
 
 /// `any-remote` takes the first free host that is enabled and answers: a disabled host and one whose last check failed
@@ -288,7 +400,7 @@ async fn a_training_waiting_for_a_job_leaves_its_host_to_any_remote() {
     wait_until("the writer runs", async || h.get(&format!("/api/jobs/{writer}")).await["progress"]["started"].is_f64()).await;
 
     create(&h, "g/reads").await;
-    h.send(Method::PUT, "/api/experiments/g/reads/config", Value::String(format!("data_root: {}\n", data.join("x").display()))).await;
+    h.send(Method::PUT, "/api/experiments/g/reads/config", Value::String(json!({"data_root": data.join("x")}).to_string())).await;
     h.send(Method::POST, "/api/experiments/g/reads/start?validate=0&on=a", json!({})).await;
     queue(&h, "g/on-a", "a").await;
     wait_until("reads waits for the job", async || h.get("/api/system").await["queue_waiting"]["experiment"] == "g/reads").await;

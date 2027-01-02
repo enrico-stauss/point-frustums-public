@@ -17,7 +17,8 @@ from .writers import log_media, writer_for
 class LogFrames(Callback):
     """
     Log point cloud frames (the points, the targets and the detections) of training and validation samples. The model
-    provides the inputs of a sample with `frame_inputs(batch, i, outputs) -> (points, targets, detections)`.
+    provides the inputs of a sample with `frame_inputs(batch, i, outputs) -> (points, targets, detections)`; one with
+    frustums also has `frame_frustums(points, detections) -> Frustums` for the frustum view.
 
     :param train_every_n_steps: log the first sample of a training batch every n global steps (0: never)
     :param val_samples: the indices of the validation samples logged at every validation
@@ -89,6 +90,7 @@ class LogFrames(Callback):
                 max_detections=self.max_detections,
                 min_score=self.min_score,
                 dataset=dataset_id(trainer.datamodule),
+                frustums=getattr(pl_module, "frame_frustums", None),
             )
             log_media(trainer.loggers, frame, trainer.global_step)
         except Exception as error:  # pylint: disable=broad-except

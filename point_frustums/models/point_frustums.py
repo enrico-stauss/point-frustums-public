@@ -9,7 +9,8 @@ from torch.nn import functional as F
 from torchvision.ops import sigmoid_focal_loss
 
 from point_frustums.config_dataclasses.dataset import Annotations
-from point_frustums.logging import TargetAssignment3D, log_media
+from point_frustums.logging import Frustums, TargetAssignment3D, log_media
+from point_frustums.logging.frustums import MIN_RANGE, frustum_statistics
 from point_frustums.config_dataclasses.point_frustums import (
     Logging,
     Losses,
@@ -45,14 +46,75 @@ from .base_models import Detection3DModel
 from .base_runtime import Detection3DRuntime
 from .heads import PointFrustumsHead
 from .necks import PointFrustumsNeck
+from .necks.spherical_coos_fpn import downsample_radial_map, fill_radial_map
 from .training.losses import vfl
 from .training.optimizers import MuonAdamW
 from .training.target_assignment import dynamic_k, limit_positives_to_k, match_target_projection_to_receptive_field
 
 
 class PointFrustumsModel(Detection3DModel):
-    def __init__(self, backbone: PointFrustumsBackbone, neck: PointFrustumsNeck, head: PointFrustumsHead):
+    def __init__(
+        self,
+        backbone: PointFrustumsBackbone,
+        neck: PointFrustumsNeck,
+        head: PointFrustumsHead,
+        radial_anchor: Literal["none", "min", "tfe"] | bool = False,
+        radial_anchor_fill_steps: int = 2,
+    ):
         super().__init__(backbone, neck, head)
+        if isinstance(radial_anchor, bool):
+            self.radial_anchor: Literal["none", "min", "tfe"] = "min" if radial_anchor else "none"
+        else:
+            self.radial_anchor = radial_anchor
+        self.radial_anchor_fill_steps = radial_anchor_fill_steps
+
+    def forward(
+        self,
+        lidar: dict[str, list[torch.Tensor]],
+        camera: dict[str, torch.Tensor] | None = None,
+        radar: dict[str, torch.Tensor] | None = None,
+    ) -> dict[str, dict[str, torch.Tensor]]:
+        fpn = self.neck.fpn
+        depth_aware = getattr(fpn, "depth_aware", False)
+        target_sensor = self.neck.target_sensor
+
+        neck_radial_maps = None
+        anchor_maps = None
+        if self.radial_anchor == "tfe":
+            # Single encoder pass: produces both features and differentiable attention-weighted radial map
+            lidar_feats = {}
+            raw_radial = None
+            for sensor, data in lidar.items():
+                if sensor == target_sensor:
+                    lidar_feats[sensor], raw_radial = self.backbone.lidar.forward_with_radial(data)
+                else:
+                    lidar_feats[sensor] = self.backbone.forward_lidar(data)
+            camera_feats = (
+                {s: self.backbone.forward_camera(d) for s, d in camera.items()} if camera is not None else None
+            )
+            radar_feats = {s: self.backbone.forward_radar(d) for s, d in radar.items()} if radar is not None else None
+            if depth_aware and raw_radial is not None:
+                neck_radial_maps = downsample_radial_map(raw_radial.detach(), fpn.layers, fpn.extra_layers)
+            if raw_radial is not None:
+                filled_radial = fill_radial_map(raw_radial, steps=self.radial_anchor_fill_steps)
+                all_anchors = downsample_radial_map(filled_radial, fpn.layers, fpn.extra_layers)
+                anchor_maps = {layer: all_anchors[layer] for layer in self.head.layers_in}
+        else:
+            if self.radial_anchor == "min" or depth_aware:
+                raw_radial = self.backbone.lidar.compute_radial_map(lidar[target_sensor])
+                if depth_aware:
+                    neck_radial_maps = downsample_radial_map(raw_radial, fpn.layers, fpn.extra_layers)
+                if self.radial_anchor == "min":
+                    filled_radial = fill_radial_map(raw_radial, steps=self.radial_anchor_fill_steps)
+                    all_anchors = downsample_radial_map(filled_radial, fpn.layers, fpn.extra_layers)
+                    anchor_maps = {layer: all_anchors[layer] for layer in self.head.layers_in}
+            lidar_feats, camera_feats, radar_feats = self.backbone(lidar=lidar, camera=camera, radar=radar)
+
+        features = self.neck(lidar=lidar_feats, camera=camera_feats, radar=radar_feats, radial_maps=neck_radial_maps)
+        out = self.head(features=features)
+        if anchor_maps is not None:
+            out["radial_anchor"] = anchor_maps
+        return out
 
 
 class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
@@ -343,45 +405,55 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             one_hot[~mask, :] = 0
         return one_hot.float()
 
-    def _encode_center(self, x: torch.Tensor, *, idx_feat: torch.Tensor | None = None) -> torch.Tensor:
+    def _encode_center(
+        self,
+        x: torch.Tensor,
+        *,
+        idx_feat: torch.Tensor | None = None,
+        radial_anchor: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Encode the M spherical center coordinates w.r.t. the angular position of the feature vectors. Scale the angular
-        delta furthermore with the distance.
+        delta furthermore with the distance. When radial_anchor is provided, encode the radial coordinate as the
+        residual relative to the frustum's reference depth.
         :param x:
         :param idx_feat:
+        :param radial_anchor: Optional per-feature reference radial distance [..., 1] or [...]
         :return:
         """
         center_pol_azi = self.feature_vectors_angular_centers
         if idx_feat is not None:
             center_pol_azi = center_pol_azi[idx_feat, :]
         x = x.clone()
-        # TODO: One approach to improve the convergence of the angular center could be to scale with radial distance.
-        #   1. Either I scale the encoding component, then I have to adjust the decoding equivalently, this I can
-        #      motivate with the analogy of using the length of the opposite leg to the angle rather than the angle
-        #   2. Or I just scale the loss (only possible if I use reduction=None and apply the reduction explicitly)
-        #   Option 1 is equivalent to  using the distance in a cartesian COOS, whilst option two still predicts an
-        #   angle but penalizes more distant targets stronger. In either way, I'll multiply with the radial distance
-        #   and probably divide with a factor in order to balance the different loss components. One last thing would be
-        #   consider removing the scaling with the frustum angle. This would imply that in a more finely resolved
-        #   discretization, the angular loss components become less relevant.
-        x[..., 1] = (x[..., 1] - center_pol_azi[..., 0]) * x[..., 0]
+        r = x[..., 0]
+        x[..., 1] = (x[..., 1] - center_pol_azi[..., 0]) * r
         # Wrap the azimuthal delta to (-pi, pi]: targets close to the +-pi ambiguity can be assigned to feature vectors on
         #   the opposite side of the featuremap (see match_target_projection_to_receptive_field)
-        x[..., 2] = angle_to_neg_pi_to_pi(x[..., 2] - center_pol_azi[..., 1]) * x[..., 0]
+        x[..., 2] = angle_to_neg_pi_to_pi(x[..., 2] - center_pol_azi[..., 1]) * r
+        if radial_anchor is not None:
+            x[..., 0] = r - radial_anchor.squeeze(-1)
         return x
 
-    def _decode_center(self, x: torch.Tensor, idx_feat: torch.Tensor | None = None) -> torch.Tensor:
+    def _decode_center(
+        self,
+        x: torch.Tensor,
+        idx_feat: torch.Tensor | None = None,
+        radial_anchor: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Decode the M spherical center coordinates w.r.t. the angular position of the feature vectors. Scale the angular
         delta furthermore with the distance.
         :param x:
         :param idx_feat:
+        :param radial_anchor: Optional per-feature reference radial distance [..., 1]
         :return:
         """
         center_pol_azi = self.feature_vectors_angular_centers
         if idx_feat is not None:
             center_pol_azi = center_pol_azi[idx_feat, :]
         rad, pol, azi = x.detach().tensor_split(3, dim=-1)
+        if radial_anchor is not None:
+            rad = rad + radial_anchor.detach()
         rad = rad.clamp(min=1e-3)
         return torch.cat((rad, pol / rad + center_pol_azi[..., [0]], azi / rad + center_pol_azi[..., [1]]), dim=-1)
 
@@ -780,23 +852,29 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         foreground_idx: torch.Tensor,
         targets_center: list[torch.Tensor],
         targets_indices_fg: list[torch.Tensor],
+        radial_anchor_fg: torch.Tensor | None = None,
     ) -> dict[Literal["center_radial", "center_polar", "center_azimuthal"], torch.Tensor]:
         """
         Evaluate the Smooth L1 loss on each of the coordinate components.
 
         Firstly, broadcast the targets to match the predictions that were assigned foreground, then apply the encoding
-        to the targets and lastly compute the loss.
+        to the targets and lastly compute the loss. Adding radial_anchor_fg to the predicted radial offset (rather than
+        subtracting from the target) allows gradients to flow through differentiable anchors (e.g. TFE readout depth).
         :param predictions_center_fg:
         :param foreground_idx:
         :param targets_center:
         :param targets_indices_fg:
+        :param radial_anchor_fg:
         :return:
         """
         # Evaluate the loss imposed on the center coordinate
         targets_center_fg = cart_to_sph_torch(self._broadcast_targets(targets_center, targets_indices_fg))
         targets_center_fg = self._encode_center(targets_center_fg, idx_feat=foreground_idx)
+        pred_radial = predictions_center_fg[..., 0]
+        if radial_anchor_fg is not None:
+            pred_radial = pred_radial + radial_anchor_fg.squeeze(-1)
         center_radial = F.smooth_l1_loss(
-            input=predictions_center_fg[..., 0],
+            input=pred_radial,
             target=targets_center_fg[..., 0],
             reduction="sum",
             **self.losses.center_radial.kwargs,
@@ -938,7 +1016,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         batch_size = output["class"].shape[0]
         # Decode boxes, assign targets and build target tensors without autograd (losses read raw `output` below)
         with torch.no_grad():
-            feat_center_decoded = sph_to_cart_torch(self._decode_center(output["center"]))
+            feat_center_decoded = sph_to_cart_torch(
+                self._decode_center(output["center"], radial_anchor=output.get("radial_anchor"))
+            )
             feat_wlh_decoded = self._decode_wlh(output["wlh"])
             feat_orientation_decoded = self._decode_orientation(output["orientation"])
 
@@ -1023,6 +1103,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                     foreground_idx=foreground_idx,
                     targets_center=[t["center"] for t in targets],
                     targets_indices_fg=targets_indices,
+                    radial_anchor_fg=output["radial_anchor"][foreground, ...] if "radial_anchor" in output else None,
                 )
             )
             # Evaluate the loss imposed on the size
@@ -1087,7 +1168,10 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         ],
         ego_velocities: list[torch.Tensor],
     ) -> list[
-        dict[Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity", "level"], torch.Tensor]
+        dict[
+            Literal["score", "class", "attribute", "center", "wlh", "orientation", "velocity", "level", "feature"],
+            torch.Tensor,
+        ]
     ]:
         """
         Select confident outputs are detections and transform to the coordinate system of the training targets.
@@ -1116,7 +1200,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
         # Decode the box quantities
         attribute = output["attribute"]
-        center = sph_to_cart_torch(self._decode_center(output["center"], idx_feat=indices[1]))
+        center = sph_to_cart_torch(
+            self._decode_center(output["center"], idx_feat=indices[1], radial_anchor=output.get("radial_anchor"))
+        )
         wlh = self._decode_wlh(output["wlh"])
         orientation = self._decode_orientation(output["orientation"], idx_feat=indices[1])
         # Broadcast the ego_velocities to match the subset of predictions
@@ -1163,6 +1249,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             sample_detections["orientation"] = orientation[sample_mask, ...]
             sample_detections["velocity"] = velocity[sample_mask, ...]
             sample_detections["level"] = level[sample_mask]
+            sample_detections["feature"] = indices[1][sample_mask]
 
             batch_detections.append(sample_detections)
 
@@ -1208,6 +1295,32 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
             targets[i] if targets is not None else None,
             detections[i] if detections is not None else None,
         )
+
+    @torch.no_grad()
+    def frame_frustums(self, points: torch.Tensor, detections: dict | None) -> Frustums:
+        """
+        What the encoder bins of a frame and the featuremap cell that predicted each of its detections, for the frustum
+        view (point_frustums.logging.frustums). PointPillars has no frustums: it does not share this.
+        :param points: The de-normalized points on the CPU
+        :param detections: Of `get_detections`, on the CPU
+        """
+        d = self.discretization
+        stats, count = frustum_statistics(points, self.model.backbone.lidar)
+        cells = None
+        if detections is not None:
+            # A cell spans the stride of its level around its center (in frustums; the strides are polar, azimuthal)
+            strides = torch.tensor(list(self.strides.values()), dtype=torch.float32)[detections["level"]].flip(-1)
+            centers = self.feat_rfs_centers.float().cpu()[detections["feature"]]
+            delta = torch.tensor([d.delta_azi, d.delta_pol]).rad2deg()
+            cells = torch.cat(
+                (torch.tensor([d.fov_azi_deg[0], d.fov_pol_deg[0]]) + centers * delta, strides * delta), 1
+            )
+        grid = {
+            "azimuth_deg": list(d.fov_azi_deg),
+            "polar_deg": list(d.fov_pol_deg),
+            "splits": [d.n_splits_azi, d.n_splits_pol],
+        }
+        return Frustums(stats=stats, count=count, grid=grid, min_range=MIN_RANGE, cells=cells)
 
     TRAIN_STEP_OUTPUT = dict[Literal["loss", "losses", "network_output"], Any]
 
@@ -1323,7 +1436,14 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         }
         return {"optimizer": optimizer, "lr_scheduler": lr_scheduler_config}
 
+    def _define_metrics(self) -> None:
+        """Tell the loggers that take it (expmgr's) which direction of the detection metrics is better"""
+        for logger in self.trainer.loggers:
+            if hasattr(logger, "define_metrics"):
+                logger.define_metrics(self.nds_val.better() | self.nds_val_range.better())
+
     def on_train_start(self) -> None:
+        self._define_metrics()
         # On resumption, the optimizer and scheduler states restore the learning rate of the checkpoint; apply the
         #   configured one instead so that a resumed run can continue with a different (e.g. decayed) learning rate
         if self.lr_schedule != "constant":

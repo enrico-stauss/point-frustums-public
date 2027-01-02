@@ -65,14 +65,17 @@ FRAME = {"id": 1, "tag": "val/A", "step": 100, "epoch": 0, "sample": "A", "n_poi
 # the Point clouds tab at once: opened while the Overview loads, it is drawn and waits for its points when the Overview
 # goes on
 DELAYS = {"job-kinds": 1, "checkpoints": 1, "points": 2.5}
+# Seconds between the headers of an answer and its body, by the last part of the path
+BODY_DELAYS = {}
+LEDGER = {"experiment": "group/other", "file": "l.db", "bytes": 1, "meta": {"ckpt": "c", "epoch": 0, "split": "val"}}
 # What the pages without state of their own here ask for
 EMPTY = {
     "/api/job-kinds": [],
     "/api/environments": {},
     "/api/datasets": [],
     "/api/jobs": [],
-    "/api/ledgers": [],
-    "/api/sessions": {"sessions": [], "allow": [], "can_pair": False},
+    "/api/ledgers": [LEDGER],
+    "/api/sessions": {"sessions": [], "user": "carol", "admin": True, "allow": [], "can_pair": False},
     "/api/storage": {"experiments": [], "ignored_runs": [], "disk_free": 0},
     "/api/views": [{"id": "v", "title": "V", "media_types": ["toy/table@v1"], "supports_compare": True, "error": None}],
     "/api/compare": {"group/lead": {"series": {"lr-Adam": [[0, 0, 1.0], [1, 1, 0.5]]}, "steps_per_epoch": None}},
@@ -106,6 +109,16 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             return self._api(path)
         super().do_GET()
 
+    def do_DELETE(self):
+        """The guard: the point clouds belong to another user. What `other` has only an admin may delete."""
+        url = urllib.parse.urlsplit(self.path)
+        if url.path.startswith("/api/experiments/group/other/"):
+            whose = "group/other belongs to alice (you are bob)"
+            return self._json({"error": f"{whose}: only the owner or an admin (carol) can delete it"}, 403)
+        if "/pointclouds" in url.path and "force=1" not in url.query.split("&"):
+            return self._json({"error": "group/lead belongs to alice (you are bob)\nto delete it anyway: --force"}, 423)
+        return self._json({"deleted": 1})
+
     def _json(self, obj, status=200):
         self._bytes(json.dumps(obj).encode(), "application/json", status)
 
@@ -114,6 +127,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        time.sleep(BODY_DELAYS.get(self.path.rsplit("/", 1)[-1], 0))
         self.wfile.write(body)
 
     def _api(self, path):
@@ -288,6 +302,77 @@ def test_page_left_while_it_loads_does_not_replace_the_next_one(web_server, tmp_
     assert json.loads(json.loads(evals[-1])) == {"error": None, "tab": "Point clouds", "modes": 4}, result.stdout
 
 
+@pytest.mark.parametrize("button", ["#pc-del", "#pc-del-tag"])
+def test_deleting_anothers_point_clouds_asks_first(web_server, tmp_path, button):
+    """Ensure that the deletion of another user's point clouds ends with a note when it is not forced, not with an uncaught
+    error, and is done when it is."""
+    toast = "return document.querySelector('.toast').textContent;"
+    gone = {"until": "!document.querySelector('.toast')"}
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/exp/group/lead/pointclouds", "settle": 0},
+        _when("#pc-counts:not(:empty)", "window.confirm = () => true; return 1;"),
+        _when(button, "el.click(); return 1;"),
+        _when("#force-no", "const text = el.closest('dialog').innerText; el.click(); return text;"),
+        _when(".toast", toast),
+        gone,
+        _when(button, "el.click(); return 1;"),
+        _when("#force-yes", "el.click(); return 1;"),
+        _when(".toast", toast),
+    ]
+    evals = _evals(steps, tmp_path)
+    assert "belongs to alice" in evals[2] and "Delete it anyway" in evals[2], evals
+    assert evals[3] == "Nothing was changed", evals
+    assert evals[-1] in ("Frame deleted", "1 frames deleted"), evals
+
+
+@pytest.mark.parametrize(
+    "page, ready, button",
+    [
+        ("exp/group/other/pointclouds", "#pc-counts:not(:empty)", "#pc-del"),
+        ("exp/group/other/pointclouds", "#pc-counts:not(:empty)", "#pc-del-tag"),
+        ("duel", "[data-del-ledger]", "[data-del-ledger]"),
+    ],
+)
+def test_what_only_an_admin_may_delete_offers_no_force(web_server, tmp_path, page, ready, button):
+    """Ensure that a refusal which forcing does not help is shown with its whole reason, without a button to force it and
+    without an uncaught error."""
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/{page}", "settle": 0},
+        _when(ready, "window.confirm = () => true; return 1;"),
+        _when(button, "el.click(); return 1;"),
+        _when("dialog[open]", "return [el.innerText, [...el.querySelectorAll('button')].map((b) => b.innerText)];"),
+        {"eval": "document.querySelectorAll('dialog[open], .toast').length"},
+        _when("dialog[open] pre", "return el.scrollWidth <= el.clientWidth;"),
+    ]
+    text, buttons = (evals := _evals(steps, tmp_path))[2]
+    assert "group/other belongs to alice (you are bob): only the owner or an admin (carol) can delete" in text, evals
+    assert buttons == ["Copy", "Close"] and evals[3:] == [1, True], evals
+
+
+def test_the_system_page_tells_an_admin(web_server, tmp_path):
+    """Ensure that the System page says beside the user's name that they are an admin."""
+    steps = [
+        {"device": "desktop"},
+        {"goto": f"{web_server}/index.html#/system", "settle": 0},
+        _when("#sys h3 .faint", "return el.textContent;"),
+    ]
+    assert _evals(steps, tmp_path) == ["you are carol (admin), says the proxy"]
+
+
+def _evals(steps: list[dict], tmp_path) -> list:
+    """What the steps evaluate to, without an uncaught error. (Chrome itself logs each refused request, which makes the
+    exit code 1.)"""
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(steps), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, BROWSER, str(path)], capture_output=True, text=True, timeout=180, check=False
+    )
+    assert "ERROR exception" not in result.stdout, result.stdout + result.stderr
+    return [json.loads(line[len("eval: ") :]) for line in result.stdout.splitlines() if line.startswith("eval: ")]
+
+
 # Leaves each page for the Code tab (which has no timers and no charts), first with its first round of requests, then with
 # its second and so on, and last once it is loaded. Lists what went on afterwards: another page drawn over the tab,
 # timers, chart observers, the listener of a custom view. The page is left as it asks, not after a time, so a slow machine
@@ -306,7 +391,12 @@ LEAVE = """(async () => {
       if (++round === leaveAt) location.hash = CODE;
     }
     pending++;
-    try { const r = await fetch(...args); await wait(50); return r; } finally { pending--; last = performance.now(); }
+    try { // until the body is there: on a slow machine it comes well after the headers
+      const r = await fetch(...args);
+      await r.clone().arrayBuffer();
+      await wait(50);
+      return r;
+    } finally { pending--; last = performance.now(); }
   };
   window.setInterval = (...args) => { const id = setInterval(...args); timers.add(id); return id; };
   window.clearInterval = (id) => { timers.delete(id); clearInterval(id); };
@@ -316,10 +406,13 @@ LEAVE = """(async () => {
     observe(...args) { charts.add(this); super.observe(...args); }
     disconnect() { charts.delete(this); super.disconnect(); }
   };
+  const tab = () => document.querySelector('.tabs a.active')?.innerText;
+  // Until the page asks for nothing more, and the Code tab is drawn if it is the one shown (10 s: another page is there)
   const open = async (hash) => {
-    last = performance.now();
+    const start = last = performance.now();
     location.hash = hash;
-    do await wait(20); while (pending || performance.now() - last < 300);
+    const undrawn = () => location.hash === CODE && tab() !== 'Code' && performance.now() - start < 10000;
+    do await wait(20); while (pending || performance.now() - last < 300 || undrawn());
   };
   const found = [], rounds = {};
   let most = 0, framed = 0;
@@ -335,9 +428,8 @@ LEAVE = """(async () => {
       leaveAt = 0;
       await open(CODE);
     }
-    const tab = document.querySelector('.tabs a.active')?.innerText;
-    if (tab !== 'Code' || location.hash !== CODE || timers.size || charts.size || views.size)
-      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab}, ${location.hash}, ${timers.size} timers, ${charts.size} charts, ${views.size} views`);
+    if (tab() !== 'Code' || location.hash !== CODE || timers.size || charts.size || views.size)
+      found.push(`${page} left ${loaded ? 'once loaded' : 'in round ' + k}: tab ${tab()}, ${location.hash}, ${timers.size} timers, ${charts.size} charts, ${views.size} views`);
     timers.forEach((id) => window.clearInterval(id));
     charts.forEach((c) => c.disconnect());
     views.forEach((f) => window.removeEventListener('message', f));
@@ -352,6 +444,7 @@ def test_no_page_goes_on_once_it_was_left(web_server, tmp_path, monkeypatch):
     """Ensure that a page left in any round of its requests neither draws over the next one nor leaves it a timer, a
     chart or a custom view."""
     monkeypatch.setattr(sys.modules[__name__], "DELAYS", {})
+    monkeypatch.setattr(sys.modules[__name__], "BODY_DELAYS", {"lead": 0.4})  # the Code tab comes as on a slow machine
     steps = [
         {"device": "desktop"},
         {"goto": f"{web_server}/index.html#/exp/group/lead/code", "settle": 0},

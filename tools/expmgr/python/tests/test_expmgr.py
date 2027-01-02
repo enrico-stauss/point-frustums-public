@@ -53,6 +53,22 @@ def test_store_buffers_until_flush_and_keeps_order(tmp_path):
     assert rows(db, "SELECT COUNT(DISTINCT tag_id) FROM scalars") == [(2,)]
 
 
+def test_a_metric_says_which_direction_is_better(tmp_path):
+    """Ensure that directions add up over calls and launches, and that another word is refused and changes nothing."""
+    from expmgr.lightning import ExpmgrLogger
+
+    db = str(tmp_path / "metrics.db")
+    store = MetricsStore(db)
+    store.define_metrics({"val/loss": "max", "val/acc": "max"})
+    store.close()
+    logger = ExpmgrLogger(path=db)
+    logger.define_metrics({"val/loss": "min"})
+    with pytest.raises(ValueError, match="val/f1"):
+        logger.define_metrics({"val/f1": "higher"})
+    assert logger.experiment.get_meta("metrics_better") == {"val/loss": "min", "val/acc": "max"}
+    logger.experiment.close()
+
+
 def test_store_of_a_newer_expmgr_is_refused_and_unchanged(tmp_path):
     """Ensure that a store with a higher schema version is not opened for writing, and one without a version is."""
     db = str(tmp_path / "m.db")

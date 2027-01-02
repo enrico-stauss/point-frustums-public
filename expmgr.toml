@@ -70,6 +70,13 @@ label = "Val loss"
 better = "min"
 digits = 3
 
+# The metrics are logged twice: MetricRange/* is Metric/* within the official class ranges. One chart each, with a switch
+[metric_variant]
+of = "Metric"
+group = "MetricRange"
+labels = ["All objects", "Official range"]
+help = "Official range: only objects and detections within the official nuScenes range of their class count (50 m for vehicles, 40 m for pedestrians and cycles, 30 m for cones and barriers). It compares models that see differently far. Logged for the validation only."
+
 # What the charts of the metrics show, by their name (the tag without /train, /val, _step, _epoch), and the tags that are
 # drawn together (kind); `*` is one part of a name, the first entry that fits counts (tools/expmgr/README.md, Charts)
 [[charts]]
@@ -98,7 +105,29 @@ match = "Metric/*/*"
 kind = "table"
 title = "Per class"
 columns = ["AP", "ATE", "ASE", "AOE", "AVE", "AAE"]
+requires = "AP"
+means = ["Metric/mAP/val", "Metric/mATE/val", "Metric/mASE/val", "Metric/mAOE/val", "Metric/mAVE/val", "Metric/mAAE/val"]
+# Only for the runs from before the logger said it
+better = ["max", "min", "min", "min", "min", "min"]
 help = "last validation"
+[[charts]]
+match = "Metric/AP"
+help = "Average precision per class on the validation set (higher is better; centre-distance matching as in mAP)."
+[[charts]]
+match = "Metric/ATE"
+help = "Translation error per class: centre distance in the ground plane (m) of the matched detections (lower is better). Without any match it is 1 and says nothing."
+[[charts]]
+match = "Metric/ASE"
+help = "Scale error per class: 1 − IoU of the aligned boxes of the matched detections (lower is better). Without any match it is 1 and says nothing."
+[[charts]]
+match = "Metric/AOE"
+help = "Orientation error per class: yaw difference (rad) of the matched detections (lower is better). Without any match it is 1 and says nothing."
+[[charts]]
+match = "Metric/AVE"
+help = "Velocity error per class: L2 of the velocity difference (m/s) of the matched detections (lower is better). Without any match it is 1 and says nothing."
+[[charts]]
+match = "Metric/AAE"
+help = "Attribute error per class: 1 − attribute accuracy of the matched detections (lower is better). Without any match it is 1 and says nothing."
 
 [[charts]]
 match = "Loss/sum"
@@ -139,7 +168,7 @@ match = "TargetAssignments/Level *"
 kind = "counters"
 title = "TargetAssignments/Positives per level (share)"
 label = "level *"
-help = "Of all positive anchors assigned so far, the share on each feature-pyramid level (level 0 is the finest)."
+help = "Of the positive anchors, the share on each level (level 0 is the finest). PointFrustums: the pyramid level the anchor lies on. PointPillars has one head that reads all levels: the backbone level that adds most to the score of the anchor's class."
 [[charts]]
 match = "TargetAssignments/Dynamic k"
 help = "Mean number of anchors assigned to a target (dynamic k of the optimal transport assignment)."

@@ -2,6 +2,7 @@
 
 use super::storage::only_empty_dirs;
 use super::*;
+use crate::configformat::Format;
 
 /// Options expmgr sets itself (a pending resume, the launcher's paths): clients can neither set nor remove them
 pub const SERVER_OPTIONS: [&str; 9] =
@@ -78,6 +79,9 @@ pub struct CreateRequest {
     /// `base_ref` is a commit that was submitted or fetched for this experiment (see submit.rs; no request sets it)
     #[serde(skip)]
     pub brought: bool,
+    /// The user of the session that asks (no request sets it)
+    #[serde(skip)]
+    pub owner: Option<String>,
     /// Resolve the config from the base config and these overlay files (paths relative to the repository, those of a
     /// submitted or fetched commit to its files)
     #[serde(default)]
@@ -120,11 +124,11 @@ impl App {
         let config_files = if req.brought { vec![] } else { repo_config_files(&self.settings.repo, &req.config_files)? };
         // Everything an experiment writes into its branch lives under its own path: branches of different
         // experiments merge without conflicts
-        let config_rel = format!("experiments/{id}/config.yaml");
         let branch = format!("exp/{id}");
         let dir = self.settings.experiment_dir(&id);
         let (worktree, run_dir) = (dir.join("code"), dir.join("run"));
         let busy = self.mark_busy_for_task(&id)?;
+        let config_rel;
         {
             let db = self.db();
             ensure_free(&db, &id)?; // under the lock that also inserts it: two requests may name the same one
@@ -135,14 +139,19 @@ impl App {
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
-            if let Some(parent) = &req.parent {
-                db.must_get(parent)?;
-            }
+            let parent = req.parent.as_deref().map(|p| db.must_get(p)).transpose()?;
+            // A fork has its parent's format; a text comes without a name and is in the project's
+            let format = match &parent {
+                Some(p) if req.config_text.is_none() => self.config_format(p),
+                _ => self.base_format(),
+            };
+            config_rel = format!("experiments/{id}/config.{}", format.extension());
             // Code from elsewhere is measured against main: what it adds is the experiment's change
             let named = req.base_ref.as_ref().or(req.parent.as_ref()).filter(|_| !req.brought);
             let base = named.cloned().unwrap_or_else(|| "main".into());
             check_client_options(&req.options)?;
             let options = if req.options.is_object() { req.options.clone() } else { json!({}) };
+            let tx = db.conn.unchecked_transaction()?;
             db.insert_managed(
                 &id,
                 &config_rel,
@@ -154,6 +163,8 @@ impl App {
                 &run_dir.to_string_lossy(),
                 &options,
             )?;
+            db.update(&id, &[("owner", req.owner.clone().into())])?;
+            tx.commit()?;
         }
         let job = self.db().job_start(Some(&id), "create")?;
         let app = self.clone();
@@ -288,7 +299,7 @@ impl App {
             let files: Vec<&str> = own.iter().map(String::as_str).collect();
             self.resolve_config(worktree, &files).await?.check("resolving the config")?.stdout
         };
-        let config = self.manifest().adapter.rewrite_paths(&config, run_dir, repo);
+        let config = self.manifest().adapter.rewrite_paths(Format::of(config_rel), &config, run_dir, repo);
         let path = worktree.join(config_rel);
         std::fs::create_dir_all(path.parent().context("config path")?)?;
         std::fs::write(&path, config)?;
@@ -310,7 +321,7 @@ impl App {
 
     /// Save the config; a changed config of a queued experiment sends it back to draft (it was validated with the
     /// old one, and would otherwise fail only when its turn comes). Returns the status afterwards
-    pub fn write_config(&self, name: &str, text: &str) -> Result<Status> {
+    pub fn write_config(&self, name: &str, text: &str, by: &Actor) -> Result<Status> {
         // Busy while saving: the scheduler does not launch it meanwhile (status read after the mark)
         let _busy = self.mark_busy(name)?;
         let e = self.get(name)?;
@@ -321,7 +332,8 @@ impl App {
         if std::fs::read_to_string(&path).ok().as_deref() == Some(text) {
             return Ok(e.status);
         }
-        let tmp = path.with_extension("yaml.tmp");
+        by.may("change its config", [&e])?;
+        let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
         if e.status == Status::Queued {
@@ -337,9 +349,27 @@ impl App {
     pub async fn config_from(&self, target: &str, source: Option<&str>, file: Option<&str>) -> Result<String> {
         let e = self.get(target)?;
         let run_dir = e.run_path()?;
+        let ours = self.config_format(&e);
         let text = match (source, file) {
-            (Some(source), _) => self.read_config(source)?,
+            (Some(source), _) => {
+                let theirs = self.config_format(&self.get(source)?);
+                ensure!(
+                    theirs == ours,
+                    "the config of {source} is a .{} and that of {target} a .{}: fork {source} to start from it",
+                    theirs.extension(),
+                    ours.extension()
+                );
+                self.read_config(source)?
+            }
             (None, Some(file)) => {
+                // Overlays are resolved onto the base config, which may have changed its format since this experiment
+                let theirs = self.base_format();
+                ensure!(
+                    theirs == ours,
+                    "the project's base config is a .{} and the config of {target} a .{}: create a new experiment to start from {file}",
+                    theirs.extension(),
+                    ours.extension()
+                );
                 let worktree = e.worktree_dir()?;
                 // Only files of the repository (its worktrees included): the path ends up in the trainer's command line
                 let path = repo_config_file(&self.settings.repo, file)?.display().to_string();
@@ -350,7 +380,7 @@ impl App {
         if text.trim().is_empty() {
             bail!("the source has no config");
         }
-        Ok(self.manifest().adapter.rewrite_paths(&text, &run_dir, &self.settings.repo))
+        Ok(self.manifest().adapter.rewrite_paths(ours, &text, &run_dir, &self.settings.repo))
     }
 
     /// Parameter descriptions of an experiment's config, derived from its own code (python/expmgr/configdocs.py),
@@ -372,8 +402,12 @@ impl App {
             }
         }
         std::fs::create_dir_all(cache.parent().unwrap())?;
+        // The descriptions are read from YAML, which JSON is too
         let config = cache.with_extension("yaml");
-        std::fs::write(&config, &text)?;
+        std::fs::write(&config, match self.config_format(&e) {
+            Format::Yaml => text,
+            format => serde_json::to_string(&format.parse(&text)?)?,
+        })?;
         let out = self.python(&cwd, &["-m", "expmgr.configdocs", "--config", &config.display().to_string()]).await;
         let _ = std::fs::remove_file(&config);
         let out = out?.check("deriving the parameter descriptions")?;

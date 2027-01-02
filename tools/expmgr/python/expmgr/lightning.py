@@ -13,7 +13,7 @@ import functools
 import os
 import sys
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -101,6 +101,11 @@ class ExpmgrLogger(Logger):
             except (TypeError, ValueError):
                 continue
         self.experiment.add_scalars(values, step=0 if step is None else step)
+
+    @rank_zero_only
+    def define_metrics(self, better: Mapping[str, str]):
+        """Which direction of a scalar is better, per tag "max" or "min": Compare marks the best value of the runs"""
+        self.experiment.define_metrics(better)
 
     @rank_zero_only
     def log_hyperparams(self, params: dict[str, Any] | Namespace, *args, **kwargs):

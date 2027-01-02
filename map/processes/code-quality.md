@@ -39,6 +39,7 @@ The line count of expmgr grew fast with its features, and the quality review of 
 11. **Degenerate inputs.** An op, loss, metric or assignment change gets a test with an empty batch, zero mass or no candidates, and NaN/Inf where they can arrive; float32 keys, sums and angles are checked at their limits (#132, #137, #144, #146, #150).
 12. **A config key has an effect.** A new or changed key gets a test that a non-default value changes the behaviour; values are passed on, not dropped, and paths are resolved against a stated base (#131, #133, #136, #148). An exception is caught only by its type, and an unexpected one is raised again (#148).
 13. **Name the paths you did not run.** The PR says which of DDP, CUDA and a device move (`.to()`, buffers vs plain attributes) the change touches and which were run; an untested one gets a CPU test that imitates it (`ddp_spawn` on gloo, a mock runtime) or is named as untested (#136, #143, #144).
+14. **Screenshots of the UI it touches.** A PR that touches something with a relevant UI shows that part of the UI in its description: see [Screenshots in a PR](#screenshots-in-a-pr).
 
 ### expmgr (`tools/expmgr`)
 
@@ -57,12 +58,36 @@ The line count of expmgr grew fast with its features, and the quality review of 
 13. **Untrusted input stays contained.** A path from a request resolves inside the repo or the state dir, or is refused; every field the UI shows from a run, a config or a dataset is escaped (`esc`, `textContent`), and a link is checked before it becomes an `href` (#134, #151).
 14. **Web:** no function over ~80 lines; a redraw never discards what the user typed (`morph` in `web/js/core.js`, B14); a page change is checked with `dev/ui_check.py` against a rehearsal server, with no JavaScript errors.
 
+## Screenshots in a PR
+
+**When.** The PR changes a page, a dialog, a chart or a view (expmgr's web UI, a view in `.expmgr/views/`), or it changes
+behind them what they show: a state, a field of the API, an error text a page prints. If a feature has no UI yet though
+a user would look for it there, the PR says so and names what comes later. A PR that no page shows needs none.
+
+**What.** Each state that the PR adds or changes, on a desktop (about 1440 px wide) and on a phone (about 390 px), with
+data as a user has it. Look at each picture before it goes up, and fix what is cut off or overlaps. For a change of
+something there before, also the state before it. A later push that changes the look replaces the pictures.
+
+**How.** Take them with `tools/expmgr/dev/browser.py` against a server of its own (`--state`, `--repo`; never the live
+one). Put each into the body file as a markdown image with its local path
+(`./hosts-phone.png`) and a text that says what it shows, and upload them with the PR:
+
+```sh
+gh pr create --base main --head <branch> --title "..." --body-file pr.md --attach ./hosts-desktop.png --attach ./hosts-phone.png
+gh pr edit <n> --body-file pr.md --attach ./hosts-desktop.png     # a PR that is open already
+```
+
+`gh` puts the address of the upload in the place of each path. Do not commit the pictures.
+
+**The repository is public**, and so is each picture: no account, address, host name, project id, home directory or
+token of anybody. Use invented hosts and projects, and crop what is beside the point.
+
 ## Reviewing a PR
 
 Asked for feedback on a PR, post it on the PR itself: one review (`gh pr review <n> --comment --body-file ...`), with
 inline comments where a finding has a line. The chat gets one or two lines: how many findings, the most severe one,
 and the link. The findings are not repeated in the chat. The PR then holds the review next to the code it concerns,
-and the author (agent or user) works through it there ([decision](../decisions/2026-12-21-feedback-goes-on-the-pr.md)).
+and the author (agent or user) works through it there. Missing screenshots of a UI it touches are a finding ([decision](../decisions/2026-12-21-feedback-goes-on-the-pr.md)).
 
 ## If you change this
 
@@ -79,6 +104,6 @@ and the author (agent or user) works through it there ([decision](../decisions/2
 ## See
 
 - Process: [start-a-change](start-a-change.md), [test-and-build](test-and-build.md)
-- Decision: [feedback goes on the PR](../decisions/2026-12-21-feedback-goes-on-the-pr.md)
+- Decision: [feedback goes on the PR](../decisions/2026-12-21-feedback-goes-on-the-pr.md), [a PR shows the UI it touches](../decisions/2027-01-02-a-pr-shows-the-ui-it-touches.md)
 - Objects: [expmgr](../objects/tooling/expmgr.md)
 - Source: `training_logs/code-expmgr-quality/REVIEW.md` (findings by id), `training_logs/plans-2026-12/ARCHITECTURE.md`

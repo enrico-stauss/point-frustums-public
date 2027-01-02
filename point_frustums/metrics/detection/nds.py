@@ -344,6 +344,13 @@ class NuScenesDetectionScore(Metric):
 
         return groups
 
+    def better(self) -> dict[str, Literal["max", "min"]]:
+        """Per logged name whether a higher or a lower value is better: scores are maximized, errors minimized"""
+        names = {f"{self.tag}/{m}/{mode}": m for m in self.log_metrics for mode in ("train", "test", "val")}
+        classes = [self.annotations.classes.from_index(i).name for i in range(self.n_classes)]
+        names.update({f"{self.tag}/{m}/{c}": m for m in self.log_per_class_metrics for c in classes})
+        return {name: "max" if m in ("NDS", "mAP", "AP") else "min" for name, m in names.items()}
+
     def log_dict(self, results_dict, mode: Literal["train", "test", "val"]):
         """
         Extract the most relevant information from the complete results and format s.t. it can be logged by lightning.

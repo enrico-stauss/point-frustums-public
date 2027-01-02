@@ -1210,7 +1210,7 @@ async fn manifest_is_exposed_and_reloaded() {
     let r = h.send(Method::POST, "/api/reload", json!({})).await;
     assert_eq!((r["reloaded"].as_bool(), r["restart_needed"].as_bool()), (Some(true), Some(false)));
     assert_eq!(h.get("/api/config-files").await, json!(["configs/toy.yaml"]));
-    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"]});
+    let table = json!({"match": "Score/*/*", "help": null, "kind": "table", "title": "Per class", "label": null, "columns": ["AP"], "requires": null, "means": [], "better": []});
     assert_eq!(h.get("/api/system").await["project"]["charts"], json!([table]));
     std::fs::write(repo.path().join("expmgr.toml"), TOY_MANIFEST.replace("name = \"toy\"", "name = \"toy2\"\npython = \"other/python\"")).unwrap();
     assert_eq!(h.send(Method::POST, "/api/reload", json!({})).await["restart_needed"], true);
@@ -2239,10 +2239,11 @@ async fn editing_a_queued_config_sends_it_back_to_draft() {
     h.send(Method::POST, "/api/queue/hold", json!({})).await;
     h.send(Method::POST, "/api/experiments/g/q/start?validate=0", json!({})).await;
     assert_eq!(h.get("/api/experiments/g/q").await["status"], "queued");
+    assert_eq!(h.get("/api/experiments/g/q/tags").await, json!([]), "a run without metrics has no tags, which is no error");
     let config = h.app.read_config("g/q").unwrap();
 
-    assert_eq!(h.app.write_config("g/q", &config).unwrap().as_str(), "queued", "unchanged");
-    assert_eq!(h.app.write_config("g/q", &format!("{config}\n# edited\n")).unwrap().as_str(), "draft");
+    assert_eq!(h.app.write_config("g/q", &config, &expmgr::users::Actor::SERVER).unwrap().as_str(), "queued", "unchanged");
+    assert_eq!(h.app.write_config("g/q", &format!("{config}\n# edited\n"), &expmgr::users::Actor::SERVER).unwrap().as_str(), "draft");
     let e = h.get("/api/experiments/g/q").await;
     assert_eq!((e["status"].as_str(), &e["queue_pos"]), (Some("draft"), &Value::Null), "{e}");
 }
@@ -2372,6 +2373,20 @@ async fn web_pages_have_no_errors() {
     rusqlite::Connection::open(Path::new(&run).join("metrics.db")).unwrap()
         .execute("INSERT INTO meta VALUES ('environment_changes', ?)", [resumes.to_string()]).unwrap();
 
+    // A host whose machine a plugin starts and stops, off now, and a plugin that cannot be read
+    let plug = repo.path().join("training_logs/plug");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("world"), r#"{"vms": {"trainer-<b>1</b>": {"state": "stopped"}}}"#).unwrap();
+    std::fs::write(plug.join("home"), plug.display().to_string()).unwrap();
+    std::fs::write(plug.join("fake_provider.py"), include_str!("data/fake_provider.py")).unwrap();
+    std::fs::write(plug.join("plugin.toml"), "name = \"fake\"\nprotocol = 1\ncommand = [\"{python}\", \"{plugin}/fake_provider.py\"]\n\
+        [machine]\ndisk = \"ephemeral\"\n[fields]\nvm = { label = \"VM\", required = true, help = \"its name\" }\nzone = { label = \"Zone\", help = \"where it runs\" }\n").unwrap();
+    expmgr::plugins::Plugin::install(&h.app.settings.state, &plug, false, &h.app.settings.python).unwrap();
+    std::fs::create_dir_all(h.app.settings.state.join("plugins/broken")).unwrap();
+    std::fs::write(h.app.settings.state.join("plugins/broken/plugin.toml"), "name = ").unwrap();
+    let vm = json!({"alias": "vm", "workdir": "/data/expmgr", "provider": "fake", "provider_fields": {"vm": "trainer-<b>1</b>"}});
+    h.send(Method::POST, "/api/hosts", vm).await;
+
     // A dataset with the chunk view at its full size (1,115 train chunks per copy)
     let stream = repo.path().join("litdata/nuscenes-trainval-lidar");
     std::fs::create_dir_all(&stream).unwrap();
@@ -2386,7 +2401,7 @@ async fn web_pages_have_no_errors() {
     let out = tempfile::tempdir().unwrap();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev/ui_check.py");
     let token = h.token.trim().to_string();
-    let run = tokio::process::Command::new("python3")
+    let run = tokio::process::Command::new(&h.app.settings.python)
         .arg(&script)
         .args([url.as_str(), token.as_str(), out.path().to_str().unwrap(), "g/a"])
         .output()
@@ -2395,6 +2410,9 @@ async fn web_pages_have_no_errors() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "ui_check failed:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     assert!(std::fs::read_dir(out.path()).unwrap().count() >= 20, "screenshots missing:\n{stdout}");
+    // The card of a plugin's host and its fields, in the dialog that adds one and in the one that changes it
+    assert_eq!(stdout.matches("plugin kind: ok").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("plugin edit: ok").count(), 2, "{stdout}");
     // On both devices a scroll that starts on a chart leaves its tooltip closed, a held or sideways finger opens it
     assert_eq!(stdout.matches("chart touch: ok").count(), 2, "{stdout}");
     // A click on a legend entry fades the other curves for 3 s, on the Metrics tab and on Compare

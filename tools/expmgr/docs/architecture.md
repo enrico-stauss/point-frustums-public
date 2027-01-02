@@ -56,6 +56,7 @@ What sits where:
 | Clients | display, input | hold state the server lacks (the UI is a client like the CLI) |
 | Control plane | experiments, queue, jobs, locks, the central DB, recovery | import project code, touch weights or gradients |
 | Executor | starting, polling (run and member states, `Pending` for a queue of its own), signalling and adopting processes; preparing a place to run, syncing a run's files into its local directory, listing and fetching checkpoints. Picked per run by the id stored with it; its handles are opaque to the core | decide what to run or when |
+| Provider | the state, start and stop of a machine behind a host: an external program (plugin) or the user's commands | decide when a machine starts or stops |
 | Adapter | the training's command line, config resolution, checkpoint entries, resume argument, stop signal | scheduling |
 | Data plane | training, writing its own `metrics.db` (one writer: global rank 0) | talk to the server (the server reads the file) |
 
@@ -162,7 +163,9 @@ Decided ahead, not built yet:
 - **Framework-agnostic.** Built (package 7): `kind = "lightning-cli"` (default) or `"argv"`; checkpoints are
   adapter-defined entries (a file or a directory, with a completeness marker and a step), and a training reports itself
   through one contract, `expmgr.run` (status, schedule, scalars, resume, stop), which imports no framework and which the
-  Lightning launcher and callback use too. A test takes a numpy loop and a Lightning training through one scenario, and
+  Lightning launcher and callback and the Hugging Face callback use too. A config is YAML, JSON or TOML by its extension,
+  which an experiment takes over from the base config; a run may log its effective one. `expmgr init` writes a project per
+  framework from `templates/`, whose scripts CI trains with the real libraries. A test takes a numpy loop and a Lightning training through one scenario, and
   another refuses framework and dataset names in the server and the UI. A run is read by the adapter stored at its start, not by
   today's manifest (`App::adapter_of`). Declared, not used yet: the multi-process environment (members). A JAX setup
   (Flax/Optax, Orbax, `jax.distributed`) must stay connectable by an adapter alone.
@@ -170,6 +173,8 @@ Decided ahead, not built yet:
   by a per-experiment policy (none, at the end, or each new one during training) or by a button per checkpoint.
 - **Fault tolerance in levels**: manual resume today; elastic restarts as a restart policy next; uninterrupted
   training is the framework's job, supervised by expmgr.
+- **Providers are plugins**: a machine is switched on and off by an external program with a JSON protocol, installed without a
+  build; expmgr holds no cloud vendor code and decides every start and stop ([decision](../../../map/decisions/2027-01-02-machine-providers-are-plugins.md)).
 - **Cost is a record**: executor, GPU type and count, start and end per run; budgets later.
 - **Agents react without a session**: an event rule starts a headless agent job (section 5).
 - **Outbound only, no secrets**: the server connects to hosts, never the reverse; only names of credentials pass
@@ -183,18 +188,21 @@ map.
 | Concern | Start at |
 |---|---|
 | HTTP routes | `src/api/mod.rs` (the README's HTTP API table lists each, checked by a test) |
-| Creation, config, validation | `src/app/create.rs` |
+| Creation, config, validation | `src/app/create.rs`; config formats `src/configformat.rs`, the config that is shown and compared `src/app/configs.rs` |
+| A new project | `src/cli/init.rs`, `templates/` |
 | Code from another machine | the client: `src/cli/login.rs`, `src/cli/submit.rs`; the server: `src/api/submit.rs`, `src/app/submit.rs` (checks, fetch) |
-| Queue and scheduler tick | `src/app/queue.rs` |
+| Users: their names, the guard for another user's experiment | `src/users.rs` (every guarded change asks `Actor::may` under its own lock); who a request is: `src/api/access.rs` |
+| Queue and scheduler tick | `src/app/queue.rs`; whose turn it is among several users: `src/app/fair.rs` |
 | Launch, finalize, stop, resume, restart, recover | `src/app/lifecycle.rs` |
 | The preparation of a launch, and its Stop | `src/app/preparation.rs` |
 | Rebase onto a newer base | `src/app/rebase.rs` |
 | Executor seam and the local executor | `src/executor/mod.rs` (incl. `Signal`), `src/executor/local/` (`unix.rs`, `windows.rs`); a run through its executor: `src/app/runs.rs` |
+| Machines behind hosts and their plugins | `src/executor/ssh_host/machine.rs`, `src/plugins.rs`, `src/app/machines.rs` |
 | Framework adapter | `src/adapter.rs` |
 | Jobs, locks, datasets | `src/jobs/mod.rs` (specs, checks, submit), `src/jobs/runner.rs` (runner), `src/locks.rs`, `src/datasets.rs` |
 | Central DB and migrations | `src/db.rs`; its version and backups `src/db/version.rs` |
 | Event feed | triggers in `src/db.rs` (`SCHEMA`), `src/api/events.rs`, `watch` in `src/cli.rs` |
 | Run stores (reader) | `src/metrics.rs`, key metrics and the comparison with the baseline: `src/summary.rs`, the charts' time axis: `src/elapsed.rs`, the project's chart descriptions: `src/charts.rs`; writer `python/expmgr/store.py` |
-| Artifacts and a project's own views | writer `python/expmgr/artifacts.py`, reader `src/artifacts.rs`; the views and their sandbox: `src/views.rs`; the messages between a view and the page: `web/js/views.js`, `web/viewclient.js` |
-| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py` |
+| Artifacts and a project's own views | writer `python/expmgr/artifacts.py`, reader `src/artifacts.rs`; the views and their sandbox: `src/views.rs`; the messages between a view and the page: `web/js/views.js`, `web/viewclient.js`; how to write one: `view-spec/SKILL.md` |
+| Training side | `python/expmgr/record.py` (`expmgr.run`, the record of any training); the Lightning bridge to it: `python/expmgr/launch.py`, `python/expmgr/lightning.py`; Hugging Face: `python/expmgr/huggingface.py` |
 | Web UI | `web/js/` (one module per page) |

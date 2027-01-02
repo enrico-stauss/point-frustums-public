@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value as Json;
 use serde_yaml::Value as Yaml;
@@ -33,11 +32,6 @@ pub struct Node {
     pub n: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub c: Vec<Node>,
-}
-
-pub fn parse(text: &str) -> Result<Yaml> {
-    let value: Yaml = serde_yaml::from_str(text).context("the config is not valid YAML")?;
-    Ok(value)
 }
 
 /// Output locations differ between any two runs by construction: they are not counted as differences
@@ -282,6 +276,10 @@ fn pair_sequences<'a>(a: &'a [Yaml], b: Option<&'a Vec<Yaml>>) -> Vec<Pair<'a>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> anyhow::Result<Yaml> {
+        crate::configformat::Format::Yaml.parse(text)
+    }
 
     fn t(a: &str, b: Option<&str>) -> Node {
         let a = parse(a).unwrap();

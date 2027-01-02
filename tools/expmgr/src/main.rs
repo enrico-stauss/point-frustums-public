@@ -7,11 +7,16 @@ use expmgr::{api, app, cli, db, settings};
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+/// Where a coding agent finds what it has to know: whoever has only the binary sees it here
+const AGENTS: &str = "For coding agents, each a complete guide with an example:
+  expmgr view-spec     log data of any kind from a training and show it with a custom view
+  expmgr plugin-spec   let expmgr start and stop the machines of a provider";
+
 #[derive(Parser)]
-#[command(name = "expmgr", version, about = "Experiment manager: worktree per experiment, start queue, metrics, web UI")]
+#[command(name = "expmgr", version, about = "Experiment manager: worktree per experiment, start queue, metrics, web UI", after_help = AGENTS)]
 struct Args {
     /// The repository (main checkout or any of its worktrees); default: the current directory
     #[arg(long, global = true, env = "EXPMGR_REPO")]
@@ -28,6 +33,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write a project that trains at once into this directory (or --repo): expmgr.toml, train.py and its config. Replaces
+    /// no file, needs no server, and prints the next commands
+    Init {
+        #[arg(value_enum)]
+        template: cli::init::Template,
+    },
     /// Run the server
     Serve {
         /// The address to listen on; 0.0.0.0:8770 for other devices (then give --allow)
@@ -39,6 +50,23 @@ enum Command {
         /// The URL other devices open, for the pairing links (default: this machine's address in its network)
         #[arg(long)]
         public_url: Option<String>,
+        /// The user of this machine's CLI key, on a server that several people use (others: `pair --user`)
+        #[arg(long)]
+        user: Option<String>,
+        /// Only this user, and this machine's CLI key, may use --force on another user's experiment (repeatable; default:
+        /// everybody may)
+        #[arg(long, value_name = "NAME")]
+        admin: Vec<String>,
+        /// A reverse proxy names the user it logged in with this header (Tailscale-User-Login, X-Webauth-User, ...): its
+        /// requests need no pairing. The proxy has to replace what a client sends in it
+        #[arg(long, value_name = "HEADER")]
+        user_header: Option<String>,
+        /// The address or network of that proxy (repeatable; default: this machine)
+        #[arg(long, value_name = "NETWORK", requires = "user_header")]
+        trusted_proxy: Vec<String>,
+        /// Whose experiment starts next when several users wait
+        #[arg(long, value_enum, default_value_t)]
+        queue_policy: app::QueuePolicy,
         /// Start experiments even while a training process that expmgr did not start is running
         #[arg(long)]
         no_block_on_external: bool,
@@ -75,6 +103,9 @@ enum Command {
         /// A name for the device (default: from its browser, e.g. "iPhone · Safari")
         #[arg(long, default_value = "")]
         label: String,
+        /// Whose device it is: a name, or an e-mail address (default: nobody's)
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Use the server at URL from this machine: redeems a pairing code made next to the server (`expmgr pair`) and keeps
     /// the session in the user's configuration directory
@@ -104,6 +135,24 @@ enum Command {
         #[arg(long)]
         api: String,
     },
+    /// Plugins that start and stop hosts' machines at a provider: test, install, update, list, check, remove. Only on the
+    /// server's machine; a running server takes a change at once. How to write one: `expmgr plugin-spec`
+    Plugin {
+        /// The server's state directory (default: as for `serve`)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// The interpreter that `{python}` stands for; give it if the server was started with one
+        #[arg(long)]
+        python: Option<PathBuf>,
+        #[command(subcommand)]
+        command: cli::PluginCommand,
+    },
+    /// Print how a project logs data of any kind and shows it with a custom view, as a skill for a coding agent:
+    /// expmgr view-spec > .claude/skills/expmgr-view/SKILL.md
+    ViewSpec,
+    /// Print how to write a plugin that starts and stops a provider's machines, as a skill for a coding agent:
+    /// expmgr plugin-spec > .claude/skills/expmgr-plugin/SKILL.md
+    PluginSpec,
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -128,18 +177,31 @@ async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "expmgr=info".into()))
         .init();
     let args = Args::parse();
-    // Needs no repository
+    // These need no repository
+    if let Command::ViewSpec = args.command {
+        print!("{}", expmgr::views::SPEC);
+        return Ok(());
+    }
+    if let Command::PluginSpec = args.command {
+        print!("{}", expmgr::plugins::SPEC);
+        return Ok(());
+    }
     if let Command::R2Credentials { root, security, api } = args.command {
         let scope = expmgr::r2::Scope::of(&root).ok_or_else(|| anyhow::anyhow!("{root}: not an s3:// location"))?;
         println!("{}", expmgr::r2::Minter { security, api }.mint(&scope).await?.process_json);
         return Ok(());
     }
     let cwd = std::env::current_dir()?;
+    if let Command::Init { template } = args.command {
+        let expmgr = std::env::args().next().unwrap_or_else(|| "expmgr".into());
+        print!("{}", cli::init::init(template, args.repo.as_deref().unwrap_or(&cwd), &expmgr)?);
+        return Ok(());
+    }
     let dir = args.repo.as_deref().unwrap_or(&cwd);
     // A client speaks HTTP only; the repository just finds the key of a server on this machine
     let client = || anyhow::Ok(cli::Client::new(&args.url, &cli::login::credential(&args.url, dir)?));
     match args.command {
-        Command::Serve { bind, allow, public_url, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
+        Command::Serve { bind, allow, public_url, user, admin, user_header, trusted_proxy, queue_policy, no_block_on_external, pylib, python, no_import, read_only, state, experiments, hosts_local_root } => {
             let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             settings.hosts_local_root = hosts_local_root.map(|p| expmgr::files::canonicalize(&p)).transpose()?;
             if let Some(p) = state {
@@ -165,6 +227,13 @@ async fn run() -> Result<()> {
             }
             settings.allow = allow.iter().map(|a| a.parse()).collect::<Result<_>>()?;
             settings.public_url = public_url;
+            settings.user = user.map(|u| expmgr::users::user_name(&u)).transpose()?;
+            settings.admins = admin.iter().map(|a| expmgr::users::user_name(a)).collect::<Result<_>>()?;
+            settings.user_header = user_header.map(|h| h.parse().with_context(|| format!("--user-header {h}"))).transpose()?;
+            if !trusted_proxy.is_empty() {
+                settings.trusted_proxies = trusted_proxy.iter().map(|n| n.parse()).collect::<Result<_>>()?;
+            }
+            settings.queue_policy = queue_policy;
             settings.bind = bind.clone();
             let loopback = bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
             if !loopback && settings.allow.is_empty() {
@@ -181,13 +250,32 @@ async fn run() -> Result<()> {
             }
             serve(settings, &bind, !no_import && !read_only).await
         }
-        Command::R2Credentials { .. } => unreachable!("handled above"),
+        Command::Init { .. } | Command::R2Credentials { .. } | Command::ViewSpec | Command::PluginSpec => unreachable!("handled above"),
+        // Written and tested where there may be no repository yet: its interpreter only if there is one
+        Command::Plugin { python, command: cli::PluginCommand::Test(test), .. } => {
+            let own = || settings::Settings::new(&settings::main_checkout(dir).ok()?).ok().map(|s| s.python).filter(|p| p.exists());
+            let python = python.or_else(own).unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            test.run(&python).await
+        }
+        Command::Plugin { state, python, command } => {
+            let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
+            if let Some(p) = state {
+                settings.state = expmgr::files::canonicalize(&p).with_context(|| format!("no state directory {}", p.display()))?;
+            }
+            if let Some(p) = python {
+                settings.python = p;
+            }
+            command.run(&settings).await
+        }
         Command::Login { server, code } => cli::login::login(&server, code),
         Command::Logout { server } => cli::login::logout(&server),
         Command::Open => {
             let mut url = args.url.trim_end_matches('/').to_string();
             if cli::login::is_local(&url) {
-                let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": ""})))?;
+                let c = client()?;
+                // The browser of whoever has the key
+                let me = &c.get("/api/sessions")?["user"];
+                let p = c.send("POST", "/api/pair", Some(serde_json::json!({"label": "", "user": me})))?;
                 url += &format!("/login?code={}", p["code"].as_str().unwrap_or(""));
             } else {
                 println!("a browser that is not paired yet needs a code: run expmgr pair on the server's machine");
@@ -204,9 +292,13 @@ async fn run() -> Result<()> {
             println!("opened {}", args.url);
             Ok(())
         }
-        Command::Pair { label } => {
-            let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": label})))?;
-            println!("Pairing code {}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
+        Command::Pair { label, user } => {
+            let p = client()?.send("POST", "/api/pair", Some(serde_json::json!({"label": label, "user": user})))?;
+            if user.is_some() && p.get("user").is_none() {
+                anyhow::bail!("this server is too old for --user: restart it with this version, then pair again");
+            }
+            let whose = p["user"].as_str().map(|u| format!(" for {u}")).unwrap_or_default();
+            println!("Pairing code {}{whose}  (one device, valid for 10 minutes; for this Mac's browser: expmgr open)\n", p["code"].as_str().unwrap_or(""));
             for u in p["urls"].as_array().into_iter().flatten() {
                 println!("  {:<30} {}", u["kind"].as_str().unwrap_or(""), u["url"].as_str().unwrap_or(""));
             }

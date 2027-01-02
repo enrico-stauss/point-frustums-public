@@ -15,13 +15,18 @@ use crate::executor::{BuildSpec, Executor, Executors, Handle, LaunchSpec, LocalE
 use crate::manifest::Manifest;
 use crate::procs::{self, Output};
 use crate::settings::Settings;
+use crate::users::Actor;
 use crate::{git, metrics};
 
 
+mod configs;
 mod create;
 mod submit;
 mod queue;
+mod fair;
+pub use fair::QueuePolicy;
 mod lifecycle;
+mod machines;
 mod preparation;
 mod rebase;
 mod extcache;
@@ -33,8 +38,7 @@ mod runs;
 mod ckpts;
 mod hosts;
 mod pull;
-mod colab;
-mod recovery;
+pub(crate) mod recovery;
 pub use hosts::{ANY_REMOTE, placement_of};
 
 pub use create::{CreateRequest, check_client_options, check_policies};
@@ -104,8 +108,8 @@ pub struct App {
     pub(crate) job_wake: tokio::sync::Notify,
     /// The queue head and why it waits (a job writes what it reads: locks.rs)
     queue_waiting: Mutex<Option<(String, String)>>,
-    /// What the Colab CLI said of the colab hosts' sessions and the account (the Hosts page reads it)
-    colab: colab::ColabView,
+    /// What the providers said of the hosts' machines (the Hosts page reads it)
+    machines: machines::Machines,
 }
 
 /// A list of paths in the platform's PATH form (`:`-separated on Unix, `;` on Windows)
@@ -192,6 +196,7 @@ impl App {
         }
         let auth = crate::auth::Auth::open(&settings.db_path())?;
         auth.ensure_cli_key(&settings.cli_key_path())?;
+        auth.name_cli_key(settings.user.as_deref())?;
         let app = Arc::new(Self {
             manifest: RwLock::new(Arc::new(settings.manifest.clone())),
             settings,
@@ -218,7 +223,7 @@ impl App {
             pre_start: RwLock::new(vec![]),
             job_wake: tokio::sync::Notify::new(),
             queue_waiting: Mutex::new(None),
-            colab: Default::default(),
+            machines: Default::default(),
         });
         app.add_pre_start_hook(crate::locks::hook(&app));
         Ok(app)

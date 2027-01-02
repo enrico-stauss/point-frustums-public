@@ -101,11 +101,12 @@ impl App {
     }
 
     /// Rebase an experiment onto `onto` (default main) in the background; returns the job id (its result: the report)
-    pub fn rebase_job(self: &Arc<Self>, name: &str, onto: Option<&str>) -> Result<i64> {
+    pub fn rebase_job(self: &Arc<Self>, name: &str, onto: Option<&str>, by: &Actor) -> Result<i64> {
         self.check_rebase(&self.get(name)?)?;
         let onto = onto.filter(|o| !o.is_empty()).unwrap_or("main").to_string();
         // Busy from now on: the scheduler does not launch a queued experiment while it is rebased
         let busy = self.mark_busy_for_task(name)?;
+        by.may("rebase it", [&self.get(name)?])?;
         let job = self.db().job_start(Some(name), "rebase")?;
         let (app, name) = (self.clone(), name.to_string());
         tokio::spawn(async move {
@@ -122,7 +123,7 @@ impl App {
 
     /// Rebase every draft and queued experiment of a group, one after the other; returns the job id (its result: a
     /// report per experiment)
-    pub fn rebase_group_job(self: &Arc<Self>, group: &str, onto: Option<&str>) -> Result<i64> {
+    pub fn rebase_group_job(self: &Arc<Self>, group: &str, onto: Option<&str>, by: &Actor) -> Result<i64> {
         let names: Vec<String> = self
             .db()
             .list(false)?
@@ -140,7 +141,12 @@ impl App {
                 let guard = self.mark_busy_for_task(&n).ok();
                 (n, guard)
             }).collect();
-        let job = self.db().job_start(None, "rebase")?;
+        let job = {
+            let db = self.db();
+            let marked: Vec<Experiment> = db.list(false)?.into_iter().filter(|e| targets.iter().any(|(n, _)| *n == e.name)).collect();
+            by.may("rebase them", &marked)?;
+            db.job_start(None, "rebase")?
+        };
         let (app, group) = (self.clone(), group.to_string());
         tokio::spawn(async move {
             let (mut reports, mut log, mut ok) = (vec![], String::new(), true);
@@ -222,7 +228,8 @@ impl App {
         let defaults_after = self.resolve_defaults(&worktree).await;
         report["default_changes"] = match (defaults_before, defaults_after) {
             (Ok(a), Ok(b)) => {
-                let (a, b) = (crate::configtree::parse(&a)?, crate::configtree::parse(&b)?);
+                let format = self.base_format();
+                let (a, b) = (format.parse(&a)?, format.parse(&b)?);
                 let tree = crate::configtree::tree(&b, Some(&a));
                 let changes: Vec<Value> = crate::configtree::differences(&tree)
                     .into_iter()

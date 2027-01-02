@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS view_settings (
     updated REAL NOT NULL
 );
 -- What happened, for listeners (GET /api/events, `expmgr watch`): a status change of an experiment or a job, the
--- queue held or released. Written by triggers, so that no code path that changes a status can forget its event
+-- queue held or released. Written by triggers, so that no code path that changes a status can forget its event (that of
+-- the experiments: EXPERIMENT_EVENTS)
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at REAL NOT NULL,
@@ -95,12 +96,6 @@ CREATE TABLE IF NOT EXISTS events (
     job INTEGER,
     data TEXT NOT NULL DEFAULT '{}'     -- JSON: the status before, the error, the exit code, the job's kind, ...
 );
-CREATE TRIGGER IF NOT EXISTS event_experiment AFTER UPDATE OF status ON experiments
-WHEN NEW.status IS NOT OLD.status BEGIN
-    INSERT INTO events (at, kind, experiment, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
-        'experiment.' || NEW.status, NEW.name,
-        json_object('from', OLD.status, 'error', NEW.error, 'exit_code', NEW.exit_code));
-END;
 CREATE TRIGGER IF NOT EXISTS event_job AFTER UPDATE OF status ON jobs
 WHEN NEW.status IS NOT OLD.status BEGIN
     INSERT INTO events (at, kind, experiment, job, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
@@ -113,6 +108,16 @@ CREATE TRIGGER IF NOT EXISTS event_queue_released AFTER DELETE ON state WHEN OLD
     INSERT INTO events (at, kind) VALUES ((julianday('now') - 2440587.5) * 86400.0, 'queue.released');
 END;
 ";
+
+/// The trigger of the experiments' events. It names a column that `migrate` adds, so it is made there
+const EXPERIMENT_EVENTS: &str = "
+DROP TRIGGER IF EXISTS event_experiment;
+CREATE TRIGGER event_experiment AFTER UPDATE OF status ON experiments
+WHEN NEW.status IS NOT OLD.status BEGIN
+    INSERT INTO events (at, kind, experiment, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
+        'experiment.' || NEW.status, NEW.name,
+        json_object('from', OLD.status, 'error', NEW.error, 'exit_code', NEW.exit_code, 'owner', NEW.owner));
+END;";
 
 /// How many events the central DB keeps (the oldest go at startup)
 pub const EVENTS_KEPT: i64 = 20_000;
@@ -258,6 +263,8 @@ pub struct Experiment {
     /// The adapter it started with (JSON), read through `App::adapter_of`; None before its first start
     #[serde(skip)]
     pub adapter: Option<String>,
+    /// The user who created it, or whom it was handed to (users.rs); None: nobody's
+    pub owner: Option<String>,
 }
 
 impl Experiment {
@@ -293,7 +300,7 @@ pub struct Group {
 
 const COLUMNS: &str = "id, name, kind, status, description, parent, base_ref, base_commit, branch, worktree, run_dir, \
     metrics_db, queue_pos, created, queued_at, started, ended, pid, snapshot_commit, exit_code, error, options, \
-    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage, adapter";
+    stop_requested, archived, grp, config_rel, executor, executor_state, stop_requested_at, stop_stage, adapter, owner";
 
 fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
     let status: String = row.get(3)?;
@@ -336,6 +343,7 @@ fn experiment_from_row(row: &Row) -> rusqlite::Result<Experiment> {
         stop_requested_at: row.get(28)?,
         stop_stage: row.get::<_, i64>(29)?.clamp(0, 2) as u8,
         adapter: row.get(30)?,
+        owner: row.get(31)?,
     })
 }
 
@@ -461,6 +469,18 @@ impl Db {
         Self::open_and_migrate(path, true)
     }
 
+    /// The hosts of the database at `path` for a command beside its server, which may be an older one: nothing is written,
+    /// and above all nothing migrated. None of a database from before plugins has one
+    pub fn hosts_beside_a_server(path: &Path) -> Result<Vec<crate::hosts::Host>> {
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("open {path:?}"))?;
+        conn.pragma_update(None, "busy_timeout", 10000)?;
+        let db = Self { conn };
+        if db.has_column("hosts", "provider")? { db.hosts() } else { Ok(vec![]) }
+    }
+
     /// `backup`: keep a copy of a database that is migrated to a higher version (see version.rs)
     fn open_and_migrate(path: &Path, backup: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -475,7 +495,12 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let db = Self { conn };
         version::migrate(&db, path, backup)?;
-        db.conn.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", [EVENTS_KEPT])?;
+        // Those of a training that still runs stay: its time counts from its start (`training_times`)
+        db.conn.execute(
+            "DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ? AND NOT EXISTS (SELECT 1 FROM experiments e
+             WHERE e.name = events.experiment AND e.status IN ('preparing', 'running', 'stopping'))",
+            [EVENTS_KEPT],
+        )?;
         Ok(db)
     }
 
@@ -538,6 +563,15 @@ impl Db {
         if !self.has_column("experiments", "adapter")? {
             self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN adapter TEXT;")?;
         }
+        // Whose it is; those from before are nobody's
+        if !self.has_column("experiments", "owner")? {
+            self.conn.execute_batch("ALTER TABLE experiments ADD COLUMN owner TEXT;")?;
+        }
+        // The events name the owner, those from before do not
+        let named = "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'event_experiment' AND sql LIKE '%NEW.owner%'";
+        if !self.conn.query_row(named, [], |r| r.get::<_, bool>(0))? {
+            self.conn.execute_batch(EXPERIMENT_EVENTS)?;
+        }
         // Detached jobs (jobs/): what runs, where, in which slot, and its files
         if !self.has_column("jobs", "spec")? {
             self.conn.execute_batch(
@@ -592,6 +626,14 @@ impl Db {
                  ALTER TABLE hosts ADD COLUMN colab_session TEXT;
                  ALTER TABLE hosts ADD COLUMN colab_gpu TEXT;
                  ALTER TABLE hosts ADD COLUMN stream_cache TEXT;",
+            )?;
+        }
+        // The kind `plugin`: the plugin that starts and stops the host's machine, and its fields (JSON). A server from
+        // before takes an unknown kind for a plain ssh host (SCHEMA_VERSION 2)
+        if !self.has_column("hosts", "provider")? {
+            self.conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN provider TEXT;
+                 ALTER TABLE hosts ADD COLUMN provider_fields TEXT;",
             )?;
         }
         self.migrate_groups()
@@ -855,6 +897,31 @@ impl Db {
             params![min.unwrap_or(1.0) - 1.0, now(), name],
         )?;
         Ok(())
+    }
+
+    /// The last start of each owner's experiments, by the event log: it has every start, also one that failed in the
+    /// preparation or whose experiment was restarted since. No entry: never, or longer ago than `EVENTS_KEPT` events
+    pub fn last_starts(&self) -> Result<std::collections::HashMap<Option<String>, f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.owner, MAX(v.at) FROM events v JOIN experiments e ON e.name = v.experiment
+             WHERE v.kind = 'experiment.preparing' GROUP BY e.owner",
+        )?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every training of the event log: its owner when it started, the start of its preparation, and its end (None: it goes
+    /// on). A restart, a new owner or the deletion of the experiment changes none of it. An event from before they named
+    /// the owner counts for the experiment's, nobody's if that is gone
+    pub fn training_times(&self) -> Result<Vec<(Option<String>, f64, Option<f64>)>> {
+        // Its end is its first event that is no other active status. From `v` on the search is short: a finished
+        // training costs the events there were while it ran
+        let mut stmt = self.conn.prepare(
+            "SELECT IIF(json_type(v.data, '$.owner') IS NULL, e.owner, json_extract(v.data, '$.owner')), v.at,
+                 (SELECT w.at FROM events w WHERE w.id > v.id AND w.experiment = v.experiment AND w.kind GLOB 'experiment.*'
+                  AND w.kind NOT IN ('experiment.running', 'experiment.stopping') ORDER BY w.id LIMIT 1)
+             FROM events v LEFT JOIN experiments e ON e.name = v.experiment WHERE v.kind = 'experiment.preparing'",
+        )?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     // --- scheduler state ---------------------------------------------------------------------------------------------
@@ -1138,6 +1205,7 @@ mod tests {
         let start = db.last_event().unwrap();
         db.set_status("g/a", Status::Draft).unwrap();
         db.set_status("g/a", Status::Draft).unwrap();
+        db.update("g/a", &[("owner", "alice".to_string().into())]).unwrap();
         db.update("g/a", &[("status", "failed".to_string().into()), ("error", "boom".to_string().into())]).unwrap();
         let job = db.job_start(Some("g/a"), "validate").unwrap();
         db.job_end(job, false, "log", None).unwrap();
@@ -1149,6 +1217,7 @@ mod tests {
         let all = db.events(start, last, &[], None, 100).unwrap();
         let kinds: Vec<&str> = all.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["experiment.draft", "experiment.failed", "job.failed", "queue.held", "queue.released"]);
+        assert_eq!((all[0].data["owner"].as_str(), all[1].data["owner"].as_str()), (None, Some("alice")));
         assert_eq!(all[1].experiment.as_deref(), Some("g/a"));
         assert_eq!((all[1].data["from"].as_str(), all[1].data["error"].as_str()), (Some("draft"), Some("boom")));
         assert_eq!((all[2].job, all[2].data["job_kind"].as_str()), (Some(job), Some("validate")));
@@ -1196,6 +1265,67 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let (n, min): (i64, i64) = db.conn.query_row("SELECT COUNT(*), MIN(id) FROM events", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((n, min), (EVENTS_KEPT, 6));
+    }
+
+    /// ... but the start of a training that still runs is kept: without it the time it used would be gone
+    #[test]
+    fn the_events_of_an_active_training_are_not_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let db = Db::open(&path).unwrap();
+        for (name, statuses) in [("g/runs", vec!["preparing", "running"]), ("g/ended", vec!["preparing", "running", "finished"])] {
+            db.insert_managed(name, "c", "", None, "main", "b", "/w", "/r", &serde_json::json!({})).unwrap();
+            for status in statuses {
+                db.update(name, &[("status", status.to_string().into())]).unwrap();
+            }
+        }
+        db.conn.execute("INSERT INTO events (id, at, kind) VALUES (?, 0, 'x.y')", [EVENTS_KEPT + 100]).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let left = |name: &str| db.events(0, i64::MAX, &[], Some(name), 10).unwrap().len();
+        assert_eq!((left("g/runs"), left("g/ended"), db.training_times().unwrap().len()), (2, 0, 1));
+    }
+
+    /// Each training from the start of its preparation to its end, for its owner at that time, whatever became of the
+    /// experiment; the events here are one second apart
+    #[test]
+    fn training_times_are_those_of_the_event_log() {
+        let (_dir, db) = db();
+        let add = |name: &str, owner: Option<&str>, statuses: &[&str]| {
+            if db.get(name).unwrap().is_none() {
+                db.insert_managed(name, "c", "", None, "main", "b", "/w", "/r", &serde_json::json!({})).unwrap();
+            }
+            db.update(name, &[("owner", owner.map(String::from).into())]).unwrap();
+            for status in statuses {
+                db.update(name, &[("status", status.to_string().into())]).unwrap();
+            }
+        };
+        let times = || {
+            db.conn.execute("UPDATE events SET at = id", []).unwrap();
+            let mut times = db.training_times().unwrap();
+            times.sort_by(|a, b| a.1.total_cmp(&b.1));
+            times.into_iter().map(|(owner, since, until)| (owner.unwrap_or_default(), since, until)).collect::<Vec<_>>()
+        };
+        let row = |owner: &str, since: f64, until: Option<f64>| (owner.to_string(), since, until);
+        add("g/a", Some("alice"), &["queued", "preparing", "running", "stopping", "stopped"]); // 1 to 5
+        // A restart, and a preparation that a restarted server put back into the queue
+        add("g/a", Some("alice"), &["draft", "queued", "preparing", "queued", "preparing"]); // 6 to 10
+        let job = db.job_start(Some("g/a"), "validate").unwrap();
+        db.job_end(job, true, "", None).unwrap(); // 11: a job's end, not the training's
+        let first = [row("alice", 2.0, Some(5.0)), row("alice", 8.0, Some(9.0)), row("alice", 10.0, None)];
+        assert_eq!(times(), first);
+        // Handed over while it runs, ended and deleted: still alice's. One that was nobody's stays that
+        add("g/n", None, &["preparing"]); // 12
+        add("g/a", Some("bob"), &["running", "finished"]); // 13, 14
+        add("g/n", Some("bob"), &["failed"]); // 15
+        db.delete("g/a").unwrap();
+        let mut all = first.to_vec();
+        all[2].2 = Some(14.0);
+        all.push(row("", 12.0, Some(15.0)));
+        assert_eq!(times(), all);
+        // Events from before they named the owner: that of the experiment, nobody if it is gone
+        db.conn.execute("UPDATE events SET data = json_remove(data, '$.owner')", []).unwrap();
+        assert_eq!(times().iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["", "", "", "bob"]);
     }
 
     #[test]
@@ -1286,7 +1416,7 @@ mod tests {
     /// Each schema a released server left behind opens, migrates, keeps its rows and migrates only once (T7). The
     /// stages are the ALTERs of `migrate` in the order they were added: groups (61127f0), executor (5a09098),
     /// detached jobs (6975ded), stop escalation (59371b0), stop stage (f6b5348), hosts, host transfers (a03266f), host
-    /// slots (8443bf3), host kinds, the stored adapter
+    /// slots (8443bf3), host kinds, the stored adapter, the owner. All of them had the trigger whose events name no owner
     #[test]
     fn every_older_schema_migrates() {
         const GROUPS: &str = "ALTER TABLE experiments ADD COLUMN grp TEXT NOT NULL DEFAULT 'default';
@@ -1308,6 +1438,15 @@ mod tests {
             ALTER TABLE hosts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;";
         const KINDS: &str = "ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh'; ALTER TABLE hosts ADD COLUMN colab_session TEXT;
             ALTER TABLE hosts ADD COLUMN colab_gpu TEXT; ALTER TABLE hosts ADD COLUMN stream_cache TEXT;";
+        const ADAPTER: &str = "ALTER TABLE experiments ADD COLUMN adapter TEXT;";
+        const OWNER: &str = "ALTER TABLE experiments ADD COLUMN owner TEXT;";
+        const VERSION_1: &str = "PRAGMA user_version = 1;";
+        const EVENTS: &str = "CREATE TRIGGER IF NOT EXISTS event_experiment AFTER UPDATE OF status ON experiments
+            WHEN NEW.status IS NOT OLD.status BEGIN
+                INSERT INTO events (at, kind, experiment, data) VALUES ((julianday('now') - 2440587.5) * 86400.0,
+                    'experiment.' || NEW.status, NEW.name,
+                    json_object('from', OLD.status, 'error', NEW.error, 'exit_code', NEW.exit_code));
+            END;";
         for (stage, applied) in [
             ("before executor", vec![GROUPS]),
             ("before detached jobs", vec![GROUPS, EXECUTOR]),
@@ -1318,12 +1457,16 @@ mod tests {
             ("before host slots", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS]),
             ("before host kinds", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS]),
             ("before the stored adapter", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS]),
+            ("before owners", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER]),
+            ("before the owner in the events", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER, OWNER]),
+            ("before plugins", vec![GROUPS, EXECUTOR, JOBS, STOP_AT, STOP_STAGE, HOSTS, TRANSFERS, SLOTS, KINDS, ADAPTER, OWNER, VERSION_1]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("old.db");
             {
                 let conn = Connection::open(&path).unwrap();
                 conn.execute_batch(SCHEMA).unwrap();
+                conn.execute_batch(EVENTS).unwrap();
                 for sql in &applied {
                     conn.execute_batch(sql).unwrap();
                 }
@@ -1339,8 +1482,8 @@ mod tests {
             let db = Db::open(&path).unwrap_or_else(|e| panic!("{stage}: {e:#}"));
             let e = db.must_get("g/run").unwrap();
             assert_eq!(
-                (e.status, e.pid, e.stop_requested, e.stop_requested_at, e.stop_stage),
-                (Status::Stopping, Some(42), true, None, 0),
+                (e.status, e.pid, e.stop_requested, e.stop_requested_at, e.stop_stage, e.owner.as_deref()),
+                (Status::Stopping, Some(42), true, None, 0, None),
                 "{stage}"
             );
             assert_eq!((e.executor.as_str(), &e.options), ("local", &serde_json::json!({"a": 1})), "{stage}");
@@ -1355,7 +1498,7 @@ mod tests {
             assert!(applied.contains(&HOSTS) == old.is_some() && old.is_none_or(|o| o == (1, true)), "{stage}: {hosts:?}");
             assert!(hosts.iter().all(|h| (h.1, h.2) == (1, true)), "{stage}: {hosts:?}");
             // ... and is an ssh host without data settings
-            assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default()), "{stage}");
+            assert!(db.hosts().unwrap().iter().all(|h| h.kind == crate::hosts::Kind::Ssh && h.data == Default::default() && h.provider.is_none()), "{stage}");
             // A run of before gets the adapter of the upgrade, once; what has not started and what is imported gets none
             db.insert_managed("g/draft", "c.yaml", "", None, "main", "exp/g/draft", "/w", "/r", &serde_json::json!({})).unwrap();
             db.conn.execute("INSERT INTO experiments (name, kind, status, created, started) VALUES ('g/tb', 'imported', 'imported', 1, 1)", []).unwrap();
@@ -1363,7 +1506,12 @@ mod tests {
             assert_eq!((e.adapter, db.pin_adapters("then").unwrap(), db.pin_adapters("later").unwrap()), (None, 1, 0), "{stage}");
             assert_eq!(db.must_get("g/run").unwrap().adapter.as_deref(), Some("then"), "{stage}");
             drop(db);
-            Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
+            let db = Db::open(&path).unwrap_or_else(|e| panic!("{stage}, second open: {e:#}"));
+            // One event per change, with the owner, also after a server of before opened the database once more
+            db.conn.execute_batch(EVENTS).unwrap();
+            db.update("g/run", &[("owner", "alice".to_string().into()), ("status", "stopped".to_string().into())]).unwrap();
+            let events = db.events(0, i64::MAX, &["experiment.*".into()], None, 10).unwrap();
+            assert_eq!((events.len(), events[0].data["owner"].as_str()), (1, Some("alice")), "{stage}: {events:?}");
         }
     }
 

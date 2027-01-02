@@ -23,6 +23,16 @@ pub struct Settings {
     pub block_on_external: bool,
     /// Require a session (paired device) or the CLI key for every API request (the default)
     pub auth: bool,
+    /// The user of this machine's CLI key (users.rs)
+    pub user: Option<String>,
+    /// Who alone may force something on another user's experiment, besides the CLI key (empty: everybody)
+    pub admins: Vec<String>,
+    /// The header in which a reverse proxy names the user it logged in, e.g. Tailscale-User-Login (None: no such login)
+    pub user_header: Option<axum::http::HeaderName>,
+    /// Where that header counts from: whoever else reaches the port could send it
+    pub trusted_proxies: Vec<crate::auth::Net>,
+    /// Whose experiment starts next when several users wait
+    pub queue_policy: crate::app::QueuePolicy,
     /// The address the server listens on (for the links `expmgr pair` prints)
     pub bind: String,
     /// Other machines may connect only from these networks (loopback always may)
@@ -98,6 +108,11 @@ impl Settings {
             pylib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python"),
             block_on_external: true,
             auth: true,
+            user: None,
+            admins: vec![],
+            user_header: None,
+            trusted_proxies: ["127.0.0.0/8", "::1"].map(|n| n.parse().expect("a network")).to_vec(),
+            queue_policy: Default::default(),
             bind: "127.0.0.1:8770".into(),
             allow: vec![],
             public_url: None,
@@ -239,8 +254,9 @@ mod tests {
         assert!(warning.is_some());
         // None at all: a server refuses to start, a client warns and uses the default state
         std::fs::remove_file(&file).unwrap();
-        assert!(Settings::new(&repo).is_err());
-        assert!(Settings::for_client(&repo).unwrap().1.unwrap().contains(crate::manifest::FILE));
+        for said in [Settings::new(&repo).unwrap_err().to_string(), Settings::for_client(&repo).unwrap().1.unwrap()] {
+            assert!(said.contains(crate::manifest::FILE) && said.contains("`expmgr init`"), "{said}");
+        }
     }
 }
 

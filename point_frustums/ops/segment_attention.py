@@ -124,9 +124,11 @@ def segment_softmax_pooling(
     scale: float | None = None,
     dropout_p: float = 0.0,
     training: bool = False,
-) -> torch.Tensor:
+    logit_bias: torch.Tensor | None = None,
+    return_weights: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
-    Attention of a single query per segment to the points of the segment (cross attention), exact and with linear
+    Attention of one or more queries per segment to the points of the segment (cross attention), exact and with linear
     memory from scatter operations, so no kernel is required.
     :param query: [S, H, D]
     :param k: [N, H, D]
@@ -134,17 +136,24 @@ def segment_softmax_pooling(
     :param segment_ids: [N]
     :param n_segments: S
     :param scale: Defaults to 1 / sqrt(D)
-    :return: [S, H, D]
+    :param logit_bias: Optional additive bias on the attention logits [N, H]
+    :param return_weights: Also return the pre-dropout normalized attention weights [N, H]
+    :return: [S, H, D], or ([S, H, D], [N, H]) when return_weights=True
     """
     if scale is None:
         scale = 1.0 / math.sqrt(query.shape[-1])
     # [N, H]
     scores = (query[segment_ids] * k).sum(-1) * scale
+    if logit_bias is not None:
+        scores = scores + logit_bias
     index = segment_ids[:, None].expand_as(scores)
     maximum = scores.new_full((n_segments, scores.shape[1]), -torch.inf)
     maximum = maximum.scatter_reduce(0, index, scores, reduce="amax", include_self=True).detach()
     weights = torch.exp(scores - maximum[segment_ids])
     normalizer = weights.new_zeros((n_segments, scores.shape[1])).index_add(0, segment_ids, weights)
     weights = weights / normalizer[segment_ids]
-    weights = torch.nn.functional.dropout(weights, p=dropout_p, training=training)
-    return query.new_zeros(query.shape).index_add(0, segment_ids, weights[..., None] * v)
+    dropped = torch.nn.functional.dropout(weights, p=dropout_p, training=training)
+    pooled = query.new_zeros(query.shape).index_add(0, segment_ids, dropped[..., None] * v)
+    if return_weights:
+        return pooled, weights
+    return pooled

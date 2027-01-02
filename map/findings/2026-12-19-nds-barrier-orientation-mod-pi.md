@@ -14,7 +14,7 @@ superseded_by:
 
 `NuScenesDetectionScore` previously evaluated `barrier` yaw error modulo `2*pi`, whereas the official `nuscenes-devkit` evaluates barriers modulo `pi` (`period = np.pi` in `nuscenes.eval.detection.algo.accumulate`, because barriers are symmetric under 180-degree rotation).
 
-- On the synthetic unit check (`test/metrics/test_nds.py::test_barrier_orientation_error_is_modulo_pi`, yaw offsets `pi`, `pi - 0.2`, `0.3` rad), barrier AOE drops from `2.911` rad before the fix to `0.0688` rad after, matching `nuscenes-devkit` (`accumulate` + `calc_tp`) within `1e-8`.
+- On the synthetic unit check (`test_barrier_orientation_error_is_modulo_pi`, now part of `test/metrics/test_nds_official.py`; yaw offsets `pi`, `pi - 0.2`, `0.3` rad), barrier AOE drops from `2.911` rad before the fix to `0.0688` rad after, matching `nuscenes-devkit` (`accumulate` + `calc_tp`) within `1e-8`.
 - Because `mAOE` averages across 9 classes (all 10 classes except `traffic_cone`), reducing barrier AOE by `Delta` reduces `mAOE` by `Delta / 9` and raises `NDS` by up to `Delta / 90` whenever barrier recall exceeds `min_recall = 0.1` and `mAOE` contributes to `max(0, 1 - mAOE)`.
 - On `v1.0-mini` `mini_val` (`case_01` and `case_02`), `mAOE` and `NDS` are unchanged because `mini_val` contains 0 `barrier` ground-truth boxes.
 

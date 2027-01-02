@@ -13,12 +13,16 @@ trainer:
   callbacks:
     - LearningRateMonitor
     - point_frustums.callbacks.TargetExposureMonitor
-    # The best checkpoint by the validation NDS and the last one
+    # The best checkpoint by the validation NDS and the last one. The best keeps the constant name best.ckpt,
+    # overwritten in place: expmgr pulls every new checkpoint of a remote run into the same local path, and a name
+    # that changes with the epoch would accumulate one local copy per improvement.
     - class_path: ModelCheckpoint
       init_args:
         monitor: Metric/NDS/val
         mode: max
         save_top_k: 1
+        filename: best
+        enable_version_counter: False
         save_on_train_epoch_end: False
         auto_insert_metric_name: False
     - class_path: ModelCheckpoint

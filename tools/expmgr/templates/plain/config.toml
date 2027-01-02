@@ -1,0 +1,4 @@
+steps = 600
+lr = 0.02
+eval_every = 50     # evaluates and saves a checkpoint
+sleep = 0.05        # seconds per step: a toy is too fast to watch

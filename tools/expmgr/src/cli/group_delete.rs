@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Client, enc, print};
+use super::{Client, Force, enc, print};
 
 fn gb(plan: &Value, key: &str) -> String {
     format!("{:.1} GB", plan[key].as_f64().unwrap_or(0.0) / 1e9)
@@ -29,10 +29,10 @@ fn next_step(name: &str, plan: &Value, with_run: bool) -> String {
     )
 }
 
-pub fn run(c: &Client, name: &str, with_run: bool, yes: Option<&str>, wait: bool) -> Result<()> {
+pub fn run(c: &Client, name: &str, with_run: bool, yes: Option<&str>, wait: bool, force: &Force) -> Result<()> {
     let route = format!("/api/groups/{}", enc(name));
     if let Some(confirm) = yes {
-        let r = c.send("POST", &format!("{route}/deletion"), Some(json!({"confirm": confirm, "with_run": with_run})))?;
+        let r = c.send("POST", &force.on(&format!("{route}/deletion")), Some(json!({"confirm": confirm, "with_run": with_run})))?;
         if !wait {
             print(&r);
             return Ok(());

@@ -22,6 +22,10 @@ ALLOWED = {
     ): "reads the schedule under a Lightning trainer's names, as all older stores have it",
     ("src/app/legacy.rs", "lightning"): "imports TensorBoard runs, which Lightning writes into `lightning_logs`",
     ("src/db.rs", "torch"): "a comment in the schema, whose text is pinned by its hash (src/db/version.rs)",
+    **{
+        ("src/cli/init.rs", word): "the templates of `expmgr init` by name, with the packages they need"
+        for word in ("torch", "lightning", "jax", "flax", "optax", "huggingface", "hugging face")
+    },
     ("src/executor/ssh_host/prepare.rs", "torch"): "builds the project's torch extension on a host (`[build]`)",
 }
 

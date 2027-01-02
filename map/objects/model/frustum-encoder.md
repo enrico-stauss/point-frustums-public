@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: FrustumEncoder - points to a frustum featuremap; PointNet-like symmetric pooling or the TFE
-verified: 2026-12-08 @ 582357e
+verified: 2026-12-25 @ tfe-multiquery
 entity: point_frustums/models/backbones/frustum_encoder.py
 ---
 
@@ -20,7 +20,8 @@ A spherical grid matches how the lidar samples, so a frustum is never half empty
 
 - Config: `discretize` (`n_splits_azi`, `n_splits_pol`, FOVs), `decorate` (per-point features relative to the frustum: `distance_to_mean`, `relative_angle`, `distance_to_mean_local`, `distance_to_min`), `vectorize` (per-point MLP of the symmetric functions, not built without them), `symmetrize` (list of `max`/`mean`/`std`, empty for the TFE alone), `reduce` (MLP after pooling), optional TFE.
 - Symmetric functions: `symmetrize_max` (scatter `amax` onto a zero init, so negative maxima clip to 0 on `main`), `symmetrize_mean`, `symmetrize_std`.
-- TFE: self attention within each frustum via the segment-attention op, then a cross attention with one learned query per frustum row (`segment_softmax_pooling`).
+- TFE: self attention within each frustum via the segment-attention op, then a cross attention with `n_queries` learned queries per frustum row (`segment_softmax_pooling`), or symmetric functions instead (`pooling`). More than one query multiplies the output channels; each then has a learned depth preference (`query_depth_scale`, a logit bias in the distance to the closest point), so that surfaces at different depths stay apart.
+- Radial anchor: `forward_with_radial` also returns one distance per frustum (m, 0 where empty): the attention-weighted depth of query 0 with row queries (differentiable), the closest point otherwise. `compute_radial_map` gives the closest point without the encoder.
 
 Citations: `point_frustums/models/backbones/frustum_encoder.py::FrustumEncoder`, `TransformerFrustumEncoder` (TFE), `_encoder_block` (self attention), `_pool` (pooling), `symmetrize_max` and `frustum_max` (max with zero init), `point_frustums/config_dataclasses/point_frustums.py::ConfigDiscretize`, `ConfigTransformerFrustumEncoder`.
 
@@ -32,7 +33,8 @@ Citations: `point_frustums/models/backbones/frustum_encoder.py::FrustumEncoder`,
 ## If you change this
 
 - **Hits:** the featuremap shape (`n_splits_*`) for the neck, the head and the receptive-field pre-mapping in [target-assignment](target-assignment.md); the `discretize` block in every experiment config; checkpoints (state dict keys).
-- **Does not hit:** the box encoding in [point-frustums-runtime](point-frustums-runtime.md), which only depends on the featuremap geometry.
+- **Hits, with a radial anchor:** the depth blocks of [fpn-neck-head](fpn-neck-head.md) and the center encoding in [point-frustums-runtime](point-frustums-runtime.md).
+- **Does not hit:** the rest of the box encoding, which only depends on the featuremap geometry.
 
 ## Surfaces
 

@@ -1,5 +1,5 @@
 /* expmgr web UI: The Experiments page: running, queue, drafts and history; actions on experiments */
-import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, leftPage, morph, now, num, phaseOf, queuedText, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, color, dur, enc, ep, esc, every, KEPT, leftPage, morph, now, num, ownerTag, phaseOf, queuedText, shortOf, summaryDefs, summaryLabel, toast, waitJob } from "./core.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
 import { refreshSched } from "./main.js";
 import { newExperimentDialog } from "./newexp.js";
@@ -23,7 +23,7 @@ export async function experimentsPage(main) {
       ${recoveryBanner(sys, queue)}
       <div class="section"><div class="section-head"><h2>Running</h2></div>
         <div class="grid2" id="running">${running.map(runningCard).join("") || `<div class="empty">Nothing is running.</div>`}</div></div>
-      <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}</span>
+      <div class="section"><div class="section-head"><h2>Queue</h2><span class="hint grow">${queueHint(sys, queue)}${turnsHint(sys, queue)}</span>
         ${sys.queue_hold ? `<button class="icon" data-act="release" data-name="" title="Start queued experiments again">▶ Continue</button>` : queue.length ? `<button class="icon" data-act="hold" data-name="" title="Start nothing new until you continue (the running training goes on)">⏸ Hold</button>` : ""}</div>
         <ol class="queue" id="queue">${queue.map((e, i) => queueItem(e, i, hosts)).join("") || `<div class="empty">Empty. Queue a draft to add it.</div>`}</ol></div>
       <div class="section"><div class="section-head"><h2>Drafts</h2><span class="hint">Edit config and code in the worktree, then start.</span></div>
@@ -56,6 +56,14 @@ export async function experimentsPage(main) {
   refreshSched();
   every(5000, () => { if (!document.querySelector(".queue li.dragging") && !document.querySelector("dialog[open]")) draw(); });
 }
+
+/* Why a later experiment may start first; only if the queue has experiments of several users (src/app/fair.rs) */
+const TURNS = {
+  time: "Next is the user who used the least training time lately (it halves every 24 hours).",
+  turns: "Users take turns: next is the one with the fewest active trainings, then the one whose last start is longest ago.",
+};
+const turnsHint = (sys, queue) => (!TURNS[sys.queue_policy] || new Set(queue.map((e) => e.owner)).size < 2 ? ""
+  : ` ${TURNS[sys.queue_policy]} The order here counts among each user's own.`);
 
 export function queueHint(sys, queue) {
   if (!queue.length) return "";
@@ -150,7 +158,7 @@ export function runningCard(e) {
 export function runCard(e, before, after = "") {
   return `<div class="card exp-card" data-name="${esc(e.name)}">
     <div class="title">${before}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a><span class="grow"></span>${after}</div>
-    ${hostBadge(e) ? `<div class="small faint">on ${hostBadge(e)}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+    ${e.owner || hostBadge(e) ? `<div class="small faint wrap">${[esc(e.owner || ""), hostBadge(e) && "on " + hostBadge(e)].filter(Boolean).join(" · ")}</div>` : ""}${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
     ${unreachableNote(e)}${metricsErrorNote(e) || progressBlock(e) + metricLine(e)}</div>`;
 }
 
@@ -158,7 +166,7 @@ export function queueItem(e, i, hosts = []) {
   return `<li data-name="${esc(e.name)}">
     <span class="handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
     <span class="pos">${i + 1}</span>
-    <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>${hosts.length ? "" : hostBadge(e)}
+    <a class="name" href="#/exp/${ep(e.name)}">${esc(e.name)}</a>${ownerTag(e)}${hosts.length ? "" : hostBadge(e)}
     <span class="qdesc faint small hide-phone" title="${esc(e.description || "")}">${esc(e.description || "")}</span>
     ${behindText(e) ? `<span class="faint small hide-phone">${esc(behindText(e))}</span>` : ""}
     ${hosts.length ? `<span class="qbreak"></span>${placementPicker(e, hosts)}` : ""}
@@ -173,7 +181,7 @@ export function draftCard(e, hosts = []) {
   return `<div class="card exp-card">
     <div class="title">${badge(e.busy && e.status === "draft" ? "validating" : e.status)}<a href="#/exp/${ep(e.name)}">${esc(e.name)}</a></div>
     ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
-    <div class="small faint">${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}${behindText(e) ? " · " + esc(behindText(e)) : ""}</div>${err}
+    <div class="small faint wrap">${e.owner ? esc(e.owner) + " · " : ""}${e.parent ? "fork of " + esc(e.parent) + " · " : ""}${esc(e.branch || "")} · created ${ago(e.created)}${behindText(e) ? " · " + esc(behindText(e)) : ""}</div>${err}
     <div class="row"><a class="btn" href="#/exp/${ep(e.name)}/config">Config</a>
       <button title="Validate the config, then add the experiment to the end of the queue (it starts when its turn comes)" class="primary" data-act="start" data-name="${esc(e.name)}" ${busy || e.status === "error" ? "disabled" : ""}>▶ Queue</button>
       ${placementPicker(e, hosts)}<span class="grow"></span>
@@ -240,7 +248,7 @@ export function historyTable(list, state, baseline) {
       const s = e.summary || {};
       const isBase = e.name === baseline;
       return `<tr class="${isBase ? "baseline" : ""}"><td><input type="checkbox" data-sel="${esc(e.name)}" ${state.selected.has(e.name) ? "checked" : ""} aria-label="Select ${esc(e.name)}"></td>
-        <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}</td>
+        <td>${isBase ? `<span title="group baseline">★</span> ` : ""}<a href="#/exp/${ep(e.name)}">${esc(shortOf(e.name))}</a>${e.kind === "imported" ? ` <span class="tag">tb</span>` : ""}${hostBadge(e)}${ownerTag(e)}</td>
         <td>${badge(phaseOf(e))}</td><td class="small muted">${clock(e.ended || e.progress?.last_beat)}</td>
         <td class="n">${howFar(e.progress)}</td>
         ${defs.map((m) => `<td class="n">${num(s[m.key]?.last, m.digits)} ${delta(s[m.key]?.vs_baseline, m)}</td>`).join("")}</tr>`;
@@ -376,10 +384,15 @@ document.addEventListener("click", async (ev) => {
 });
 
 export function showError(title, detail) {
-  // A long message without details: copyable as the detail
-  if (!detail && String(title).length > 80) [title, detail] = ["Error", title];
+  if (title === KEPT) return toast(title);
+  let style = "max-height:50vh";
+  // A long message without details: copyable as the detail, but no log, so its lines wrap (beside the Copy button)
+  if (!detail && String(title).length > 80) {
+    [title, detail] = ["Error", title];
+    style += "; white-space:pre-wrap; overflow-wrap:anywhere; padding-right:64px";
+  }
   const d = document.createElement("dialog");
-  d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", "max-height:50vh") : ""}</div>
+  d.innerHTML = `<div class="dlg-head"><b>${esc(title)}</b></div><div class="dlg-body">${detail ? copyBlock(detail, "log", style) : ""}</div>
     <div class="dlg-foot"><button class="primary">Close</button></div>`;
   document.body.append(d);
   d.querySelector(".dlg-foot button").onclick = () => d.close();

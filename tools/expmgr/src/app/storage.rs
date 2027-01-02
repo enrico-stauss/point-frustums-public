@@ -103,9 +103,11 @@ impl App {
         Ok(job.map(|j| format!("{name}: job {} ({}) uses its files; wait for it or cancel it (expmgr job-cancel {})", j.id, j.kind, j.id)))
     }
 
-    pub async fn delete(&self, name: &str, delete_run: bool) -> Result<()> {
+    pub async fn delete(&self, name: &str, delete_run: bool, by: &Actor) -> Result<()> {
         let _busy = self.mark_busy(name)?;
-        self.delete_marked(&self.get(name)?, delete_run).await
+        let e = self.get(name)?;
+        by.may("delete it", [&e])?;
+        self.delete_marked(&e, delete_run).await
     }
 
     /// Delete an experiment (the caller holds its busy mark). Cut short, it can be repeated: its row goes last

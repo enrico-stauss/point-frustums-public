@@ -423,7 +423,7 @@ impl App {
             std::fs::create_dir_all(self.job_dir(id))?;
             std::fs::write(&params_path, serde_json::to_vec(&params)?)?;
             if let Some(s) = &mut stream {
-                s.copy = self.job_dir(id).join("config.yaml");
+                s.copy = self.job_dir(id).join("config").with_extension(crate::configformat::Format::of(&s.config).extension());
                 vars.insert("config".into(), s.copy.display().to_string());
             }
             let mut spec = JobSpec {

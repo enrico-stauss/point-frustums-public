@@ -1,22 +1,30 @@
 """`expmgr.run`, the record of a training loop of any kind. The server's side of it is tests/conformance.rs."""
 
+import argparse
 import contextlib
+import dataclasses
+import enum
 import importlib.util
 import json
 import multiprocessing
 import os
+import pathlib
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+import types
 
+import numpy as np
 import pytest
+import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 import expmgr  # noqa: E402
+from expmgr.plain import plain  # noqa: E402
 from expmgr.store import MetricsStore  # noqa: E402
 
 
@@ -191,6 +199,16 @@ def test_a_stop_at_the_last_step_is_a_finished_run(db):
     assert meta(db)["status"] == "finished"
 
 
+def test_a_stop_that_another_process_got(db):
+    """Ensure that a process which learns of the stop from another one records it like a signal of its own."""
+    with expmgr.run(total_steps=5) as run:
+        run.log({}, 1)
+        run.stop()
+        assert run.should_stop
+    assert events(db)[-1] == ("fit_end", 1, None, {"status": "interrupted"})
+    assert meta(db)["status"] == "interrupted"
+
+
 def test_an_ignored_signal_stays_ignored(db):
     """Ensure that a training under nohup (or whose framework ignores a signal) is not stopped by it."""
     before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -333,6 +351,88 @@ def test_a_schedule_that_cannot_be_is_refused(db, name, value):
         with expmgr.run(**{name: value}):
             pytest.fail("the loop ran")
     assert not os.path.exists(db)
+
+
+def test_a_schedule_known_only_inside_the_block(db):
+    """Ensure that it counts as the one given at the start, for the epochs and the end too, and is checked alike."""
+    with expmgr.run(total_steps=99) as run:
+        run.scheduled(4, steps_per_epoch=2, eval_every_steps=2)
+        for step in range(1, 5):
+            run.log({"loss": 1}, step)
+        with pytest.raises(ValueError, match="total_steps is a number above 0, or None if it is not known, not 0"):
+            run.scheduled(0)
+        signal.raise_signal(signal.SIGINT)
+    assert meta(db)["schedule"] == {"total_steps": 4, "steps_per_epoch": 2.0, "epochs": 2, "eval_every_steps": 2}
+    assert events(db)[-1][1:3] == (4, 1) and meta(db)["status"] == "finished"
+
+
+def test_the_logged_config_is_the_one_of_the_run(db, tmp_path, monkeypatch):
+    """Ensure that it takes the place of the `--config` file, the last call counting, and only for the launch that logged
+    it: a resume has its file again until it logs its own."""
+    (tmp_path / "c.toml").write_bytes(b"lr = 0.1\n")
+    monkeypatch.setattr(sys, "argv", ["loop.py", "--config", str(tmp_path / "c.toml")])
+    with expmgr.run() as run:
+        assert (meta(db)["config"], "config_logged" in meta(db)) == ("lr = 0.1\n", False)
+        run.log_config({"lr": 0.5})
+        run.log_config({"lr": 0.2, "seed": 1})
+        with pytest.raises(TypeError, match="not list"):
+            run.log_config([1])
+    record = meta(db)
+    assert (json.loads(record["config"]), record["config_logged"]) == ({"lr": 0.2, "seed": 1}, True)
+    assert record["configs"][0]["text"] == "lr = 0.1\n"
+    monkeypatch.setenv("EXPMGR_RESUME", "step_1")
+    with expmgr.run():
+        assert (meta(db)["config"], "config_logged" in meta(db)) == ("lr = 0.1\n", False)
+
+
+class Phase(enum.Enum):
+    WARMUP = "warm up"
+
+
+@dataclasses.dataclass
+class Data:
+    root: pathlib.Path
+    size: tuple[int, int] = (2, 3)
+
+
+def test_a_config_of_anything_becomes_json():
+    """Ensure that equal configs give equal, readable JSON whatever their values are."""
+    config = types.SimpleNamespace(
+        data=Data(pathlib.Path("a") / "b"),
+        phase=Phase.WARMUP,
+        lr=np.float32(0.5),
+        steps=np.int64(7),
+        scale=np.arange(3),
+        zero_dim=torch.tensor(2),
+        dtype=torch.float32,
+        layers={1: "x", Phase.WARMUP: None},
+        names={"b", "a"},
+        clip=float("inf"),
+        flag=True,
+        model=Data,
+        act=json.dumps,
+        opaque=object(),
+        cli=argparse.Namespace(seed=np.bool_(True)),
+    )
+    values = plain(config)
+    assert values == {
+        "data": {"root": os.path.join("a", "b"), "size": [2, 3]},
+        "phase": "warm up",
+        "lr": 0.5,
+        "steps": 7,
+        "scale": [0, 1, 2],
+        "zero_dim": 2,
+        "dtype": "torch.float32",
+        "layers": {"1": "x", "warm up": None},
+        "names": ["a", "b"],
+        "clip": "inf",
+        "flag": True,
+        "model": f"{__name__}.Data",
+        "act": "json.dumps",
+        "opaque": "builtins.object",
+        "cli": {"seed": True},
+    }
+    assert json.loads(json.dumps(values, allow_nan=False)) == values
 
 
 def test_a_record_that_cannot_begin_closes_its_store(db, monkeypatch):

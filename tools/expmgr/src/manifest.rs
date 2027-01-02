@@ -23,6 +23,8 @@ pub struct Manifest {
     pub summary: Vec<Summary>,
     /// What the charts show and which tags are drawn together (charts.rs)
     pub charts: Vec<crate::charts::Chart>,
+    /// A second set of the metrics, shown in place of the first by a switch (charts.rs)
+    pub metric_variant: Option<crate::charts::MetricVariant>,
     pub jobs: Vec<JobDef>,
     /// Capacity per slot name (counted per executor); merged over DEFAULT_SLOTS
     pub slots: BTreeMap<String, u32>,
@@ -45,6 +47,7 @@ impl Default for Manifest {
             env: Env::default(),
             summary: vec![],
             charts: vec![],
+            metric_variant: None,
             jobs: vec![],
             slots: BTreeMap::new(),
             locks: Locks::default(),
@@ -608,7 +611,11 @@ impl Manifest {
         match std::fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text).with_context(|| format!("{}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                bail!("no {FILE} in {}: it names the project's training module and base config (see tools/expmgr/README.md)", repo.display())
+                bail!(
+                    "no {FILE} in {}: it says how the project trains. `expmgr init` writes one with an example (`expmgr init --help`); \
+                     its keys are in tools/expmgr/README.md",
+                    repo.display()
+                )
             }
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
@@ -669,6 +676,9 @@ impl Manifest {
         }
         for c in &self.charts {
             c.validate()?;
+        }
+        if let Some(v) = &self.metric_variant {
+            v.validate()?;
         }
         for g in &self.train.uv_groups {
             let plain = !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));

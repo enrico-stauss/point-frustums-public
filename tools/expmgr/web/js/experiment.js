@@ -1,5 +1,6 @@
 /* expmgr web UI: An experiment's page: header, actions and the Overview, Config, Log and Code tabs */
-import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
+import { $, ago, api, badge, behindText, clock, dur, enc, ep, esc, every, fmtVal, hasTypedInput, jobBadge, jobForm, jobProgress, leftPage, morph, now, num, ownerTag, phaseOf, project, queuedText, setDirtyCheck, shortOf, toast, unchecked, waitJob } from "./core.js";
+import { classTables } from "./classtable.js";
 import { environmentBlock } from "./environment.js";
 import { action, copyBlock, metricLine, metricsErrorNote, progressBlock, showError, stopTitle } from "./experiments.js";
 import { bindPlacement, hostBadge, placementPicker, unreachableNote } from "./hosts.js";
@@ -22,7 +23,7 @@ export async function experimentPage(main, name, tab) {
   const isBaseline = group.baseline === e.name;
   main.innerHTML = `
     <div class="exp-head"><h1><a class="crumb" href="#/?group=${enc(e.group)}">${esc(e.group)}</a> <span class="crumb">/</span> ${esc(shortOf(e.name))}</h1>${badge(phaseOf(e))}${e.unreachable_since ? `<span class="badge stalled" title="The host has not answered since ${esc(clock(e.unreachable_since))}">unreachable</span>` : ""}${hostBadge(e)}
-      ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}
+      ${isBaseline ? `<span class="tag" title="The group's baseline: other experiments of the group are compared with it">★ baseline</span>` : ""}${e.kind === "imported" ? `<span class="tag">TensorBoard import</span>` : `<span class="tag mono">${esc(e.branch || "")}</span>`}${ownerTag(e)}
       <div class="actions" id="actions"></div></div>
     ${e.description ? `<div class="muted small" style="margin-top:4px">${esc(e.description)}</div>` : ""}
     ${metricsErrorNote(e)}
@@ -111,7 +112,7 @@ export async function overviewTab(el, e) {
   const kinds = (await api("/job-kinds").catch(() => [])).filter((k) => k.scope !== "global" && !["frames/v1", "ledger/v1"].includes(k.produces));
   if (left()) return;
   const checkpoints = () => api(`/experiments/${ep(e.name)}/checkpoints`).catch(() => []);
-  let ckpts = await checkpoints();
+  let [ckpts, tables] = await Promise.all([checkpoints(), classTables(e)]);
   if (left()) return;
   const draw = (e) => {
     const p = e.progress;
@@ -124,6 +125,7 @@ export async function overviewTab(el, e) {
       <div class="grid2 section">
         <div class="card"><h3>Details</h3><dl class="kv">
           <dt>Kind</dt><dd>${esc(e.kind)}</dd>
+          ${e.owner ? `<dt>Owner</dt><dd>${esc(e.owner)} <button class="icon" id="hand-over" title="Make it another user's">Hand over…</button></dd>` : ""}
           ${e.parent ? `<dt>Parent</dt><dd><a href="#/exp/${ep(e.parent)}">${esc(e.parent)}</a></dd>` : ""}
           ${e.base_ref ? `<dt>Base</dt><dd><span class="mono">${esc(e.base_ref)}</span> <span class="faint mono">${esc((e.base_commit || "").slice(0, 10))}</span>${behindText(e) ? ` <span class="small">· ${esc(behindText(e))}</span>` : ""}</dd>` : ""}
           ${e.snapshot_commit ? `<dt>Ran commit</dt><dd class="mono">${esc(e.snapshot_commit.slice(0, 10))}</dd>` : ""}
@@ -145,11 +147,13 @@ export async function overviewTab(el, e) {
           <label class="check small" style="margin-top:8px"><input type="checkbox" id="o-ignore" ${opts.ignore_external ? "checked" : ""} ${editable ? "" : "disabled"}> Start even while a training outside of expmgr runs (e.g. a small CPU debug run)</label>
           ${editable ? `<div class="row" style="margin-top:6px"><button title="Save the launcher options (apply to the next start)" id="save-opts">Save options</button></div>` : ""}` : ""}
         </div></div>
+      ${tables.html()}
       ${e.meta ? `<div class="card section"><h3>Data</h3>${dataBlock(e.datasets)}</div>
         <div class="card section" id="environment"><h3>Environment</h3>${environmentBlock(e.environment, e.meta.environment_changes)}</div>` : ""}
       ${ckptBlock(e, ckpts)}
       ${kinds.length ? `<div class="card section"><h3>Run a job</h3><div class="row">${kinds.map((k, i) => `<button data-kind="${i}" title="${esc(k.kind)}">${esc(k.title || k.kind)}…</button>`).join("")}</div></div>` : ""}
       ${e.jobs && e.jobs.length ? `<div class="card section"><h3>Jobs</h3>${e.jobs.map((j) => `<details><summary>${jobBadge(j)} ${esc(j.kind)} <span class="faint small">${clock(j.created)}</span>${jobProgress(j)}${j.status === "running" && j.detached ? ` <button class="icon" data-cancel="${j.id}" title="Stop this job (a waiting one never starts)">Cancel</button>` : ""}</summary>${copyBlock(j.log, "log", "margin-top:6px")}</details>`).join("")}</div>` : ""}`);
+    tables.bind(el, () => draw(e));
     el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => jobForm(kinds[+b.dataset.kind], e.name)));
     el.querySelectorAll("[data-pull]").forEach((b) => (b.onclick = async () => {
       try {
@@ -165,6 +169,11 @@ export async function overviewTab(el, e) {
       ev.preventDefault();
       try { await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" }); toast(`Cancelling job ${b.dataset.cancel}`); } catch (err) { showError(err.message); }
     }));
+    if ($("#hand-over")) $("#hand-over").onclick = async () => {
+      const owner = prompt(`Whose is ${e.name}? (empty: everybody's)`, e.owner);
+      if (owner === null || owner.trim() === e.owner) return;
+      try { await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { owner: owner.trim() } }); route(); } catch (err) { showError(err.message); }
+    };
     $("#save-desc").onclick = async () => {
       await api(`/experiments/${ep(e.name)}`, { method: "PATCH", json: { description: $("#desc").value } });
       toast("Notes saved");
@@ -192,7 +201,7 @@ export async function overviewTab(el, e) {
       if (!live()) return;
       if (document.activeElement && ["desc", "o-val", "o-train", "o-max"].includes(document.activeElement.id)) return;
       const fresh = await api(`/experiments/${ep(e.name)}`);
-      ckpts = await checkpoints();
+      [ckpts, tables] = await Promise.all([checkpoints(), classTables(fresh)]);
       if (left()) return;
       // A new status changes the tabs: a new page, unless that would discard typed Notes or options
       if (fresh.status !== e.status && !hasTypedInput(el)) route(); else { cur = fresh; draw(fresh); }
@@ -208,6 +217,8 @@ export async function configTab(el, e) {
   if (left()) return;
   const editable = e.kind === "managed" && ["draft", "queued", "error"].includes(e.status) && !e.busy;
   const baseline = (groups.find((g) => g.name === e.group) || {}).baseline;
+  // Lines are matched with the tree and folded in YAML only; the tree shows and compares every format
+  const format = e.config_rel.split(".").pop(), isYaml = format === "yaml";
   const st = {
     view: "tree", text, saved: text, docs: null, onlyDiff: false, toggled: new Map(),
     against: baseline && baseline !== e.name ? baseline : e.parent || "",
@@ -220,7 +231,7 @@ export async function configTab(el, e) {
   };
   el.innerHTML = `
     <div class="row section cfg-bar">
-      <div class="seg" id="cfg-view"><button title="The config as a foldable tree, compared with another config" data-v="tree" class="on">Tree</button><button title="The YAML: foldable, with the differences colored" data-v="edit">${editable ? "Edit" : "YAML"}</button></div>
+      <div class="seg" id="cfg-view"><button title="The config as a foldable tree, compared with another config" data-v="tree" class="on">Tree</button><button title="${esc(isYaml ? "The YAML: foldable, with the differences colored" : e.config_rel)}" data-v="edit">${editable ? "Edit" : format.toUpperCase()}</button></div>
       <label class="check small">Compare with <select id="cfg-against" style="max-width:280px">${againstOptions()}</select></label>
       <span class="grow"></span>
       <span id="dirty" class="badge stalled" hidden>unsaved</span>
@@ -238,7 +249,7 @@ export async function configTab(el, e) {
         <button title="Open every node" class="icon" id="expand">Expand all</button><button title="Close every node" class="icon" id="collapse">Collapse all</button></div>
       <div class="card ctree" id="tree"></div></div>
     <div id="edit-view" hidden>
-      <div class="row small section"><span class="muted" id="edit-legend"></span><span class="grow"></span>
+      <div class="row small section" ${isYaml ? "" : "hidden"}><span class="muted" id="edit-legend"></span><span class="grow"></span>
         <button class="icon" id="fold-changes" title="Fold everything except the parts that differ from the compared config">Fold to changes</button>
         <button class="icon" id="unfold-all" title="Unfold every section">Unfold all</button>
         <button class="icon" id="fold-all" title="Fold every section">Fold all</button></div>
@@ -253,8 +264,8 @@ export async function configTab(el, e) {
   const ensureEditor = () => {
     if (cm) { cm.refresh(); return; }
     cm = CodeMirror($("#cfg-cm"), {
-      value: st.text, mode: "yaml", lineNumbers: true, readOnly: !editable, indentUnit: 2, tabSize: 2, lineWrapping: false,
-      viewportMargin: 50, foldGutter: { rangeFinder: yamlFold }, foldOptions: { rangeFinder: yamlFold, widget: "⋯" },
+      value: st.text, mode: format === "toml" ? null : "yaml", lineNumbers: true, readOnly: !editable, indentUnit: 2, tabSize: 2, lineWrapping: false,
+      viewportMargin: 50, foldGutter: isYaml && { rangeFinder: yamlFold }, foldOptions: { rangeFinder: yamlFold, widget: "⋯" },
       gutters: ["CodeMirror-linenumbers", "CodeMirror-foldgutter"],
       extraKeys: { Tab: (c) => c.replaceSelection("  "), "Cmd-S": () => save(), "Ctrl-S": () => save() },
     });
@@ -299,7 +310,8 @@ export async function configTab(el, e) {
   const fmtPlain = (v) => (v === null || v === undefined ? "null" : typeof v === "string" ? (v === "" ? "''" : v) : JSON.stringify(v));
   // Diff colors: orange = a change at or below the line, green = inserted, red = deleted (shown, not editable)
   const decorate = () => {
-    if (!cm) return;
+    if (!cm || !isYaml) return;
+    if (st.logged) { $("#edit-legend").textContent = "The file the run started from. The tree compares what the run logged."; return; }
     const nodes = new Map();
     const walk = (n) => { nodes.set(n.p, n); (n.c || []).forEach(walk); };
     if (st.tree && st.against) walk(st.tree);
@@ -387,7 +399,9 @@ export async function configTab(el, e) {
     if (st.onlyDiff && st.against && n.n === 0) return "";
     const doc = st.docs ? st.docs[n.p] : null;
     const key = `<span class="ck" ${doc ? `title="${esc(doc)}"` : ""}>${esc(n.k)}</span>${doc ? `<button class="ci" data-doc="${esc(n.p)}" aria-label="Description" title="${esc(doc)}">i</button>` : ""}`;
-    const mark = n.s !== "same" ? `<span class="cm" title="${n.s}">${glyph[n.s]}</span>` : "";
+    // Compared, every row has the column of the mark, so that the keys of a level stay aligned
+    const mark = !st.against ? "" : n.s === "same" ? `<span class="cm"></span>`
+      : `<span class="cm" title="${n.s}">${glyph[n.s]}</span>`;
     if (n.c && n.c.length) {
       // Open: every node with differences below it (at any depth); without a comparison the top level
       const dflt = st.against ? n.n > 0 : depth === 0;
@@ -408,13 +422,14 @@ export async function configTab(el, e) {
     const seq = ++treeSeq;
     let r;
     try {
-      r = await api("/config-tree", { method: "POST", json: { text: st.text, against: st.against || null } });
+      r = await api("/config-tree", { method: "POST", json: { id: e.name, text: editable ? st.text : undefined, against: st.against || null } });
     } catch (err) { $("#tree").innerHTML = `<div class="msg err">${esc(err.message)}</div>`; return; }
     if (seq !== treeSeq || !$("#tree")) return;
-    st.tree = r.tree;
+    st.tree = r.tree; st.logged = r.logged;
     $("#tree-summary").innerHTML = st.against
       ? `<b class="num">${r.tree.n}</b> difference${r.tree.n === 1 ? "" : "s"} against <a href="#/exp/${ep(st.against)}/config">${esc(st.against)}</a>${st.text !== st.saved ? " (unsaved edits included)" : ""}`
       : "No comparison";
+    if (r.logged) $("#tree-summary").innerHTML += ` · the effective config that the run logged (${esc(format.toUpperCase())}: the file it started from)`;
     $("#tree").innerHTML = r.tree.c.map((c) => nodeHtml(c, 0)).join("") || `<div class="empty">Empty config.</div>`;
   };
   $("#tree").addEventListener("toggle", (ev) => { const d = ev.target; if (d.dataset && d.dataset.p !== undefined) st.toggled.set(d.dataset.p, d.open); }, true);

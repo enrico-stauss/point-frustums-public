@@ -26,7 +26,7 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 2. A fresh worktree has no `_C*.so`. Without one, the editable install would load the main checkout's binary, which may be older than the worktree's `ops/csrc`; `point_frustums/__init__.py` (`_check_extension`) now refuses that at import (2026-12-12: a stale main-checkout binary made `test_nms_matches_reference[0.3-cpu]` fail). Copy `_C*.so` only from expmgr's cache entry for the same csrc state (`training_logs/expmgr/ext/`, keyed by the sources), never from the main checkout; else build in place with `/opt/homebrew/bin/uv run --no-project --python 3.14 python setup.py build_ext --inplace` (CPU compile, no GPU). With another torch than the main `.venv`'s, always build, never copy. CUDA builds only with `FORCE_CUDA=1` or a CUDA device.
 3. Lint: `/opt/homebrew/bin/uv run --no-project --python 3.14 pre-commit run --files <changed files>` (ruff check, ruff format, pycln; line length 120). Never skip hooks.
 4. MPS/Metal tests run only when no training is running and the user agrees.
-5. Tests that need nuScenes v1.0-mini (the NDS cases, the incremental build) skip without it: they look the root up with `stored_data_root` (reads `.data-root.yaml`, never asks or writes), not `data_root_getter`. A new test that reads the raw dataset does the same.
+5. Tests that need nuScenes v1.0-mini (the NDS cases on real boxes, the incremental build) skip without it: they look the root up with `stored_data_root` (reads `.data-root.yaml`, never asks or writes), not `data_root_getter`. A new test that reads the raw dataset does the same.
 
 ## CI (GitHub Actions)
 
@@ -35,7 +35,7 @@ Trainings run on MPS for days; a test on MPS competes for the GPU and memory. De
 | Job | Runner | What |
 |---|---|---|
 | Lint | ubuntu | the pre-commit hooks on the files changed against the base (`main` does not pass them on all files yet) |
-| CPU tests | ubuntu, macos-15 (arm64), windows | build the extension in place, `pytest test -k "not mps and not metal and not accelerator"`; Windows is `continue-on-error` (unsupported, shows what breaks) |
+| CPU tests | ubuntu, macos-15 (arm64), windows | build the extension in place, `pytest test -k "not mps and not metal and not accelerator"` |
 | CUDA build | ubuntu in `nvidia/cuda:13.2.1-devel` | `FORCE_CUDA=1` compile with the locked PyPI torch (CUDA 13.2) and an import; no GPU, no tests |
 | expmgr | ubuntu, macos-15, windows | `cargo test --locked` (`EXPMGR_TEST_PYTHON` = the CI venv) and `pytest python/tests`; the web UI check (headless Chrome) and the Data page e2e on all three |
 
