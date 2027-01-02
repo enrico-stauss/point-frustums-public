@@ -24,11 +24,15 @@ pub enum PluginCommand {
     Ls,
     /// Ask a plugin for the state of the machines of its hosts; starts nothing
     Check { name: String },
+    /// Check the plugin in a folder before it is installed, against a machine of the provider; needs no server and no
+    /// repository. How to write one: `expmgr plugin-spec`
+    Test(super::PluginTest),
 }
 
 impl PluginCommand {
     pub async fn run(self, s: &Settings) -> Result<()> {
         match self {
+            Self::Test(test) => test.run(&s.python).await?,
             Self::Add { folder } => print(&Plugin::install(&s.state, &folder, false, &s.python)?.describe()),
             Self::Update { folder } => print(&Plugin::install(&s.state, &folder, true, &s.python)?.describe()),
             Self::Remove { name } => {

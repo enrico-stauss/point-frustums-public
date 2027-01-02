@@ -14,7 +14,7 @@ use crate::ssh::Target;
 /// How long an answer is reused for waiting and the views
 const LATELY: Duration = Duration::from_secs(15);
 /// How long a machine may take to run, or to stop, after the provider took the request
-const SETTLES_IN: Duration = Duration::from_secs(600);
+pub const SETTLES_IN: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct Memory {
