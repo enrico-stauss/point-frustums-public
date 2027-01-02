@@ -241,16 +241,15 @@ class ConfigTransformerFrustumEncoder:
     # Rotary position encoding of the queries and keys of the self attention (per head, the first 2 x the number of
     # wavelengths channels): the attention between two points depends on their differences along these axes
     rope: list[ConfigRotaryAxis] | None = None
-    # The frustums that the points attend to, as (row, column) offsets on the grid: the own one, (0, 0), and with each
-    # offset its opposite, e.g. [[0, -1], [0, 0], [0, 1]] for the neighbors in azimuth. Either one stencil shared by all
-    # encoder blocks, a per-block list of length n_encoders (with None or [[0, 0]] for the own frustum only), or None
-    # for the own frustum everywhere. All blocks share one rope: with any neighbor block, the axes of rope must mean the
-    # same in every frustum (input channels only: "azimuthal", "polar", "radial", "timestamp"), so own-frustum blocks
-    # cannot mix frustum-relative "longitudinal"/"lateral" axes (earlier runs like gallium/tfe-neighbors-h3x2 used
-    # separate rope_neighbors and cannot be reproduced identically). Azimuthal wavelengths must divide the full circle
-    # (2 pi / n); for neighbors up to k frustums away along an angle, the longest one must span at least 2 (k + 1)
-    # frustums
-    neighbor_offsets: list[tuple[int, int]] | list[list[tuple[int, int]] | None] | None = None
+    # Per-block (rows, cols) neighbor attention windows on the polar x azimuthal grid, length n_encoders, each entry
+    # odd positive integers centered on the frustum, e.g. [[1, 1], [1, 3], [1, 5]] for own frustum then 1x3 then 1x5 in
+    # azimuth. None for (1, 1) (own frustum only) in every block. All blocks share one rope: with any window larger than
+    # (1, 1), the axes of rope must mean the same in every frustum (input channels only: "azimuthal", "polar", "radial",
+    # "timestamp"), so (1, 1) blocks cannot mix frustum-relative "longitudinal"/"lateral" axes (earlier runs like
+    # gallium/tfe-neighbors-h3x2 used separate rope_neighbors and cannot be reproduced identically). Azimuthal
+    # wavelengths must divide the full circle (2 pi / n); for a window of width 2k + 1 along an angle, the longest
+    # wavelength must span at least 2 (k + 1) frustums
+    neighbor_windows: list[tuple[int, int]] | None = None
     # Number of learnable readout queries per polar row in the cross-attention reduction (> 1 preserves multiple
     # depth surfaces per frustum; output dimension is n_queries * n_channels_projection)
     n_queries: int = 1

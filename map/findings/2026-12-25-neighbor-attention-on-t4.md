@@ -52,7 +52,7 @@ superseded_by:
 ## Caveats
 
 - The points per frustum are real, the points themselves random; the times don't depend on the values.
-- The times of the whole encoder on the T4 are for one block with neighbors and two without (settable as per-block `neighbor_offsets: [null, <offsets>, null]`, though that earlier run also used separate frustum-relative `rope` on the local blocks).
+- The times of the whole encoder on the T4 are for one block with neighbors and two without (`neighbor_windows: [[1, 1], [3, 3], [1, 1]]` or `[[1, 1], [1, 5], [1, 1]]`, though that earlier run also used separate frustum-relative `rope` on the local blocks).
 - One T4. One M1 Pro, with no training on it, `main` and the branch in turns (3 rounds).
 - This says nothing about the detection quality, which needs a training.
 

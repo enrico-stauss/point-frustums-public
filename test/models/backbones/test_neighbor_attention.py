@@ -1,4 +1,4 @@
-"""The TFE with attention to the neighboring frustums (neighbor_offsets)."""
+"""The TFE with attention to neighboring frustums (per-block neighbor_windows)."""
 
 import math
 
@@ -16,7 +16,6 @@ from point_frustums.config_dataclasses.point_frustums import (
     DecoratorFunction,
 )
 from point_frustums.models.backbones import FrustumEncoder
-from point_frustums.ops.segment_attention import NEIGHBORS_3X3
 
 N_AZI, N_POL = 16, 6
 DELTA_AZI, DELTA_POL = 2 * math.pi / N_AZI, math.radians(60) / N_POL
@@ -27,10 +26,11 @@ ROPE = [
 ]
 
 
-def make_encoder(neighbor_offsets=NEIGHBORS_3X3, rope=ROPE, fov_azi_deg=(-180, 180), **tfe):
+def make_encoder(neighbor_windows=((3, 3), (3, 3)), rope=ROPE, fov_azi_deg=(-180, 180), **tfe):
     """An encoder whose attention branches contribute from the start (no zero initialization)."""
     torch.manual_seed(0)
-    options = {"n_encoders": 2, "zero_init_residual": False, "dropout": 0.0, "n_queries": 2} | tfe
+    n_encoders = len(neighbor_windows) if neighbor_windows is not None and "n_encoders" not in tfe else 2
+    options = {"n_encoders": n_encoders, "zero_init_residual": False, "dropout": 0.0, "n_queries": 2} | tfe
     return FrustumEncoder(
         channels_in=["x", "y", "z", "intensity", "timestamp", "radial", "polar", "azimuthal"],
         discretize=ConfigDiscretize(
@@ -51,7 +51,7 @@ def make_encoder(neighbor_offsets=NEIGHBORS_3X3, rope=ROPE, fov_azi_deg=(-180, 1
             n_channels_projection=8,
             n_heads=2,
             rope=rope,
-            neighbor_offsets=neighbor_offsets,
+            neighbor_windows=neighbor_windows,
             **options,
         ),
         dropout=0.0,
@@ -78,24 +78,20 @@ def random_point_cloud(n_points=300, seed=0):
     return make_point_cloud(column, torch.randint(0, N_POL, (n_points,), generator=generator), seed)
 
 
-HORIZ_3 = [[0, -1], [0, 0], [0, 1]]
-HORIZ_5 = [[0, d] for d in range(-2, 3)]
-
-
 @pytest.mark.parametrize("neighbor", [(1, 2), (N_AZI - 1, 1), (N_AZI - 1, 3)])
 @pytest.mark.parametrize(
-    "offsets, n_encoders, total_reach",
+    "windows, total_reach",
     [
-        (None, 2, (0, 0)),
-        (NEIGHBORS_3X3, 2, (2, 2)),
-        (HORIZ_5, 2, (0, 4)),
-        ([None, HORIZ_3], 2, (0, 1)),
-        ([None, HORIZ_3, HORIZ_3], 3, (0, 2)),
-        ([None, HORIZ_3, HORIZ_5], 3, (0, 3)),
-        ([[[0, 0]], NEIGHBORS_3X3], 2, (1, 1)),
+        (None, (0, 0)),
+        ([(3, 3), (3, 3)], (2, 2)),
+        ([(1, 5), (1, 5)], (0, 4)),
+        ([(1, 1), (1, 3)], (0, 1)),
+        ([(1, 1), (1, 3), (1, 3)], (0, 2)),
+        ([(1, 1), (1, 3), (1, 5)], (0, 3)),
+        ([(1, 1), (3, 3)], (1, 1)),
     ],
 )
-def test_every_block_attends_to_the_neighbors(neighbor, offsets, n_encoders, total_reach):
+def test_every_block_attends_to_the_neighbors(neighbor, windows, total_reach):
     """Ensure that a point affects exactly the frustums within the cumulative reach of all blocks."""
     # Every frustum has two points, the last point of the cloud is the one that changes
     column, row = torch.meshgrid(torch.arange(N_AZI), torch.arange(N_POL), indexing="ij")
@@ -105,7 +101,7 @@ def test_every_block_attends_to_the_neighbors(neighbor, offsets, n_encoders, tot
     changed = pc.clone()
     changed[-1, 3] += 1.0  # The intensity, so that the point stays where it is
 
-    encoder = make_encoder(neighbor_offsets=offsets, n_encoders=n_encoders).double()
+    encoder = make_encoder(neighbor_windows=windows).double()
     difference = (encoder([pc.double()]) - encoder([changed.double()]))[0].abs().amax(0)  # [H, W]
     d_column = (torch.arange(N_AZI) - neighbor[0]).abs()
     near_column = torch.minimum(d_column, N_AZI - d_column) <= total_reach[1]
@@ -115,15 +111,15 @@ def test_every_block_attends_to_the_neighbors(neighbor, offsets, n_encoders, tot
 
 
 @pytest.mark.parametrize(
-    "offsets, n_encoders",
+    "windows",
     [
-        (NEIGHBORS_3X3, 2),
-        ([None, HORIZ_3, HORIZ_5], 3),
+        [(3, 3), (3, 3)],
+        [(1, 1), (1, 3), (1, 5)],
     ],
 )
-def test_rotating_the_point_cloud_rotates_the_features(offsets, n_encoders):
+def test_rotating_the_point_cloud_rotates_the_features(windows):
     """Ensure that a rotation by whole frustums only shifts the featuremap, so the seam is like any other place."""
-    encoder = make_encoder(neighbor_offsets=offsets, n_encoders=n_encoders)
+    encoder = make_encoder(neighbor_windows=windows)
     pc = random_point_cloud()
     n_cells = 5
     rotated = pc.clone()
@@ -158,20 +154,19 @@ def test_axes_of_input_channels_need_no_x_and_y():
 
 
 @pytest.mark.parametrize(
-    "offsets, n_encoders",
+    "windows",
     [
-        (NEIGHBORS_3X3, 2),
-        ([None, HORIZ_3, HORIZ_5], 3),
+        [(3, 3), (3, 3)],
+        [(1, 1), (1, 3), (1, 5)],
     ],
 )
-def test_checkpointing_and_point_cap_give_the_same_gradients(offsets, n_encoders):
+def test_checkpointing_and_point_cap_give_the_same_gradients(windows):
     """Ensure that recomputing the blocks repeats them, with a point cap, dropout and an empty cloud."""
     batch = [random_point_cloud(600), random_point_cloud(0)]
     results = []
     for checkpointing in (False, True):
         encoder = make_encoder(
-            neighbor_offsets=offsets,
-            n_encoders=n_encoders,
+            neighbor_windows=windows,
             checkpointing=checkpointing,
             max_points_per_frustum=4,
             dropout=0.2,
@@ -185,9 +180,9 @@ def test_checkpointing_and_point_cap_give_the_same_gradients(offsets, n_encoders
         assert torch.isfinite(stored).all()
 
 
-def test_each_block_gets_its_own_offsets():
-    """Ensure that each encoder block receives the runs table of its own configured stencil in order."""
-    encoder = make_encoder([None, HORIZ_3, NEIGHBORS_3X3], n_encoders=3)
+def test_each_block_gets_its_own_window():
+    """Ensure that each encoder block receives the runs table of its own configured window in order."""
+    encoder = make_encoder([(1, 1), (1, 3), (3, 3)])
     block, seen = encoder.tfe._encoder_block, {}  # pylint: disable=protected-access
 
     def record(*args):
@@ -200,18 +195,15 @@ def test_each_block_gets_its_own_offsets():
 
 
 def test_neighbors_keep_the_parameters():
-    """Ensure that checkpoints load across stencil layouts, repeated stencils match uniform ones, and order matters."""
+    """Ensure that checkpoints load across window layouts, (1, 1) matches None, and block order matters."""
     pc = random_point_cloud()
-    default, own, neighbors = make_encoder(None), make_encoder([[0, 0]]), make_encoder()
+    default, own, neighbors = make_encoder(None), make_encoder([(1, 1), (1, 1)]), make_encoder()
     neighbors.load_state_dict(default.state_dict())
-    torch.testing.assert_close(own([pc]), default([pc]), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(make_encoder([None, None])([pc]), default([pc]))
-    torch.testing.assert_close(make_encoder([[[0, 0]], None])([pc]), default([pc]))
-    torch.testing.assert_close(make_encoder([HORIZ_3, HORIZ_3])([pc]), make_encoder(HORIZ_3)([pc]))
+    torch.testing.assert_close(own([pc]), default([pc]))
     assert not torch.allclose(default([pc]), neighbors([pc]), atol=1e-3)
 
-    local_then_nbr = make_encoder([None, HORIZ_3])
-    nbr_then_local = make_encoder([HORIZ_3, None])
+    local_then_nbr = make_encoder([(1, 1), (1, 3)])
+    nbr_then_local = make_encoder([(1, 3), (1, 1)])
     nbr_then_local.load_state_dict(local_then_nbr.state_dict())
     assert not torch.allclose(local_then_nbr([pc]), nbr_then_local([pc]), atol=1e-4)
 
@@ -219,48 +211,35 @@ def test_neighbors_keep_the_parameters():
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        ({"neighbor_offsets": []}, "need the cell itself"),
-        ({"neighbor_offsets": [[0, 0], [0, 1]]}, "must be symmetric"),
-        ({"neighbor_offsets": [None]}, "one entry per encoder block"),
-        ({"neighbor_offsets": [None, []]}, "need the cell itself"),
-        ({"neighbor_offsets": [None, [[0, 0], [0, 1]]]}, "must be symmetric"),
-        ({"neighbor_offsets": [[0, 0], None]}, "must be a \\(row, col\\) pair"),
+        ({"neighbor_windows": [], "n_encoders": 2}, "one \\(rows, cols\\) window per encoder block"),
+        ({"neighbor_windows": [(1, 3)], "n_encoders": 2}, "one \\(rows, cols\\) window per encoder block"),
+        ({"neighbor_windows": [(1, 2), (1, 1)]}, "odd positive integers"),
+        ({"neighbor_windows": [(0, 1), (1, 1)]}, "odd positive integers"),
+        ({"neighbor_windows": [(1, -3), (1, 1)]}, "odd positive integers"),
+        ({"neighbor_windows": [(1, N_AZI + 1), (1, 1)]}, "span .* columns"),
         ({"rope": [ConfigRotaryAxis(axis="longitudinal", wavelengths=[1.0])]}, "cannot use longitudinal"),
         (
             {
-                "neighbor_offsets": [None, NEIGHBORS_3X3],
+                "neighbor_windows": [(1, 1), (3, 3)],
                 "rope": [ConfigRotaryAxis(axis="longitudinal", wavelengths=[1.0])],
             },
             "cannot use longitudinal",
         ),
         ({"rope": [ConfigRotaryAxis(axis="azimuthal", wavelengths=[0.01309])]}, "use 0.0130899694"),
         ({"fov_azi_deg": (-90, 90)}, "needs a full circle in azimuth"),
-        ({"neighbor_offsets": [None, NEIGHBORS_3X3], "fov_azi_deg": (-90, 90)}, "needs a full circle in azimuth"),
+        ({"neighbor_windows": [(1, 1), (3, 3)], "fov_azi_deg": (-90, 90)}, "needs a full circle in azimuth"),
     ],
 )
 def test_configs_without_a_meaning_are_refused(kwargs, message):
-    """Ensure that offsets or an encoding that cannot work are refused with what to change."""
+    """Ensure that windows or an encoding that cannot work are refused with what to change."""
     with pytest.raises((AssertionError, ValueError), match=message):
         make_encoder(**kwargs)
 
 
-def test_per_block_neighbor_offsets_cli_yaml_parsing():
-    """Ensure that jsonargparse in omegaconf mode parses both uniform and per-block neighbor_offsets configs."""
+def test_neighbor_windows_cli_yaml_parsing():
+    """Ensure that jsonargparse in omegaconf mode parses per-block neighbor_windows YAML configs."""
     parser = ArgumentParser(parser_mode="omegaconf")
     parser.add_class_arguments(ConfigTransformerFrustumEncoder, "tfe")
     base = "tfe:\n  n_channels_embedding: 16\n  n_channels_projection: 8\n  n_encoders: 3\n"
-
-    uniform = parser.parse_string(base + "  neighbor_offsets: [[0, -1], [0, 0], [0, 1]]\n")
-    assert uniform.tfe.neighbor_offsets == [(0, -1), (0, 0), (0, 1)]
-
-    per_block = parser.parse_string(
-        base + "  neighbor_offsets:\n"
-        "    - null\n"
-        "    - [[0, -1], [0, 0], [0, 1]]\n"
-        "    - [[0, -2], [0, -1], [0, 0], [0, 1], [0, 2]]\n"
-    )
-    assert per_block.tfe.neighbor_offsets == [
-        None,
-        [(0, -1), (0, 0), (0, 1)],
-        [(0, -2), (0, -1), (0, 0), (0, 1), (0, 2)],
-    ]
+    parsed = parser.parse_string(base + "  neighbor_windows: [[1, 1], [1, 3], [1, 5]]\n")
+    assert parsed.tfe.neighbor_windows == [(1, 1), (1, 3), (1, 5)]
