@@ -1,0 +1,16 @@
+name = "gcp"
+version = "1"
+protocol = 1
+command = ["{python}", "{plugin}/gcp.py"]
+
+[machine]
+disk = "persistent"
+connect_starts = false
+# A VM that shuts itself down is TERMINATED: its CPU, memory and GPU are no longer billed
+guest_shutdown_ends_billing = true
+
+[fields]
+project = { label = "Project", required = true, help = "the project's id, as in `gcloud projects list`" }
+zone = { label = "Zone", required = true, help = "e.g. europe-west4-a" }
+instance = { label = "VM", required = true, help = "its name, as in `gcloud compute instances list`" }
+internal_ip = { label = "Internal address", help = "yes: reach it by its internal address (a VPN); else by its external one" }
