@@ -1,0 +1,12 @@
+name = "cloud"                       # what `--provider` names; lower-case letters, digits, - and _
+version = "1"
+protocol = 1
+command = ["{python}", "{plugin}/cloud.py"]
+
+[machine]                            # leave a key out if you are not sure: these are the careful defaults
+disk = "persistent"                  # "ephemeral": a stop wipes the disk
+guest_shutdown_ends_billing = false  # true only if `sudo shutdown` inside the machine ends its billing
+
+[fields]                             # what the user gives for each host
+vm = { label = "VM", required = true, help = "its name, as in `cloudctl list`" }
+region = { label = "Region", help = "e.g. eu-1; empty: the one `cloudctl` is set to" }

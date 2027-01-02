@@ -38,7 +38,7 @@ mod runs;
 mod ckpts;
 mod hosts;
 mod pull;
-mod recovery;
+pub(crate) mod recovery;
 pub use hosts::{ANY_REMOTE, placement_of};
 
 pub use create::{CreateRequest, check_client_options, check_policies};
