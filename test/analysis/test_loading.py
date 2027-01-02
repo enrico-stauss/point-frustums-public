@@ -6,6 +6,7 @@ import yaml
 from pytorch_lightning import LightningDataModule, LightningModule
 
 from point_frustums.analysis.loading import load, load_weights
+from point_frustums.models.training.ema import EMAMixin
 
 # pylint: disable=missing-class-docstring
 
@@ -118,3 +119,48 @@ def test_only_the_first_keys_are_named():
     layers = torch.nn.ModuleList(torch.nn.Linear(1, 1) for _ in range(5))
     with pytest.raises(SystemExit, match=r"10 missing in the checkpoint \(0\.weight; 0\.bias; 1\.weight; \.\.\.\)"):
         load_weights(layers, {})
+
+
+class EMAModel(EMAMixin, LightningModule):
+    def __init__(self, encoder: Encoder, ema_decay: float = 0.0):
+        super().__init__()
+        self.model = encoder
+        self._init_ema(ema_decay)
+
+    def on_load_checkpoint(self, checkpoint):
+        self._ema_load_checkpoint(checkpoint)
+
+
+def test_load_respects_use_ema_flag(tmp_path):
+    """Ensure that analysis.loading.load applies EMA shadow weights when use_ema=True and keeps live weights when False."""
+    live = EMAModel(Encoder(2), ema_decay=0.9)
+    with torch.no_grad():
+        live.model.linear.weight.fill_(1.0)
+        live.model.linear.bias.fill_(0.0)
+    live._ema.reset(live.model)  # pylint: disable=protected-access
+    with torch.no_grad():
+        live.model.linear.weight.fill_(5.0)
+    live._ema.update(live.model)  # pylint: disable=protected-access
+
+    ckpt = {"state_dict": live.state_dict(), "epoch": 1, "global_step": 1}
+    live._ema_save_checkpoint(ckpt)  # pylint: disable=protected-access
+    ckpt_path = tmp_path / "ema.ckpt"
+    torch.save(ckpt, ckpt_path)
+
+    config = {
+        "model": {
+            "class_path": f"{__name__}.EMAModel",
+            "init_args": {
+                "encoder": {"class_path": f"{__name__}.Encoder", "init_args": {"width": 2, "pooling": "max"}},
+                "ema_decay": 0.9,
+            },
+        },
+        "data": {"class_path": f"{__name__}.Data", "init_args": {"num_workers": 0, "categories": CATEGORIES}},
+    }
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+    ema_loaded, _, _ = load(str(cfg_path), str(ckpt_path), use_ema=True)
+    live_loaded, _, _ = load(str(cfg_path), str(ckpt_path), use_ema=False)
+    torch.testing.assert_close(ema_loaded.model.linear.weight, ckpt["ema"]["shadow"]["linear.weight"])
+    torch.testing.assert_close(live_loaded.model.linear.weight, torch.full((2, 2), 5.0))

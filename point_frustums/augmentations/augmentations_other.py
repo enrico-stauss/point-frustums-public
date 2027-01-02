@@ -1,14 +1,14 @@
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from math import ceil
+from math import ceil, isfinite
 
 import torch
 
 from point_frustums.config_dataclasses.point_frustums import ConfigDiscretize
 from point_frustums.utils.custom_types import Targets
 
-from .augmentations import Augmentation
+from .augmentations import Augmentation, RandomAugmentation
 
 
 @dataclass(frozen=True)
@@ -146,6 +146,87 @@ class KeepSweeps(Augmentation):
         return targets
 
     def metadata(self, metadata: MutableMapping):
+        return metadata
+
+
+class RandomIntensity(RandomAugmentation):
+    """
+    Perturb lidar intensity with a per-frame multiplicative gain, a per-frame additive shift and per-point Gaussian
+    noise, clipped to a valid range: ``clip(gain * I + shift + eps, low, high)``.
+
+    Intended to run on raw (pre-Normalize) intensity to bridge scene/sensor-calibration shifts across vehicles and
+    weather while keeping retroreflectors anchored at the upper clip bound. Leaves all other channels and targets
+    untouched.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        scale_range: Sequence[float] = (0.75, 1.30),
+        shift_std: float = 2.0,
+        noise_std: float = 1.5,
+        clip_range: Sequence[float] | None = (0.0, 255.0),
+        intensity_channel: int = 3,
+        probability: float = 0.8,
+        **kwargs,
+    ):
+        kwargs.setdefault("apply_to", ["lidar"])
+        if not isfinite(probability) or not 0.0 <= probability <= 1.0:
+            raise ValueError(f"probability must be finite and in [0, 1], got {probability}.")
+        if (
+            len(scale_range) != 2
+            or not all(isfinite(v) for v in scale_range)
+            or scale_range[0] <= 0.0
+            or scale_range[0] > scale_range[1]
+        ):
+            raise ValueError(f"scale_range must be finite (low, high) with 0 < low <= high, got {scale_range}.")
+        if not isfinite(shift_std) or shift_std < 0.0:
+            raise ValueError(f"shift_std must be finite and >= 0, got {shift_std}.")
+        if not isfinite(noise_std) or noise_std < 0.0:
+            raise ValueError(f"noise_std must be finite and >= 0, got {noise_std}.")
+        if clip_range is not None and (
+            len(clip_range) != 2 or not all(isfinite(v) for v in clip_range) or clip_range[0] > clip_range[1]
+        ):
+            raise ValueError(f"clip_range must be None or finite (low, high) with low <= high, got {clip_range}.")
+        if not isinstance(intensity_channel, int) or isinstance(intensity_channel, bool) or intensity_channel < 0:
+            raise ValueError(f"intensity_channel must be a non-negative integer, got {intensity_channel}.")
+
+        super().__init__(probability=probability, **kwargs)
+        self.scale_range = (float(scale_range[0]), float(scale_range[1]))
+        self.shift_std = float(shift_std)
+        self.noise_std = float(noise_std)
+        self.clip_range = (float(clip_range[0]), float(clip_range[1])) if clip_range is not None else None
+        self.intensity_channel = intensity_channel
+        self._gain: float = 1.0
+        self._shift: float = 0.0
+
+    def _refresh(self):
+        # Global torch RNG: DataLoader seeds it per worker and epoch (unlike a private generator or unseeded RNG)
+        low, high = self.scale_range
+        self._gain = low + (high - low) * torch.rand(()).item()
+        self._shift = self.shift_std * torch.randn(()).item() if self.shift_std > 0.0 else 0.0
+
+    def lidar(self, data: torch.Tensor, metadata: MutableMapping | None) -> torch.Tensor:
+        if data.shape[0] == 0:
+            return data
+        intensity = data[..., self.intensity_channel] * self._gain + self._shift
+        if self.noise_std > 0.0:
+            intensity = intensity + torch.randn(intensity.shape, device=data.device, dtype=data.dtype) * self.noise_std
+        if self.clip_range is not None:
+            intensity = intensity.clamp(min=self.clip_range[0], max=self.clip_range[1])
+        data[..., self.intensity_channel] = intensity
+        return data
+
+    def camera(self, data: torch.Tensor, metadata: MutableMapping | None):
+        raise NotImplementedError()
+
+    def radar(self, data: torch.Tensor, metadata: MutableMapping | None):
+        raise NotImplementedError()
+
+    def targets(self, targets: Targets):
+        return targets
+
+    def metadata(self, metadata: MutableMapping):
+        metadata["augmentations"][str(self)] = {"gain": self._gain, "shift": self._shift}
         return metadata
 
 

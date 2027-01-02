@@ -1,6 +1,6 @@
 # pylint: disable=too-many-lines
 from copy import deepcopy
-from math import exp, isclose, prod
+from math import exp, isclose, isfinite, prod
 from typing import Any, Literal
 
 import torch
@@ -47,6 +47,7 @@ from .base_runtime import Detection3DRuntime
 from .heads import PointFrustumsHead
 from .necks import PointFrustumsNeck
 from .necks.spherical_coos_fpn import downsample_radial_map, fill_radial_map
+from .training.ema import EMAMixin
 from .training.losses import vfl
 from .training.optimizers import MuonAdamW
 from .training.target_assignment import dynamic_k, limit_positives_to_k, match_target_projection_to_receptive_field
@@ -117,7 +118,7 @@ class PointFrustumsModel(Detection3DModel):
         return out
 
 
-class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
+class PointFrustums(EMAMixin, Detection3DRuntime):  # pylint: disable=too-many-ancestors
     def __init__(
         self,
         *args,
@@ -130,6 +131,8 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         lr_schedule: Literal["one_cycle", "constant"] = "one_cycle",
         warmup_steps: int = 0,
         optimizer: Literal["adamw", "muon"] = "adamw",
+        weight_decay: float = 0.01,
+        ema_decay: float = 0.0,
         final_div_factor: float = 1e4,
         **kwargs,
     ):
@@ -142,13 +145,21 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         :param optimizer: "adamw" for all parameters, or "muon": Muon for the hidden weight matrices (linear and
             convolution weights except the input layer of the frustum encoder and the output layers of the heads) and
             AdamW for the rest, with the same learning rate, weight decay and schedule (see MuonAdamW)
+        :param weight_decay: Decoupled weight decay passed to the optimizer
+        :param ema_decay: Exponential moving average decay for model parameters in (0, 1); 0 disables EMA. When active,
+            shadow weights are updated after each optimizer step, swapped in for validation/test/predict and analysis,
+            and saved in the checkpoint without altering state_dict keys
         :param final_div_factor: The one cycle schedule ends at lr / 50 / final_div_factor
         """
         super().__init__(*args, model=model, **kwargs)
+        if not isfinite(weight_decay) or weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be finite and >= 0, got {weight_decay}.")
         self.lr = lr
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps
         self.optimizer_name = optimizer
+        self.weight_decay = float(weight_decay)
+        self._init_ema(ema_decay)
         self.final_div_factor = final_div_factor
         self.discretization = deepcopy(self.model.backbone.lidar.discretize)
         self.strides = deepcopy(self.model.neck.fpn.strides)
@@ -214,9 +225,13 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         checkpoint["Annotations"] = self.annotations.serialize()
+        if getattr(self, "_ema", None) is not None:
+            self._ema_save_checkpoint(checkpoint)
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         self._annotations = Annotations(**checkpoint["Annotations"])
+        if getattr(self, "_ema", None) is not None:
+            self._ema_load_checkpoint(checkpoint)
 
     def _evaluate_receptive_fields(self) -> tuple[dict[str, float], dict[str, float]]:
         def get_rf(k: list, s: list) -> int:
@@ -1339,6 +1354,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         return {"loss": losses["sum"], "losses": losses, "network_output": network_output}
 
     def on_train_batch_end(self, outputs: TRAIN_STEP_OUTPUT, batch: Any, batch_idx: int):
+        self._ema_update_after_step()
         self._post_loss(step_output=outputs, batch=batch, mode="train")
         ego_velocities = [sample["velocity"] for sample in batch["metadata"]]
         # Extract the detections from the network output and decode; the train metrics are evaluated over all steps
@@ -1406,6 +1422,7 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
         return [p for p in weights if id(p) not in excluded]
 
     def configure_optimizers(self, *args, **kwargs):
+        weight_decay = getattr(self, "weight_decay", 0.01)
         if self.optimizer_name == "muon":
             muon = self.muon_parameters()
             muon_ids = {id(p) for p in muon}
@@ -1413,9 +1430,9 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
                 {"params": muon, "use_muon": True},
                 {"params": [p for p in self.parameters() if id(p) not in muon_ids], "use_muon": False},
             ]
-            optimizer = MuonAdamW(groups, lr=self.lr, weight_decay=0.01)
+            optimizer = MuonAdamW(groups, lr=self.lr, weight_decay=weight_decay)
         else:
-            optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=0.01, amsgrad=False)
+            optimizer = optim.AdamW(params=self.parameters(), lr=self.lr, weight_decay=weight_decay, amsgrad=False)
         if self.lr_schedule == "one_cycle":
             # The optimizer steps of the whole fit: the batches per rank (the sampler is sharded under DDP) by
             #   accumulate_grad_batches (rounded up), limit_train_batches and max_steps
@@ -1444,8 +1461,15 @@ class PointFrustums(Detection3DRuntime):  # pylint: disable=too-many-ancestors
 
     def on_train_start(self) -> None:
         self._define_metrics()
-        # On resumption, the optimizer and scheduler states restore the learning rate of the checkpoint; apply the
-        #   configured one instead so that a resumed run can continue with a different (e.g. decayed) learning rate
+        if getattr(self, "_ema", None) is not None:
+            self._ema_last_step = int(self.global_step)
+        # On resumption, the optimizer state restores param_groups from the checkpoint; re-apply the configured
+        #   weight_decay (and lr for the constant schedule) so resumed runs honor config changes
+        weight_decay = getattr(self, "weight_decay", None)
+        if weight_decay is not None:
+            for optimizer in getattr(self.trainer, "optimizers", ()):
+                for group in optimizer.param_groups:
+                    group["weight_decay"] = weight_decay
         if self.lr_schedule != "constant":
             return
         for config in self.trainer.lr_scheduler_configs:

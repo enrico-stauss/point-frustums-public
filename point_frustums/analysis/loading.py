@@ -76,13 +76,14 @@ def load_weights(model: torch.nn.Module, state_dict: dict[str, torch.Tensor]) ->
 
 
 def load(
-    config_file: str, ckpt: str, *, plain_train: bool = False
+    config_file: str, ckpt: str, *, plain_train: bool = False, use_ema: bool = True
 ) -> tuple[LightningModule, LightningDataModule, dict]:
     """
     The model (evaluation mode, on the CPU), the data module and the checkpoint of a run.
     :param config_file: The run's config
     :param ckpt:
     :param plain_train: Whether training frames go without augmentation
+    :param use_ema: When True (default), swap in EMA shadow weights if the model has them
     """
     # Of a `fit` config only what builds the model and the data: the subcommand's own keys (ckpt_path, ...) are rejected
     # without it, and the trainer section concerns the training (the code may lack one of its callbacks or loggers)
@@ -120,6 +121,8 @@ def load(
     checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
     load_weights(model, checkpoint["state_dict"])
     model.on_load_checkpoint(checkpoint)
+    if use_ema and hasattr(model, "use_ema_weights"):
+        model.use_ema_weights()
     model.eval()
     # The model's inference reads a few trainer attributes (e.g. the epoch a loss term starts at): a minimal stand-in
     model._trainer = types.SimpleNamespace(  # pylint: disable=protected-access

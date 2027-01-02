@@ -4,7 +4,7 @@ cluster: model
 universe: live
 status: verified
 description: Spherical FPN neck with circular azimuth padding, and the per-level detection head
-verified: 2027-01-02 @ fpn-expansion
+verified: 2027-01-02 @ regularization
 entity: point_frustums/models/necks/spherical_coos_fpn.py
 ---
 
@@ -18,10 +18,10 @@ The azimuth axis is a closed circle, so convolutions pad circularly in azimuth (
 
 ## Shape
 
-- FPN: `point_frustums/models/necks/spherical_coos_fpn.py::FPN`; bottleneck blocks `BottleneckRangeImage`; spherical conv and upsampling `point_frustums/ops/spherical_coos_convolutions.py::Conv2dSpherical`, `UpsampleSpherical`.
+- FPN: `point_frustums/models/necks/spherical_coos_fpn.py::FPN`; bottleneck blocks `BottleneckRangeImage`; spherical conv and upsampling `point_frustums/ops/spherical_coos_convolutions.py::Conv2dSpherical`, `UpsampleSpherical`. Optional `drop_path` (default 0.0, `point_frustums/models/drop_path.py::DropPath`) applies stochastic depth to the residual branches without adding state_dict keys.
 - Level config: `point_frustums/config_dataclasses/fpn.py::ConfigFPNLayer` (including per-layer `expansion`, default 4). Repo default has l0-l4; the cmp series uses l0-l3 with strides 1/2/4/8.
 - `depth_aware` (default off): `DepthMetaKernel` at the entry and a `DepthContextBlock` per level condition the features on the relative depth of the 3x3 neighbor cells, from radial maps downsampled per level (`downsample_radial_map`). Both start as the identity.
-- Head: `point_frustums/models/heads/__init__.py::PointFrustumsHead`; `share_weights` (default True; repo config `configs/models/point_frustums.yaml::share_weights` True; the cmp series ran with False).
+- Head: `point_frustums/models/heads/__init__.py::PointFrustumsHead`; `share_weights` (default True; repo config `configs/models/point_frustums.yaml::share_weights` True; the cmp series ran with False); optional `drop_path` (default 0.0) on `ResidualBlock` residual branches.
 - Ghost: `MapCameraFeatures`, `MapRadarFeatures` are empty stubs on `main` (`point_frustums/models/necks/__init__.py::MapCameraFeatures`, `MapRadarFeatures`); camera/radar fusion lives on branch `camera-fusion`.
 
 ## Connected to
