@@ -933,6 +933,17 @@ no repository can install one. Read it first. Changes of the folder take effect 
 of the Hosts page, with its fields; the Edit dialog can also give one to an ssh host you have. Secrets stay with the provider's own tool (its
 sign-in); expmgr stores the fields you set in its database and shows them, so put none there.
 
+**Let your coding agent write it.** `expmgr plugin-spec` prints all that it needs, with an example to copy, and
+`expmgr plugin test` checks the folder against a machine of yours before you install it. Neither needs a server, a
+repository or anything but the binary. As a skill, the agent finds it by itself:
+`mkdir -p .claude/skills/expmgr-plugin && expmgr plugin-spec > .claude/skills/expmgr-plugin/SKILL.md`; any other agent
+can run the command, or get its output as a file.
+
+```sh
+expmgr plugin test ~/my-plug --set vm=trainer-1               # asks for its state; starts nothing
+expmgr plugin test ~/my-plug --set vm=trainer-1 --start-stop  # starts and stops it for real (may cost money)
+```
+
 **Your own commands**, here for a VM behind a command `power`:
 
 ```toml
@@ -1105,6 +1116,8 @@ expmgr group-delete NAME [--with-run] [--yes CODE [--wait]]   # an empty group; 
 expmgr ledgers [NAME] ; expmgr ledger NAME --ckpt CKPT [--split val] [--frames 600] [--no-probes] [--code WORKTREE] [--wait]
 expmgr pointclouds-delete NAME --tag TAG ; expmgr artifacts-delete NAME --media-type TYPE
 expmgr view-spec                            # for a coding agent: how to log any data and show it with a custom view (needs no server)
+expmgr plugin-spec                          # for a coding agent: how to write a plugin for a provider's machines (needs no server)
+expmgr plugin test FOLDER --set FIELD=VALUE ... [--start-stop]   # check a plugin before it is installed (needs no server)
 expmgr datasets [FAMILY/VERSION]           # dataset descriptors; one with its snapshots
 expmgr datasets-refresh [--full] [--wait]  # run the project's describe command
 expmgr job-kinds ; expmgr job-check KIND [--experiment ID] [--ckpt C] [--param N=V ...]
@@ -1255,6 +1268,7 @@ tools/expmgr/
   templates/  a project per framework: what `expmgr init` writes (embedded into the binary)
   schema/     dataset-1.json (the dataset descriptor, expmgr.dataset/1)
   view-spec/  SKILL.md (what `expmgr view-spec` prints), heatmap.py and heatmap/ (its example)
+  plugin-spec/  SKILL.md (what `expmgr plugin-spec` prints) and cloud/ (its example)
   web/        the UI (plain HTML/JS: ES modules in web/js, one per page, entry main.js; viewclient.js: the bridge in a custom view; embedded into the binary; EXPMGR_WEB_DIR=web serves it from disk)
   python/expmgr/  store.py (SQLite schema), record.py (`expmgr.run`: what a training reports, in any framework), plain.py (any config as JSON values), huggingface.py (`Trainer` callback), artifacts.py (what an artifact may be, its limits), rundata.py (the datasets a run trains on), lightning.py (logger, callback), launch.py, external_runs.py (ids of W&B and MLflow
               runs), environment.py (the environment of a launch), importer.py (TensorBoard events),

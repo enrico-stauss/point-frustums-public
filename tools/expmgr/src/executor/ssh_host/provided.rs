@@ -14,7 +14,9 @@ use crate::ssh::Target;
 /// How long an answer is reused for waiting and the views
 const LATELY: Duration = Duration::from_secs(15);
 /// How long a machine may take to run, or to stop, after the provider took the request
-const SETTLES_IN: Duration = Duration::from_secs(600);
+pub const SETTLES_IN: Duration = Duration::from_secs(600);
+/// How long after a start it may still be said to be stopped: then the start did nothing, or was taken back
+pub const GIVES_UP_IN: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Memory {
@@ -130,7 +132,7 @@ impl Provided {
             let now = match &said {
                 Ok(s) if s.state == to => return Ok(()),
                 // Seen to go the other way: the provider gave up, or took it back at once (a Spot VM)
-                Ok(s) if to == State::Running && s.state == State::Stopped && from.elapsed() > Duration::from_secs(30) => {
+                Ok(s) if to == State::Running && s.state == State::Stopped && from.elapsed() > GIVES_UP_IN => {
                     bail!("{} went off again while it started", self.alias())
                 }
                 Ok(s) => s.state.as_str().to_string(),

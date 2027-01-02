@@ -7,7 +7,7 @@ use crate::executor::Executor;
 use crate::plugins::{Code, code_of};
 
 /// How often a recovery tries to start its executor's machine before the run fails
-const START_ATTEMPTS: u32 = 3;
+pub(crate) const START_ATTEMPTS: u32 = 3;
 /// The longest pause between two tries while the provider has no machine free
 const CAPACITY_PAUSE: std::time::Duration = std::time::Duration::from_secs(600);
 

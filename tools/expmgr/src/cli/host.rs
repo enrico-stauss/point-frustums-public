@@ -219,7 +219,7 @@ impl HostCommand {
 }
 
 /// `NAME=value` of `--build-env` and `--set`
-fn env_pair(text: &str) -> Result<(String, String), String> {
+pub(super) fn env_pair(text: &str) -> Result<(String, String), String> {
     let (k, v) = text.split_once('=').ok_or_else(|| format!("{text:?}: give NAME=value"))?;
     Ok((k.to_string(), v.to_string()))
 }
