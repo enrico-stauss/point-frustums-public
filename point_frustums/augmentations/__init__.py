@@ -1,6 +1,6 @@
 from .augmentations import Augmentation, RandomAugmentation
 from .augmentations_geometric import RandomFlipHorizontal, RandomRotate, RandomScale, RandomTranslate
-from .augmentations_other import AssignFrustumsToTargets, KeepSweeps, Normalize, SubsampleData
+from .augmentations_other import AssignFrustumsToTargets, KeepSweeps, Normalize, RandomIntensity, SubsampleData
 
 __all__ = [
     "AssignFrustumsToTargets",
@@ -9,6 +9,7 @@ __all__ = [
     "Normalize",
     "RandomAugmentation",
     "RandomFlipHorizontal",
+    "RandomIntensity",
     "RandomRotate",
     "RandomScale",
     "RandomTranslate",
