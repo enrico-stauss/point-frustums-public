@@ -240,7 +240,9 @@ SWITCH = """(async () => {
       c._chart.opts.series.map((s) => [s.label, s.points.at(-1)?.[1]])])) });
   const first = state();
   document.querySelector('[data-variant="1"]').click();
-  await wait(700);
+  // The charts are asked for again: both of the second set are there once the answer is drawn
+  const drawn = () => [...document.querySelectorAll('.chart-card')].every((c) => c._chart) && ['Score/AP i close', 'Score/all i close'].every((title) => title in state().charts);
+  for (const from = Date.now(); !drawn() && Date.now() - from < 30000;) await wait(50);
   return [first, state()];
 })()"""
 
