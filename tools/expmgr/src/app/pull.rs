@@ -128,7 +128,7 @@ impl App {
                 };
                 let fetched = fetched.await;
                 if fetched.is_ok()
-                    && let Err(err) = app.made_progress(&name, &rel)
+                    && let Err(err) = app.made_progress(&name, &rel).await
                 {
                     tracing::warn!("{name}: counting its recoveries anew: {err:#}");
                 }

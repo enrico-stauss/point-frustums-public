@@ -1,7 +1,8 @@
 """
 A provider of tests/plugins.rs: machines in the JSON file `world` beside it, by the host's field `vm`:
 {"vms": {vm: {"state", "since"}}}. Each call is a line of `calls`. A file beside it changes what it does:
-`garbage` (answers no JSON), `capacity` (a start is refused, once per line of the file), `signed-out` (a start is
+`garbage` (answers no JSON), `expired` (the state is
+refused), `capacity` (a start is refused, once per line of the file), `signed-out` (a start is
 refused), `slow` (a start leaves the
 machine `starting` while the file exists).
 """
@@ -34,6 +35,9 @@ def main():
             vm = world["vms"].get(m["fields"]["vm"])
             if vm is None:
                 said[m["id"]] = {"error": {"code": "config", "message": f"no VM {m['fields']['vm']}"}}
+                continue
+            if path("expired").exists():
+                said[m["id"]] = {"error": {"code": "auth", "message": "sign in again"}}
                 continue
             if vm["state"] == "starting" and not path("slow").exists():
                 vm.update(state="running", since=time.time())

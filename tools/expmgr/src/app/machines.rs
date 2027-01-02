@@ -136,7 +136,7 @@ impl App {
     pub fn forget_machine(&self, alias: &str) {
         let mut seen = self.machines.seen.lock().unwrap();
         seen.machines.remove(alias);
-        provided::forget(&self.settings.state, alias);
+        provided::forget(&crate::ssh::Target::new(&self.settings.state, alias));
         seen.asked_at = 0.0;
         self.machines.changes.fetch_add(1, Ordering::AcqRel);
     }
@@ -167,7 +167,7 @@ impl App {
     }
 
     async fn ask_machines(&self) -> Result<()> {
-        let hosts: Vec<Host> = self.db().hosts()?.into_iter().filter(|h| Machine::of(h, &self.settings).is_some()).collect();
+        let hosts: Vec<Host> = self.db().hosts()?.into_iter().filter(Machine::behind).collect();
         if hosts.is_empty() {
             // Asked again at the next tick: a host added meanwhile shows at once
             return Ok(());
@@ -202,7 +202,14 @@ impl App {
                 self.note_machine(&h.alias, None);
                 continue;
             };
-            let user = self.foreign_gpu_use(h).await;
+            let user = match self.foreign_gpu_use(h).await {
+                Ok(user) => user,
+                // Off meanwhile, or its provider cannot tell: looked at again with its next answer
+                Err(e) => {
+                    tracing::debug!("host {}: no idle stop now: {e:#}", h.alias);
+                    continue;
+                }
+            };
             self.note_machine(&h.alias, user.as_ref().map(|u| format!("idle, but not stopped: {u} uses its GPU")));
             if user.is_none() {
                 tracing::warn!("host {}: idle for {:.0} min, stopping its machine (idle_shutdown_min)", h.alias, idle / 60.0);
@@ -268,13 +275,13 @@ impl App {
 
     /// The program that computes on the GPU of a plugin's machine while no training of expmgr runs there (somebody uses
     /// the VM by hand). None if there is none, and also if the machine does not say: one that hangs would be billed
-    /// without end
-    async fn foreign_gpu_use(&self, h: &Host) -> Option<String> {
-        let Some(Machine::Plugin(_)) = Machine::of(h, &self.settings) else { return None };
-        let argv = ["nvidia-smi", "--query-compute-apps=process_name", "--format=csv,noheader"].map(String::from);
+    /// without end. An error if it is not known to run: no connection is opened then
+    async fn foreign_gpu_use(&self, h: &Host) -> Result<Option<String>> {
+        let Some(m @ Machine::Plugin(_)) = Machine::of(h, &self.settings) else { return Ok(None) };
+        m.guard().await?;
+        let argv = ["nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader"].map(String::from);
         let said = transport_for(&h.alias, &self.settings).run(&argv, std::time::Duration::from_secs(60)).await;
-        let said = said.ok().filter(|o| o.ok)?.stdout;
-        said.lines().map(str::trim).find(|l| !l.is_empty()).map(String::from)
+        Ok(said.ok().filter(|o| o.ok).and_then(|o| gpu_user(&o.stdout)))
     }
 
     /// How long a host's running machine has been idle, if longer than its `idle_shutdown_min`: nothing runs or waits
@@ -302,7 +309,7 @@ impl App {
     /// Whether the host's machine runs, as its provider said last. The outer None: it has none (a plain ssh host); the
     /// inner: that is not known
     pub(super) fn machine_runs(&self, h: &Host) -> Option<Option<bool>> {
-        Machine::of(h, &self.settings).map(|_| self.machine_seen(&h.alias).running)
+        Machine::behind(h).then(|| self.machine_seen(&h.alias).running)
     }
 
     /// What the API shows of a host's machine (null: a plain ssh host)
@@ -380,6 +387,13 @@ impl App {
     }
 }
 
+/// The first process in the `pid, name` lines of `nvidia-smi`. A driver that cannot list them prints a word in brackets
+/// for the pid; one in place of the name only is a process all the same (`[Not Found]`: of a container)
+fn gpu_user(said: &str) -> Option<String> {
+    let (pid, name) = said.lines().filter_map(|l| l.split_once(',')).map(|(p, n)| (p.trim(), n.trim())).find(|(p, _)| p.parse::<u32>().is_ok())?;
+    Some(if name.is_empty() || name.starts_with('[') { format!("process {pid}") } else { name.to_string() })
+}
+
 /// How long a machine has been idle at `t` if longer than `min` minutes: since it was seen running or the last training
 /// on it ended, whichever is later; never while a training runs or waits for it
 fn idle_beyond(since: f64, ended: impl Iterator<Item = f64>, used: bool, t: f64, min: Option<i64>) -> Option<f64> {
@@ -389,7 +403,44 @@ fn idle_beyond(since: f64, ended: impl Iterator<Item = f64>, used: bool, t: f64,
 
 #[cfg(test)]
 mod tests {
-    use super::idle_beyond;
+    use super::*;
+
+    /// Before the look at the GPU the machine is asked for again: on one that went off meanwhile no command runs, which
+    /// could start it at some providers
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_gpu_of_a_machine_that_is_off_is_not_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("expmgr.toml"), "[train]\nmodule = \"m\"\nbase_config = \"c.yaml\"\n").unwrap();
+        let mut s = Settings::new(dir.path()).unwrap();
+        (s.caffeinate, s.hosts_local_root) = (false, Some(dir.path().into()));
+        let plugin = crate::plugins::dir(&s.state).join("p");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let says = |state: &str| {
+            let toml = format!("name = \"p\"\nprotocol = 1\n[commands]\nstatus = [\"echo\", \"{state}\"]\nstart = [\"true\"]\nstop = [\"true\"]\n");
+            std::fs::write(plugin.join("plugin.toml"), toml).unwrap();
+        };
+        let app = App::new(s).unwrap();
+        app.db().add_host("vm", "/w", None, &Default::default()).unwrap();
+        app.db().set_provider("vm", "p", &Fields::new()).unwrap();
+        let vm = app.db().host("vm").unwrap().unwrap();
+        let commands = dir.path().join(crate::ssh::LOCAL_COMMANDS);
+        says("stopped");
+        assert!(app.foreign_gpu_use(&vm).await.is_err() && !commands.exists());
+        says("running");
+        app.foreign_gpu_use(&vm).await.unwrap();
+        assert!(std::fs::read_to_string(commands).unwrap().contains("nvidia-smi"));
+    }
+
+    /// A process counts by its pid: a driver that lists none must not hold the idle stop for ever
+    #[test]
+    fn who_uses_the_gpu() {
+        assert_eq!(gpu_user("4242, python\n").as_deref(), Some("python"));
+        assert_eq!(gpu_user("4242, [Not Found]\n").as_deref(), Some("process 4242"), "one of a container");
+        for none in ["", "\n", "[N/A], [N/A]\n", "[Not Supported]\n", "No running processes found\n"] {
+            assert_eq!(gpu_user(none), None, "{none:?}");
+        }
+    }
 
     #[test]
     fn a_runtime_is_idle_after_its_last_training_or_its_start() {

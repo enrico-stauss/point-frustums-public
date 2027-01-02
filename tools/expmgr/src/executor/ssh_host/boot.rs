@@ -8,7 +8,7 @@ const BOOTS_IN: f64 = 300.0;
 
 impl SshHost {
     /// A machine runs before its ssh answers and its disks are mounted: after each start the workdir (or where it will be
-    /// made) is looked for, at most `BOOTS_IN`
+    /// made) is looked for, at most `BOOTS_IN`. An empty mount point passes for the disk (README: no `nofail`)
     pub(super) async fn waiting_for_ssh(&self, machine: &Machine) -> Option<Waiting> {
         let start = machine.start_id().await?;
         if self.watch().answered_start.as_ref() == Some(&start) {

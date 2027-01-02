@@ -42,8 +42,6 @@ pub enum Disk {
 #[serde(default, deny_unknown_fields)]
 pub struct Traits {
     pub disk: Disk,
-    /// Connecting to a machine that is off may start a billed one
-    pub connect_starts: bool,
     /// A shutdown from inside ends the billing, so that the watchdog on the machine helps while the server is offline
     pub guest_shutdown_ends_billing: bool,
 }
@@ -401,11 +399,16 @@ impl Plugin {
         cmd.args(&argv[1..]).current_dir(&self.dir).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         let mut child = cmd.spawn().with_context(|| format!("start {program}"))?;
-        if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
-            // One that does not read its request has still an exit code and an answer
-            let _ = pipe.write_all(text.as_bytes()).await;
-        }
-        let out = tokio::time::timeout(timeout, child.wait_with_output()).await;
+        let pipe = child.stdin.take();
+        let request = async {
+            if let (Some(mut pipe), Some(text)) = (pipe, stdin) {
+                // One that does not read its request has still an exit code and an answer
+                let _ = pipe.write_all(text.as_bytes()).await;
+            }
+        };
+        // Both at once and under one limit: a request larger than the pipe waits for a plugin that reads it
+        let ends = async { tokio::join!(request, child.wait_with_output()).1 };
+        let out = tokio::time::timeout(timeout, ends).await;
         let out = out.with_context(|| format!("{program} did not answer within {} s", timeout.as_secs()))??;
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr));
         if !stderr.trim().is_empty() {
@@ -472,7 +475,7 @@ mod tests {
         let p = parse(GOOD).unwrap();
         assert_eq!(p.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["zone", "app"], "the file's order");
         assert_eq!(p.argvs(&Fields::new()).unwrap(), [["/py", "/p/p.py"]]);
-        let careful = Traits { disk: Disk::Persistent, connect_starts: false, guest_shutdown_ends_billing: false };
+        let careful = Traits { disk: Disk::Persistent, guest_shutdown_ends_billing: false };
         assert_eq!(p.machine, careful);
         assert!(why(parse(&GOOD.replace("protocol = 1", "protocol = 2\nnew = 1"))).contains("update expmgr"));
         assert!(why(parse(&GOOD.replace("protocol = 1", ""))).contains("protocol = 1"));
@@ -513,6 +516,17 @@ mod tests {
         let err = parse_status(&json!({"error": {"code": "config", "message": "no such VM"}})).unwrap_err();
         assert_eq!(code_of(&err), Some(Code::Config));
         assert_eq!(code_of(&parse_status(&json!({"error": {"code": "new", "message": "m"}})).unwrap_err()), Some(Code::Other));
+    }
+
+    /// A plugin that never reads a request larger than the pipe is given up in time, like one that never answers
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_is_not_read_ends_with_the_timeout() {
+        let mut p = parse(GOOD).unwrap();
+        p.dir = std::env::temp_dir();
+        let run = p.run(vec!["sleep".into(), "30".into()], Some("x".repeat(1 << 20)), Duration::from_millis(300));
+        let said = tokio::time::timeout(Duration::from_secs(10), run).await.expect("its own limit");
+        assert!(why(said).contains("did not answer"));
     }
 
     #[test]

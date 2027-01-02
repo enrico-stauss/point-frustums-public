@@ -119,13 +119,19 @@ impl App {
         tracing::warn!("{name}: lost; recovering from its newest checkpoint (restart_policy, recovery {n})");
     }
 
-    /// A checkpoint of the run came here. One written since it started is progress: the recoveries are counted anew, so
-    /// that a long run on machines that go away now and then is not given up
-    pub(super) fn made_progress(&self, name: &str, rel: &str) -> Result<()> {
+    /// An entry of the run came here. A complete checkpoint written since it started is progress: the recoveries are
+    /// counted anew, so that a long run on machines that go away now and then is not given up. Event files are none
+    pub(super) async fn made_progress(&self, name: &str, rel: &str) -> Result<()> {
+        let e = self.get(name)?;
+        if e.options.get("recoveries").is_none() {
+            return Ok(());
+        }
+        let here = self.local_entries(&e, &self.adapter_of(&e)?.checkpoints).await;
+        let written = here.iter().find(|c| c.rel == rel && c.complete).map(|c| c.mtime);
         let db = self.db();
+        // Read again: it may have ended, or been started over, meanwhile
         let Some(e) = db.get(name)?.filter(|e| e.options.get("recoveries").is_some()) else { return Ok(()) };
-        let written = std::fs::metadata(e.run_path()?.join(rel))?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
-        if e.started.is_none_or(|started| written <= started) {
+        if !matches!((written, e.started), (Some(written), Some(started)) if written > started) {
             return Ok(());
         }
         let mut options = e.options;
@@ -168,5 +174,41 @@ mod tests {
         assert_eq!((o["recover"].clone(), o["recoveries"].clone()), (json!(true), json!(1)));
         let used = json!({"restart_policy": "restart-from-checkpoint", "recoveries": super::super::runs::MAX_RECOVERIES});
         assert!(matches!(recovery_of(&used), Recovery::Exhausted(_)));
+    }
+
+    /// Only a complete checkpoint written since the start counts the recoveries anew: no event file, none from before. Of
+    /// a directory its files count, not the directory's own time
+    #[tokio::test]
+    async fn what_counts_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "[train]\nbase_config = \"c.yaml\"\n[adapter]\nkind = \"argv\"\ntrain = [\"true\"]\n\
+                    [adapter.checkpoints]\npattern = \"step=*\"\ndirectory = true\nstep_after = \"step=\"\nnewest = \"step\"\n";
+        std::fs::write(dir.path().join("expmgr.toml"), toml).unwrap();
+        let mut s = Settings::new(dir.path()).unwrap();
+        s.caffeinate = false;
+        let app = App::new(s).unwrap();
+        let run = dir.path().join("run");
+        let started = now() - 1000.0;
+        let options = json!({"restart_policy": "restart-from-checkpoint", "recoveries": 2});
+        app.db().insert_managed("g/a", "c.yaml", "", None, "main", "exp/g/a", "/w", &run.display().to_string(), &options).unwrap();
+        app.db().update("g/a", &[("started", started.into())]).unwrap();
+        let write = |rel: &str, at: f64| {
+            let path = run.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(at);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        };
+        let left = async |rel: &str| {
+            app.made_progress("g/a", rel).await.unwrap();
+            app.get("g/a").unwrap().options.get("recoveries").cloned()
+        };
+        write("events.out.tfevents.1", started + 500.0);
+        assert_eq!(left("events.out.tfevents.1").await, Some(json!(2)), "an event file");
+        // Its directory is made now, after the start
+        write("checkpoints/step=1/shard-0", started - 500.0);
+        assert_eq!(left("checkpoints/step=1").await, Some(json!(2)), "from before the start");
+        write("checkpoints/step=2/shard-0", started + 500.0);
+        assert_eq!(left("checkpoints/step=2").await, None);
     }
 }

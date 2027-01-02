@@ -160,7 +160,7 @@ pub struct SshHost {
 pub fn transport_for(alias: &str, s: &crate::settings::Settings) -> Transport {
     match &s.hosts_local_root {
         Some(root) => Transport::Local { root: root.clone() },
-        None => Transport::Ssh { alias: alias.to_string() },
+        None => Transport::Ssh(crate::ssh::Target::new(&s.state, alias)),
     }
 }
 

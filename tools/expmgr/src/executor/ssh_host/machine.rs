@@ -47,6 +47,15 @@ impl Machine {
         }
     }
 
+    /// Whether a host has one, without a look at its plugin (asked at each tick)
+    pub fn behind(h: &Host) -> bool {
+        match h.kind {
+            Kind::Ssh => false,
+            Kind::Colab => h.colab_session.is_some(),
+            Kind::Plugin => true,
+        }
+    }
+
     /// What it is, for messages and logs
     pub fn name(&self) -> String {
         match self {

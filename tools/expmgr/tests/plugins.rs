@@ -248,7 +248,7 @@ async fn an_idle_machine_is_stopped_unless_somebody_uses_it() {
     let path = std::env::var_os("PATH").unwrap();
     let bin = std::env::split_paths(&path).next().unwrap();
     let used = s.home.join("gpu-used");
-    std::fs::write(&used, "python\n").unwrap();
+    std::fs::write(&used, "4242, python\n").unwrap();
     script(&bin.join("nvidia-smi"), &format!("#!/bin/sh\ncat '{}'\n", used.display()));
     h.send(Method::PATCH, "/api/hosts/vm", json!({"idle_shutdown_min": 1})).await;
     h.send(Method::POST, "/api/hosts/vm/start", json!({})).await;
@@ -314,6 +314,21 @@ async fn a_recovery_that_needs_the_user_fails_at_once() {
     assert_eq!(s.calls("start"), 2, "by hand, and once to recover");
 }
 
+/// A sign-in that ends while a machine starts: `host start` says so at once instead of asking for ten minutes
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_cannot_be_followed_says_why() {
+    let s = setup(10, 5);
+    let h = server(&s).await;
+    std::fs::write(s.home.join("slow"), "").unwrap();
+    let app = h.app.clone();
+    let starts = tokio::spawn(async move { app.host_start("vm").await });
+    wait_until("the start asked for", async || s.state_of("v1") == "starting").await;
+    std::fs::write(s.home.join("expired"), "").unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(30), starts).await.expect("at once").unwrap();
+    let said = format!("{:#}", said.unwrap_err());
+    assert!(said.contains("the start of vm was asked for") && said.contains("sign in again"), "{said}");
+}
+
 /// The user's own commands instead of a program. Their machine runs before its disk is mounted: the training waits for
 /// that and the host is not called unreachable
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -332,12 +347,18 @@ async fn own_commands_and_a_disk_mounted_late() {
         format!("{v} = [\"{{plugin}}/power\", \"{arg}\", \"{{file}}\"]\n")
     });
     let toml = format!("name = \"own\"\nprotocol = 1\n[commands]\n{}[fields]\nfile = {{ label = \"File\" }}\n", toml.concat());
-    std::fs::write(own.join("plugin.toml"), toml).unwrap();
+    // First with a mistake, put right while a training waits
+    std::fs::write(own.join("plugin.toml"), toml.replace("/power", "/powr")).unwrap();
     Plugin::install(&h.app.settings.state, &own, false, &h.app.settings.python).unwrap();
     let host = json!({"alias": "mine", "workdir": disk.join("w").display().to_string(), "provider": "own", "provider_fields": {"file": on.display().to_string()}});
     h.send(Method::POST, "/api/hosts", host).await;
     create(&h, "g/o", json!({"ckpt_pull": "none"})).await;
     h.send(Method::POST, "/api/experiments/g/o/start?validate=0&on=mine", json!({})).await;
+    let said = async |what: &str| h.get("/api/experiments/g/o").await["error"].as_str().is_some_and(|e| e.contains(what));
+    wait_until("the mistake said", async || said("powr").await).await;
+    std::fs::write(own.join("plugin.toml"), toml).unwrap();
+    Plugin::install(&h.app.settings.state, &own, true, &h.app.settings.python).unwrap();
+    wait_until("the update taken", async || said("start it with").await).await;
     h.send(Method::POST, "/api/hosts/mine/start", json!({})).await;
     assert!(on.exists());
     wait_until("waiting for ssh", async || {

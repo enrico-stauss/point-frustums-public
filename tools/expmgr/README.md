@@ -945,7 +945,6 @@ vm = { label = "VM name", required = true, help = "as `power list` prints it" }
 
 [machine]                           # the defaults
 disk = "persistent"                 # or "ephemeral": a stop wipes it
-connect_starts = false              # true: connecting to a stopped machine may start a billed one
 guest_shutdown_ends_billing = false # true: the watchdog on the machine is installed too, for when the server is offline
 ```
 
@@ -971,14 +970,15 @@ unknown here are tried 3 times.
 - **What is not understood is unknown, never stopped**: a timeout (60 s for `status`), no JSON, another word. The run is
   not declared lost and the machine not forgotten; the error is on the host. A machine said to be `stopped` has lost its runs.
 - **No command reaches a machine that is off.** After each start expmgr waits until ssh answers and the workdir, or the
-  directory above it, exists (5 min at most; a disk may be mounted late).
+  directory above it, exists (5 min at most; a disk may be mounted late). An empty mount point passes for the disk, so mount it
+  without `nofail`: ssh comes up after it then.
 - **The address** replaces `HostName` of the alias for ssh, rsync and git; user and key stay in `~/.ssh/config`. The host key is
   known by the alias, so a new address asks nothing. A machine that gets new host keys at each start needs
   `StrictHostKeyChecking no` and `UserKnownHostsFile /dev/null` in its entry.
 - **Starts** happen only by `host start` or for a recovery. `host stop` refuses while trainings run there.
   `host rm` stops the machine first, and its provider and fields cannot change while it runs.
 - **Idle stop** is done by the server, after N minutes without a training or a queued one. Before, it asks `nvidia-smi`
-  for programs of others and waits while there are any. If the machine gives no answer, it is stopped. With the server
+  for processes of others and waits while there are any. If the machine gives no answer, it is stopped. With the server
   offline nothing stops it, unless `guest_shutdown_ends_billing`.
 - A stopped VM can still cost money, for its disks and a reserved address. expmgr does not delete machines.
 
@@ -1109,7 +1109,7 @@ expmgr login URL [CODE] ; expmgr logout URL   # use a server on another machine 
 expmgr host add ALIAS --workdir /abs/path [--gpus N] [--slots N] [--build-env NAME=VALUE ...]   # a remote machine by its ~/.ssh/config alias (only the alias is stored)
 expmgr host set ALIAS [--workdir /abs/path] [--gpus N | --clear-gpus] [--slots N] [--enable | --disable] [--build-env NAME=VALUE ... | --clear-build-env]   # change only what is given
     # add and set also take [--bwlimit-kbps N] [--idle-shutdown-min N] [--idle-poll-hours H] [--shutdown-cmd "ARGV"]; on set, 0 or "" goes back to the default (off)
-expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
+expmgr host ls ; expmgr host check ALIAS ; expmgr host rm ALIAS   # rm stops a colab runtime or a plugin's machine first (--leave-runtime: not); check: GPUs, CUDA arch, nvcc, git, uv, python3, rsync, free disk
 expmgr host add ALIAS --kind colab --session NAME [--gpu T4] [--stream-cache /abs] --workdir /content/expmgr   # set takes --session and --gpu too; --gpu "" forgets the GPU
 expmgr host add ALIAS --provider PLUGIN --set FIELD=VALUE ... --workdir /abs/path   # a machine that a plugin starts and stops; set takes both too
 expmgr host start ALIAS ; expmgr host stop ALIAS   # a colab host's runtime or a plugin's machine (start may be billed)
@@ -1221,7 +1221,7 @@ shared server for a team):
 | POST | `/datasets/refresh` | run `[datasets].describe` (job `datasets.describe`, `?full=1`) → `{job}` |
 | GET | `/datasets/{family}/{version}` | one descriptor with its `snapshots` and the `runs` that trained on it (name, stream, splits) |
 | GET, POST | `/hosts` | the hosts with their last check (`cuda_arch`, `last_seen`, `last_status`), `slots`, `enabled`, the cost keys, and now: `unreachable_since`, `running`, `queued`, `idle_since`, `gpus_now` and `answered_at` (the last poll's GPUs with `utilization`), and for a colab host `colab: {session_running, running_since, usage, asked_at, error}`, for one of a plugin `provider`, `provider_fields`, `machine: {state, since, details, disk, offline_stop, note, error}` / `{alias, provider?, provider_fields?, workdir, gpus?, slots?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, kind?, colab_session?, colab_gpu?, stream_cache?}` |
-| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, provider?, provider_fields?}` (only those named change; the last two not while the machine runs; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops a colab runtime first (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
+| PATCH, DELETE | `/hosts/{alias}` | `{workdir?, gpus?, slots?, enabled?, build_env?, bwlimit_kbps?, idle_shutdown_min?, idle_poll_hours?, shutdown_cmd?, provider?, provider_fields?}` (only those named change; the last two not while the machine runs; `gpus: null` and a null transfer key clear it; `build_env` replaces the set) / remove it (refused while trainings are queued for it or run there); DELETE stops the host's machine first, a colab runtime or a plugin's (`?leave_runtime=true`: not), `{ok, runtime_stopped}` |
 | GET | `/ssh-entries` | the entries of this machine's `~/.ssh/config` for the add dialog: `{entries: [{alias, colab_session}], colab_keys}` (`colab_keys`: the paths of the key pairs there that Colab accepts), nothing else of the file (not the entries of an `Include`) |
 | POST | `/hosts/{alias}/check` | probe it over ssh in one round trip and record the result; unreachable: 502 with the fix, the error kept as `last_status` |
 | POST | `/hosts/{alias}/start` | start the machine: a colab host's runtime (`colab new`, billed; `{started, session}`) or the one of a plugin (`{started}`, once it runs) |
