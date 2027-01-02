@@ -236,11 +236,13 @@ SWITCH = """(async () => {
   const wait = (ms) => new Promise((done) => setTimeout(done, ms));
   const state = () => ({
     groups: [...document.querySelectorAll('details.group')].map((d) => d.querySelector('summary').innerText),
-    charts: Object.fromEntries([...document.querySelectorAll('.chart-card')].map((c) => [c.querySelector('.chart-title').innerText.replace(/\\s+/g, ' '),
+    charts: Object.fromEntries([...document.querySelectorAll('.chart-card')].filter((c) => c._chart).map((c) => [c.querySelector('.chart-title').innerText.replace(/\\s+/g, ' '),
       c._chart.opts.series.map((s) => [s.label, s.points.at(-1)?.[1]])])) });
   const first = state();
   document.querySelector('[data-variant="1"]').click();
-  await wait(700);
+  // The charts are asked for again: both of the second set are there once the answer is drawn
+  const drawn = () => ['Score/AP i close', 'Score/all i close'].every((title) => title in state().charts);
+  for (const from = Date.now(); !drawn() && Date.now() - from < 30000;) await wait(50);
   return [first, state()];
 })()"""
 
