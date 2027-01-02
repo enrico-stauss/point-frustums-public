@@ -41,6 +41,7 @@ def cloudctl(verb, fields):
         raise Failure("config", "cloudctl is not on the PATH of the user that runs the expmgr server") from None
     if done.returncode != 0:
         said = done.stderr.strip() or f"cloudctl {verb} failed without a message"
+        # The end of a long message: tools print their warnings first and the error last
         raise Failure(next((code for words, code in CODES.items() if words in said.lower()), "other"), said[-400:])
     return done.stdout
 

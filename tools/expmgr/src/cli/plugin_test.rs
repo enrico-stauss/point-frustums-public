@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use clap::Args;
 use serde_json::Value;
 
-use crate::executor::ssh_host::provided::SETTLES_IN;
+use crate::executor::ssh_host::provided::{GIVES_UP_IN, SETTLES_IN};
 use crate::plugins::{Code, Fields, Plugin, State, Status, code_of};
 
 /// The machine that no provider has
@@ -128,36 +128,47 @@ fn facts(s: &Status, r: &mut Report) {
     }
 }
 
-/// A machine that does not exist, asked for beside the real one: its answer is an error, and spoils no other
+/// Machines that do not exist, asked for beside the real one: each is an error and spoils no other. One required field is
+/// wrong at a time: with all of them wrong, a wrong project would hide what the plugin says of a wrong name
 async fn strangers(plugin: &Plugin, fields: &Fields, now: &Status, r: &mut Report) {
-    let mut wrong = fields.clone();
-    for f in plugin.fields.iter().filter(|f| f.required) {
-        wrong.insert(f.name.clone(), NOWHERE.into());
-    }
-    if wrong == *fields {
+    let names: Vec<&str> = plugin.fields.iter().filter(|f| f.required).map(|f| f.name.as_str()).collect();
+    if names.is_empty() {
         return r.note("no field is required, so a machine that does not exist was not asked for");
     }
-    let said = match plugin.status(&[("a".into(), fields.clone()), ("b".into(), wrong)]).await {
-        Ok(said) => said,
+    let wrong = names.iter().map(|name| (format!("no-{name}"), Fields::from_iter(fields.clone().into_iter().chain([(name.to_string(), NOWHERE.to_string())]))));
+    let asked: Vec<(String, Fields)> = std::iter::once(("a".to_string(), fields.clone())).chain(wrong).collect();
+    let mut said = match plugin.status(&asked).await {
+        Ok(said) => said.into_iter().map(|(_, said)| said),
         Err(e) => return r.fail(format!("one machine that does not exist ({NOWHERE}) spoils the answer for all: {}. Give the error in its entry of `machines`", reason(&e))),
     };
-    let [(_, real), (_, stranger)] = &said[..] else { return r.fail("two machines were asked for, and not two answered") };
-    match stranger {
-        Err(e) if code_of(e) == Some(Code::Other) => {
-            r.ok(format!("a machine that does not exist: {}", reason(e)));
-            r.note("with the code `config` a training that waits for it would fail at once, and show this to the user");
+    let real = said.next();
+    let mut unused = vec![];
+    for (name, said) in names.iter().zip(said) {
+        let what = format!("{name} = {NOWHERE}");
+        match said {
+            Err(e) if code_of(&e) == Some(Code::Other) => {
+                r.ok(format!("{what}: {}", reason(&e)));
+                r.note("with the code `config` a training that waits for it would fail at once, and show this to the user");
+            }
+            Err(e) if code_of(&e).is_none() && plugin.speaks_protocol() => r.fail(format!("{what}: no `error` with a code: {e:#}")),
+            // Own commands: any other exit code is an error
+            Err(e) => r.ok(format!("{what}: {}", reason(&e))),
+            Ok(s) if s.state == State::Unknown => r.ok(format!("{what}: unknown")),
+            // Not a name of anything at the provider, or not looked at
+            Ok(s) if s.state == State::Running && (now.state, &now.address) == (s.state, &s.address) => unused.push(*name),
+            Ok(s) => r.fail(format!("{what} is said to be {}. Give an error for what does not exist, or trainings are given up for lost", s.state.as_str())),
         }
-        Err(e) if code_of(e).is_some() => r.ok(format!("a machine that does not exist: {}", reason(e))),
-        Err(e) if plugin.speaks_protocol() => r.fail(format!("a machine that does not exist ({NOWHERE}) has no `error` with a code: {e:#}")),
-        // Own commands: any other exit code is an error
-        Err(e) => r.ok(format!("a machine that does not exist is an error: {e:#}")),
-        Ok(s) if s.state == State::Unknown => r.ok("a machine that does not exist: unknown"),
-        Ok(s) => r.fail(format!("a machine that does not exist ({NOWHERE}) is said to be {}: give an error, or trainings are given up for lost", s.state.as_str())),
+    }
+    if unused.len() == names.len() {
+        r.fail(format!("a machine that does not exist ({NOWHERE}) is said to be running: no required field says which machine it is"));
+    } else if !unused.is_empty() {
+        r.note(format!("the answer is the same whatever is given for {}: right only if it does not name the machine", unused.join(", ")));
     }
     match real {
-        Ok(s) if s.state == now.state => r.ok("two machines in one request: each has its own answer"),
-        Ok(s) => r.note(format!("asked again beside another machine it is {}, before {}", s.state.as_str(), now.state.as_str())),
-        Err(e) => r.fail(format!("asked beside a machine that does not exist, the real one has no state: {}", reason(e))),
+        Some(Ok(s)) if s.state == now.state => r.ok("several machines in one request: each has its own answer"),
+        Some(Ok(s)) => r.note(format!("asked again beside other machines it is {}, before {}", s.state.as_str(), now.state.as_str())),
+        Some(Err(e)) => r.fail(format!("asked beside a machine that does not exist, the real one has no state: {}", reason(&e))),
+        None => r.fail("the real machine has no answer"),
     }
 }
 
@@ -201,6 +212,11 @@ async fn settles(plugin: &Plugin, fields: &Fields, to: State, r: &mut Report) ->
             }
             Err(e) if code_of(&e).is_some_and(Code::needs_the_user) => {
                 r.fail(format!("waiting for {}: {}", to.as_str(), reason(&e)));
+                return None;
+            }
+            // As the server: the start did nothing, or the provider took it back at once (a Spot VM)
+            Ok(s) if to == State::Running && s.state == State::Stopped && from.elapsed() > GIVES_UP_IN => {
+                r.fail(format!("start: it said `ok`, but the machine is still stopped, or again, after {} s", GIVES_UP_IN.as_secs()));
                 return None;
             }
             Ok(s) => s.state.as_str().to_string(),

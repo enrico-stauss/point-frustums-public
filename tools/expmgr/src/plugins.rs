@@ -576,7 +576,7 @@ mod tests {
         }
 
         // Every key and word that serde knows: it lists them in its errors
-        let listed = |err: String| -> Vec<String> { err.split_once("expected").unwrap().1.split('`').skip(1).step_by(2).map(String::from).collect() };
+        let listed = |err: String| -> Vec<String> { err.split_once("expected").unwrap_or_else(|| panic!("serde words its errors another way now, adapt `listed`: {err}")).1.split('`').skip(1).step_by(2).map(String::from).collect() };
         let keys = |text: &str| listed(toml::from_str::<File>(text).err().unwrap().to_string());
         let mut words = keys("x = 1");
         words.extend(keys("name = \"p\"\nprotocol = 1\n[machine]\nx = 1"));
@@ -599,6 +599,7 @@ mod tests {
         for fact in [
             format!("all within {} s", STATUS_TIMEOUT.as_secs()),
             format!("for up to {} min", crate::executor::ssh_host::provided::SETTLES_IN.as_secs() / 60),
+            format!("still `stopped` {} s after", crate::executor::ssh_host::provided::GIVES_UP_IN.as_secs()),
             format!("tries {} times", crate::app::recovery::START_ATTEMPTS),
             format!("{{\"protocol\": {PROTOCOL}, "),
         ] {

@@ -52,7 +52,7 @@ start   {"protocol": 1, "machine": {"id": "gpu1", "fields": {"vm": "a"}}}       
 ```
 `status` is asked about once a minute for **all** hosts of the plugin in one call: answer every `id`, each with its own
 state or error, all within 60 s. `start` and `stop` may return before it is done; expmgr then asks `status` until it is,
-for up to 10 min.
+for up to 10 min. A machine still `stopped` 30 s after its start counts as a failed start: say `starting`.
 
 | Key of a state | Meaning |
 |---|---|
@@ -149,6 +149,7 @@ def cloudctl(verb, fields):
         raise Failure("config", "cloudctl is not on the PATH of the user that runs the expmgr server") from None
     if done.returncode != 0:
         said = done.stderr.strip() or f"cloudctl {verb} failed without a message"
+        # The end of a long message: tools print their warnings first and the error last
         raise Failure(next((code for words, code in CODES.items() if words in said.lower()), "other"), said[-400:])
     return done.stdout
 
@@ -199,7 +200,7 @@ expmgr plugin test ./cloud --set vm=trainer-1               # asks for its state
 expmgr plugin test ./cloud --set vm=trainer-1 --start-stop  # starts and stops it for real: only with the user's consent
 ```
 Each line is `ok`, `note` or `FAIL` with what to change; the exit code is 1 after a `FAIL`. Repeat until there is none.
-It also asks for a machine that does not exist, which must be an error. Then check what it cannot know: that the state
+It also asks for machines that do not exist, with one required field wrong at a time; each must be an error. Then check what it cannot know: that the state
 and the address are those the provider shows, and what you answer while signed out.
 
 ## Install it

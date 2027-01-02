@@ -139,12 +139,36 @@ fn a_failed_start_is_followed_by_a_stop() {
     assert!(!ok && said.contains("MAY STILL RUN"), "{said}");
 }
 
+/// The page's trap: a list with a filter has no machine for a wrong name, and an error for a wrong region. Each required
+/// field is wrong by itself, so the one does not hide the other
+#[test]
+fn a_wrong_name_is_asked_for_in_a_region_that_exists() {
+    let world = World::new("OFF");
+    let folder = world.example("vm = json.loads(cloudctl(\"describe\", fields))\n", "if fields[\"region\"] != \"eu-1\":\n        raise Failure(\"config\", \"no such region\")\n    if fields[\"vm\"] != \"trainer-1\":\n        return {\"state\": \"stopped\"}\n    vm = json.loads(cloudctl(\"describe\", fields))\n");
+    let toml = std::fs::read_to_string(folder.join("plugin.toml")).unwrap();
+    std::fs::write(folder.join("plugin.toml"), toml.replace("label = \"Region\",", "label = \"Region\", required = true,")).unwrap();
+    let (ok, said) = world.test(&folder, &[&VM[..], &["--set", "region=eu-1"]].concat());
+    assert!(!ok && said.contains("FAIL  vm = expmgr-no-such-machine is said to be stopped"), "{said}");
+    assert!(said.contains("ok    region = expmgr-no-such-machine") && said.contains("no such region"), "{said}");
+}
+
+/// As the server does, not after 10 min
+#[test]
+fn a_start_that_does_nothing_is_given_up_soon() {
+    let world = World::new("OFF");
+    let folder = world.example("cloudctl(verb, fields)\n", "pass\n");
+    let (ok, said) = world.test(&folder, &[&VM[..], &["--start-stop"]].concat());
+    assert!(!ok && said.contains("still stopped"), "{said}");
+}
+
 #[test]
 fn what_breaks_a_rule_of_the_page_fails() {
     let world = World::new("RUNNING");
     for (from, to, why) in [
         // The expensive one: a machine that is not found taken for one that is off
         ("return {\"error\": {\"code\": e.code, \"message\": str(e)}}", "return {\"state\": \"stopped\"}", "is said to be stopped"),
+        // It names no machine at all
+        ("vm = json.loads(cloudctl(\"describe\", fields))", "vm = json.loads(cloudctl(\"describe\", {\"vm\": \"trainer-1\"}))", "no required field says which machine"),
         ("return {\"error\": {\"code\": e.code, \"message\": str(e)}}", "raise", "spoils the answer for all"),
         ("vm[\"started_ms\"] / 1000", "vm[\"started_ms\"]", "unix seconds"),
         ("\"gpu\": vm[\"gpu\"]", "\"gpu\": [vm[\"gpu\"]]", "details.gpu"),
@@ -175,5 +199,5 @@ fn own_commands_pass_too() {
     std::fs::write(folder.join("status.sh"), "[ \"$1\" = trainer-1 ] || { echo \"no $1\" >&2; exit 1; }\necho running 203.0.113.7\n").unwrap();
     let (ok, said) = world.test(&folder, &VM);
     assert!(ok, "{said}");
-    assert!(said.contains("status: running at 203.0.113.7") && said.contains("is an error"), "{said}");
+    assert!(said.contains("status: running at 203.0.113.7") && said.contains("ok    vm = expmgr-no-such-machine: "), "{said}");
 }
