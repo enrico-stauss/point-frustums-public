@@ -52,11 +52,14 @@ the data: both follow directly from chunks with hashes, and neither needs to kno
 
 ## Consequences
 
-- **Part membership of the chunks built so far is not exact.** The trainval metadata does not record which archive
-  part a sample is in; assigning scenes to parts in blocks of 85 (scene.json order) puts ~98% of the chunks in parts
-  1-5 but ~2% elsewhere (e.g. scene-1100 was in part 1). The existing chunks are therefore tagged with the group
-  "1-5", which is exact; per-part tags come with a rebuild, or from the archives' file lists. New builds tag every
-  chunk exactly.
+- **Part membership of the first chunks was not exact, and was repaired without a rebuild.** The trainval metadata does
+  not record which archive part a sample is in, so the chunks of the first five parts were tagged "1-5". On 2026-12-29 (R2)
+  and 2027-01-02 (local copy) they became the groups 1 to 5: the lidar files in the first 250 MB of each archive name all
+  its 85 scenes, and no scene is in two archives. The build of part 1 had also stored the ten v1.0-mini scenes, whose raw
+  files were on disk; they went to the part of their archive (0061: 1, 0103: 2, 0553 and 0655: 6, 0757: 7, 0796: 8,
+  0916: 9, 1077, 1094 and 1100: 10). Chunks of one part kept their bytes under a new name (`chunk-<100 + part>-<n>.bin`),
+  mixed ones were split item by item, byte for byte. Fingerprints recorded before name the old chunks; they resolve
+  through `catalog-history/`, but the chunk files of those names are gone.
 - `target_counts.pt` per split (one array in index order) becomes per-chunk data in the catalog, because a view's item
   order differs from the full index.
 - A one-time conversion hashes the existing chunks (~64 GB local, ~9 GB in the bucket) and writes the catalogs.
