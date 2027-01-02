@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::hosts::Host;
+use crate::plugins::State;
 
 /// The placement that takes the first free host that is enabled and answers
 pub const ANY_REMOTE: &str = "any-remote";
@@ -45,7 +46,7 @@ impl App {
         let mut stopped = false;
         if let Some(m) = crate::executor::ssh_host::machine::Machine::of(&host, &self.settings).filter(|_| !leave_runtime) {
             let fix = || format!("whether the runtime of {alias} still runs is not known, so it stays; `expmgr host rm {alias} --leave-runtime` removes only the host");
-            if m.running().await.with_context(fix)? {
+            if m.state().await.with_context(fix)? != State::Stopped {
                 stopped = self.host_stop(alias).await?["stopped"] == true;
             }
         }
@@ -126,6 +127,7 @@ impl App {
             if h.kind == crate::hosts::Kind::Colab {
                 v["colab"] = self.colab_view(&h);
             }
+            v["machine"] = self.machine_view(&h);
             out.push(v);
         }
         Ok(out)

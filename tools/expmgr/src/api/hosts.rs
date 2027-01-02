@@ -25,6 +25,12 @@ pub(super) async fn ssh_entries(State(app): S) -> ApiResult<Json<Value>> {
     Ok(Json(answer.await?))
 }
 
+/// The plugins installed on the server, for the choice of a host's provider. They are installed with the CLI on the
+/// server's machine only
+pub(super) async fn plugins_list(State(app): S) -> ApiResult<Json<Vec<Value>>> {
+    Ok(Json(blocking(move || Ok(app.plugins_view())).await?))
+}
+
 #[derive(Deserialize)]
 pub(super) struct HostBody {
     alias: String,
@@ -39,6 +45,10 @@ pub(super) struct HostBody {
     kind: hosts::Kind,
     colab_session: Option<String>,
     colab_gpu: Option<String>,
+    /// The plugin of its machine, and the values for its fields
+    provider: Option<String>,
+    #[serde(default)]
+    provider_fields: crate::plugins::Fields,
 }
 
 pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResult<Json<Option<Host>>> {
@@ -46,12 +56,21 @@ pub(super) async fn host_add(State(app): S, Json(b): Json<HostBody>) -> ApiResul
         if let Some(session) = &b.colab_session {
             crate::ssh_config::check_session(&app.settings.ssh_config, &b.alias, session)?;
         }
+        if let Some(p) = &b.provider {
+            app.check_provider(p, &b.provider_fields)?;
+        }
+        let plugin = b.provider.is_some();
+        anyhow::ensure!(!plugin || b.kind != hosts::Kind::Colab, "a colab host has no other provider");
+        anyhow::ensure!(plugin || (b.provider_fields.is_empty() && b.kind != hosts::Kind::Plugin), "name the plugin: `--provider NAME`");
         // One transaction: a refused slots value or cost key adds no host
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
         db.add_host(&b.alias, &b.workdir, b.gpus, &b.build_env)?;
         db.update_host(&b.alias, &HostChange { slots: b.slots, ..Default::default() })?;
         db.set_kind(&b.alias, b.kind, b.colab_session.as_deref(), b.colab_gpu.as_deref())?;
+        if let Some(p) = &b.provider {
+            db.set_provider(&b.alias, p, &b.provider_fields)?;
+        }
         db.patch_host_costs(&b.alias, &b.costs)?;
         tx.commit()?;
         drop(db);
@@ -72,6 +91,7 @@ pub(super) async fn host_patch(
         app.check_entry(&alias, session).await?;
         app.session_may_change(&alias, session).await?;
     }
+    let provider = app.provider_change(&alias, &b).await?;
     let a = alias.clone();
     let host = blocking(move || {
         let db = app.db();
@@ -79,11 +99,14 @@ pub(super) async fn host_patch(
         if !db.update_host(&a, &b)? {
             return Ok(None);
         }
+        if let Some((name, fields)) = &provider {
+            db.set_provider(&a, name, fields)?;
+        }
         db.patch_host_costs(&a, &b.costs)?;
         tx.commit()?;
         drop(db);
         app.refresh_host(&a, false)?;
-        if b.colab_session.is_some() {
+        if b.colab_session.is_some() || provider.is_some() {
             app.forget_machine(&a);
         }
         app.ask_machines_soon();

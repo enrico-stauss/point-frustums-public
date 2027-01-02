@@ -322,7 +322,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
     }
 
     /// A resume on a host that lacks its checkpoint (a new runtime after a recovery): the one pulled to the server is
-    /// uploaded; and the run's store, so that the resumed run continues its records
+    /// uploaded; and the run's store, so that the resumed run continues its records. A recovery always uploads: a machine
+    /// that went away while it wrote may have left half a file of that name (rsync sends nothing if it is the same)
     async fn upload_resume(&self, log: &mut BuildLog, s: &LaunchSpec, run: &str) -> Result<()> {
         let Some(ckpt) = s.resume.as_ref() else { return Ok(()) };
         let rel = ckpt.strip_prefix(&s.run_dir).context("the checkpoint is not in the run directory")?;
@@ -333,7 +334,8 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
             log.note("== upload the run's store (the host has none)");
             self.host().await?.push_file(&store, &format!("{run}/metrics.db")).await?;
         }
-        if has(format!("{run}/{rel}")).await? {
+        // By hand: the host's file is the one chosen, and may be newer than the copy here
+        if !s.recovers && has(format!("{run}/{rel}")).await? {
             return Ok(());
         }
         log.note(&format!("== upload the checkpoint {rel}"));
@@ -350,7 +352,7 @@ cd "$1"; env="$2"; shift 2; UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-
         }
         let part = format!("{run}/.expmgr-upload");
         host.push_dir(ckpt, &part, &[]).await?;
-        let script = r#"mkdir -p "$(dirname "$2")" && mv "$1" "$2""#;
+        let script = r#"mkdir -p "$(dirname "$2")" && rm -rf "$2" && mv "$1" "$2""#;
         let argv: Vec<String> = ["sh", "-c", script, "sh", &part, &target].map(String::from).to_vec();
         host.run(&argv, STEP_TIMEOUT).await?.check("moving the uploaded checkpoint into place")?;
         Ok(())

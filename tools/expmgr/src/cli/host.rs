@@ -33,6 +33,8 @@ pub enum HostCommand {
         #[arg(long)]
         gpu: Option<String>,
         #[command(flatten)]
+        provider: ProviderArgs,
+        #[command(flatten)]
         costs: CostArgs,
         #[command(flatten)]
         data: DataArgs,
@@ -71,6 +73,8 @@ pub enum HostCommand {
         #[arg(long)]
         gpu: Option<String>,
         #[command(flatten)]
+        provider: ProviderArgs,
+        #[command(flatten)]
         costs: CostArgs,
         #[command(flatten)]
         data: DataArgs,
@@ -79,17 +83,39 @@ pub enum HostCommand {
     Ls,
     /// Probe a host over ssh (GPUs, CUDA, git, uv, python3, rsync, free disk) and record the result
     Check { alias: String },
-    /// Remove a host; a colab host's runtime is stopped first
+    /// Remove a host; its machine is stopped first where expmgr can
     Rm {
         alias: String,
-        /// Do not stop the runtime (it stays billed until `colab stop`)
+        /// Do not stop the machine (it stays billed until you stop it at its provider)
         #[arg(long)]
         leave_runtime: bool,
     },
-    /// Start a colab host's runtime (`colab new`, billed: compute units per hour)
+    /// Start a host's machine (billed): a Colab runtime (`colab new`), or what its plugin starts
     Start { alias: String },
-    /// Stop a colab host's runtime (`colab stop`): its R2 credentials deleted there first
+    /// Stop a host's machine: its R2 credentials deleted there first
     Stop { alias: String },
+}
+
+/// The plugin that starts and stops the host's machine (`expmgr plugin ls`)
+#[derive(Args)]
+pub struct ProviderArgs {
+    /// The plugin of its machine: `host start`, `host stop`, the idle stop and recoveries use it
+    #[arg(long)]
+    provider: Option<String>,
+    /// A value for a field of the plugin, NAME=value (repeat it); with `host set` an empty value removes it
+    #[arg(long = "set", value_name = "NAME=VALUE", value_parser = env_pair)]
+    fields: Vec<(String, String)>,
+}
+
+impl ProviderArgs {
+    fn into_body(self, body: &mut Map<String, Value>) {
+        if let Some(p) = self.provider {
+            body.insert("provider".into(), json!(p));
+        }
+        if !self.fields.is_empty() {
+            body.insert("provider_fields".into(), self.fields.into_iter().map(|(k, v)| (k, json!(v))).collect());
+        }
+    }
 }
 
 /// How the host's trainings read data; with `host set`, "" clears one
@@ -144,16 +170,18 @@ impl CostArgs {
 impl HostCommand {
     pub(super) fn run(self, c: &Client) -> Result<()> {
         match self {
-            HostCommand::Add { alias, workdir, gpus, build_env, slots, kind, session, gpu, costs, data } => {
+            HostCommand::Add { alias, workdir, gpus, build_env, slots, kind, session, gpu, provider, costs, data } => {
                 let env: Map<String, Value> = build_env.into_iter().map(|(k, v)| (k, json!(v))).collect();
                 let mut body = json!({"alias": alias, "workdir": workdir, "gpus": gpus, "build_env": env, "slots": slots, "kind": kind,
                                       "colab_session": session, "colab_gpu": gpu});
+                provider.into_body(body.as_object_mut().expect("an object"));
                 costs.into_body(body.as_object_mut().expect("an object"));
                 data.into_body(body.as_object_mut().expect("an object"));
                 print(&c.send("POST", "/api/hosts", Some(body))?)
             }
-            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, session, gpu, costs, data } => {
+            HostCommand::Set { alias, workdir, gpus, clear_gpus, build_env, clear_build_env, slots, enable, disable, session, gpu, provider, costs, data } => {
                 let mut body = Map::new();
+                provider.into_body(&mut body);
                 costs.into_body(&mut body);
                 data.into_body(&mut body);
                 if let Some(v) = session {
@@ -190,7 +218,7 @@ impl HostCommand {
     }
 }
 
-/// `NAME=value` of `--build-env`
+/// `NAME=value` of `--build-env` and `--set`
 fn env_pair(text: &str) -> Result<(String, String), String> {
     let (k, v) = text.split_once('=').ok_or_else(|| format!("{text:?}: give NAME=value"))?;
     Ok((k.to_string(), v.to_string()))

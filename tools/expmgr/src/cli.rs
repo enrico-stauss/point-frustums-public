@@ -8,8 +8,10 @@ mod group_delete;
 mod host;
 pub mod init;
 pub mod login;
+mod plugin;
 mod submit;
 pub use host::HostCommand;
+pub use plugin::PluginCommand;
 
 #[derive(Subcommand)]
 pub enum ClientCommand {
