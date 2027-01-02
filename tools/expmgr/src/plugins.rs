@@ -16,6 +16,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// What `expmgr plugin-spec` prints: how to write a plugin, all that a coding agent needs for it
+pub const SPEC: &str = include_str!("../plugin-spec/SKILL.md");
+
 /// The version of the protocol this server speaks
 pub const PROTOCOL: i64 = 1;
 
@@ -320,6 +323,11 @@ impl Plugin {
         templates.into_iter().map(|t| crate::jobs::expand_all(t, &vars)).collect()
     }
 
+    /// Whether it is a program with the JSON protocol, not commands of the user
+    pub fn speaks_protocol(&self) -> bool {
+        matches!(self.program, Program::Protocol(_))
+    }
+
     /// What it runs, for the user who installs it
     pub fn describe(&self) -> Value {
         let runs = match &self.program {
@@ -551,5 +559,51 @@ mod tests {
         assert_eq!(version(), "2");
         assert_eq!(Plugin::all(&state, Path::new("/py")).len(), 1);
         assert!(why(Plugin::installed(&state, "../p", Path::new("/py"))).contains("no plugin"));
+    }
+
+    /// A coding agent has only this page: its example is the tested one, and it has the words and numbers of the code
+    #[test]
+    fn the_spec_says_what_the_code_does() {
+        let [spec, toml, program] =
+            [SPEC, include_str!("../plugin-spec/cloud/plugin.toml"), include_str!("../plugin-spec/cloud/cloud.py")].map(|text| text.replace("\r\n", "\n"));
+        for (language, file) in [("toml", &toml), ("python", &program)] {
+            assert!(spec.contains(&format!("\n```{language}\n{file}```\n")), "plugin-spec/SKILL.md shows another {language} file than plugin-spec/cloud has");
+        }
+        let front: BTreeMap<String, String> = serde_yaml::from_str(spec.split("---\n").nth(1).unwrap()).unwrap();
+        assert!(front.keys().eq(["description", "name"]));
+        for block in spec.split("```toml\n").skip(1) {
+            parse(block.split("```").next().unwrap()).unwrap();
+        }
+
+        // Every key and word that serde knows: it lists them in its errors
+        let listed = |err: String| -> Vec<String> { err.split_once("expected").unwrap_or_else(|| panic!("serde words its errors another way now, adapt `listed`: {err}")).1.split('`').skip(1).step_by(2).map(String::from).collect() };
+        let keys = |text: &str| listed(toml::from_str::<File>(text).err().unwrap().to_string());
+        let mut words = keys("x = 1");
+        words.extend(keys("name = \"p\"\nprotocol = 1\n[machine]\nx = 1"));
+        words.extend(listed(toml::from_str::<Field>("x = 1").unwrap_err().to_string()).into_iter().filter(|k| k != "name"));
+        words.extend(listed(serde_json::from_value::<State>(json!("x")).unwrap_err().to_string()));
+        words.extend(listed(serde_json::from_value::<Disk>(json!("x")).unwrap_err().to_string()));
+        assert!(words.len() > 15, "{words:?}");
+        for word in words {
+            assert!(spec.contains(&word), "plugin-spec/SKILL.md does not name {word}");
+        }
+        for code in spec.split("| `code` of an error |").nth(1).unwrap().split("\n\n").next().unwrap().lines().skip(2) {
+            let (names, reaction) = (code.split('|').nth(1).unwrap(), code.rsplit('|').nth(1).unwrap());
+            for name in names.split('`').skip(1).step_by(2) {
+                let code: Code = serde_json::from_value(json!(name)).unwrap();
+                assert_eq!(code == Code::Other, name == "other", "{name}");
+                assert_eq!(code.needs_the_user(), reaction.contains("fails at once"), "{name}");
+            }
+        }
+        let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+        for fact in [
+            format!("all within {} s", STATUS_TIMEOUT.as_secs()),
+            format!("for up to {} min", crate::executor::ssh_host::provided::SETTLES_IN.as_secs() / 60),
+            format!("still `stopped` {} s after", crate::executor::ssh_host::provided::GIVES_UP_IN.as_secs()),
+            format!("tries {} times", crate::app::recovery::START_ATTEMPTS),
+            format!("{{\"protocol\": {PROTOCOL}, "),
+        ] {
+            assert!(flat.contains(&fact), "plugin-spec/SKILL.md does not say: {fact}");
+        }
     }
 }

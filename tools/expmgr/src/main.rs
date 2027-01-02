@@ -10,8 +10,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+/// Where a coding agent finds what it has to know: whoever has only the binary sees it here
+const AGENTS: &str = "For coding agents, each a complete guide with an example:
+  expmgr view-spec     log data of any kind from a training and show it with a custom view
+  expmgr plugin-spec   let expmgr start and stop the machines of a provider";
+
 #[derive(Parser)]
-#[command(name = "expmgr", version, about = "Experiment manager: worktree per experiment, start queue, metrics, web UI")]
+#[command(name = "expmgr", version, about = "Experiment manager: worktree per experiment, start queue, metrics, web UI", after_help = AGENTS)]
 struct Args {
     /// The repository (main checkout or any of its worktrees); default: the current directory
     #[arg(long, global = true, env = "EXPMGR_REPO")]
@@ -130,8 +135,8 @@ enum Command {
         #[arg(long)]
         api: String,
     },
-    /// Plugins that start and stop hosts' machines at a provider: install, update, list, check, remove. Only on the
-    /// server's machine; a running server takes a change at once
+    /// Plugins that start and stop hosts' machines at a provider: test, install, update, list, check, remove. Only on the
+    /// server's machine; a running server takes a change at once. How to write one: `expmgr plugin-spec`
     Plugin {
         /// The server's state directory (default: as for `serve`)
         #[arg(long)]
@@ -145,6 +150,9 @@ enum Command {
     /// Print how a project logs data of any kind and shows it with a custom view, as a skill for a coding agent:
     /// expmgr view-spec > .claude/skills/expmgr-view/SKILL.md
     ViewSpec,
+    /// Print how to write a plugin that starts and stops a provider's machines, as a skill for a coding agent:
+    /// expmgr plugin-spec > .claude/skills/expmgr-plugin/SKILL.md
+    PluginSpec,
     #[command(flatten)]
     Client(cli::ClientCommand),
 }
@@ -172,6 +180,10 @@ async fn run() -> Result<()> {
     // These need no repository
     if let Command::ViewSpec = args.command {
         print!("{}", expmgr::views::SPEC);
+        return Ok(());
+    }
+    if let Command::PluginSpec = args.command {
+        print!("{}", expmgr::plugins::SPEC);
         return Ok(());
     }
     if let Command::R2Credentials { root, security, api } = args.command {
@@ -238,7 +250,13 @@ async fn run() -> Result<()> {
             }
             serve(settings, &bind, !no_import && !read_only).await
         }
-        Command::Init { .. } | Command::R2Credentials { .. } | Command::ViewSpec => unreachable!("handled above"),
+        Command::Init { .. } | Command::R2Credentials { .. } | Command::ViewSpec | Command::PluginSpec => unreachable!("handled above"),
+        // Written and tested where there may be no repository yet: its interpreter only if there is one
+        Command::Plugin { python, command: cli::PluginCommand::Test(test), .. } => {
+            let own = || settings::Settings::new(&settings::main_checkout(dir).ok()?).ok().map(|s| s.python).filter(|p| p.exists());
+            let python = python.or_else(own).unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            test.run(&python).await
+        }
         Command::Plugin { state, python, command } => {
             let mut settings = settings::Settings::new(&settings::main_checkout(dir)?)?;
             if let Some(p) = state {
