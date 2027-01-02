@@ -106,7 +106,7 @@ export function pluginHint(plugins) {
 export function pluginFields(plugin, values) {
   return (plugin?.fields || []).map((f) => `<label class="field"><span>${esc(f.label)}${f.required ? "" : ` <span class="faint">(optional)</span>`}</span>
       <input data-field="${esc(f.name)}" value="${esc(values[f.name] ?? "")}"${f.required ? " required" : ""} autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-      ${f.help ? `<div class="small faint">${esc(f.help).replace(/`([^`]+)`/g, '<span class="mono">$1</span>')}</div>` : ""}`).join("");
+      <div class="small faint">${esc(f.help).replace(/`([^`]+)`/g, '<span class="mono">$1</span>')}</div>`).join("");
 }
 
 /** Their values as the API takes them: of a host that has the plugin only what changed ("" removes one) */

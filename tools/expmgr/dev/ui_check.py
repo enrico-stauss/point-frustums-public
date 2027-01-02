@@ -88,6 +88,7 @@ PLUGIN_KIND = """(async () => {
   choose(usable.value);
   if (toFill().includes('<ADDRESS>') || !toFill().includes('<USERNAME_ON_THE_VM>')) throw new Error('not said what to fill in for a plugin: ' + toFill());
   const fields = [...d.querySelectorAll('[data-field]')];
+  for (const f of fields) if (!f.closest('label').nextElementSibling?.innerText) throw new Error('no help at the field ' + f.dataset.field);
   if (!fields.some((f) => f.required)) throw new Error('no required field of the plugin');
   if (!d.querySelector('#hf-colab').hidden) throw new Error('colab fields at a plugin');
   if (d.querySelector('#hf-idle').value !== '20') throw new Error('a billed machine without an idle stop');

@@ -945,7 +945,7 @@ start  = ["power", "on", "{vm}"]
 stop   = ["power", "off", "{vm}"]
 
 [fields]                            # what each host gives (--set vm=...)
-vm = { label = "VM name", required = true, help = "as `power list` prints it" }
+vm = { label = "VM name", required = true, help = "as `power list` prints it" }   # help: what to enter, required
 
 [machine]                           # the defaults
 disk = "persistent"                 # or "ephemeral": a stop wipes it

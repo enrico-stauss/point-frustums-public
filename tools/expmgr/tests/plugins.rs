@@ -39,7 +39,7 @@ name = "fake"
 protocol = 1
 command = ["{python}", "{plugin}/fake_provider.py"]
 [fields]
-vm = { label = "VM", required = true }
+vm = { label = "VM", required = true, help = "its name" }
 "#;
 
 struct Setup {
@@ -361,7 +361,7 @@ async fn own_commands_and_a_disk_mounted_late() {
         };
         format!("{v} = [\"{{plugin}}/power\", \"{arg}\", \"{{file}}\"]\n")
     });
-    let toml = format!("name = \"own\"\nprotocol = 1\n[commands]\n{}[fields]\nfile = {{ label = \"File\" }}\n", toml.concat());
+    let toml = format!("name = \"own\"\nprotocol = 1\n[commands]\n{}[fields]\nfile = {{ label = \"File\", help = \"its path\" }}\n", toml.concat());
     // First with a mistake, put right while a training waits
     std::fs::write(own.join("plugin.toml"), toml.replace("/power", "/powr")).unwrap();
     Plugin::install(&h.app.settings.state, &own, false, &h.app.settings.python).unwrap();

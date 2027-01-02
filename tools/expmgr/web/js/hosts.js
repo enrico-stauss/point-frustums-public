@@ -190,7 +190,8 @@ function hostForm(h, kind, entries, plugins) {
         <label class="field">Alias <input id="hf-alias" placeholder="gpu1" autocomplete="off" autocapitalize="off" autocorrect="off" required></label></div>
         <div class="small faint">The name of this host's entry in <span class="mono">~/.ssh/config</span> of the machine expmgr runs on.</div>
         <div class="small faint">${pluginHint(plugins)}</div>`}
-      ${h && kind === "ssh" && plugins.length ? `<label class="field">Machine <select id="hf-kind">${kindOptions(plugins, kind, "you switch it on and off yourself", false)}</select></label>` : ""}
+      ${h && kind === "ssh" && plugins.length ? `<label class="field">Machine <select id="hf-kind">${kindOptions(plugins, kind, "you switch it on and off yourself", false)}</select></label>
+        <div class="small faint">Whether a plugin starts and stops the machine behind this host.</div>` : ""}
       <div id="hf-plugin"></div>
       <div class="row" id="hf-colab"${kind === "colab" ? "" : " hidden"}><label class="field">Colab session <input id="hf-session" value="${esc(h?.colab_session ?? "")}" autocomplete="off" autocapitalize="off" autocorrect="off"></label>
         <label class="field">GPU <input id="hf-gpu" value="${esc(h?.colab_gpu ?? "")}" placeholder="none (CPU only)" list="hf-gpus-known" autocomplete="off"></label>
@@ -207,7 +208,7 @@ function hostForm(h, kind, entries, plugins) {
       <div class="row"><label class="field">GPUs per training <input id="hf-gpus" inputmode="numeric" value="${esc(h && h.gpus ? h.gpus : "")}" placeholder="config's own"></label>
         <label class="field">Slots <input id="hf-slots" inputmode="numeric" value="${esc(h ? h.slots : 1)}"></label>
         <label class="field">Pull limit, KiB/s <input id="hf-bwlimit" inputmode="numeric" value="${esc(h?.bwlimit_kbps ?? "")}" placeholder="unlimited"></label></div>
-      <div class="small faint">Slots: how many trainings run there at once. Pull limit: the bandwidth for bringing checkpoints here.</div>
+      <div class="small faint">GPUs per training: how many each training gets; empty leaves it to its config. Slots: how many trainings run there at once. Pull limit: the bandwidth for bringing checkpoints here.</div>
       <label class="field">Stream cache <input id="hf-cache" value="${esc(h?.stream_cache ?? "")}" autocomplete="off"></label>
       <div class="small faint" id="hf-cache-help"></div>
       <label class="field">Build env <textarea id="hf-env" rows="2" placeholder="FORCE_CUDA=1">${esc(env)}</textarea></label>
