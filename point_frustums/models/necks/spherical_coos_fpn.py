@@ -128,8 +128,6 @@ class BottleneckRangeImage(Bottleneck):
     Modifies the standard Bottleneck block to use range image padding with the 3x3 convolution
     """
 
-    expansion = 4
-
     def __init__(
         self,
         inplanes: int,
@@ -138,6 +136,7 @@ class BottleneckRangeImage(Bottleneck):
         groups: int = 1,
         base_width: int = 64,
         dilation: int = 1,
+        expansion: int = 4,
         **kwargs,
     ):
         """
@@ -148,8 +147,11 @@ class BottleneckRangeImage(Bottleneck):
         :param groups:
         :param base_width:
         :param dilation:
+        :param expansion: Channel expansion factor for the 1x1 output projection (conv3/bn3)
         :param kwargs:
         """
+        # Must be set before super().__init__(), which sizes conv3/bn3 using self.expansion
+        self.expansion = expansion
         super().__init__(
             inplanes=inplanes,
             planes=planes,
@@ -215,10 +217,7 @@ class FPN(nn.Module):
         if self.depth_aware:
             self.depth_meta = DepthMetaKernel(n_channels_in)
             self.depth_up = nn.ModuleDict(
-                {
-                    name: DepthContextBlock(layer.n_channels * self.block.expansion)
-                    for name, layer in self.layers.items()
-                }
+                {name: DepthContextBlock(layer.n_channels * layer.expansion) for name, layer in self.layers.items()}
             )
             self.depth_post = nn.ModuleDict(
                 {name: DepthContextBlock(n_channels_out) for name in self.names_layers[:-1]}
@@ -228,12 +227,13 @@ class FPN(nn.Module):
             self.depth_up = None
             self.depth_post = None
 
-    def _get_first_block(self, n_channels_in, n_channels, n_channels_out, stride):
+    def _get_first_block(self, n_channels_in, n_channels, stride, expansion: int):
         """
         The first block of each layer optionally performs downsampling.
         - If the layer is configured with a stride > 1
         - Or if the number of input channels is not equal to the number of output channels (expanded working planes)
         """
+        n_channels_out = n_channels * expansion
         downsample = None
         if stride != 1 or n_channels_in != n_channels_out:
             downsample = nn.Sequential(
@@ -246,6 +246,7 @@ class FPN(nn.Module):
             stride=stride,
             downsample=downsample,
             norm_layer=self.norm_layer,
+            expansion=expansion,
         )
         return block
 
@@ -276,17 +277,19 @@ class FPN(nn.Module):
                 layer.stride[0] * self.strides.get(prev, (1, 1))[0],
                 layer.stride[1] * self.strides.get(prev, (1, 1))[1],
             )
-            n_channels_out = layer.n_channels * self.block.expansion
+            n_channels_out = layer.n_channels * layer.expansion
             # Step 1: The first block of each layer is a special case as it optionally performs the downsampling
             up[name] = nn.Sequential()
             up[name].append(nn.Dropout2d(self.dropout))
             up[name].append(self.norm_layer(num_channels=n_channels_in))
-            up[name].append(self._get_first_block(n_channels_in, layer.n_channels, n_channels_out, layer.stride))
+            up[name].append(self._get_first_block(n_channels_in, layer.n_channels, layer.stride, layer.expansion))
             # Step 2: Add the remaining blocks (no stride/downsampling)
             for _ in range(1, layer.n_blocks):
                 up[name].append(nn.Dropout2d(self.dropout))
                 up[name].append(self.norm_layer(num_channels=n_channels_out))
-                up[name].append(self.block(n_channels_out, layer.n_channels, norm_layer=self.norm_layer))
+                up[name].append(
+                    self.block(n_channels_out, layer.n_channels, norm_layer=self.norm_layer, expansion=layer.expansion)
+                )
 
             # Step 3: Build the lateral connection (Conv2D) and the top-down-path upsampling layer (interpolate)
             lateral[name] = nn.Sequential(
@@ -324,7 +327,8 @@ class FPN(nn.Module):
         prev = list(self.strides.keys())[-1]
         extra_layers = nn.ModuleList()
         extra_layers_post = nn.ModuleList()
-        n_channels_in = self.layers[self.last_layer].n_channels * self.block.expansion
+        last_layer = self.layers[self.last_layer]
+        n_channels_in = last_layer.n_channels * last_layer.expansion
         for name, layer in self.extra_layers.items():
             self.strides[name] = (layer.stride[0] * self.strides[prev][0], layer.stride[1] * self.strides[prev][1])
             extra_layers.append(

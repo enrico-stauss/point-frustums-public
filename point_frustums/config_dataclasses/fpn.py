@@ -7,6 +7,11 @@ class ConfigFPNLayer:
     n_channels: int
     downsampling_horizontal: bool
     downsampling_vertical: bool
+    expansion: int = 4
+
+    def __post_init__(self):
+        if not isinstance(self.expansion, int) or isinstance(self.expansion, bool) or self.expansion < 1:
+            raise ValueError(f"expansion must be a positive integer, got {self.expansion}.")
 
     @property
     def stride(self):
